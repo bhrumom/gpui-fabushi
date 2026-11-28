@@ -381,6 +381,7 @@ impl AppShell {
             || self.modal_container.read(cx).is_modal_active()
             || self.is_publish_review_modal_active(cx)
             || self.overlays.is_passcode_locked
+            || self.overlays.whats_new.open
             || self.orca_security_modal.is_some()
             || self.orca_jump_palette.is_some()
             || self.rtc_talk.talk_mode_overlay.is_some()

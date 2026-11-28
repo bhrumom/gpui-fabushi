@@ -244,6 +244,7 @@ impl AppleSidebarSection {
 /// Actions surfaced inside the bottom `?` `RailHelpMenu` popover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RailHelpAction {
+    WhatsNew,
     Shortcuts,
     ExportData,
     About,

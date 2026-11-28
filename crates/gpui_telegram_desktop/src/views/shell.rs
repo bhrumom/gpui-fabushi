@@ -299,6 +299,13 @@ impl AppShell {
             ShellThemeVisualState::new(init_palette, theme_mode, is_chinese_locale);
         init_theme_state.bubble_radius_px = init_radius;
 
+        let mut overlays = ShellOverlayState::new();
+        overlays.whats_new =
+            crate::views::app_shell::shell_whats_new::ShellWhatsNewState::new_for_startup(
+                &app_dir,
+                crate::app::updater::CURRENT_APP_VERSION,
+            );
+
         let mut shell_instance = Self {
             nav_rail,
             apple_sidebar,
@@ -339,7 +346,7 @@ impl AppShell {
             session_sync: ShellSessionSyncState::new(),
             miniapps: ShellMiniAppState::new(),
             rtc_talk: ShellRtcTalkState::new(),
-            overlays: ShellOverlayState::new(),
+            overlays,
             computers: ShellComputersState::new(),
             remote_host: ShellRemoteHostRuntime::new(),
             coding_host: ShellCodingHostState::new(),
@@ -1058,6 +1065,7 @@ impl AppShell {
             && self.is_chats_inline_unoccluded(cx)
             && !self.should_hide_composer(cx);
         self.prev_composer_focused.set(init_comp_focused);
+        self.maybe_start_auto_whats_new(cx);
 
         let (hydrated_dialogs, restored_chat_id) =
             self.hydrate_workspace_from_local_store(auth.user_id, prev_user_id.is_none(), cx);
@@ -1979,6 +1987,7 @@ impl AppShell {
         self.settings_router.update(cx, |r, rcx| r.sync_preferences(prefs_snapshot, rcx));
         self.sync_theme_and_locale_to_views(cx);
         self.ensure_openbot_chrome_palette(cx);
+        self.refresh_whats_new_for_locale_change(cx);
         cx.notify();
     }
 
@@ -2698,6 +2707,7 @@ impl AppShell {
                 .is_some_and(|b| b.read(cx).is_visible)
             || self.active_panel != ActiveWorkspacePanel::Chats
             || self.overlays.is_passcode_locked
+            || self.overlays.whats_new.open
             || self.rtc_talk.talk_mode_overlay.is_some()
             || self.overlays.media_viewer_overlay.is_some()
             || self.overlays.iv_viewer_overlay.is_some()
@@ -3000,6 +3010,7 @@ impl AppShell {
     pub fn should_native_webview_own_keyboard(&self, cx: &App) -> bool {
         if !self.is_authenticated
             || self.overlays.is_passcode_locked
+            || self.overlays.whats_new.open
             || self.global_search_modal.is_some()
             || self.channel_create_dialog.is_some()
         {
@@ -3434,6 +3445,7 @@ impl Render for AppShell {
                 .is_some_and(|b| b.read(cx).is_visible)
             || self.active_panel != ActiveWorkspacePanel::Chats
             || self.overlays.is_passcode_locked
+            || self.overlays.whats_new.open
             || self.rtc_talk.talk_mode_overlay.is_some()
             || self.overlays.media_viewer_overlay.is_some()
             || self.overlays.iv_viewer_overlay.is_some()
@@ -3748,6 +3760,11 @@ impl Render for AppShell {
                 let mods = event.keystroke.modifiers;
                 let cmd = mods.platform || mods.control;
                 if key.eq_ignore_ascii_case("escape") {
+                    if this.overlays.whats_new.open {
+                        this.close_whats_new_dialog(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     if this.channel_create_dialog.is_some() {
                         this.close_channel_create_dialog(cx);
                         cx.stop_propagation();
@@ -4185,6 +4202,9 @@ impl Render for AppShell {
             .when_some(self.orca_security_modal.clone(), |el, ov| el.child(ov))
             .when_some(self.global_search_modal.clone(), |el, ov| el.child(ov))
             .when_some(self.channel_create_dialog.clone(), |el, ov| el.child(ov))
+            .when(self.overlays.whats_new.open, |el| {
+                el.child(self.render_whats_new_overlay(effective_vp_w, effective_vp_h, cx))
+            })
             .when(self.overlays.is_passcode_locked, |el| el.child(self.render_passcode_lock_overlay(cx)))
             .when_some(
                 self.computers.pending_approvals.first().cloned(),
@@ -4621,6 +4641,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let modal_blocked = self.modal_container.read(cx).is_modal_active()
+            || self.overlays.whats_new.open
             || self.channel_create_dialog.is_some()
             || self.is_publish_review_modal_active(cx)
             || self.miniapps.pending_miniapp_confirm.is_some();
@@ -5018,24 +5039,31 @@ impl AppShell {
         let text_pri = ob.text_primary();
         let text_muted = ob.text_muted();
 
-        let items: [(RailHelpAction, &'static str, &'static str, &'static str); 3] = [
+        let version_hint = format!("v{}", crate::app::updater::CURRENT_APP_VERSION);
+        let items: [(RailHelpAction, &'static str, &'static str, String); 4] = [
+            (
+                RailHelpAction::WhatsNew,
+                "rail-help-whats-new",
+                tr_str(&lang, "新功能", "What's New"),
+                version_hint,
+            ),
             (
                 RailHelpAction::Shortcuts,
                 "rail-help-shortcuts",
                 tr_str(&lang, "键盘快捷键", "Keyboard Shortcuts"),
-                "Cmd+/",
+                "Cmd+/".to_string(),
             ),
             (
                 RailHelpAction::ExportData,
                 "rail-help-export-data",
                 tr_str(&lang, "导出数据", "Export Data"),
-                "",
+                String::new(),
             ),
             (
                 RailHelpAction::About,
                 "rail-help-about",
                 tr_str(&lang, "关于 Fabushi", "About Fabushi"),
-                "",
+                String::new(),
             ),
         ];
 

@@ -554,7 +554,16 @@ impl SettingsRouter {
             |router: &mut SettingsRouter,
              sa: Entity<SettingsAdvancedSections>,
              cx: &mut Context<SettingsRouter>| {
-                let (open_ls, open_ps, open_conn, open_exp, check_upd, apply_upd, prefs_sync) =
+                let (
+                    open_ls,
+                    open_ps,
+                    open_conn,
+                    open_exp,
+                    check_upd,
+                    apply_upd,
+                    open_whats_new,
+                    prefs_sync,
+                ) =
                     sa.update(cx, |s, _| {
                         let prefs_sync = if s.pending_prefs_sync {
                             s.pending_prefs_sync = false;
@@ -575,6 +584,7 @@ impl SettingsRouter {
                             std::mem::take(&mut s.pending_open_export_box),
                             std::mem::take(&mut s.pending_check_updates),
                             std::mem::take(&mut s.pending_apply_update),
+                            std::mem::take(&mut s.pending_open_whats_new),
                             prefs_sync,
                         )
                     });
@@ -604,6 +614,9 @@ impl SettingsRouter {
                 }
                 if apply_upd {
                     cx.emit(SettingsRouterEvent::TriggerOneClickUpdate);
+                }
+                if open_whats_new {
+                    cx.emit(SettingsRouterEvent::OpenWhatsNew);
                 }
                 if open_ls {
                     router.navigate_to(SettingsSectionType::LocalStorage, false, cx);

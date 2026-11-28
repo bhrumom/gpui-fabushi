@@ -1,0 +1,336 @@
+[
+  {
+    "version": "2.0.13",
+    "date": "2026-11-28",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.13",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "更新重启后自动展示 OpenBot 风格「新功能」弹窗。展示版本升级跨度、分类更新说明、注意事项与完整更新日志链接，并支持从帮助菜单和设置页随时重新打开。",
+            "macOS 与 Windows 动态系统代理和应用内代理全链路支持。自动识别 Clash、Surge、V2Ray 等系统 HTTP/HTTPS/SOCKS5h 代理并热切换生效，同时绕过回环地址以保护本机服务。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "服务商详情页与错误横幅内置一键「刷新激活」。点击「刷新激活」或「重新登录」时立即刷新代理缓存与连接池，并在切换服务商时自动清理过期报错。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "消除连接远端服务器时的本机与远端状态冲突。仅本机网络不可达时自动同步凭据并交由远端完成实时校验，避免顶部报错横幅与卡片绿色默认状态矛盾。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "OpenBot-style What's New dialog appears automatically after updating and restarting. Shows your version jump, categorized highlights, notices, and a full changelog link, and can be reopened anytime from the Help menu or Settings.",
+            "Dynamic macOS and Windows system proxy plus in-app proxy support end to end. Automatically reads HTTP, HTTPS, and SOCKS5h system proxy settings with hot reload while bypassing loopback addresses for local services."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Added inline Refresh & Activate controls in Provider settings and error banners. Clicking Refresh or Sign in again immediately refreshes proxy caches and connection pools and clears stale errors on switch."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Resolved local versus remote provider status conflicts. When only local networking is unreachable, credentials sync to the remote server for live verification so error banners never contradict active provider cards."
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "version": "2.0.12",
+    "date": "2026-11-28",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.12",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "应用内原生 Codex / ChatGPT OAuth2 PKCE 浏览器登录。通过本地回环回调自动落盘凭据并立即激活，无需重启应用。",
+            "多订阅服务商一键浏览器重新登录。支持 Google Vertex AI、Claude Code、GitHub Copilot 与 Gemini 快捷重登，缺失 CLI 时自动回退为复制命令。",
+            "在设置页、双栏模型选择器与聊天报错卡片内置一键恢复入口。可直接点击重新登录、刷新激活或更新密钥。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "严格校验 AI 服务商实时可用性。失效 OAuth、错误密钥与不可达端点不再进入可用模型列表，需恢复后方可激活。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "精准区分网络代理故障与凭据过期，并阻断跨厂商失效模型误路由。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Native in-app Codex and ChatGPT OAuth2 PKCE browser login. Handles local loopback callback, persists rotated refresh tokens atomically, and activates immediately without restarting.",
+            "One-click browser re-login for managed CLI subscriptions. Supports Google Vertex AI, Claude Code, GitHub Copilot, and Gemini with automatic CLI command copy fallback.",
+            "Inline recovery actions across Provider settings, the two-column model picker, and chat error cards. Sign in again, refresh activation, or update API keys directly in place."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Enforced live availability verification before activating AI providers. Expired OAuth tokens, invalid keys, and unreachable endpoints are excluded from model selection until recovered."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Accurately separated network reachability errors from expired credentials and blocked cross-vendor stale model routing."
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "version": "2.0.11",
+    "date": "2026-11-28",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.11",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "服务端 SQLite 真实上架 266 个 OpenBot 连接器、29 个助手与 40 个技能，支持团队自定义 STDIO 与 Streamable HTTP MCP 实时发布上架。",
+            "9 大原生连接器与完整 MCP / OAuth 2.0 PKCE 协议栈。连接前发起真实上游校验，验证通过后加密落盘并实时共享给所有 Bot 执行。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "清零所有静态模拟安装计数，仅在真实连接或安装后递增。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "彻底移除伪造连接器占位端点与假工具返回值，全部切换为真实上游接口与工具路由执行。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Live server SQLite catalog publishing for 266 OpenBot connectors, 29 agents, and 40 skills, plus custom STDIO and Streamable HTTP MCP connector publishing.",
+            "Real upstream verification and OAuth 2.0 PKCE across 9 native connectors and MCP servers, encrypted at rest and shared directly with all bot instances."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Replaced all static placeholder install counts with real verified connection and installation metrics."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Removed placeholder connector URLs and mocked MCP tool responses in favor of live upstream execution."
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "version": "2.0.10",
+    "date": "2026-11-28",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.10",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "左下角导航栏新增 OpenBot 风格「市场」一级入口，内置 266 个连接器应用、29 个助手与 40 个技能目录。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "将小程序应用、图书与游戏迁移至市场内「技能」下方的专属区域，同时精简移除旧版 MCP 工具与定时任务入口。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Added the OpenBot Marketplace entry to the bottom-left utility rail with 266 connector apps, 29 agents, and 40 skills."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Relocated Mini-Apps, Books, and Games under a dedicated section below Skills in Marketplace and removed legacy MCP Tools and Schedule entries."
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "version": "2.0.9",
+    "date": "2026-11-28",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.9",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "1:1 对齐 OpenBot 助手头像悬停反馈、工作中实时动画与情绪生命周期状态表现。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "Aligned bot avatar hover reactions, live working animations, and mood lifecycle states 1:1 with OpenBot."
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "version": "2.0.8",
+    "date": "2026-11-28",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.8",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "重构设置中心为 OpenBot 精简 10 项一级导航与极简单色分组卡片，消除冗余二级分类与双重标题栏。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "Redesigned Settings to match OpenBot's concise 10-tab navigation and monochrome grouped card layout."
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "version": "2.0.7",
+    "date": "2026-11-28",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.7",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "新增左侧导航栏一级工作流入口与可交互 OpenBot 工作流画布，支持 SQLite 持久化。",
+            "新对话标签页支持关闭按钮、鼠标中键关闭与右键菜单批量删除。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "将工作流从右侧「话题」抽屉移出，保持对话话题面板专注清晰。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Added top-level left-rail Workflows Studio with an interactive SQLite-persisted workflow canvas.",
+            "Added close buttons, middle-click close, and context menus to delete conversation threads."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Removed workflows from the Topics drawer to keep thread navigation focused."
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "version": "2.0.6",
+    "date": "2026-11-28",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.6",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全链路接入按服务商、按模型、按日统计的真实 Token 费用估算与逐次调用遥测持久化。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "彻底移除桌面端 Usage & Credits 与侧边栏用量环中的模拟计费数据，接入本地与云端实时余额同步。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Added real per-provider, per-model, and per-day token cost estimation and SQLite usage telemetry."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Replaced all hardcoded billing placeholders in Usage & Credits and the sidebar usage ring with live local and cloud telemetry."
+          ]
+        }
+      ]
+    }
+  }
+]

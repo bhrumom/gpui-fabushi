@@ -560,8 +560,24 @@ impl SettingsRouter {
                     .gap(px(8.0))
                     .child(
                         div()
+                            .id("settings-footer-whats-new-trigger")
+                            .cursor_pointer()
+                            .h(px(24.0))
+                            .px(px(6.0))
+                            .rounded(px(6.0))
+                            .hover(move |s| s.bg(hover_ctrl).text_color(text_pri))
+                            .flex()
+                            .items_center()
                             .text_size(px(11.5))
                             .text_color(text_muted)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_this, _, _, cx| {
+                                    cx.emit(
+                                        super::settings_router::SettingsRouterEvent::OpenWhatsNew,
+                                    );
+                                }),
+                            )
                             .child(format!("Fabushi {version_label}")),
                     )
                     .child(

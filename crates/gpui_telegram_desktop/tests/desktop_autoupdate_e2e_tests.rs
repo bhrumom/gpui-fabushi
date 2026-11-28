@@ -666,3 +666,413 @@ fn test_direct_download_bypasses_backend_relay() {
         assert!(staged.join("Contents/Info.plist").is_file());
     });
 }
+
+#[test]
+fn test_whats_new_startup_lifecycle_first_install_upgrade_and_claim() {
+    use gpui_telegram_desktop::app::{
+        claim_whats_new_version, evaluate_whats_new_startup, read_whats_new_state,
+        WhatsNewStartupDecision,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    // 1. Brand-new install silently claims current version and never auto-opens.
+    let first = evaluate_whats_new_startup(dir, "2.0.13");
+    assert_eq!(first, WhatsNewStartupDecision::FirstInstallClaimed);
+    assert_eq!(
+        read_whats_new_state(dir).last_seen_version.as_deref(),
+        Some("2.0.13")
+    );
+
+    // 2. Restarting on the same version stays quiet.
+    assert_eq!(
+        evaluate_whats_new_startup(dir, "2.0.13"),
+        WhatsNewStartupDecision::AlreadySeen
+    );
+
+    // 3. Updating to a newer version (e.g. via DMG/PKG/EXE or auto-updater) triggers auto-show.
+    let upgraded = evaluate_whats_new_startup(dir, "2.0.14");
+    assert_eq!(
+        upgraded,
+        WhatsNewStartupDecision::ShowAfterUpdate {
+            current_version: "2.0.14".to_string(),
+            previous_version: Some("2.0.13".to_string()),
+            handoff_fallback: None,
+        }
+    );
+
+    // 4. Claiming version is idempotent: true once, false on repeat, and silences future launches.
+    assert!(claim_whats_new_version(dir, "2.0.14"));
+    assert!(!claim_whats_new_version(dir, "2.0.14"));
+    assert_eq!(
+        evaluate_whats_new_startup(dir, "2.0.14"),
+        WhatsNewStartupDecision::AlreadySeen
+    );
+
+    // 5. Skipping multiple versions preserves exact `previous_version` for range merging.
+    let jumped = evaluate_whats_new_startup(dir, "2.0.18");
+    assert_eq!(
+        jumped,
+        WhatsNewStartupDecision::ShowAfterUpdate {
+            current_version: "2.0.18".to_string(),
+            previous_version: Some("2.0.14".to_string()),
+            handoff_fallback: None,
+        }
+    );
+}
+
+#[test]
+fn test_whats_new_one_click_handoff_and_legacy_upgrade_detection() {
+    use gpui_telegram_desktop::app::{
+        claim_whats_new_version, evaluate_whats_new_startup, read_whats_new_state,
+        save_pending_update_handoff, PendingUpdateHandoff, WhatsNewStartupDecision,
+    };
+
+    // 1. One-click updater writes handoff before quitting -> relaunch detects previous version & fallback notes.
+    let tmp1 = tempfile::tempdir().unwrap();
+    let dir1 = tmp1.path();
+    save_pending_update_handoff(
+        dir1,
+        PendingUpdateHandoff {
+            from_version: "2.0.13".to_string(),
+            target_version: "2.0.14".to_string(),
+            release_notes: Some("## Highlights\n- **New feature**: Post-update What's New dialog.".to_string()),
+            published_at: Some("2026-11-29T08:00:00Z".to_string()),
+        },
+    )
+    .expect("handoff should save atomically");
+
+    let decision = evaluate_whats_new_startup(dir1, "2.0.14");
+    match decision {
+        WhatsNewStartupDecision::ShowAfterUpdate {
+            current_version,
+            previous_version,
+            handoff_fallback,
+        } => {
+            assert_eq!(current_version, "2.0.14");
+            assert_eq!(previous_version.as_deref(), Some("2.0.13"));
+            assert!(handoff_fallback.is_some());
+        }
+        other => panic!("expected ShowAfterUpdate, got {other:?}"),
+    }
+
+    assert!(claim_whats_new_version(dir1, "2.0.14"));
+    assert!(
+        read_whats_new_state(dir1).pending_handoff.is_none(),
+        "claiming must clear consumed pending_handoff"
+    );
+
+    // 2. Existing user upgrading from a pre-What's-New release (preferences.json present, no whats-new state file).
+    let tmp2 = tempfile::tempdir().unwrap();
+    let dir2 = tmp2.path();
+    fs::write(dir2.join("preferences.json"), "{}").unwrap();
+    assert_eq!(
+        evaluate_whats_new_startup(dir2, "2.0.14"),
+        WhatsNewStartupDecision::ShowAfterUpdate {
+            current_version: "2.0.14".to_string(),
+            previous_version: None,
+            handoff_fallback: None,
+        }
+    );
+}
+
+#[test]
+fn test_whats_new_entry_split_and_version_line_formatting() {
+    use gpui_telegram_desktop::app::{
+        format_whats_new_date, format_whats_new_version_line, split_whats_new_entry,
+    };
+
+    let zh = split_whats_new_entry(
+        "把视频和音频文件放到画布上。像图片一样拖放、粘贴或上传。素材步骤会播放片段。",
+    );
+    assert_eq!(zh.headline, "把视频和音频文件放到画布上。");
+    assert_eq!(zh.detail, "像图片一样拖放、粘贴或上传。素材步骤会播放片段。");
+
+    let en = split_whats_new_entry(
+        "Put videos and audio files on a canvas. Drop, paste or upload them, as you do with pictures.",
+    );
+    assert_eq!(en.headline, "Put videos and audio files on a canvas.");
+    assert_eq!(en.detail, "Drop, paste or upload them, as you do with pictures.");
+
+    // Must not split inside version dots like `v2.0.13`
+    let ver_safe = split_whats_new_entry("Upgraded core runtime to v2.0.13. Startup is 3x faster.");
+    assert_eq!(ver_safe.headline, "Upgraded core runtime to v2.0.13.");
+    assert_eq!(ver_safe.detail, "Startup is 3x faster.");
+
+    let multiline = split_whats_new_entry("动态系统代理支持\n自动识别 Clash 与 Surge 代理并热切换生效。");
+    assert_eq!(multiline.headline, "动态系统代理支持");
+    assert_eq!(multiline.detail, "自动识别 Clash 与 Surge 代理并热切换生效。");
+
+    assert_eq!(
+        format_whats_new_date("2026-11-28T16:56:44Z", true).as_deref(),
+        Some("2026年11月28日")
+    );
+    assert_eq!(
+        format_whats_new_date("2026-11-28", false).as_deref(),
+        Some("November 28, 2026")
+    );
+    assert_eq!(
+        format_whats_new_version_line("v2.0.13", Some("2.0.12"), Some("2026-11-28"), true),
+        "已从 2.0.12 更新到 2.0.13 · 2026年11月28日"
+    );
+    assert_eq!(
+        format_whats_new_version_line("2.0.13", Some("2.0.12"), Some("2026-11-28"), false),
+        "Updated from 2.0.12 to 2.0.13 · November 28, 2026"
+    );
+    assert_eq!(
+        format_whats_new_version_line("2.0.13", None, Some("2026-11-28"), true),
+        "版本 2.0.13 · 2026年11月28日"
+    );
+    assert_eq!(
+        format_whats_new_version_line("2.0.13", None, None, false),
+        "Version 2.0.13"
+    );
+}
+
+#[test]
+fn test_whats_new_markdown_parser_handles_real_fabushi_and_openbot_formats() {
+    use gpui_telegram_desktop::app::{parse_github_release_markdown, WhatsNewGroupType};
+
+    // 1. Real Fabushi v2.0.13 markdown with bold leads + nested sub-bullets + alert notice
+    let md_2013 = r#"## Fabushi v2.0.13
+
+> [!IMPORTANT]
+> 已加入的每台服务器也要更新到此版本，否则部分远端设置不会生效。
+
+### 主要修复与体验优化
+- **macOS / Windows 动态系统代理 + 应用内代理全链路支持**：
+  - 启用 `reqwest` 的 `system-proxy` 特性。
+  - **macOS** 自动解析 `scutil --proxy`。
+- **消除本机/远端状态冲突**：
+  - 仅本机网络不可达时自动同步凭据并交由远端校验。
+- **详情页与横幅一键「刷新激活」**：
+  - 服务商详情页头部常驻「刷新激活」按钮。
+
+**Full Changelog**: https://github.com/bhrumom/gpui-telegram/compare/v2.0.12...v2.0.13
+"#;
+
+    let parsed = parse_github_release_markdown(
+        "v2.0.13",
+        "2026-11-28T16:56:44Z",
+        md_2013,
+        true,
+        Some("https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.13".to_string()),
+    )
+    .expect("v2.0.13 markdown should parse");
+    assert_eq!(parsed.version, "2.0.13");
+    assert_eq!(parsed.date, "2026-11-28");
+    assert_eq!(parsed.notices.len(), 1);
+    assert!(parsed.notices[0].contains("已加入的每台服务器"));
+    assert!(parsed
+        .groups
+        .iter()
+        .any(|g| g.kind == WhatsNewGroupType::Added
+            && g.items.iter().any(|i| i.contains("动态系统代理") && !i.contains("**"))));
+    assert!(parsed
+        .groups
+        .iter()
+        .any(|g| g.kind == WhatsNewGroupType::Fixed
+            && g.items.iter().any(|i| i.contains("消除本机/远端状态冲突"))));
+    assert!(
+        !parsed
+            .groups
+            .iter()
+            .flat_map(|g| g.items.iter())
+            .any(|i| i.contains("Full Changelog")),
+        "Full Changelog boilerplate must be stripped"
+    );
+
+    // 2. Bilingual markdown separated by `---` selects ZH or EN cleanly.
+    let bilingual = r#"## Fabushi v2.0.6 — 真实计费同步
+
+### 新增
+- **真实 Token 费用估算**：覆盖主流模型公开定价。
+
+---
+
+## Fabushi v2.0.6 — Real Billing Sync
+
+### Added
+- **Real Token Cost Estimation**: Covers published list pricing for all major models.
+"#;
+    let zh_rel = parse_github_release_markdown("v2.0.6", "2026-11-28", bilingual, true, None)
+        .expect("zh bilingual section should parse");
+    let en_rel = parse_github_release_markdown("v2.0.6", "2026-11-28", bilingual, false, None)
+        .expect("en bilingual section should parse");
+    assert!(zh_rel.groups[0].items[0].contains("真实 Token 费用估算"));
+    assert!(en_rel.groups[0].items[0].contains("Real Token Cost Estimation"));
+
+    // 3. Stub manifest strings & pure Full Changelog links must be rejected as empty.
+    assert!(parse_github_release_markdown(
+        "2.0.13",
+        "2026-11-28",
+        "Fabushi Desktop v2.0.13 (macOS arm64)",
+        true,
+        None
+    )
+    .is_none());
+    assert!(parse_github_release_markdown(
+        "2.0.9",
+        "2026-11-28",
+        "**Full Changelog**: https://github.com/bhrumom/gpui-telegram/compare/v2.0.8...v2.0.9",
+        true,
+        None
+    )
+    .is_none());
+}
+
+#[test]
+fn test_whats_new_multi_version_selection_merge_and_bundled_catalog() {
+    use gpui_telegram_desktop::app::{
+        bundled_whats_new_releases, select_whats_new_releases, summarize_whats_new,
+        WhatsNewGroupType,
+    };
+
+    let zh_bundled = bundled_whats_new_releases(true);
+    let en_bundled = bundled_whats_new_releases(false);
+    assert!(zh_bundled.len() >= 6);
+    assert_eq!(zh_bundled.len(), en_bundled.len());
+
+    // Multi-version jump `2.0.10 -> 2.0.13` must include 2.0.13, 2.0.12, 2.0.11 newest-first.
+    let range = select_whats_new_releases(&zh_bundled, "2.0.13", Some("2.0.10"));
+    let versions: Vec<&str> = range.iter().map(|r| r.version.as_str()).collect();
+    assert_eq!(versions, vec!["2.0.13", "2.0.12", "2.0.11"]);
+
+    let summary = summarize_whats_new(&range);
+    assert!(!summary.is_empty());
+    let kinds: Vec<WhatsNewGroupType> = summary.groups.iter().map(|g| g.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            WhatsNewGroupType::Added,
+            WhatsNewGroupType::Changed,
+            WhatsNewGroupType::Fixed
+        ]
+    );
+
+    // Manual reopen (`previous = None`) selects exact current version only.
+    let single = select_whats_new_releases(&en_bundled, "2.0.13", None);
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].version, "2.0.13");
+}
+
+#[test]
+fn test_whats_new_live_http_loader_github_releases_and_error_retry_state() {
+    use gpui_telegram_desktop::app::{
+        load_whats_new_releases_with_options, summarize_whats_new, WhatsNewGroupType,
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        // 1. Live mock GitHub Releases API returning multiple future releases (`v2.0.15`, `v2.0.14`).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = serde_json::json!([
+            {
+                "tag_name": "v2.0.15",
+                "name": "Fabushi v2.0.15",
+                "published_at": "2026-11-30T10:00:00Z",
+                "html_url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.15",
+                "body": "### Added\n- **Canvas video steps**: Drop clips right onto workflows.\n### Fixed\n- Fixed idle reconnect loop."
+            },
+            {
+                "tag_name": "v2.0.14",
+                "name": "Fabushi v2.0.14",
+                "published_at": "2026-11-29T10:00:00Z",
+                "html_url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.14",
+                "body": "### Notices\n- Restart remote host daemons to activate new tools.\n### Changed\n- Faster workspace hydration."
+            },
+            {
+                "tag_name": "v2.0.13",
+                "name": "Fabushi v2.0.13",
+                "published_at": "2026-11-28T10:00:00Z",
+                "body": "### Fixed\n- Older release should be excluded."
+            }
+        ])
+        .to_string();
+        let payload_len = payload.len();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _req = read_http_request_head(&mut sock).await;
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {payload_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(hdr.as_bytes()).await;
+            let _ = sock.write_all(payload.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let feed_url = format!("http://{addr}/releases");
+        let loaded = load_whats_new_releases_with_options(
+            Some(&feed_url),
+            "2.0.15",
+            Some("2.0.13"),
+            false,
+            None,
+            &UpdaterNetworkOptions::default(),
+        )
+        .await
+        .expect("live GitHub releases feed should load and parse");
+        srv.await.unwrap();
+
+        let vers: Vec<&str> = loaded.iter().map(|r| r.version.as_str()).collect();
+        assert_eq!(vers, vec!["2.0.15", "2.0.14"]);
+        let summary = summarize_whats_new(&loaded);
+        assert_eq!(summary.notices.len(), 1);
+        assert!(summary.notices[0].contains("Restart remote host daemons"));
+        assert!(summary
+            .groups
+            .iter()
+            .any(|g| g.kind == WhatsNewGroupType::Added
+                && g.items[0].contains("Canvas video steps")));
+        assert!(summary
+            .groups
+            .iter()
+            .any(|g| g.kind == WhatsNewGroupType::Changed
+                && g.items[0].contains("Faster workspace hydration")));
+        assert!(summary
+            .groups
+            .iter()
+            .any(|g| g.kind == WhatsNewGroupType::Fixed
+                && g.items[0].contains("Fixed idle reconnect loop")));
+
+        // 2. Failing HTTP 500 feed returns Err so UI renders the Failed/Retry view.
+        let err_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_addr = err_listener.local_addr().unwrap();
+        let err_srv = tokio::spawn(async move {
+            let (mut sock, _) = err_listener.accept().await.unwrap();
+            let _req = read_http_request_head(&mut sock).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = sock.shutdown().await;
+        });
+        let err_url = format!("http://{err_addr}/releases");
+        let err_res = load_whats_new_releases_with_options(
+            Some(&err_url),
+            "2.0.15",
+            Some("2.0.13"),
+            false,
+            None,
+            &UpdaterNetworkOptions::default(),
+        )
+        .await;
+        err_srv.await.unwrap();
+        assert!(err_res.is_err(), "HTTP 500 feed must propagate Err for Retry UI");
+    });
+
+    // 3. Verify SettingsAdvancedSections and ShellWhatsNewState defaults cleanly.
+    let adv = SettingsAdvancedSections::new();
+    assert!(!adv.pending_open_whats_new);
+    let tmp = tempfile::tempdir().unwrap();
+    let wn = gpui_telegram_desktop::views::app_shell::ShellWhatsNewState::new_for_startup(
+        tmp.path(),
+        "2.0.13",
+    );
+    assert!(!wn.open);
+    assert!(!wn.pending_auto_trigger);
+    assert_eq!(wn.version, "2.0.13");
+}
+

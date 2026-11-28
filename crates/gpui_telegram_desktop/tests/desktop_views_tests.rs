@@ -2096,6 +2096,9 @@ mod m1_headless_gpui {
             "test_headless_gpui_inspector_pending_leave_chat_immediate_modal_no_double_trigger" => {
                 |app| Box::pin(body_inspector_pending_leave_chat_immediate_modal(app))
             }
+            "test_headless_gpui_whats_new_post_update_auto_open_and_reopen" => {
+                |app| Box::pin(body_whats_new_post_update_auto_open_and_reopen(app))
+            }
             other => {
                 eprintln!("unknown headless gpui test target: {other}");
                 std::process::exit(101);
@@ -2538,5 +2541,149 @@ mod m1_headless_gpui {
         run_in_headless_subprocess(
             "test_headless_gpui_inspector_pending_leave_chat_immediate_modal_no_double_trigger",
         );
+    }
+
+    async fn body_whats_new_post_update_auto_open_and_reopen(mut app: AsyncApp) {
+        use gpui_telegram_client::{AuthResponse, ClientConfig, TelegramClient};
+        use gpui_telegram_desktop::app::{
+            read_whats_new_state, save_whats_new_state, WhatsNewNotes, WhatsNewPersistedState,
+            CURRENT_APP_VERSION,
+        };
+        use gpui_telegram_desktop::views::apple_sidebar::{AppleSidebarEvent, RailHelpAction};
+        use gpui_telegram_desktop::views::settings::SettingsRouterEvent;
+        use gpui_telegram_desktop::views::AppShell;
+        use std::sync::Arc;
+
+        let cfg_dir = std::path::PathBuf::from(
+            std::env::var("GPUI_TELEGRAM_CONFIG_DIR").expect("isolated GPUI_TELEGRAM_CONFIG_DIR"),
+        );
+        // Simulate a user who previously ran an older version (2.0.12) before updating.
+        save_whats_new_state(
+            &cfg_dir,
+            &WhatsNewPersistedState {
+                schema_version: 1,
+                last_seen_version: Some("2.0.12".to_string()),
+                pending_handoff: None,
+            },
+        )
+        .expect("seed prior version watermark");
+
+        // Local deterministic release notes feed (zero external network dependency).
+        let feed_path = cfg_dir.join("test_whats_new_feed.json");
+        let feed_json = serde_json::json!([
+            {
+                "version": CURRENT_APP_VERSION,
+                "date": "2026-11-28",
+                "notices": ["已加入的每台服务器也要更新到此版本。远程内容设置及下方修复需服务器更新后生效。"],
+                "groups": [
+                    { "type": "added", "items": ["更新重启后自动弹出 OpenBot 风格「新功能」窗口。支持版本区间合并、分类徽章与随时重新打开。"] },
+                    { "type": "changed", "items": ["改进设置与帮助菜单入口。可随时回看更新日志。"] },
+                    { "type": "fixed", "items": ["修复 1。", "修复 2。", "修复 3。", "修复 4。"] }
+                ]
+            }
+        ])
+        .to_string();
+        std::fs::write(&feed_path, feed_json).expect("write local feed");
+        unsafe {
+            std::env::set_var("FABUSHI_WHATS_NEW_URL", format!("file://{}", feed_path.display()));
+        }
+
+        let mut cfg = ClientConfig::default();
+        cfg.server_url = "http://127.0.0.1:9".to_string();
+        let client = Arc::new(TelegramClient::new(cfg));
+
+        let shell = app
+            .new(|cx| AppShell::new_with_client(client.clone(), cx))
+            .expect("create AppShell entity");
+
+        shell
+            .read_with(&app, |s, _| {
+                assert!(
+                    s.overlays.whats_new.pending_auto_trigger,
+                    "startup after version upgrade must arm pending_auto_trigger"
+                );
+                assert_eq!(s.overlays.whats_new.previous_version.as_deref(), Some("2.0.12"));
+                assert!(!s.overlays.whats_new.open, "must wait until workspace is authenticated");
+            })
+            .unwrap();
+
+        // Authenticate -> triggers maybe_start_auto_whats_new -> loads local feed & opens dialog!
+        shell
+            .update(&mut app, |s, cx| {
+                s.apply_authenticated_session(
+                    AuthResponse {
+                        token: "tok_whats_new".to_string(),
+                        session_id: "sess_whats_new".to_string(),
+                        user_id: 2002,
+                        username: "updater".to_string(),
+                        first_name: Some("Updater".to_string()),
+                        created_at: None,
+                        expires_at: None,
+                    },
+                    cx,
+                );
+            })
+            .unwrap();
+
+        let mut opened = false;
+        for _ in 0..40 {
+            app.background_executor().timer(Duration::from_millis(25)).await;
+            opened = shell
+                .read_with(&app, |s, _| {
+                    s.overlays.whats_new.open
+                        && matches!(s.overlays.whats_new.notes, WhatsNewNotes::Ready(_))
+                })
+                .unwrap();
+            if opened {
+                break;
+            }
+        }
+        assert!(opened, "What's New dialog must auto-open with Ready notes after upgrade & auth");
+
+        shell
+            .update(&mut app, |s, cx| {
+                assert!(s.has_blocking_overlay(cx));
+                assert!(s.has_browser_visual_occlusion_overlay(cx));
+                assert_eq!(
+                    read_whats_new_state(&cfg_dir).last_seen_version.as_deref(),
+                    Some(CURRENT_APP_VERSION),
+                    "current version must be atomically claimed once auto-opened"
+                );
+
+                // Render all 4 dialog body states cleanly (Ready with notices & collapsible fixes,
+                // expanded fixes, Loading, Failed, Empty) in both locales.
+                let _ready_collapsed = s.render_whats_new_overlay(1280.0, 820.0, cx);
+                s.overlays.whats_new.fixes_expanded = true;
+                let _ready_expanded = s.render_whats_new_overlay(1280.0, 820.0, cx);
+                s.overlays.whats_new.notes = WhatsNewNotes::Loading;
+                let _loading = s.render_whats_new_overlay(1280.0, 820.0, cx);
+                s.overlays.whats_new.notes = WhatsNewNotes::Failed;
+                let _failed = s.render_whats_new_overlay(1280.0, 820.0, cx);
+                s.overlays.whats_new.notes = WhatsNewNotes::Ready(Vec::new());
+                s.theme_state.is_chinese_locale = false;
+                let _empty_en = s.render_whats_new_overlay(420.0, 600.0, cx);
+
+                // Dismiss cleanly
+                s.close_whats_new_dialog(cx);
+                assert!(!s.overlays.whats_new.open);
+                assert!(!s.has_blocking_overlay(cx));
+
+                // Reopen from bottom-left Help (`?`) menu
+                s.handle_apple_sidebar_event(&AppleSidebarEvent::OpenHelpAction(RailHelpAction::WhatsNew), cx);
+                assert!(s.overlays.whats_new.open);
+                assert_eq!(s.overlays.whats_new.previous_version, None);
+                s.close_whats_new_dialog(cx);
+                assert!(!s.overlays.whats_new.open);
+
+                // Reopen from Settings -> Updates / footer badge
+                s.handle_settings_router_event(&SettingsRouterEvent::OpenWhatsNew, cx);
+                assert!(s.overlays.whats_new.open);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn test_headless_gpui_whats_new_post_update_auto_open_and_reopen() {
+        run_in_headless_subprocess("test_headless_gpui_whats_new_post_update_auto_open_and_reopen");
     }
 }

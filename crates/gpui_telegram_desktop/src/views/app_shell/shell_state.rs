@@ -382,6 +382,8 @@ pub struct ShellOverlayState {
     pub updater_state: DesktopUpdateState,
     pub update_banner_dismissed_version: Option<String>,
     pub update_op_in_flight: bool,
+    pub pending_update_release_notes: Option<String>,
+    pub whats_new: crate::views::app_shell::shell_whats_new::ShellWhatsNewState,
 }
 
 impl Default for ShellOverlayState {
@@ -408,6 +410,8 @@ impl ShellOverlayState {
             updater_state: DesktopUpdateState::default(),
             update_banner_dismissed_version: None,
             update_op_in_flight: false,
+            pending_update_release_notes: None,
+            whats_new: crate::views::app_shell::shell_whats_new::ShellWhatsNewState::default(),
         }
     }
 

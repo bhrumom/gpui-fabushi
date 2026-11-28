@@ -43,6 +43,7 @@ pub struct SettingsAdvancedSections {
     pub is_checking_or_downloading: bool,
     pub pending_check_updates: bool,
     pub pending_apply_update: bool,
+    pub pending_open_whats_new: bool,
 }
 
 impl SettingsAdvancedSections {
@@ -74,6 +75,7 @@ impl SettingsAdvancedSections {
             is_checking_or_downloading: false,
             pending_check_updates: false,
             pending_apply_update: false,
+            pending_open_whats_new: false,
         }
     }
 
@@ -202,6 +204,17 @@ impl Render for SettingsAdvancedSections {
                                 } else {
                                     this.pending_check_updates = true;
                                 }
+                            },
+                            cx,
+                        ),
+                        settings_action_row(
+                            IconName::HubSparkles,
+                            tr_str(&lang, "查看新功能", "What's New"),
+                            tr_str(&lang, "更新日志", "Release notes"),
+                            pal,
+                            false,
+                            |this| {
+                                this.pending_open_whats_new = true;
                             },
                             cx,
                         ),

@@ -170,6 +170,7 @@ impl AppShell {
 
         self.overlays.update_op_in_flight = true;
         self.overlays.update_banner_dismissed_version = None;
+        self.overlays.pending_update_release_notes = info.release_notes.clone();
         self.overlays.updater_state = DesktopUpdateState::Downloading {
             info: info.clone(),
             downloaded_bytes: 0,
@@ -231,6 +232,8 @@ impl AppShell {
                             match res {
                                 Ok(staged_app) => {
                                     let ver = info.version.clone();
+                                    shell.overlays.pending_update_release_notes =
+                                        info.release_notes.clone();
                                     shell.overlays.updater_state =
                                         DesktopUpdateState::ReadyToRestart {
                                             version: ver.clone(),
@@ -272,6 +275,16 @@ impl AppShell {
             version: version.to_string(),
         };
         self.sync_updater_state_to_views(cx);
+
+        let _ = crate::app::whats_new::save_pending_update_handoff(
+            &self.preferences_dir,
+            crate::app::whats_new::PendingUpdateHandoff {
+                from_version: CURRENT_APP_VERSION.to_string(),
+                target_version: version.to_string(),
+                release_notes: self.overlays.pending_update_release_notes.clone(),
+                published_at: None,
+            },
+        );
 
         let exe_path = std::env::current_exe().unwrap_or_default();
         let target_app = DesktopUpdater::resolve_target_app_bundle(&exe_path);

@@ -1560,6 +1560,40 @@ pub fn render_app_logo(state: &AppLogoState, now_ms: f64, size_px: f32) -> gpui:
         )
 }
 
+/// Renders the `AppLogo` with explicit background & eye colors (e.g. OpenBot's `.whats-new-logo`
+/// surface-light tile).
+pub fn render_app_logo_tinted(
+    state: &AppLogoState,
+    now_ms: f64,
+    size_px: f32,
+    background_rgb_u32: u32,
+    eye_rgb_u32: u32,
+) -> gpui::Div {
+    let sz = if size_px.is_finite() && size_px > 0.0 {
+        size_px
+    } else {
+        48.0
+    };
+    let mut frame = state.sample(now_ms);
+    frame.background_rgb_u32 = background_rgb_u32;
+    frame.eye_rgb_u32 = eye_rgb_u32;
+    div()
+        .relative()
+        .w(px(sz))
+        .h(px(sz))
+        .flex_shrink_0()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _cx| {
+                    paint_app_logo(bounds, &frame, window);
+                },
+            )
+            .w(px(sz))
+            .h(px(sz)),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

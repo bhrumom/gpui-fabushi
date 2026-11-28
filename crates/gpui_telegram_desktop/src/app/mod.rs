@@ -13,6 +13,7 @@ pub mod mainwindow;
 pub mod preferences;
 pub mod session;
 pub mod updater;
+pub mod whats_new;
 
 pub use main::Main;
 pub use main_account::MainAccount;
@@ -32,6 +33,16 @@ pub use updater::{
     AvailableUpdateInfo, DesktopUpdateSnapshot, DesktopUpdateState, DesktopUpdater,
     PlatformAssetEntry, UpdateReleaseManifest, UpdaterNetworkOptions, CURRENT_APP_VERSION,
     DEFAULT_GITHUB_LATEST_API_URL, DEFAULT_GITHUB_REPO, DEFAULT_MANIFEST_URL,
+};
+pub use whats_new::{
+    bundled_whats_new_releases, claim_whats_new_version, evaluate_whats_new_startup,
+    format_whats_new_date, format_whats_new_version_line, load_whats_new_releases_with_options,
+    parse_github_release_markdown, parse_whats_new_payload, read_whats_new_state,
+    sanitize_release_version, save_pending_update_handoff, save_whats_new_state,
+    select_whats_new_releases, split_whats_new_entry, strip_inline_markdown, summarize_whats_new,
+    PendingUpdateHandoff, WhatsNewEntry, WhatsNewGroup, WhatsNewGroupType, WhatsNewNotes,
+    WhatsNewPersistedState, WhatsNewRelease, WhatsNewStartupDecision, WhatsNewSummary,
+    DEFAULT_CHANGELOG_URL, DEFAULT_GITHUB_RELEASES_API_URL, OPEN_FIX_LIMIT, WHATS_NEW_STATE_FILE,
 };
 
 

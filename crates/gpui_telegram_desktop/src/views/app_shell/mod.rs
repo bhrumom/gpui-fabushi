@@ -62,6 +62,7 @@ pub mod shell_state;
 pub mod shell_theme;
 pub mod shell_truth;
 pub mod shell_updater;
+pub mod shell_whats_new;
 pub mod shell_ws_sync;
 pub mod support_autocomplete;
 pub mod support_common;
@@ -156,6 +157,7 @@ pub use shell_truth::{
     select_authoritative_dialog, try_consume_composer_for_send, validate_selected_send_target,
     SessionRequestFence, VerifiedSendTarget,
 };
+pub use shell_whats_new::ShellWhatsNewState;
 pub use support_autocomplete::SupportAutocomplete;
 pub use support_common::SupportCommon;
 pub use support_helper::SupportHelper;

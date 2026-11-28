@@ -1019,12 +1019,20 @@ impl AppShell {
                     }
                 });
                 self.clear_ime_and_blur_content_hub_for_transition(true, cx);
-                let cmd = match action {
-                    RailHelpAction::Shortcuts => MainMenuCommand::ShortcutsLegend,
-                    RailHelpAction::ExportData => MainMenuCommand::ExportData,
-                    RailHelpAction::About => MainMenuCommand::AboutTelegram,
-                };
-                self.handle_main_menu_command(cmd, cx);
+                match action {
+                    RailHelpAction::WhatsNew => {
+                        self.open_whats_new_dialog(cx);
+                    }
+                    RailHelpAction::Shortcuts => {
+                        self.handle_main_menu_command(MainMenuCommand::ShortcutsLegend, cx);
+                    }
+                    RailHelpAction::ExportData => {
+                        self.handle_main_menu_command(MainMenuCommand::ExportData, cx);
+                    }
+                    RailHelpAction::About => {
+                        self.handle_main_menu_command(MainMenuCommand::AboutTelegram, cx);
+                    }
+                }
             }
             AppleSidebarEvent::PreloadWorkflows => {
                 let live_agents = self.collect_workflow_agent_options(cx);

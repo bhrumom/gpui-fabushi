@@ -2125,6 +2125,7 @@ impl AppShell {
             }
             SettingsRouterEvent::CheckForUpdates => self.trigger_update_check(true, cx),
             SettingsRouterEvent::TriggerOneClickUpdate => self.trigger_one_click_update(cx),
+            SettingsRouterEvent::OpenWhatsNew => self.open_whats_new_dialog(cx),
             SettingsRouterEvent::ShowToast(msg) => self.show_non_chat_toast(msg.clone(), 2400, cx),
         }
     }

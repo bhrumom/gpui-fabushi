@@ -157,6 +157,7 @@ pub enum SettingsRouterEvent {
     ActiveInputFieldChanged,
     CheckForUpdates,
     TriggerOneClickUpdate,
+    OpenWhatsNew,
     ShowToast(String),
 }
 

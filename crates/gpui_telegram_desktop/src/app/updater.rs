@@ -589,7 +589,7 @@ pub fn parse_github_release_json(json_str: &str) -> Result<AvailableUpdateInfo, 
     })
 }
 
-fn file_url_to_path(url: &str) -> Option<PathBuf> {
+pub(crate) fn file_url_to_path(url: &str) -> Option<PathBuf> {
     let rest = url.strip_prefix("file://")?;
     let clean = rest.strip_prefix("localhost").unwrap_or(rest);
     let decoded = percent_decode_path(clean);
@@ -902,7 +902,7 @@ fn retry_backoff_delay(consecutive_stalls: usize, chunk_timeout: Duration) -> Du
     Duration::from_millis((base_ms.saturating_mul(1u64 << shift)).min(4000))
 }
 
-async fn send_metadata_get(
+pub(crate) async fn send_metadata_get(
     url: &str,
     accept_header: Option<&str>,
     opts: &UpdaterNetworkOptions,

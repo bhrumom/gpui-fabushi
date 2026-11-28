@@ -55,6 +55,15 @@ impl WsChannel {
         *self.outbound_tx.write() = Some(outbound);
         *self.inbound_rx.write() = Some(inbound);
     }
+
+    /// Detaches active channels and drains any buffered inbound frames so stale events from a
+    /// previous account can never be delivered to a subsequent account.
+    pub fn reset(&self) {
+        *self.outbound_tx.write() = None;
+        if let Some(mut rx) = self.inbound_rx.write().take() {
+            while rx.try_recv().is_ok() {}
+        }
+    }
 }
 
 impl Default for WsChannel {

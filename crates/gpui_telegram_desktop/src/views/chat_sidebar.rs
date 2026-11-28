@@ -945,6 +945,13 @@ impl ChatSidebar {
         self.pending_open_create_agent_studio = false;
         self.pending_open_new_group = false;
         self.pending_open_new_folder = false;
+        self.hidden_tab_ids.clear();
+        self.creation_avatar_shape = "blob".to_string();
+        self.creation_avatar_color = "blue".to_string();
+        self.creation_use_dynamic_avatar = true;
+        self.is_nav_more_expanded = false;
+        self.hovered_rail_item = None;
+        self.pending_persist_openbot_width = false;
     }
 
     pub fn open_contacts_modal(&mut self) {

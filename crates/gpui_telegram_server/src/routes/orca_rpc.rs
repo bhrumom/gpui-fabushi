@@ -115,8 +115,9 @@ pub async fn handle_orca_rpc(
     }
 
     let caller_profile = format!("user:{}", auth.user_id.0);
-    let resp = state
-        .orca_ide
+    let orca = state.orca_for_user(auth.user_id);
+    let resp = orca
+        .ide
         .dispatch_rpc_for_profile(req, &caller_profile)
         .await;
     (StatusCode::OK, Json(resp)).into_response()

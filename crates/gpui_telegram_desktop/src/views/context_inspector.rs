@@ -558,7 +558,25 @@ impl ContextInspector {
     }
 
     pub fn clear_peer(&mut self) { self.is_open = false; self.active_tab = InspectorTab::Profile; self.clear_peer_facts(); }
-    pub fn configure_for_cloud_workspace(&mut self, _server_url: &str) { self.clear_peer(); self.clear_ai_models(); }
+    pub fn configure_for_cloud_workspace(&mut self, _server_url: &str) {
+        self.clear_peer();
+        self.clear_ai_models();
+        self.computers.clear();
+        self.bot_fusion = BotFusionSnapshot::default();
+        self.memory_draft.clear();
+        self.bot_autosave = BotIdentityAutosaveState::default();
+        self.pending_flushed_bot_patch = None;
+        self.bot_is_busy = false;
+        self.bot_busy_toast_message = None;
+        self.bot_pending_access_level = None;
+        self.persona_input = None;
+        self.model_input = None;
+        self.coding_workspace_input = None;
+        self.coding_model_input = None;
+        self.add_member_search_input = None;
+        self.memory_input = None;
+        self.openbot_text_input = None;
+    }
     pub fn sync_ai_models(&mut self, catalog: InspectorAiModelCatalog) { self.ai_models = catalog; }
     pub fn clear_ai_models(&mut self) { self.ai_models = InspectorAiModelCatalog::default(); }
     pub fn set_palette(&mut self, palette: TdesktopThemePalette) { self.palette = palette; }

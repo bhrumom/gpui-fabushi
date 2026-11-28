@@ -110,15 +110,16 @@ fn mailbox_msg_to_wire_json(seq: Option<i64>, msg: &MailboxMessage) -> Value {
 
 /// `POST /api/v1/orca/orchestration/runs` (`201 Created`).
 pub async fn create_run(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: CreateRunRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match state.orca_ide.orchestration().create_run(req) {
+    match orca_ctx.ide.orchestration().create_run(req) {
         Ok(run) => (StatusCode::CREATED, Json(run_to_wire_json(&run))).into_response(),
         Err(err) => map_ide_err(err),
     }
@@ -126,10 +127,11 @@ pub async fn create_run(
 
 /// `GET /api/v1/orca/orchestration/runs` (`200 OK`, optional `?status=`).
 pub async fn list_runs(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(query): Query<ListRunsQuery>,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let status = match query
         .status
         .as_deref()
@@ -142,7 +144,7 @@ pub async fn list_runs(
         },
         None => None,
     };
-    match state.orca_ide.orchestration().list_runs(status) {
+    match orca_ctx.ide.orchestration().list_runs(status) {
         Ok(runs) => {
             let wire: Vec<Value> = runs.iter().map(run_to_wire_json).collect();
             Json(wire).into_response()
@@ -153,11 +155,12 @@ pub async fn list_runs(
 
 /// `GET /api/v1/orca/orchestration/runs/{run_id}` (`200 OK` -> `{run, ready_tasks}`).
 pub async fn get_run(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(run_id): Path<String>,
 ) -> Response {
-    let eng = state.orca_ide.orchestration();
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let eng = orca_ctx.ide.orchestration();
     let run = match eng.get_run(&run_id) {
         Ok(r) => r,
         Err(err) => return map_ide_err(err),
@@ -175,16 +178,17 @@ pub async fn get_run(
 
 /// `POST /api/v1/orca/orchestration/tasks` (`201 Created`).
 pub async fn create_task(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: CreateTaskRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     let parent_id = req.parent_id.clone();
-    match state.orca_ide.orchestration().create_task(req) {
+    match orca_ctx.ide.orchestration().create_task(req) {
         Ok(task) => (
             StatusCode::CREATED,
             Json(task_to_wire_json(&task, parent_id.as_deref())),
@@ -206,17 +210,17 @@ pub struct TransitionTaskBody {
 
 /// `PATCH /api/v1/orca/orchestration/tasks/{task_id}` (`200 OK` -> `{task, newly_ready}`).
 pub async fn transition_task(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(task_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: TransitionTaskBody = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match state
-        .orca_ide
+    match orca_ctx.ide
         .orchestration()
         .transition_task(&req.run_id, &task_id, req.status, req.now_ms)
     {
@@ -307,10 +311,11 @@ fn start_worker_response_json(
 
 /// `POST /api/v1/orca/orchestration/workers/start` (`201 Created`).
 pub async fn start_worker(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let raw_val: Value = match parse_json_body(&body) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -341,7 +346,7 @@ pub async fn start_worker(
         .filter(|s| !s.is_empty())
         .unwrap_or("default-caller");
 
-    let eng = state.orca_ide.orchestration();
+    let eng = orca_ctx.ide.orchestration();
     if let Some(idemp_key) = req_id {
         let now_ms = req.now_ms;
         match eng.execute_idempotent(caller_fp, idemp_key, &raw_val, now_ms, |e| {
@@ -368,15 +373,16 @@ pub async fn start_worker(
 
 /// `POST /api/v1/orca/orchestration/workers/done` (`200 OK`, `409 stale_dispatch`).
 pub async fn complete_worker(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: CompleteWorkerRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match state.orca_ide.orchestration().complete_worker(req) {
+    match orca_ctx.ide.orchestration().complete_worker(req) {
         Ok(outcome) => Json(outcome).into_response(),
         Err(err) => map_ide_err(err),
     }
@@ -384,11 +390,12 @@ pub async fn complete_worker(
 
 /// `GET /api/v1/orca/orchestration/workers/{dispatch_id}/archive` (`200 OK`).
 pub async fn read_worker_archive(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(dispatch_id): Path<String>,
 ) -> Response {
-    let eng = state.orca_ide.orchestration();
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let eng = orca_ctx.ide.orchestration();
     let archives = match eng.read_worker_archive(&dispatch_id) {
         Ok(a) => a,
         Err(err) => return map_ide_err(err),
@@ -422,17 +429,17 @@ pub struct ReleaseWorkerBody {
 
 /// `POST /api/v1/orca/orchestration/workers/{dispatch_id}/release` (`200 OK`).
 pub async fn release_worker(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(dispatch_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: ReleaseWorkerBody = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match state
-        .orca_ide
+    match orca_ctx.ide
         .orchestration()
         .release_worker_resources(&dispatch_id, req.now_ms)
     {
@@ -491,10 +498,11 @@ fn default_local_route() -> MailboxRoute {
 /// OR a shorthand string (`"@all"`, `"@idle"`, `"@worktree:<id>"`, `"@agent:<name>"`, `"@<agent>"`, `"dispatch:<id>"`).
 /// Pushes a content-free `WakeFrameKind::Delivery` frame to `state.orca_wake_hub`.
 pub async fn send_message(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: SendOrchMessageBody = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -532,11 +540,11 @@ pub async fn send_message(
         dispatch_generation: req.dispatch_generation,
         now_ms: req.now_ms,
     };
-    match state.orca_ide.orchestration().send_message(send_req) {
+    match orca_ctx.ide.orchestration().send_message(send_req) {
         Ok(outcome) => {
             state
                 .orca_wake_hub
-                .notify_host("*", WakeFrameKind::Delivery);
+                .notify_user_host(auth.user_id, "*", WakeFrameKind::Delivery);
             let mut val = serde_json::to_value(&outcome).unwrap_or_else(|_| json!({}));
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("message".into(), mailbox_msg_to_wire_json(None, &outcome.message));
@@ -573,11 +581,12 @@ pub struct CheckMailboxQuery {
 /// `GET /api/v1/orca/orchestration/mailbox` (`200 OK`, `409 stale_dispatch`).
 /// Supports `?recipient_id=...`, `?dispatchId=...`, or `?runId=...`.
 pub async fn check_mailbox(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(query): Query<CheckMailboxQuery>,
 ) -> Response {
-    let eng = state.orca_ide.orchestration();
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let eng = orca_ctx.ide.orchestration();
     let explicit_recipient = query
         .recipient_id
         .as_deref()
@@ -672,15 +681,16 @@ pub struct AskQuestionBody {
 
 /// `POST /api/v1/orca/orchestration/questions` (`201 Created`).
 pub async fn ask_question(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: AskQuestionBody = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let eng = state.orca_ide.orchestration();
+    let eng = orca_ctx.ide.orchestration();
     let run_id = match req.run_id.filter(|s| !s.trim().is_empty()) {
         Some(r) => r,
         None => match eng.lookup_dispatch_run_task(&req.dispatch_id) {
@@ -729,15 +739,16 @@ fn gate_to_wire_json(gate: &DecisionGateRecord, decision_label: Option<&str>) ->
 
 /// `POST /api/v1/orca/orchestration/gates` (`201 Created`).
 pub async fn create_gate(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let val: Value = match parse_json_body(&body) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let eng = state.orca_ide.orchestration();
+    let eng = orca_ctx.ide.orchestration();
     let req: CreateGateRequest = if let Ok(parsed) = serde_json::from_value::<CreateGateRequest>(val.clone()) {
         parsed
     } else {
@@ -873,11 +884,12 @@ fn parse_resolve_gate_action(val: &Value) -> Result<(ResolveGateAction, Option<S
 
 /// `POST /api/v1/orca/orchestration/gates/{id}/resolve` (`200 OK`, `408 wait_timeout`).
 pub async fn resolve_gate(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let val: Value = match parse_json_body(&body) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -890,7 +902,7 @@ pub async fn resolve_gate(
         .get("now_ms")
         .or_else(|| val.get("nowMs"))
         .and_then(Value::as_i64);
-    let eng = state.orca_ide.orchestration();
+    let eng = orca_ctx.ide.orchestration();
     match eng.resolve_gate(&id, action, now_ms) {
         Ok(gate) => {
             let dec_str = raw_decision.as_deref().unwrap_or(match gate.status {
@@ -914,10 +926,11 @@ pub async fn resolve_gate(
 
 /// `GET /api/v1/orca/orchestration/hosts` (`200 OK`).
 pub async fn list_hosts(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    match state.orca_ide.orchestration().list_hosts() {
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    match orca_ctx.ide.orchestration().list_hosts() {
         Ok(hosts) => Json(hosts).into_response(),
         Err(err) => map_ide_err(err),
     }
@@ -925,10 +938,11 @@ pub async fn list_hosts(
 
 /// `POST /api/v1/orca/orchestration/hosts` (`201 Created`).
 pub async fn register_host(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let val: Value = match parse_json_body(&body) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -949,8 +963,7 @@ pub async fn register_host(
         .or_else(|| val.get("supportsMail"))
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    match state
-        .orca_ide
+    match orca_ctx.ide
         .orchestration()
         .register_host(host, supports_mail)
     {
@@ -961,10 +974,11 @@ pub async fn register_host(
 
 /// `POST /api/v1/orca/orchestration/hosts/select` (`200 OK`).
 pub async fn select_host(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let val: Value = match parse_json_body(&body) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -984,8 +998,7 @@ pub async fn select_host(
         .get("now_ms")
         .or_else(|| val.get("nowMs"))
         .and_then(Value::as_i64);
-    match state
-        .orca_ide
+    match orca_ctx.ide
         .orchestration()
         .select_host(&criteria, now_ms)
     {

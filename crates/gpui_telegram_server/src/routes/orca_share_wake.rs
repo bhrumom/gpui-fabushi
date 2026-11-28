@@ -120,6 +120,24 @@ impl OrcaWakeHub {
         }
     }
 
+    /// Broadcasts a strictly content-free [`ContentFreeWakeFrame`] ONLY to live wake sockets
+    /// owned by `user_id` matching `host_id`.
+    pub fn push_wake_for_user(&self, user_id: UserId, host_id: &str, kind: WakeFrameKind) {
+        let seq = self.next_sequence();
+        let Ok(frame) = ContentFreeWakeFrame::new(host_id, kind, seq, now_epoch_u64()) else {
+            return;
+        };
+        let Ok(encoded) = frame.encode_bounded_json() else {
+            return;
+        };
+        let guard = self.conns.read();
+        for ((conn_uid, conn_host), conn) in guard.iter() {
+            if *conn_uid == user_id && (host_id == "*" || conn_host == host_id) {
+                let _ = conn.tx.send(WakeControl::Frame(encoded.clone()));
+            }
+        }
+    }
+
     /// Broadcasts a strictly content-free [`ContentFreeWakeFrame`] to all live wake sockets
     /// matching `host_id` (carrying ZERO message bodies, secrets, actor names, or URLs).
     pub fn push_wake(&self, host_id: &str, kind: WakeFrameKind) {
@@ -142,6 +160,11 @@ impl OrcaWakeHub {
     pub fn notify_host(&self, host_id: &str, kind: WakeFrameKind) {
         self.push_wake(host_id, kind);
     }
+
+    /// Alias for [`Self::push_wake_for_user`] scoping wake notifications strictly to `user_id`.
+    pub fn notify_user_host(&self, user_id: UserId, host_id: &str, kind: WakeFrameKind) {
+        self.push_wake_for_user(user_id, host_id, kind);
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -159,6 +182,7 @@ pub async fn orca_wake_ws(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let host_id = query
         .host_id
         .filter(|s| !s.trim().is_empty())
@@ -170,7 +194,7 @@ pub async fn orca_wake_ws(
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
         })
-        .unwrap_or_else(|| state.orca_ide.config().host_id.clone());
+        .unwrap_or_else(|| orca_ctx.ide.config().host_id.clone());
 
     ws.max_frame_size(WAKE_TRANSPORT_HARD_CAP_BYTES)
         .max_message_size(WAKE_TRANSPORT_HARD_CAP_BYTES)
@@ -284,11 +308,12 @@ async fn handle_wake_socket(
 // ---------------------------------------------------------------------------
 
 pub async fn package_export(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaPackageExportRequest = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -301,7 +326,7 @@ pub async fn package_export(
         include_avatar_png: req.include_avatar_png.unwrap_or(true),
         connectors_hint: req.connectors_hint,
     };
-    match state.orca_bots.export_package(&bot_id, &opts).await {
+    match orca_ctx.bots.export_package(&bot_id, &opts).await {
         Ok(exported) => {
             let zip_b64 = BASE64_STD.encode(&exported.zip_bytes);
             Json(json!({
@@ -326,12 +351,13 @@ pub struct PackageImportQuery {
 }
 
 pub async fn package_import(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(query): Query<PackageImportQuery>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     if body.is_empty() {
         return orca_err(
             StatusCode::BAD_REQUEST,
@@ -369,8 +395,7 @@ pub async fn package_import(
         (decoded, req.custom_name.or(query.custom_name))
     };
 
-    match state
-        .orca_bots
+    match orca_ctx.bots
         .import_package(&zip_bytes, custom_name.as_deref())
         .await
     {
@@ -379,7 +404,7 @@ pub async fn package_import(
             Json(json!({
                 "bot": orca_bots::wire_json::bot_record_to_wire_json(
                     &imported.bot,
-                    state.orca_bots.home_store()
+                    orca_ctx.bots.home_store()
                 ),
                 "manifest": imported.validated.manifest,
                 "warnings": imported.warnings,
@@ -396,27 +421,29 @@ pub async fn package_import(
 // ---------------------------------------------------------------------------
 
 pub async fn share_identity(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    Json(state.orca_bots.team_share().public_identity()).into_response()
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    Json(orca_ctx.bots.team_share().public_identity()).into_response()
 }
 
 pub async fn share_seal(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaShareSealRequest = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let bot = match state.orca_bots.controller().get_bot(&bot_id).await {
+    let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
     };
-    let team_share = state.orca_bots.team_share();
+    let team_share = orca_ctx.bots.team_share();
     let sender_identity = team_share.public_identity();
     let recipient = req
         .recipient_identity
@@ -451,7 +478,7 @@ pub async fn share_seal(
                     bot_name: bot.name.as_str().to_string(),
                     relay_url: req
                         .relay_url
-                        .unwrap_or_else(|| state.orca_bots.config().webhook_base_url.clone()),
+                        .unwrap_or_else(|| orca_ctx.bots.config().webhook_base_url.clone()),
                     pinned_host_ed25519_b64: sender_identity.ed25519_public_b64.clone(),
                     pinned_chat_session_id: bot.chat_session_id.clone(),
                     sender_name: req.sender_name,
@@ -465,7 +492,7 @@ pub async fn share_seal(
                 Ok(sealed) => {
                     state
                         .orca_wake_hub
-                        .push_wake(&recipient.host_id, WakeFrameKind::TeamShare);
+                        .push_wake_for_user(auth.user_id, &recipient.host_id, WakeFrameKind::TeamShare);
                     Json(json!({
                         "mode": "offer",
                         "offer": sealed,
@@ -529,7 +556,7 @@ pub async fn share_seal(
                 Ok(sealed) => {
                     state
                         .orca_wake_hub
-                        .push_wake(&recipient.host_id, WakeFrameKind::TeamShare);
+                        .push_wake_for_user(auth.user_id, &recipient.host_id, WakeFrameKind::TeamShare);
                     Json(json!({
                         "mode": "held_message",
                         "held_message": sealed,
@@ -551,15 +578,16 @@ pub async fn share_seal(
 }
 
 pub async fn share_open(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaShareOpenRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let team_share = state.orca_bots.team_share();
+    let team_share = orca_ctx.bots.team_share();
     let local_id = team_share.public_identity();
     if let Some(ref recv_key) = req.receiver_key
         && recv_key.trim() != local_id.x25519_public_b64.trim()
@@ -716,12 +744,13 @@ fn candidates_to_wire_json(
 }
 
 pub async fn import_discover_get(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(query): Query<ImportDiscoverQuery>,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let now_ms = query.now_ms.unwrap_or_else(now_epoch_ms);
-    match state.orca_bots.discover_imports(now_ms) {
+    match orca_ctx.bots.discover_imports(now_ms) {
         Ok(candidates) => Json(json!({
             "candidates": candidates_to_wire_json(candidates),
             "export_prompt": BotImportEngine::export_prompt(),
@@ -732,10 +761,11 @@ pub async fn import_discover_get(
 }
 
 pub async fn import_discover_post(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaImportDiscoverRequest = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -743,8 +773,7 @@ pub async fn import_discover_post(
     let now_ms = req.now_ms.unwrap_or_else(now_epoch_ms);
 
     if let Some(candidate) = req.import_candidate {
-        return match state
-            .orca_bots
+        return match orca_ctx.bots
             .import_candidate(
                 &candidate,
                 req.custom_name.as_deref(),
@@ -757,7 +786,7 @@ pub async fn import_discover_post(
                 Json(json!({
                     "bot": orca_bots::wire_json::bot_record_to_wire_json(
                         &bot,
-                        state.orca_bots.home_store()
+                        orca_ctx.bots.home_store()
                     ),
                     "imported": true,
                 })),
@@ -817,7 +846,7 @@ pub async fn import_discover_post(
         };
     }
 
-    match state.orca_bots.discover_imports(now_ms) {
+    match orca_ctx.bots.discover_imports(now_ms) {
         Ok(candidates) => Json(json!({
             "candidates": candidates_to_wire_json(candidates),
             "export_prompt": BotImportEngine::export_prompt(),
@@ -832,10 +861,11 @@ pub async fn import_discover_post(
 // ---------------------------------------------------------------------------
 
 pub async fn relay_start(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    match state.orca_bots.start_tool_relay().await {
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    match orca_ctx.bots.start_tool_relay().await {
         Ok(relay) => Json(OrcaRelayStartResponse {
             running: true,
             addr: relay.addr().to_string(),
@@ -847,10 +877,11 @@ pub async fn relay_start(
 }
 
 pub async fn relay_status(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    match state.orca_bots.tool_relay().await {
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    match orca_ctx.bots.tool_relay().await {
         Some(relay) => Json(OrcaRelayStatusResponse {
             running: true,
             addr: Some(relay.addr().to_string()),
@@ -869,15 +900,16 @@ pub async fn relay_status(
 }
 
 pub async fn relay_register_tool(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaRelayRegisterToolRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let relay = match state.orca_bots.start_tool_relay().await {
+    let relay = match orca_ctx.bots.start_tool_relay().await {
         Ok(r) => r,
         Err(err) => return map_bots_err(err),
     };
@@ -906,8 +938,7 @@ pub async fn relay_register_tool(
             scope: None,
             resource: seed.resource,
         };
-        if let Err(err) = state
-            .orca_bots
+        if let Err(err) = orca_ctx.bots
             .tool_oauth()
             .store_token_for_credential(cfg, token_rec)
         {
@@ -959,17 +990,18 @@ pub async fn relay_register_grant(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaRelayRegisterGrantRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let relay = match state.orca_bots.start_tool_relay().await {
+    let relay = match orca_ctx.bots.start_tool_relay().await {
         Ok(r) => r,
         Err(err) => return map_bots_err(err),
     };
     let folder = match req.folder {
         Some(f) if !f.trim().is_empty() => f,
-        _ => match state.orca_bots.controller().get_bot(&req.bot_id).await {
+        _ => match orca_ctx.bots.controller().get_bot(&req.bot_id).await {
             Ok(bot) => bot.folder.as_str().to_string(),
             Err(_) => String::new(),
         },
@@ -979,8 +1011,7 @@ pub async fn relay_register_grant(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("user_{}", auth.user_id.0));
     let bot_id = req.bot_id.clone();
-    let allow_host_mcp = state
-        .orca_bots
+    let allow_host_mcp = orca_ctx.bots
         .controller()
         .get_bot(&req.bot_id)
         .await
@@ -1010,10 +1041,11 @@ pub async fn relay_register_grant(
 }
 
 pub async fn relay_revoke(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaRelayRevokeRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -1025,7 +1057,7 @@ pub async fn relay_revoke(
             "Provide at least one of 'bot_id' or 'credential_id' to revoke",
         );
     }
-    let Some(relay) = state.orca_bots.tool_relay().await else {
+    let Some(relay) = orca_ctx.bots.tool_relay().await else {
         return Json(json!({
             "revoked": false,
             "bot_revoked": false,

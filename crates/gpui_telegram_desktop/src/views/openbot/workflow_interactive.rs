@@ -38,10 +38,12 @@ use super::workflow_canvas::{
     DeletedWorkflowUndo, WORKFLOW_ZOOM_MAX, WORKFLOW_ZOOM_MIN, WORKFLOW_ZOOM_PRESETS,
     WorkflowCanvasState, WorkflowFolderItem, WorkflowHudRun, WorkflowHudStep, WorkflowInkTool,
     WorkflowPastRunSummary, WorkflowPointerDrag, WorkflowPortConnectStart, WorkflowSubToolPanel,
-    WorkflowTextInputTarget, WorkflowVersionEntry, node_dimensions, node_kind_accent,
-    node_kind_icon, node_summary_text, paint_workflow_edges_and_strokes, paint_workflow_minimap,
-    pal_rgba, parse_hex_rgb, port_color, step_status_color,
+    WorkflowTextInputTarget, WorkflowVersionEntry, minimap_local_to_world, node_dimensions,
+    node_kind_accent, node_kind_icon, node_summary_text, paint_empty_ambient_dag,
+    paint_template_mini_graph, paint_workflow_edges_and_strokes, paint_workflow_minimap, pal_rgba,
+    parse_hex_rgb, port_color, step_status_color,
 };
+use crate::views::stage::openbot_stage_chrome::render_tab_concave_fillet;
 
 pub const WORKFLOW_FOLDERS_FILE: &str = "openbot-workflow-folders-v1.json";
 
@@ -49,10 +51,37 @@ const INK_SWATCHES: [&str; 6] = [
     "#42a0ff", "#31cf76", "#ff9412", "#fd2f3b", "#b474f4", "#e5e5e5",
 ];
 const NOTE_TONES: [&str; 5] = ["#e5a50a", "#31cf76", "#42a0ff", "#d98ac9", "#fd2f3b"];
-const SHAPE_KINDS: [(&str, &str, &str); 3] = [
-    ("rect", "矩形", "Rectangle"),
-    ("pill", "圆角", "Rounded"),
+const SHAPE_KINDS: [(&str, &str, &str); 7] = [
+    ("rectangle", "矩形", "Rectangle"),
+    ("rounded", "圆角", "Rounded"),
     ("diamond", "菱形", "Diamond"),
+    ("circle", "圆形", "Circle"),
+    ("pill", "胶囊", "Pill"),
+    ("parallelogram", "平行四边形", "Parallelogram"),
+    ("cylinder", "圆柱体", "Cylinder"),
+];
+const SHAPE_FILLS: [&str; 6] = [
+    "#3987e5", "#31cf76", "#ff9412", "#b474f4", "#d98ac9", "#787880",
+];
+const TRIGGER_TYPES: [(&str, &str, &str); 8] = [
+    ("schedule", "定时触发", "Schedule"),
+    ("manual", "手动触发", "Manual"),
+    ("webhook", "Webhook", "Webhook"),
+    ("message", "消息触发", "Message"),
+    ("github", "GitHub", "GitHub"),
+    ("discord", "Discord", "Discord"),
+    ("telegram", "Telegram", "Telegram"),
+    ("slack", "Slack", "Slack"),
+];
+const OUTPUT_TARGETS: [(&str, &str, &str); 8] = [
+    ("notify", "桌面通知", "Notification"),
+    ("chat-channel", "聊天频道", "Channel"),
+    ("telegram", "Telegram", "Telegram"),
+    ("github", "GitHub", "GitHub"),
+    ("webhook", "Webhook", "Webhook"),
+    ("slack", "Slack", "Slack"),
+    ("discord", "Discord", "Discord"),
+    ("file", "保存文件", "Save file"),
 ];
 
 /// Persisted folder structure matching OpenBot `WorkflowFoldersSnapshot`.
@@ -74,6 +103,9 @@ pub enum WorkflowUiAction {
     ApplyTemplate(&'static str),
     StartBlankCanvas,
     CloseTab(String),
+    CloseOtherTabs(String),
+    CloseTabsToRight(String),
+    ToggleTabMenu(Option<String>),
     StartRenameWorkflow,
     TogglePaused,
     DuplicateCurrent,
@@ -102,6 +134,7 @@ pub enum WorkflowUiAction {
     RunWorkflow {
         from_node_id: Option<String>,
     },
+    StopRun,
     DecideApproval {
         run_id: String,
         node_id: String,
@@ -126,10 +159,14 @@ pub enum WorkflowUiAction {
         node_id: String,
         additive: bool,
     },
+    SelectAllNodes,
     ClearSelection,
+    CopySelected,
+    PasteClipboard,
     DuplicateSelected,
     ToggleLockSelected,
     DeleteSelected,
+    DeleteEdge(String),
     DisconnectNodeEdges(String),
     StartConnectFrom {
         node_id: String,
@@ -140,6 +177,7 @@ pub enum WorkflowUiAction {
         target_node_id: String,
     },
     CancelConnect,
+    StartEditStepName(String),
     StartEditNodeField {
         node_id: String,
         field_key: String,
@@ -148,6 +186,14 @@ pub enum WorkflowUiAction {
         node_id: String,
         field_key: String,
         value: String,
+    },
+    SetTriggerSchedule {
+        node_id: String,
+        schedule: Option<RoutineSchedule>,
+    },
+    ToggleNodePicker {
+        node_id: String,
+        key: String,
     },
     CommitTextInput,
     CancelTextInput,
@@ -159,6 +205,12 @@ pub enum WorkflowUiAction {
     FitToView,
     TidyLayout,
     ToggleMinimap,
+    ClickMinimapAt {
+        local_x: f32,
+        local_y: f32,
+        width: f32,
+        height: f32,
+    },
     ToggleHud,
     Undo,
     Redo,
@@ -231,6 +283,96 @@ fn localized_kind_label(kind: WorkflowNodeKind, lang: &str) -> &'static str {
     }
 }
 
+fn localized_step_status(status: WorkflowStepStatus, lang: &str) -> &'static str {
+    match status {
+        WorkflowStepStatus::Running => tr_str(lang, "运行中", "Running"),
+        WorkflowStepStatus::Approval => tr_str(lang, "待审批", "Approval"),
+        WorkflowStepStatus::Done => tr_str(lang, "已完成", "Done"),
+        WorkflowStepStatus::Failed => tr_str(lang, "失败", "Failed"),
+        WorkflowStepStatus::Stopped => tr_str(lang, "已停止", "Stopped"),
+        WorkflowStepStatus::Skipped => tr_str(lang, "已跳过", "Skipped"),
+    }
+}
+
+fn display_step_name(node: &WorkflowNode, lang: &str) -> String {
+    if let Some(WorkflowFieldValue::Text(s)) = node.fields.get("stepName") {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    localized_kind_label(node.kind, lang).to_string()
+}
+
+fn node_field_str<'a>(node: &'a WorkflowNode, key: &str) -> &'a str {
+    match node.fields.get(key) {
+        Some(WorkflowFieldValue::Text(s)) => s.as_str(),
+        _ => "",
+    }
+}
+
+fn format_schedule_summary(schedule: Option<&RoutineSchedule>, lang: &str) -> String {
+    let is_zh = lang.starts_with("zh");
+    match schedule {
+        Some(RoutineSchedule::Daily { time }) => {
+            if is_zh {
+                format!("每天 {time}")
+            } else {
+                format!("Every day at {time}")
+            }
+        }
+        Some(RoutineSchedule::Weekly { weekday, time }) => {
+            let day = match weekday {
+                1 => tr_str(lang, "周一", "Mon"),
+                2 => tr_str(lang, "周二", "Tue"),
+                3 => tr_str(lang, "周三", "Wed"),
+                4 => tr_str(lang, "周四", "Thu"),
+                5 => tr_str(lang, "周五", "Fri"),
+                6 => tr_str(lang, "周六", "Sat"),
+                _ => tr_str(lang, "周日", "Sun"),
+            };
+            if is_zh {
+                format!("每{day} {time}")
+            } else {
+                format!("Every {day} at {time}")
+            }
+        }
+        Some(RoutineSchedule::Hourly { minute }) => {
+            if is_zh {
+                format!("每小时 :{minute:02}")
+            } else {
+                format!("Hourly :{minute:02}")
+            }
+        }
+        Some(RoutineSchedule::Weekdays { time }) => {
+            if is_zh {
+                format!("工作日 {time}")
+            } else {
+                format!("Weekdays {time}")
+            }
+        }
+        Some(RoutineSchedule::Monthly { day, time }) => {
+            if is_zh {
+                format!("每月 {day} 日 {time}")
+            } else {
+                format!("Monthly #{day} at {time}")
+            }
+        }
+        Some(RoutineSchedule::Interval { amount, unit, .. }) => {
+            if is_zh {
+                format!("每 {amount} {unit:?}")
+            } else {
+                format!("Every {amount} {unit:?}")
+            }
+        }
+        Some(RoutineSchedule::Once { date, time }) => format!("{date} {time}"),
+        Some(RoutineSchedule::Custom { expression }) => expression.clone(),
+        Some(RoutineSchedule::Advanced { .. }) => tr_str(lang, "高级计划", "Advanced schedule").to_string(),
+        None => tr_str(lang, "每天 08:00", "Every day at 08:00").to_string(),
+    }
+}
+
+#[allow(dead_code)]
 fn primary_editable_field(kind: WorkflowNodeKind) -> (&'static str, &'static str, &'static str) {
     match kind {
         WorkflowNodeKind::Trigger => ("text", "触发说明", "Trigger note"),
@@ -302,7 +444,7 @@ pub fn build_openbot_template_graph(
                     WorkflowNode {
                         id: "collect".into(),
                         kind: WorkflowNodeKind::Agent,
-                        at: WorkflowPoint { x: 400.0, y: 140.0 },
+                        at: WorkflowPoint { x: 500.0, y: 120.0 },
                         size: None,
                         locked: None,
                         fields: make_fields(&[("agentId", agent_id), ("task", task)]),
@@ -311,7 +453,7 @@ pub fn build_openbot_template_graph(
                     WorkflowNode {
                         id: "send".into(),
                         kind: WorkflowNodeKind::Output,
-                        at: WorkflowPoint { x: 720.0, y: 150.0 },
+                        at: WorkflowPoint { x: 960.0, y: 150.0 },
                         size: None,
                         locked: None,
                         fields: make_fields(&[("target", "notify"), ("title", &title)]),
@@ -340,7 +482,7 @@ pub fn build_openbot_template_graph(
                     WorkflowNode {
                         id: "issue".into(),
                         kind: WorkflowNodeKind::Trigger,
-                        at: WorkflowPoint { x: 80.0, y: 170.0 },
+                        at: WorkflowPoint { x: 80.0, y: 190.0 },
                         size: None,
                         locked: None,
                         fields: make_fields(&[
@@ -353,7 +495,7 @@ pub fn build_openbot_template_graph(
                     WorkflowNode {
                         id: "triage".into(),
                         kind: WorkflowNodeKind::Agent,
-                        at: WorkflowPoint { x: 400.0, y: 170.0 },
+                        at: WorkflowPoint { x: 500.0, y: 165.0 },
                         size: None,
                         locked: None,
                         fields: make_fields(&[("agentId", agent_id), ("task", task)]),
@@ -362,7 +504,7 @@ pub fn build_openbot_template_graph(
                     WorkflowNode {
                         id: "reply".into(),
                         kind: WorkflowNodeKind::Output,
-                        at: WorkflowPoint { x: 740.0, y: 80.0 },
+                        at: WorkflowPoint { x: 960.0, y: 50.0 },
                         size: None,
                         locked: None,
                         fields: make_fields(&[
@@ -376,7 +518,7 @@ pub fn build_openbot_template_graph(
                     WorkflowNode {
                         id: "label".into(),
                         kind: WorkflowNodeKind::Output,
-                        at: WorkflowPoint { x: 740.0, y: 260.0 },
+                        at: WorkflowPoint { x: 960.0, y: 310.0 },
                         size: None,
                         locked: None,
                         fields: make_fields(&[
@@ -416,7 +558,7 @@ pub fn build_openbot_template_graph(
                     WorkflowNode {
                         id: "friday".into(),
                         kind: WorkflowNodeKind::Trigger,
-                        at: WorkflowPoint { x: 60.0, y: 160.0 },
+                        at: WorkflowPoint { x: 60.0, y: 150.0 },
                         size: None,
                         locked: None,
                         fields: make_fields(&[("trigger", "schedule")]),
@@ -428,7 +570,7 @@ pub fn build_openbot_template_graph(
                     WorkflowNode {
                         id: "sum".into(),
                         kind: WorkflowNodeKind::Agent,
-                        at: WorkflowPoint { x: 360.0, y: 160.0 },
+                        at: WorkflowPoint { x: 470.0, y: 120.0 },
                         size: None,
                         locked: None,
                         fields: make_fields(&[("agentId", agent_id), ("task", task)]),
@@ -437,7 +579,7 @@ pub fn build_openbot_template_graph(
                     WorkflowNode {
                         id: "check".into(),
                         kind: WorkflowNodeKind::Approval,
-                        at: WorkflowPoint { x: 660.0, y: 160.0 },
+                        at: WorkflowPoint { x: 920.0, y: 150.0 },
                         size: None,
                         locked: None,
                         fields: make_fields(&[("question", question)]),
@@ -446,7 +588,7 @@ pub fn build_openbot_template_graph(
                     WorkflowNode {
                         id: "post".into(),
                         kind: WorkflowNodeKind::Output,
-                        at: WorkflowPoint { x: 960.0, y: 160.0 },
+                        at: WorkflowPoint { x: 1320.0, y: 150.0 },
                         size: None,
                         locked: None,
                         fields: make_fields(&[("target", "notify"), ("title", &title)]),
@@ -480,7 +622,7 @@ pub fn build_openbot_template_graph(
                     WorkflowNode {
                         id: "morning".into(),
                         kind: WorkflowNodeKind::Trigger,
-                        at: WorkflowPoint { x: 60.0, y: 160.0 },
+                        at: WorkflowPoint { x: 60.0, y: 150.0 },
                         size: None,
                         locked: None,
                         fields: make_fields(&[("trigger", "schedule")]),
@@ -491,7 +633,7 @@ pub fn build_openbot_template_graph(
                     WorkflowNode {
                         id: "read".into(),
                         kind: WorkflowNodeKind::Agent,
-                        at: WorkflowPoint { x: 360.0, y: 160.0 },
+                        at: WorkflowPoint { x: 470.0, y: 120.0 },
                         size: None,
                         locked: None,
                         fields: make_fields(&[("agentId", agent_id), ("task", task)]),
@@ -500,7 +642,7 @@ pub fn build_openbot_template_graph(
                     WorkflowNode {
                         id: "lower".into(),
                         kind: WorkflowNodeKind::Condition,
-                        at: WorkflowPoint { x: 660.0, y: 160.0 },
+                        at: WorkflowPoint { x: 920.0, y: 140.0 },
                         size: None,
                         locked: None,
                         fields: make_fields(&[("rule", rule)]),
@@ -509,7 +651,7 @@ pub fn build_openbot_template_graph(
                     WorkflowNode {
                         id: "alert".into(),
                         kind: WorkflowNodeKind::Output,
-                        at: WorkflowPoint { x: 960.0, y: 160.0 },
+                        at: WorkflowPoint { x: 1320.0, y: 150.0 },
                         size: None,
                         locked: None,
                         fields: make_fields(&[("target", "notify"), ("title", alert)]),
@@ -552,7 +694,7 @@ pub fn build_openbot_template_graph(
                     WorkflowNode {
                         id: "idea".into(),
                         kind: WorkflowNodeKind::Prompt,
-                        at: WorkflowPoint { x: 80.0, y: 180.0 },
+                        at: WorkflowPoint { x: 80.0, y: 200.0 },
                         size: None,
                         locked: None,
                         fields: make_fields(&[("text", idea)]),
@@ -561,7 +703,7 @@ pub fn build_openbot_template_graph(
                     WorkflowNode {
                         id: "write".into(),
                         kind: WorkflowNodeKind::Llm,
-                        at: WorkflowPoint { x: 420.0, y: 80.0 },
+                        at: WorkflowPoint { x: 500.0, y: 60.0 },
                         size: None,
                         locked: None,
                         fields: make_fields(&[("prompt", prompt)]),
@@ -570,7 +712,7 @@ pub fn build_openbot_template_graph(
                     WorkflowNode {
                         id: "picture".into(),
                         kind: WorkflowNodeKind::Image,
-                        at: WorkflowPoint { x: 420.0, y: 280.0 },
+                        at: WorkflowPoint { x: 500.0, y: 340.0 },
                         size: None,
                         locked: None,
                         fields: make_fields(&[
@@ -1017,7 +1159,7 @@ pub fn apply_workflow_ui_action(
             if let Some(rt) = runtime {
                 if let Ok(Some(detail)) = rt.workflows().get_workflow(&wf_id) {
                     hydrate_detail_into_canvas(state, detail, rt);
-                    state.fit_to_view(960.0, 560.0);
+                    state.fit_to_live_viewport();
                 }
             } else if state.workflow_id != wf_id {
                 state.workflow_id = wf_id;
@@ -1030,9 +1172,9 @@ pub fn apply_workflow_ui_action(
             state.deleted_undo = None;
             let idx = state.library.len() + 1;
             let title = if is_zh {
-                format!("工作流 #{idx}")
+                "未命名工作流".to_string()
             } else {
-                format!("Workflow #{idx}")
+                "Untitled workflow".to_string()
             };
             if let Some(rt) = runtime {
                 let wf_store = rt.database().workflow_store();
@@ -1085,9 +1227,10 @@ pub fn apply_workflow_ui_action(
                 state.push_undo_snapshot();
                 state.graph = tmpl_graph;
                 state.dismissed_starter_for = Some(state.workflow_id.clone());
-                let is_generic_name = state.title.starts_with("工作流 #")
+                let is_generic_name = state.title == "未命名工作流"
+                    || state.title.eq_ignore_ascii_case("untitled workflow")
+                    || state.title.starts_with("工作流 #")
                     || state.title.starts_with("Workflow #")
-                    || state.title == "Untitled Workflow"
                     || state.title.trim().is_empty();
                 if is_generic_name {
                     state.title = tmpl_title.clone();
@@ -1098,7 +1241,7 @@ pub fn apply_workflow_ui_action(
                             .rename(&state.workflow_id, &tmpl_title, None);
                     }
                 }
-                state.fit_to_view(960.0, 560.0);
+                state.fit_to_live_viewport();
                 if let Some(rt) = runtime {
                     persist_graph_to_runtime(state, rt, lang);
                 }
@@ -1108,6 +1251,7 @@ pub fn apply_workflow_ui_action(
             state.dismissed_starter_for = Some(state.workflow_id.clone());
         }
         WorkflowUiAction::CloseTab(wf_id) => {
+            state.tab_context_menu_id = None;
             if let Some(pos) = state.open_tab_ids.iter().position(|id| id == &wf_id) {
                 state.open_tab_ids.remove(pos);
                 if state.workflow_id == wf_id {
@@ -1142,6 +1286,46 @@ pub fn apply_workflow_ui_action(
                     }
                 }
             }
+        }
+        WorkflowUiAction::CloseOtherTabs(keep_id) => {
+            state.tab_context_menu_id = None;
+            state.open_tab_ids.retain(|id| id == &keep_id);
+            if state.open_tab_ids.is_empty() {
+                state.open_tab_ids.push(keep_id.clone());
+            }
+            if state.workflow_id != keep_id {
+                apply_workflow_ui_action(
+                    state,
+                    WorkflowUiAction::SelectWorkflow(keep_id),
+                    runtime,
+                    data_dir,
+                    lang,
+                );
+            }
+        }
+        WorkflowUiAction::CloseTabsToRight(anchor_id) => {
+            state.tab_context_menu_id = None;
+            if let Some(pos) = state.open_tab_ids.iter().position(|id| id == &anchor_id) {
+                state.open_tab_ids.truncate(pos + 1);
+                if !state.open_tab_ids.iter().any(|id| id == &state.workflow_id) {
+                    apply_workflow_ui_action(
+                        state,
+                        WorkflowUiAction::SelectWorkflow(anchor_id),
+                        runtime,
+                        data_dir,
+                        lang,
+                    );
+                }
+            }
+        }
+        WorkflowUiAction::ToggleTabMenu(tab_opt) => {
+            let next = if state.tab_context_menu_id == tab_opt {
+                None
+            } else {
+                tab_opt
+            };
+            state.close_transient_menus();
+            state.tab_context_menu_id = next;
         }
         WorkflowUiAction::StartRenameWorkflow => {
             state.close_transient_menus();
@@ -1276,7 +1460,7 @@ pub fn apply_workflow_ui_action(
                                         state.library = list;
                                     }
                                     hydrate_detail_into_canvas(state, detail, rt);
-                                    state.fit_to_view(960.0, 560.0);
+                                    state.fit_to_live_viewport();
                                 }
                             } else {
                                 state.title = probe.title;
@@ -1503,7 +1687,6 @@ pub fn apply_workflow_ui_action(
                 return;
             }
             if let Some(rt) = runtime {
-                // Save any pending edits first
                 persist_graph_to_runtime(state, rt, lang);
                 let payload = from_node_id
                     .as_ref()
@@ -1567,6 +1750,26 @@ pub fn apply_workflow_ui_action(
                     }
                 }
             }
+        }
+        WorkflowUiAction::StopRun => {
+            if let Some(ref mut run) = state.hud_run {
+                if matches!(
+                    run.status,
+                    WorkflowRunStatus::Running | WorkflowRunStatus::Approval | WorkflowRunStatus::Stopping
+                ) {
+                    run.status = WorkflowRunStatus::Stopped;
+                    for step in &mut run.steps {
+                        if matches!(
+                            step.status,
+                            WorkflowStepStatus::Running | WorkflowStepStatus::Approval
+                        ) {
+                            step.status = WorkflowStepStatus::Stopped;
+                        }
+                    }
+                }
+            }
+            state.pending_approval = None;
+            state.status_toast = Some(tr_str(lang, "工作流运行已停止", "Workflow run stopped").to_string());
         }
         WorkflowUiAction::DecideApproval {
             run_id,
@@ -1636,8 +1839,7 @@ pub fn apply_workflow_ui_action(
                 let (nw, nh) = node_dimensions(node);
                 let cx = node.at.x as f32 + nw * 0.5;
                 let cy = node.at.y as f32 + nh * 0.5;
-                state.pan_x = 480.0 - cx * state.zoom;
-                state.pan_y = 280.0 - cy * state.zoom;
+                state.pan_to_world_center(cx, cy);
                 state.select_node(&node_id, false);
             }
         }
@@ -1688,9 +1890,19 @@ pub fn apply_workflow_ui_action(
             let next = !state.add_menu_open;
             state.close_transient_menus();
             state.add_menu_open = next;
+            if next {
+                state.add_menu_query.clear();
+                state.active_text_input = WorkflowTextInputTarget::SearchAddMenu;
+            } else if state.active_text_input == WorkflowTextInputTarget::SearchAddMenu {
+                state.active_text_input = WorkflowTextInputTarget::None;
+            }
         }
         WorkflowUiAction::AddNode { kind, preset } => {
             state.add_menu_open = false;
+            state.add_menu_query.clear();
+            if state.active_text_input == WorkflowTextInputTarget::SearchAddMenu {
+                state.active_text_input = WorkflowTextInputTarget::None;
+            }
             if state.preview_version_id.is_some() {
                 return;
             }
@@ -1704,12 +1916,15 @@ pub fn apply_workflow_ui_action(
                 );
             }
             state.dismissed_starter_for = Some(state.workflow_id.clone());
-            // Place nicely to the right of the rightmost node, or near canvas center
+            let (_, _, vw, vh) = state.viewport_bounds.get();
             let (nx, ny) = if let Some(last) = state.graph.nodes.last() {
-                (last.at.x + 310.0, last.at.y + if state.graph.nodes.len() % 2 == 0 { 0.0 } else { 36.0 })
+                (
+                    last.at.x + 420.0,
+                    last.at.y + if state.graph.nodes.len() % 2 == 0 { 0.0 } else { 36.0 },
+                )
             } else {
-                let wx = ((360.0 - state.pan_x) / state.zoom.max(0.25)) as f64;
-                let wy = ((180.0 - state.pan_y) / state.zoom.max(0.25)) as f64;
+                let wx = ((vw.max(640.0) * 0.5 - 150.0 - state.pan_x) / state.zoom.max(0.25)) as f64;
+                let wy = ((vh.max(400.0) * 0.5 - 90.0 - state.pan_y) / state.zoom.max(0.25)) as f64;
                 (wx, wy)
             };
             let node = default_node_for_kind(
@@ -1739,10 +1954,83 @@ pub fn apply_workflow_ui_action(
             state.close_transient_menus();
             state.select_node(&node_id, additive);
         }
+        WorkflowUiAction::SelectAllNodes => {
+            state.close_transient_menus();
+            state.selected_node_ids = state
+                .display_graph()
+                .nodes
+                .iter()
+                .map(|n| n.id.clone())
+                .collect();
+        }
         WorkflowUiAction::ClearSelection => {
             state.close_transient_menus();
             state.connecting_from = None;
             state.clear_selection();
+        }
+        WorkflowUiAction::CopySelected => {
+            if state.selected_node_ids.is_empty() {
+                return;
+            }
+            let sel: BTreeSet<&str> = state.selected_node_ids.iter().map(|s| s.as_str()).collect();
+            state.clipboard_nodes = state
+                .display_graph()
+                .nodes
+                .iter()
+                .filter(|n| sel.contains(n.id.as_str()))
+                .cloned()
+                .collect();
+            state.clipboard_edges = state
+                .display_graph()
+                .edges
+                .iter()
+                .filter(|e| sel.contains(e.from.as_str()) && sel.contains(e.to.as_str()))
+                .cloned()
+                .collect();
+            state.status_toast = Some(format!(
+                "{} ({})",
+                tr_str(lang, "已复制节点", "Copied nodes"),
+                state.clipboard_nodes.len()
+            ));
+        }
+        WorkflowUiAction::PasteClipboard => {
+            if state.preview_version_id.is_some() || state.clipboard_nodes.is_empty() {
+                return;
+            }
+            let clip_nodes = state.clipboard_nodes.clone();
+            let clip_edges = state.clipboard_edges.clone();
+            let mut id_map: HashMap<String, String> = HashMap::new();
+            let mut pasted_ids = Vec::new();
+            state.push_undo_snapshot();
+            for mut node in clip_nodes {
+                let old_id = node.id.clone();
+                let new_id = next_node_id(&state.graph, "node");
+                node.id = new_id.clone();
+                node.at.x += 56.0;
+                node.at.y += 56.0;
+                if state.graph.nodes.len() < super::workflow_canvas::WORKFLOW_MAX_NODES {
+                    state.graph.nodes.push(node);
+                    id_map.insert(old_id, new_id.clone());
+                    pasted_ids.push(new_id);
+                }
+            }
+            for mut edge in clip_edges {
+                if let (Some(nf), Some(nt)) = (id_map.get(&edge.from), id_map.get(&edge.to)) {
+                    edge.id = next_edge_id(&state.graph, nf, nt, edge.branch);
+                    edge.from = nf.clone();
+                    edge.to = nt.clone();
+                    if state.graph.edges.len() < super::workflow_canvas::WORKFLOW_MAX_EDGES {
+                        state.graph.edges.push(edge);
+                    }
+                }
+            }
+            if !pasted_ids.is_empty() {
+                state.selected_node_ids = pasted_ids;
+                state.revision = state.revision.saturating_add(1);
+                if let Some(rt) = runtime {
+                    persist_graph_to_runtime(state, rt, lang);
+                }
+            }
         }
         WorkflowUiAction::DuplicateSelected => {
             if state.preview_version_id.is_some() || state.selected_node_ids.is_empty() {
@@ -1796,7 +2084,6 @@ pub fn apply_workflow_ui_action(
             if state.preview_version_id.is_some() {
                 return;
             }
-            // Skip locked nodes
             state.selected_node_ids.retain(|id| {
                 state
                     .graph
@@ -1808,6 +2095,20 @@ pub fn apply_workflow_ui_action(
             state.remove_selected();
             if let Some(rt) = runtime {
                 persist_graph_to_runtime(state, rt, lang);
+            }
+        }
+        WorkflowUiAction::DeleteEdge(edge_id) => {
+            if state.preview_version_id.is_some() {
+                return;
+            }
+            let before = state.graph.edges.len();
+            state.push_undo_snapshot();
+            state.graph.edges.retain(|e| e.id != edge_id);
+            if state.graph.edges.len() != before {
+                state.revision = state.revision.saturating_add(1);
+                if let Some(rt) = runtime {
+                    persist_graph_to_runtime(state, rt, lang);
+                }
             }
         }
         WorkflowUiAction::DisconnectNodeEdges(node_id) => {
@@ -1878,6 +2179,20 @@ pub fn apply_workflow_ui_action(
         WorkflowUiAction::CancelConnect => {
             state.connecting_from = None;
         }
+        WorkflowUiAction::StartEditStepName(node_id) => {
+            if state.preview_version_id.is_some() {
+                return;
+            }
+            let current_name = state
+                .graph
+                .nodes
+                .iter()
+                .find(|n| n.id == node_id)
+                .map(|n| display_step_name(n, lang))
+                .unwrap_or_default();
+            state.input_buffer = current_name;
+            state.active_text_input = WorkflowTextInputTarget::EditStepName { node_id };
+        }
         WorkflowUiAction::StartEditNodeField { node_id, field_key } => {
             if state.preview_version_id.is_some() {
                 return;
@@ -1903,6 +2218,7 @@ pub fn apply_workflow_ui_action(
             if state.preview_version_id.is_some() {
                 return;
             }
+            state.open_node_picker = None;
             state.push_undo_snapshot();
             if let Some(node) = state.graph.nodes.iter_mut().find(|n| n.id == node_id) {
                 node.fields
@@ -1911,6 +2227,29 @@ pub fn apply_workflow_ui_action(
             }
             if let Some(rt) = runtime {
                 persist_graph_to_runtime(state, rt, lang);
+            }
+        }
+        WorkflowUiAction::SetTriggerSchedule { node_id, schedule } => {
+            if state.preview_version_id.is_some() {
+                return;
+            }
+            state.open_node_picker = None;
+            state.push_undo_snapshot();
+            if let Some(node) = state.graph.nodes.iter_mut().find(|n| n.id == node_id) {
+                node.schedule = schedule;
+                state.revision = state.revision.saturating_add(1);
+            }
+            if let Some(rt) = runtime {
+                persist_graph_to_runtime(state, rt, lang);
+            }
+        }
+        WorkflowUiAction::ToggleNodePicker { node_id, key } => {
+            let pair = (node_id, key);
+            if state.open_node_picker.as_ref() == Some(&pair) {
+                state.open_node_picker = None;
+            } else {
+                state.close_transient_menus();
+                state.open_node_picker = Some(pair);
             }
         }
         WorkflowUiAction::CommitTextInput => {
@@ -1964,6 +2303,21 @@ pub fn apply_workflow_ui_action(
                         }
                     }
                 }
+                WorkflowTextInputTarget::EditStepName { node_id } => {
+                    state.push_undo_snapshot();
+                    if let Some(node) = state.graph.nodes.iter_mut().find(|n| n.id == node_id) {
+                        if value.is_empty() {
+                            node.fields.remove("stepName");
+                        } else {
+                            node.fields
+                                .insert("stepName".to_string(), WorkflowFieldValue::Text(value));
+                        }
+                        state.revision = state.revision.saturating_add(1);
+                    }
+                    if let Some(rt) = runtime {
+                        persist_graph_to_runtime(state, rt, lang);
+                    }
+                }
                 WorkflowTextInputTarget::EditNodeField { node_id, field_key } => {
                     state.push_undo_snapshot();
                     if let Some(node) = state.graph.nodes.iter_mut().find(|n| n.id == node_id) {
@@ -1975,12 +2329,16 @@ pub fn apply_workflow_ui_action(
                         persist_graph_to_runtime(state, rt, lang);
                     }
                 }
+                WorkflowTextInputTarget::SearchAddMenu => {
+                    state.add_menu_open = false;
+                    state.add_menu_query.clear();
+                }
                 WorkflowTextInputTarget::SearchNodes => {
-                    // Focus first matching node on Enter
                     let q = state.search_query.trim().to_ascii_lowercase();
                     if !q.is_empty() {
                         if let Some(hit) = state.display_graph().nodes.iter().find(|n| {
-                            n.id.to_ascii_lowercase().contains(&q)
+                            display_step_name(n, lang).to_ascii_lowercase().contains(&q)
+                                || n.id.to_ascii_lowercase().contains(&q)
                                 || node_summary_text(n).to_ascii_lowercase().contains(&q)
                         }) {
                             let nid = hit.id.clone();
@@ -2013,6 +2371,10 @@ pub fn apply_workflow_ui_action(
                 state.search_open = false;
                 state.search_query.clear();
             }
+            if state.active_text_input == WorkflowTextInputTarget::SearchAddMenu {
+                state.add_menu_open = false;
+                state.add_menu_query.clear();
+            }
             if state.active_text_input == WorkflowTextInputTarget::ImportJson {
                 state.import_dialog_open = false;
                 state.import_error = None;
@@ -2023,7 +2385,8 @@ pub fn apply_workflow_ui_action(
         WorkflowUiAction::ZoomIn => state.zoom_in(),
         WorkflowUiAction::ZoomOut => state.zoom_out(),
         WorkflowUiAction::ZoomTo(z) => {
-            state.set_zoom(z);
+            let (_, _, vw, vh) = state.viewport_bounds.get();
+            state.zoom_at(z, vw * 0.5, vh * 0.5);
             state.zoom_menu_open = false;
         }
         WorkflowUiAction::ToggleZoomMenu => {
@@ -2033,12 +2396,12 @@ pub fn apply_workflow_ui_action(
         }
         WorkflowUiAction::FitToView => {
             state.zoom_menu_open = false;
-            state.fit_to_view(960.0, 560.0);
+            state.fit_to_live_viewport();
         }
         WorkflowUiAction::TidyLayout => {
             if state.preview_version_id.is_none() {
                 state.apply_tidy_layout();
-                state.fit_to_view(960.0, 560.0);
+                state.fit_to_live_viewport();
                 if let Some(rt) = runtime {
                     persist_graph_to_runtime(state, rt, lang);
                 }
@@ -2046,6 +2409,15 @@ pub fn apply_workflow_ui_action(
         }
         WorkflowUiAction::ToggleMinimap => {
             state.minimap_visible = !state.minimap_visible;
+        }
+        WorkflowUiAction::ClickMinimapAt {
+            local_x,
+            local_y,
+            width,
+            height,
+        } => {
+            let (wx, wy) = minimap_local_to_world(state, local_x, local_y, width, height);
+            state.pan_to_world_center(wx, wy);
         }
         WorkflowUiAction::ToggleHud => {
             state.hud_visible = !state.hud_visible;
@@ -2082,21 +2454,27 @@ pub fn apply_workflow_ui_action(
     }
 }
 
-/// Handles pointer down on the canvas viewport background (panning or freehand ink drawing/erasing).
+/// Handles pointer down on the canvas viewport background (panning, marquee select, or freehand ink drawing/erasing).
 pub fn handle_canvas_pointer_down(
     state: &mut WorkflowCanvasState,
     pos_x: f32,
     pos_y: f32,
 ) {
     state.close_transient_menus();
+    if state.active_text_input != WorkflowTextInputTarget::None {
+        state.active_text_input = WorkflowTextInputTarget::None;
+        state.input_buffer.clear();
+    }
+    let (lx, ly) = state.window_to_local(pos_x, pos_y);
+    state.pointer_canvas_pos = Some((lx, ly));
     if state.preview_version_id.is_none()
         && matches!(
             state.active_tool,
             WorkflowInkTool::Pen | WorkflowInkTool::Highlighter
         )
     {
-        let wx = ((pos_x - state.pan_x) / state.zoom.max(0.1)) as f64;
-        let wy = ((pos_y - state.pan_y) / state.zoom.max(0.1)) as f64;
+        let wx = ((lx - state.pan_x) / state.zoom.max(0.1)) as f64;
+        let wy = ((ly - state.pan_y) / state.zoom.max(0.1)) as f64;
         let sid = format!("stroke-{}", uuid::Uuid::new_v4().simple());
         let brush = if state.active_tool == WorkflowInkTool::Highlighter {
             "highlighter"
@@ -2121,8 +2499,8 @@ pub fn handle_canvas_pointer_down(
         return;
     }
     if state.preview_version_id.is_none() && state.active_tool == WorkflowInkTool::Eraser {
-        let wx = ((pos_x - state.pan_x) / state.zoom.max(0.1)) as f64;
-        let wy = ((pos_y - state.pan_y) / state.zoom.max(0.1)) as f64;
+        let wx = ((lx - state.pan_x) / state.zoom.max(0.1)) as f64;
+        let wy = ((ly - state.pan_y) / state.zoom.max(0.1)) as f64;
         let before = state.graph.strokes.len();
         state.graph.strokes.retain(|s| {
             !s.points
@@ -2136,10 +2514,19 @@ pub fn handle_canvas_pointer_down(
     }
     state.clear_selection();
     state.connecting_from = None;
-    state.pointer_drag = Some(WorkflowPointerDrag::PanCanvas {
-        last_x: pos_x,
-        last_y: pos_y,
-    });
+    if state.active_tool == WorkflowInkTool::Pan || state.preview_version_id.is_some() {
+        state.pointer_drag = Some(WorkflowPointerDrag::PanCanvas {
+            last_x: pos_x,
+            last_y: pos_y,
+        });
+    } else {
+        state.pointer_drag = Some(WorkflowPointerDrag::MarqueeSelect {
+            start_x: lx,
+            start_y: ly,
+            cur_x: lx,
+            cur_y: ly,
+        });
+    }
 }
 
 /// Handles pointer down on an individual workflow node card (select + initiate drag-to-move).
@@ -2151,7 +2538,10 @@ pub fn handle_node_pointer_down(
     pos_y: f32,
 ) {
     state.close_transient_menus();
-    state.select_node(node_id, additive);
+    let already_selected = state.selected_node_ids.iter().any(|id| id == node_id);
+    if !already_selected || additive {
+        state.select_node(node_id, additive);
+    }
     if state.preview_version_id.is_some() || state.active_tool == WorkflowInkTool::Pan {
         state.pointer_drag = Some(WorkflowPointerDrag::PanCanvas {
             last_x: pos_x,
@@ -2175,15 +2565,17 @@ pub fn handle_node_pointer_down(
     }
 }
 
-/// Handles pointer movement during active canvas pan, node drag, or ink stroke drawing.
+/// Handles pointer movement during active canvas pan, node drag, marquee select, connecting wire, or ink stroke drawing.
 /// Returns `true` if visual state changed.
 pub fn handle_canvas_pointer_move(
     state: &mut WorkflowCanvasState,
     pos_x: f32,
     pos_y: f32,
 ) -> bool {
+    let (lx, ly) = state.window_to_local(pos_x, pos_y);
+    state.pointer_canvas_pos = Some((lx, ly));
     let Some(drag) = state.pointer_drag.clone() else {
-        return false;
+        return state.connecting_from.is_some();
     };
     match drag {
         WorkflowPointerDrag::PanCanvas { last_x, last_y } => {
@@ -2210,9 +2602,16 @@ pub fn handle_canvas_pointer_move(
             if !moved {
                 state.push_undo_snapshot();
             }
-            if let Some(node) = state.graph.nodes.iter_mut().find(|n| n.id == node_id) {
-                node.at.x += f64::from(dx);
-                node.at.y += f64::from(dy);
+            let move_ids: BTreeSet<String> = if state.selected_node_ids.iter().any(|id| id == &node_id) {
+                state.selected_node_ids.iter().cloned().collect()
+            } else {
+                BTreeSet::from([node_id.clone()])
+            };
+            for node in &mut state.graph.nodes {
+                if move_ids.contains(&node.id) && node.locked != Some(true) {
+                    node.at.x += f64::from(dx);
+                    node.at.y += f64::from(dy);
+                }
             }
             state.pointer_drag = Some(WorkflowPointerDrag::MoveNode {
                 node_id,
@@ -2223,13 +2622,24 @@ pub fn handle_canvas_pointer_move(
             true
         }
         WorkflowPointerDrag::DrawStroke { stroke_id } => {
-            let wx = ((pos_x - state.pan_x) / state.zoom.max(0.1)) as f64;
-            let wy = ((pos_y - state.pan_y) / state.zoom.max(0.1)) as f64;
+            let wx = ((lx - state.pan_x) / state.zoom.max(0.1)) as f64;
+            let wy = ((ly - state.pan_y) / state.zoom.max(0.1)) as f64;
             if let Some(stroke) = state.graph.strokes.iter_mut().find(|s| s.id == stroke_id) {
                 if stroke.points.len() < 4000 {
                     stroke.points.push(WorkflowPoint { x: wx, y: wy });
                 }
             }
+            true
+        }
+        WorkflowPointerDrag::MarqueeSelect {
+            start_x, start_y, ..
+        } => {
+            state.pointer_drag = Some(WorkflowPointerDrag::MarqueeSelect {
+                start_x,
+                start_y,
+                cur_x: lx,
+                cur_y: ly,
+            });
             true
         }
     }
@@ -2244,6 +2654,39 @@ pub fn handle_canvas_pointer_up(
     let Some(drag) = state.pointer_drag.take() else {
         return false;
     };
+    if let WorkflowPointerDrag::MarqueeSelect {
+        start_x,
+        start_y,
+        cur_x,
+        cur_y,
+    } = &drag
+    {
+        if (cur_x - start_x).abs() > 4.0 || (cur_y - start_y).abs() > 4.0 {
+            let min_lx = start_x.min(*cur_x);
+            let max_lx = start_x.max(*cur_x);
+            let min_ly = start_y.min(*cur_y);
+            let max_ly = start_y.max(*cur_y);
+            let z = state.zoom.max(0.05);
+            let wx0 = (min_lx - state.pan_x) / z;
+            let wy0 = (min_ly - state.pan_y) / z;
+            let wx1 = (max_lx - state.pan_x) / z;
+            let wy1 = (max_ly - state.pan_y) / z;
+            state.selected_node_ids = state
+                .display_graph()
+                .nodes
+                .iter()
+                .filter(|n| {
+                    let (nw, nh) = node_dimensions(n);
+                    let nx0 = n.at.x as f32;
+                    let ny0 = n.at.y as f32;
+                    let nx1 = nx0 + nw;
+                    let ny1 = ny0 + nh;
+                    nx0 <= wx1 && nx1 >= wx0 && ny0 <= wy1 && ny1 >= wy0
+                })
+                .map(|n| n.id.clone())
+                .collect();
+        }
+    }
     let should_save = matches!(
         drag,
         WorkflowPointerDrag::MoveNode { moved: true, .. } | WorkflowPointerDrag::DrawStroke { .. }
@@ -2266,10 +2709,422 @@ pub fn handle_canvas_scroll_wheel(
 ) {
     if is_zoom_gesture {
         let factor = if delta_y < 0.0 { 1.08 } else { 1.0 / 1.08 };
-        state.set_zoom(state.zoom * factor);
+        let (ax, ay) = state.pointer_canvas_pos.unwrap_or_else(|| {
+            let (_, _, vw, vh) = state.viewport_bounds.get();
+            (vw * 0.5, vh * 0.5)
+        });
+        state.zoom_at(state.zoom * factor, ax, ay);
     } else {
         state.pan_by(delta_x, delta_y);
     }
+}
+
+/// Renders OpenBot's 38px window-chrome topbar for Workflows (`[← →]`, connected concave `WorkflowTabs`, `+`,
+/// drag region, and right-side transparent `WorkflowCanvasHeader` HUD).
+#[allow(clippy::too_many_arguments)]
+pub fn render_workflow_window_topbar<V: 'static>(
+    state: &WorkflowCanvasState,
+    palette: &OpenBotPalette,
+    lang: &str,
+    can_back: bool,
+    can_forward: bool,
+    cx: &mut Context<V>,
+    on_back: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_forward: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_action: impl Fn(&mut V, WorkflowUiAction, &mut Context<V>) + 'static,
+) -> Stateful<Div> {
+    let on_action: Rc<dyn Fn(&mut V, WorkflowUiAction, &mut Context<V>)> = Rc::new(on_action);
+    let is_dark = palette.scheme == OpenBotColorScheme::Dark;
+    let bg_frame = pal_rgba(palette, "--openbot-bg-frame", if is_dark { 0x0d0d0d } else { 0xe8e8eb });
+    let bg_chrome = if is_dark { rgb(0x161616) } else { rgb(0xdadadf) };
+    let bg_surface = pal_rgba(palette, "--openbot-bg-surface", if is_dark { 0x212121 } else { 0xffffff });
+    let bg_raised = pal_rgba(palette, "--openbot-bg-surface-raised", if is_dark { 0x242424 } else { 0xfcfcfc });
+    let bg_hover = pal_rgba(palette, "--openbot-bg-control-hover", if is_dark { 0x2c2c2e } else { 0xe5e5ea });
+    let border_hair = if is_dark {
+        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }
+    } else {
+        Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.09 }
+    };
+    let border_strong = pal_rgba(palette, "--openbot-border-strong", if is_dark { 0x3b3b40 } else { 0xd4d4d8 });
+    let text_pri = pal_rgba(palette, "--openbot-text-primary", if is_dark { 0xffffff } else { 0x141414 });
+    let text_mut = pal_rgba(palette, "--openbot-text-muted", if is_dark { 0x8e8e93 } else { 0x6e6e73 });
+    let cta_bg = pal_rgba(palette, "--openbot-surface-light", if is_dark { 0xf0f0f0 } else { 0x1c1c1e });
+    let cta_fg = pal_rgba(palette, "--openbot-text-on-light", if is_dark { 0x141414 } else { 0xffffff });
+    let accent = pal_rgba(palette, "--openbot-accent", 0x007cf7);
+    let success = pal_rgba(palette, "--openbot-success", 0x31cf76);
+    let warning = pal_rgba(palette, "--openbot-warning", 0xff9412);
+    let danger = pal_rgba(palette, "--openbot-danger", 0xfd2f3b);
+
+    let nav_btn = |id: &'static str, enabled: bool, glyph: &'static str, handler: Box<dyn Fn(&mut V, &mut Context<V>)>, cx: &mut Context<V>| {
+        div()
+            .id(id)
+            .w(px(24.0))
+            .h(px(24.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(13.0))
+            .text_color(if enabled { text_pri } else { Rgba { a: 0.35, ..text_mut } })
+            .when(enabled, |el| {
+                el.cursor_pointer()
+                    .hover(move |s| s.bg(bg_hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            handler(this, cx);
+                        }),
+                    )
+            })
+            .child(glyph)
+    };
+
+    // Connected OpenBot WorkflowTabs strip
+    let mut tabs_row = div()
+        .id("wfn-window-tabs-strip")
+        .h_full()
+        .flex()
+        .items_end()
+        .gap(px(2.0));
+
+    if state.has_active_workflow {
+        let tab_ids: Vec<String> = if state.open_tab_ids.is_empty() && !state.workflow_id.is_empty() {
+            vec![state.workflow_id.clone()]
+        } else {
+            state.open_tab_ids.clone()
+        };
+        let show_close = tab_ids.len() > 1;
+        for (tab_idx, tid) in tab_ids.iter().enumerate() {
+            let is_cur = tid == &state.workflow_id;
+            let has_right = tab_idx + 1 < tab_ids.len();
+            let tab_title = if is_cur {
+                if state.title.trim().is_empty() {
+                    tr_str(lang, "未命名工作流", "Untitled workflow").to_string()
+                } else {
+                    state.title.clone()
+                }
+            } else {
+                state
+                    .library
+                    .iter()
+                    .find(|w| w.id == *tid)
+                    .map(|w| w.title.clone())
+                    .unwrap_or_else(|| tid.clone())
+            };
+            let a_sel = on_action.clone();
+            let a_mid = on_action.clone();
+            let a_ctx = on_action.clone();
+            let a_close = on_action.clone();
+            let tid_sel = tid.clone();
+            let tid_mid = tid.clone();
+            let tid_ctx = tid.clone();
+            let tid_close = tid.clone();
+            let menu_open = state.tab_context_menu_id.as_deref() == Some(tid.as_str());
+
+            let tab_body = div()
+                .id(SharedString::from(format!("wfn-win-tab-{tid}")))
+                .relative()
+                .h(px(if is_cur { 31.0 } else { 28.0 }))
+                .mb(px(if is_cur { 0.0 } else { 3.0 }))
+                .min_w(px(110.0))
+                .max_w(px(208.0))
+                .pl(px(10.0))
+                .pr(px(if show_close { 6.0 } else { 12.0 }))
+                .when(is_cur, |el| {
+                    el.rounded_tl(px(9.0))
+                        .rounded_tr(px(9.0))
+                        .bg(bg_frame)
+                        .border_t_1()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(border_hair)
+                })
+                .when(!is_cur, |el| {
+                    el.rounded(px(8.0)).hover(move |s| s.bg(bg_hover))
+                })
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        a_sel(this, WorkflowUiAction::SelectWorkflow(tid_sel.clone()), cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        a_mid(this, WorkflowUiAction::CloseTab(tid_mid.clone()), cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        a_ctx(
+                            this,
+                            WorkflowUiAction::ToggleTabMenu(Some(tid_ctx.clone())),
+                            cx,
+                        );
+                    }),
+                )
+                .child(tg_icon_rgba(
+                    IconName::WorkflowGraph,
+                    13.0,
+                    if is_cur { text_pri } else { text_mut },
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(if is_cur {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_cur { text_pri } else { text_mut })
+                        .child(tab_title),
+                )
+                .when(show_close, |el| {
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("wfn-win-tab-x-{tid}")))
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(bg_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .text_color(text_mut)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a_close(this, WorkflowUiAction::CloseTab(tid_close.clone()), cx);
+                                }),
+                            )
+                            .child("×"),
+                    )
+                })
+                .when(menu_open, |el| {
+                    let a_c1 = on_action.clone();
+                    let a_c2 = on_action.clone();
+                    let a_c3 = on_action.clone();
+                    let t1 = tid.clone();
+                    let t2 = tid.clone();
+                    let t3 = tid.clone();
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("wfn-tab-ctx-{tid}")))
+                            .absolute()
+                            .top(px(34.0))
+                            .left(px(0.0))
+                            .w(px(156.0))
+                            .p(px(4.0))
+                            .rounded(px(10.0))
+                            .bg(bg_surface)
+                            .border_1()
+                            .border_color(border_strong)
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .id("wfn-tab-ctx-close")
+                                    .cursor_pointer()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .hover(move |s| s.bg(bg_hover))
+                                    .text_size(px(12.0))
+                                    .text_color(text_pri)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            a_c1(this, WorkflowUiAction::CloseTab(t1.clone()), cx);
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "关闭标签页", "Close tab")),
+                            )
+                            .when(show_close, |m| {
+                                m.child(
+                                    div()
+                                        .id("wfn-tab-ctx-others")
+                                        .cursor_pointer()
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .hover(move |s| s.bg(bg_hover))
+                                        .text_size(px(12.0))
+                                        .text_color(text_pri)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                a_c2(
+                                                    this,
+                                                    WorkflowUiAction::CloseOtherTabs(t2.clone()),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "关闭其他标签页", "Close others")),
+                                )
+                            })
+                            .when(has_right, |m| {
+                                m.child(
+                                    div()
+                                        .id("wfn-tab-ctx-right")
+                                        .cursor_pointer()
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .hover(move |s| s.bg(bg_hover))
+                                        .text_size(px(12.0))
+                                        .text_color(text_pri)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                a_c3(
+                                                    this,
+                                                    WorkflowUiAction::CloseTabsToRight(t3.clone()),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "关闭右侧标签页", "Close to right")),
+                                )
+                            }),
+                    )
+                });
+
+            if is_cur {
+                tabs_row = tabs_row.child(
+                    div()
+                        .h_full()
+                        .flex()
+                        .items_end()
+                        .child(render_tab_concave_fillet(true, 8.0, bg_frame, border_hair))
+                        .child(tab_body)
+                        .child(render_tab_concave_fillet(false, 8.0, bg_frame, border_hair)),
+                );
+            } else {
+                tabs_row = tabs_row.child(tab_body);
+            }
+        }
+
+        let a_new = on_action.clone();
+        tabs_row = tabs_row.child(
+            div()
+                .id("wfn-win-tab-new")
+                .mb(px(5.0))
+                .ml(px(4.0))
+                .w(px(26.0))
+                .h(px(26.0))
+                .rounded(px(7.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(bg_hover))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        a_new(this, WorkflowUiAction::CreateNewWorkflow, cx);
+                    }),
+                )
+                .child(tg_icon_rgba(IconName::WorkflowPlus, 14.0, text_mut)),
+        );
+    }
+
+    let previewing = state.preview_version_id.is_some();
+    let loop_set = workflow_loop_edges(&state.display_graph().nodes, &state.display_graph().edges);
+    let right_hud = if state.has_active_workflow {
+        Some(render_workflow_right_hud_group(
+            state,
+            lang,
+            previewing,
+            &loop_set,
+            true,
+            bg_surface,
+            bg_raised,
+            bg_hover,
+            border_hair,
+            border_strong,
+            text_pri,
+            text_mut,
+            cta_bg,
+            cta_fg,
+            accent,
+            success,
+            warning,
+            danger,
+            cx,
+            &on_action,
+        ))
+    } else {
+        None
+    };
+
+    div()
+        .id("wfn-window-topbar")
+        .w_full()
+        .h_full()
+        .bg(bg_chrome)
+        .pl(px(8.0))
+        .pr(px(10.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .h_full()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(nav_btn(
+                            "wfn-nav-back",
+                            can_back,
+                            "←",
+                            Box::new(on_back),
+                            cx,
+                        ))
+                        .child(nav_btn(
+                            "wfn-nav-fwd",
+                            can_forward,
+                            "→",
+                            Box::new(on_forward),
+                            cx,
+                        )),
+                )
+                .child(tabs_row),
+        )
+        .child(
+            div()
+                .flex_1()
+                .h_full()
+                .window_control_area(WindowControlArea::Drag),
+        )
+        .when_some(right_hud, |el, hud| el.child(hud))
 }
 
 /// Renders the complete 1:1 OpenBot interactive `WorkflowsPage` + `WorkflowCanvas` surface.
@@ -2296,13 +3151,18 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
     let on_scroll = Rc::new(on_scroll);
 
     let is_dark = palette.scheme == OpenBotColorScheme::Dark;
-    let bg_frame = pal_rgba(palette, "--openbot-bg-frame", if is_dark { 0x0d0d0d } else { 0xf5f5f5 });
-    let bg_surface = pal_rgba(palette, "--openbot-bg-surface", if is_dark { 0x1e1e1f } else { 0xffffff });
+    let bg_frame = pal_rgba(palette, "--openbot-bg-frame", if is_dark { 0x0d0d0d } else { 0xe8e8eb });
+    let bg_surface = pal_rgba(palette, "--openbot-bg-surface", if is_dark { 0x212121 } else { 0xffffff });
     let bg_raised = pal_rgba(
         palette,
         "--openbot-bg-surface-raised",
-        if is_dark { 0x262628 } else { 0xf2f2f3 },
+        if is_dark { 0x242424 } else { 0xfcfcfc },
     );
+    let bg_glass = if is_dark {
+        Rgba { r: 0.13, g: 0.13, b: 0.13, a: 0.86 }
+    } else {
+        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.86 }
+    };
     let bg_hover = pal_rgba(
         palette,
         "--openbot-bg-control-hover",
@@ -2313,21 +3173,22 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
         "--openbot-bg-control-active",
         if is_dark { 0x38383c } else { 0xe2e2e5 },
     );
-    let border_hair = pal_rgba(
-        palette,
-        "--openbot-border",
-        if is_dark { 0x2c2c2f } else { 0xe4e4e7 },
-    );
-    let border_strong = pal_rgba(
-        palette,
-        "--openbot-border-strong",
-        if is_dark { 0x3b3b40 } else { 0xd4d4d8 },
-    );
+    let border_hair = if is_dark {
+        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }
+    } else {
+        Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.09 }
+    };
+    let border_strong = if is_dark {
+        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.11 }
+    } else {
+        Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.13 }
+    };
     let text_pri = pal_rgba(palette, "--openbot-text-primary", if is_dark { 0xffffff } else { 0x141414 });
     let text_sec = pal_rgba(palette, "--openbot-text-secondary", if is_dark { 0xd4d4d8 } else { 0x3f3f46 });
     let text_mut = pal_rgba(palette, "--openbot-text-muted", if is_dark { 0x979797 } else { 0x71717a });
+    let cta_bg = pal_rgba(palette, "--openbot-surface-light", if is_dark { 0xf0f0f0 } else { 0x1c1c1e });
+    let cta_fg = pal_rgba(palette, "--openbot-text-on-light", if is_dark { 0x141414 } else { 0xffffff });
     let accent = pal_rgba(palette, "--openbot-accent", 0x007cf7);
-    let on_accent = pal_rgba(palette, "--openbot-text-on-accent", 0xffffff);
     let success = pal_rgba(palette, "--openbot-success", 0x31cf76);
     let warning = pal_rgba(palette, "--openbot-warning", 0xff9412);
     let danger = pal_rgba(palette, "--openbot-danger", 0xfd2f3b);
@@ -2344,8 +3205,9 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
             border_strong,
             text_pri,
             text_mut,
+            cta_bg,
+            cta_fg,
             accent,
-            on_accent,
             cx,
             on_action,
         );
@@ -2412,7 +3274,7 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
             .size_full(),
         );
 
-    // 3. OpenBot Node Cards on the canvas
+    // 3. OpenBot Node Cards on the canvas (inline editable + floating .wfn-toolbar + external circular ports)
     for node in &graph.nodes {
         let step = hud_step_map.get(node.id.as_str()).copied();
         stage = stage.child(render_interactive_node_card(
@@ -2428,18 +3290,17 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
         ));
     }
 
-    // 4. OpenBot `WorkflowStart` template picker when active workflow has 0 nodes
+    // 4. OpenBot `WorkflowStart` 3x2 template picker + 6th equal `空白画布` card when active workflow has 0 nodes
     if showing_start {
         stage = stage.child(render_workflow_start_overlay(
             palette,
             lang,
+            bg_frame,
             bg_surface,
             bg_raised,
-            bg_hover,
-            border_strong,
+            border_hair,
             text_pri,
             text_mut,
-            accent,
             cx,
             &on_action,
         ));
@@ -2448,11 +3309,17 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
     // 5. Connecting-port banner hint
     if let Some(ref conn) = state.connecting_from {
         let a_cancel = on_action.clone();
+        let src_name = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == conn.from_node_id)
+            .map(|n| display_step_name(n, lang))
+            .unwrap_or_else(|| conn.from_node_id.clone());
         stage = stage.child(
             div()
                 .id("wfn-connect-banner")
                 .absolute()
-                .top(px(64.0))
+                .top(px(if state.window_topbar_hosted { 14.0 } else { 62.0 }))
                 .left(px(0.0))
                 .right(px(0.0))
                 .flex()
@@ -2460,9 +3327,9 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
                 .child(
                     div()
                         .px(px(12.0))
-                        .py(px(6.0))
+                        .py(px(5.0))
                         .rounded(px(999.0))
-                        .bg(bg_surface)
+                        .bg(bg_glass)
                         .border_1()
                         .border_color(accent)
                         .flex()
@@ -2472,10 +3339,10 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
                         .text_color(text_pri)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(format!(
-                            "{} `{}` → {}",
+                            "{} {} → {}",
                             tr_str(lang, "正在连接", "Connecting"),
-                            conn.from_node_id,
-                            tr_str(lang, "点击目标节点的输入端口完成连接", "Click any target node's input port")
+                            src_name,
+                            tr_str(lang, "点击目标节点的左侧端口", "Click any target node's left port")
                         ))
                         .child(
                             div()
@@ -2500,13 +3367,14 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
         );
     }
 
-    // 6. Top Floating Header Row: Left (`WorkflowCorner` + `WorkflowTabs`) & Right (`WorkflowCanvasHeader`)
+    // 6. Top Floating Corner / Header (compact 28px glass `所有工作流 N ∨` when window topbar hosts tabs)
     stage = stage.child(render_top_hud_bar(
         state,
         palette,
         lang,
         previewing,
         &loop_set,
+        bg_glass,
         bg_surface,
         bg_raised,
         bg_hover,
@@ -2516,8 +3384,9 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
         text_pri,
         text_sec,
         text_mut,
+        cta_bg,
+        cta_fg,
         accent,
-        on_accent,
         success,
         warning,
         danger,
@@ -2525,41 +3394,13 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
         &on_action,
     ));
 
-    // 7. Selected-Node Floating Inspector (right side, when a single node is selected and not starting)
-    if !showing_start && state.selected_node_ids.len() == 1 {
-        if let Some(sel_node) = graph
-            .nodes
-            .iter()
-            .find(|n| n.id == state.selected_node_ids[0])
-        {
-            stage = stage.child(render_selected_node_inspector(
-                sel_node,
-                state,
-                palette,
-                lang,
-                previewing,
-                bg_surface,
-                bg_raised,
-                bg_hover,
-                border_hair,
-                border_strong,
-                text_pri,
-                text_sec,
-                text_mut,
-                accent,
-                danger,
-                cx,
-                &on_action,
-            ));
-        }
-    }
-
-    // 8. Floating `WorkflowSearch` panel (`⌘F`)
+    // 7. Floating `WorkflowSearch` panel (`⌘F`) — bottom-center directly above tool dock
     if state.search_open {
         stage = stage.child(render_workflow_search_popover(
             state,
+            palette,
             lang,
-            bg_surface,
+            bg_glass,
             bg_raised,
             bg_hover,
             border_strong,
@@ -2571,12 +3412,13 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
         ));
     }
 
-    // 9. Bottom-Center Floating Tool Dock (`wfn-hud-tools`) + Sub-Toolbars (`wfn-hud-sub`) + `WorkflowAddMenu`
+    // 8. Bottom-Center Floating Tool Dock (`wfn-hud-tools`) + Sub-Toolbars + Searchable `WorkflowAddMenu`
     if !showing_start && !previewing && state.hud_visible {
         stage = stage.child(render_bottom_tool_dock(
             state,
             palette,
             lang,
+            bg_glass,
             bg_surface,
             bg_raised,
             bg_hover,
@@ -2585,14 +3427,15 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
             border_strong,
             text_pri,
             text_mut,
+            cta_bg,
+            cta_fg,
             accent,
-            on_accent,
             cx,
             &on_action,
         ));
     }
 
-    // 10. Floating `WorkflowVersionBar` when previewing a historical revision
+    // 9. Floating `WorkflowVersionBar` when previewing a historical revision
     if previewing {
         let a_back = on_action.clone();
         let a_restore = on_action.clone();
@@ -2616,7 +3459,7 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
                         .h(px(40.0))
                         .px(px(12.0))
                         .rounded(px(12.0))
-                        .bg(bg_surface)
+                        .bg(bg_glass)
                         .border_1()
                         .border_color(border_strong)
                         .flex()
@@ -2660,10 +3503,10 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
                                 .px(px(10.0))
                                 .py(px(4.0))
                                 .rounded(px(7.0))
-                                .bg(accent)
+                                .bg(cta_bg)
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(on_accent)
+                                .text_color(cta_fg)
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
@@ -2677,71 +3520,28 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
         );
     }
 
-    // 11. Bottom-Left Floating `WorkflowZoomMenu` (`−`, `100%`, `+`, Fit, Tidy, Minimap)
+    // 10. Bottom-Left Floating `WorkflowZoomMenu` + stacked Click-to-Pan `WorkflowMinimap` directly above it
     if !showing_start && state.hud_visible {
         stage = stage.child(render_zoom_menu_hud(
             state,
+            palette,
+            &loop_set,
             lang,
-            bg_surface,
+            bg_glass,
             bg_hover,
             bg_active,
             border_hair,
             border_strong,
             text_pri,
             text_mut,
-            accent,
-            on_accent,
+            cta_bg,
+            cta_fg,
             cx,
             &on_action,
         ));
     }
 
-    // 12. Bottom-Right Clickable `WorkflowMinimap`
-    if !showing_start && state.minimap_visible && state.hud_visible {
-        let mm_state = state.clone();
-        let mm_loops = loop_set;
-        let mm_palette = palette.clone();
-        let a_fit = on_action.clone();
-        stage = stage.child(
-            div()
-                .id("wfn-minimap")
-                .absolute()
-                .right(px(16.0))
-                .bottom(px(16.0))
-                .w(px(184.0))
-                .h(px(114.0))
-                .rounded(px(12.0))
-                .bg(bg_surface)
-                .border_1()
-                .border_color(border_strong)
-                .overflow_hidden()
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        a_fit(this, WorkflowUiAction::FitToView, cx);
-                    }),
-                )
-                .child(
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, _cx| {
-                            paint_workflow_minimap(
-                                bounds,
-                                &mm_state,
-                                &mm_loops,
-                                &mm_palette,
-                                window,
-                            );
-                        },
-                    )
-                    .size_full(),
-                ),
-        );
-    }
-
-    // 13. Inline Folder Name / Import JSON Dialogs
+    // 11. Inline Folder Name / Import JSON Dialogs
     if matches!(
         state.active_text_input,
         WorkflowTextInputTarget::NewFolder | WorkflowTextInputTarget::RenameFolder { .. }
@@ -2755,8 +3555,9 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
             border_strong,
             text_pri,
             text_mut,
+            cta_bg,
+            cta_fg,
             accent,
-            on_accent,
             cx,
             &on_action,
         ));
@@ -2771,15 +3572,16 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
             border_strong,
             text_pri,
             text_mut,
+            cta_bg,
+            cta_fg,
             accent,
-            on_accent,
             danger,
             cx,
             &on_action,
         ));
     }
 
-    // 14. Floating `WorkflowDeleteUndoToast` or Status Toast
+    // 12. Floating `WorkflowDeleteUndoToast` or Status Toast
     if let Some(ref undo) = state.deleted_undo {
         let a_undo = on_action.clone();
         let a_dismiss = on_action.clone();
@@ -2787,12 +3589,12 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
             div()
                 .id("wfn-delete-undo-toast")
                 .absolute()
-                .bottom(px(72.0))
+                .bottom(px(16.0))
                 .right(px(16.0))
                 .px(px(12.0))
                 .py(px(8.0))
                 .rounded(px(10.0))
-                .bg(bg_surface)
+                .bg(bg_glass)
                 .border_1()
                 .border_color(border_strong)
                 .flex()
@@ -2816,10 +3618,10 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
                         .px(px(8.0))
                         .py(px(3.0))
                         .rounded(px(6.0))
-                        .bg(accent)
+                        .bg(cta_bg)
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(on_accent)
+                        .text_color(cta_fg)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -2851,13 +3653,13 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
             div()
                 .id("wfn-status-toast")
                 .absolute()
-                .bottom(px(72.0))
-                .left(px(16.0))
-                .max_w(px(420.0))
+                .bottom(px(16.0))
+                .right(px(16.0))
+                .max_w(px(380.0))
                 .px(px(12.0))
                 .py(px(7.0))
                 .rounded(px(10.0))
-                .bg(bg_surface)
+                .bg(bg_glass)
                 .border_1()
                 .border_color(border_strong)
                 .flex()
@@ -2905,55 +3707,16 @@ fn render_workflows_empty_surface<V: 'static>(
     border_strong: Rgba,
     text_pri: Rgba,
     text_mut: Rgba,
+    cta_bg: Rgba,
+    cta_fg: Rgba,
     accent: Rgba,
-    on_accent: Rgba,
     cx: &mut Context<V>,
     on_action: Rc<dyn Fn(&mut V, WorkflowUiAction, &mut Context<V>)>,
 ) -> Div {
     let a_new = on_action.clone();
     let a_import = on_action.clone();
     let a_undo = on_action.clone();
-    let paint_state = WorkflowCanvasState::empty_workspace();
     let paint_palette = palette.clone();
-    let empty_loops = BTreeSet::new();
-
-    // Subtle ambient silhouette node chain matching OpenBot `WorkflowsEmptyBackdrop`
-    let sample_card = |label: &str, icon: IconName, tint: Rgba| {
-        div()
-            .w(px(164.0))
-            .flex()
-            .flex_col()
-            .gap(px(5.0))
-            .opacity(0.42)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(tg_icon_rgba(icon, 12.0, tint))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(text_mut)
-                            .child(label.to_string()),
-                    ),
-            )
-            .child(
-                div()
-                    .p(px(10.0))
-                    .rounded(px(14.0))
-                    .bg(bg_surface)
-                    .border_1()
-                    .border_color(border_strong)
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(div().h(px(7.0)).w(px(104.0)).rounded_full().bg(bg_raised))
-                    .child(div().h(px(7.0)).w(px(126.0)).rounded_full().bg(bg_raised))
-                    .child(div().h(px(7.0)).w(px(78.0)).rounded_full().bg(bg_raised)),
-            )
-    };
 
     let mut root = div()
         .id("openbot-workflows-empty")
@@ -2965,13 +3728,7 @@ fn render_workflows_empty_surface<V: 'static>(
             canvas(
                 |_, _, _| {},
                 move |bounds, _, window, _cx| {
-                    paint_workflow_edges_and_strokes(
-                        bounds,
-                        &paint_state,
-                        &empty_loops,
-                        &paint_palette,
-                        window,
-                    );
+                    paint_empty_ambient_dag(bounds, &paint_palette, window);
                 },
             )
             .size_full(),
@@ -2984,135 +3741,106 @@ fn render_workflows_empty_surface<V: 'static>(
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(28.0))
+                .gap(px(14.0))
                 .px(px(24.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(20.0))
-                        .child(sample_card(
-                            tr_str(lang, "触发器", "Trigger"),
-                            IconName::Play,
-                            pal_rgba(palette, "--openbot-success", 0x31cf76),
-                        ))
-                        .child(div().w(px(28.0)).h(px(2.0)).bg(border_strong))
-                        .child(sample_card(
-                            tr_str(lang, "智能体", "Agent"),
-                            IconName::BotRobot,
-                            accent,
-                        ))
-                        .child(div().w(px(28.0)).h(px(2.0)).bg(border_strong))
-                        .child(sample_card(
-                            tr_str(lang, "输出交付", "Output"),
-                            IconName::SendPlane,
-                            pal_rgba(palette, "--openbot-success", 0x31cf76),
-                        )),
-                )
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap(px(12.0))
+                        .gap(px(4.0))
                         .child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_size(px(22.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(text_mut)
-                                        .child(tr_str(lang, "步骤只需设置一次。", "Set up the steps once.")),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(px(24.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(text_pri)
-                                        .child(tr_str(lang, "然后让它", "Then let it"))
-                                        .child(
-                                            div()
-                                                .px(px(8.0))
-                                                .py(px(1.0))
-                                                .rounded(px(8.0))
-                                                .bg(Rgba { a: 0.14, ..accent })
-                                                .text_color(accent)
-                                                .child(tr_str(lang, "运行", "run")),
-                                        )
-                                        .child(tr_str(lang, "。", ".")),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.5))
+                                .text_size(px(26.0))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(text_mut)
-                                .child(tr_str(
-                                    lang,
-                                    "触发器启动工作流。每一步把结果交给下一步。",
-                                    "Triggers start a workflow. Each step hands its result to the next.",
-                                )),
+                                .child(tr_str(lang, "步骤只需设置一次。", "Set up the steps once.")),
                         )
                         .child(
                             div()
-                                .mt(px(6.0))
                                 .flex()
                                 .items_center()
-                                .gap(px(10.0))
+                                .gap(px(6.0))
+                                .text_size(px(28.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_pri)
+                                .child(tr_str(lang, "然后让它", "Then let it"))
                                 .child(
                                     div()
-                                        .id("wfn-empty-create-btn")
-                                        .cursor_pointer()
-                                        .h(px(36.0))
-                                        .px(px(16.0))
-                                        .rounded(px(10.0))
-                                        .bg(accent)
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(on_accent)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                a_new(this, WorkflowUiAction::CreateNewWorkflow, cx);
-                                            }),
-                                        )
-                                        .child("+")
-                                        .child(tr_str(lang, "新建工作流", "New workflow")),
+                                        .px(px(9.0))
+                                        .py(px(1.0))
+                                        .rounded(px(8.0))
+                                        .bg(Rgba { a: 0.14, ..accent })
+                                        .text_color(accent)
+                                        .child(tr_str(lang, "运行", "run")),
                                 )
-                                .child(
-                                    div()
-                                        .id("wfn-empty-import-btn")
-                                        .cursor_pointer()
-                                        .h(px(36.0))
-                                        .px(px(14.0))
-                                        .rounded(px(10.0))
-                                        .bg(bg_surface)
-                                        .border_1()
-                                        .border_color(border_strong)
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(px(13.0))
-                                        .text_color(text_pri)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                a_import(this, WorkflowUiAction::OpenImportDialog, cx);
-                                            }),
-                                        )
-                                        .child(tr_str(lang, "导入工作流", "Import workflow")),
-                                ),
+                                .child(tr_str(lang, "。", ".")),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .text_color(text_mut)
+                        .child(tr_str(
+                            lang,
+                            "触发器启动工作流。每一步把结果交给下一步。",
+                            "Triggers start a workflow. Each step hands its result to the next.",
+                        )),
+                )
+                .child(
+                    div()
+                        .mt(px(8.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .id("wfn-empty-create-btn")
+                                .cursor_pointer()
+                                .h(px(36.0))
+                                .px(px(16.0))
+                                .rounded(px(10.0))
+                                .bg(cta_bg)
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cta_fg)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        a_new(this, WorkflowUiAction::CreateNewWorkflow, cx);
+                                    }),
+                                )
+                                .child(tg_icon_rgba(IconName::WorkflowPlus, 14.0, cta_fg))
+                                .child(tr_str(lang, "新建工作流", "New workflow")),
+                        )
+                        .child(
+                            div()
+                                .id("wfn-empty-import-btn")
+                                .cursor_pointer()
+                                .h(px(36.0))
+                                .px(px(14.0))
+                                .rounded(px(10.0))
+                                .bg(bg_surface)
+                                .border_1()
+                                .border_color(border_strong)
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(13.0))
+                                .text_color(text_pri)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        a_import(this, WorkflowUiAction::OpenImportDialog, cx);
+                                    }),
+                                )
+                                .child(tg_icon_rgba(IconName::WorkflowUpload, 13.0, text_mut))
+                                .child(tr_str(lang, "导入工作流", "Import workflow")),
                         ),
                 ),
         );
@@ -3150,9 +3878,10 @@ fn render_workflows_empty_surface<V: 'static>(
                         .px(px(8.0))
                         .py(px(3.0))
                         .rounded(px(6.0))
-                        .bg(accent)
+                        .bg(cta_bg)
                         .text_size(px(12.0))
-                        .text_color(on_accent)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cta_fg)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -3175,8 +3904,9 @@ fn render_workflows_empty_surface<V: 'static>(
             border_strong,
             text_pri,
             text_mut,
+            cta_bg,
+            cta_fg,
             accent,
-            on_accent,
             pal_rgba(palette, "--openbot-danger", 0xfd2f3b),
             cx,
             &on_action,
@@ -3186,460 +3916,271 @@ fn render_workflows_empty_surface<V: 'static>(
     div().size_full().flex().flex_col().bg(bg_frame).child(root)
 }
 
+/// Exact 1:1 OpenBot `WorkflowStart` ("从模板开始") 3×2 grid:
+/// 5 mini-DAG template cards + 6th equal `空白画布` card inside the same 3×2 grid.
 #[allow(clippy::too_many_arguments)]
 fn render_workflow_start_overlay<V: 'static>(
     palette: &OpenBotPalette,
     lang: &str,
+    bg_frame: Rgba,
     bg_surface: Rgba,
     bg_raised: Rgba,
-    bg_hover: Rgba,
-    border_strong: Rgba,
+    border_hair: Rgba,
     text_pri: Rgba,
     text_mut: Rgba,
-    accent: Rgba,
     cx: &mut Context<V>,
     on_action: &Rc<dyn Fn(&mut V, WorkflowUiAction, &mut Context<V>)>,
 ) -> Stateful<Div> {
     let is_zh = lang.starts_with("zh");
-    let success = pal_rgba(palette, "--openbot-success", 0x31cf76);
-    let warning = pal_rgba(palette, "--openbot-warning", 0xff9412);
-    let danger = pal_rgba(palette, "--openbot-danger", 0xfd2f3b);
+    let is_dark = palette.scheme == OpenBotColorScheme::Dark;
+    let card_border = if is_dark {
+        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.06 }
+    } else {
+        border_hair
+    };
+    let card_hover_border = if is_dark {
+        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.12 }
+    } else {
+        Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.14 }
+    };
+    let plus_tile_bg = if is_dark {
+        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }
+    } else {
+        Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.06 }
+    };
 
-    let mut grid = div()
-        .w_full()
-        .max_w(px(780.0))
-        .flex()
-        .flex_wrap()
-        .justify_center()
-        .gap(px(12.0));
-
-    for tmpl in OPENBOT_WORKFLOW_TEMPLATES {
+    let make_template_card = |tmpl: WorkflowTemplateSpec, cx: &mut Context<V>| {
         let a_pick = on_action.clone();
         let tid = tmpl.id;
         let title = if is_zh { tmpl.title_zh } else { tmpl.title_en };
         let brief = if is_zh { tmpl.brief_zh } else { tmpl.brief_en };
-        let mini_nodes: Vec<Rgba> = match tid {
-            "morningBrief" => vec![success, accent, success],
-            "answerIssues" => vec![success, accent, success, success],
-            "weeklyReport" => vec![success, accent, danger, success],
-            "priceWatch" => vec![success, accent, warning, success],
-            _ => vec![rgb(0x74b9ff), rgb(0xd6adf2), rgb(0xd98ac9)],
-        };
-        let mut thumb = div()
-            .w_full()
-            .h(px(64.0))
-            .rounded(px(10.0))
-            .bg(bg_raised)
-            .px(px(12.0))
+        let pal_clone = palette.clone();
+        div()
+            .id(SharedString::from(format!("wfn-template-{tid}")))
+            .cursor_pointer()
+            .flex_1()
+            .min_w(px(220.0))
+            .min_h(px(214.0))
+            .p(px(8.0))
+            .rounded(px(14.0))
+            .bg(bg_surface)
+            .border_1()
+            .border_color(card_border)
+            .hover(move |s| s.bg(bg_raised).border_color(card_hover_border))
             .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(6.0));
-        for (i, col) in mini_nodes.into_iter().enumerate() {
-            if i > 0 {
-                thumb = thumb.child(div().w(px(12.0)).h(px(2.0)).bg(border_strong));
-            }
-            thumb = thumb.child(
+            .flex_col()
+            .gap(px(10.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    a_pick(this, WorkflowUiAction::ApplyTemplate(tid), cx);
+                }),
+            )
+            .child(
                 div()
-                    .w(px(34.0))
-                    .h(px(22.0))
-                    .rounded(px(5.0))
-                    .bg(bg_surface)
-                    .border_1()
-                    .border_color(col),
-            );
-        }
-
-        grid = grid.child(
-            div()
-                .id(SharedString::from(format!("wfn-template-{tid}")))
-                .cursor_pointer()
-                .w(px(244.0))
-                .p(px(10.0))
-                .rounded(px(14.0))
-                .bg(bg_surface)
-                .border_1()
-                .border_color(border_strong)
-                .hover(move |s| s.bg(bg_hover))
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        a_pick(this, WorkflowUiAction::ApplyTemplate(tid), cx);
-                    }),
-                )
-                .child(thumb)
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(text_pri)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(text_mut)
-                        .child(brief),
-                ),
-        );
-    }
+                    .w_full()
+                    .h(px(116.0))
+                    .rounded(px(8.0))
+                    .bg(bg_frame)
+                    .overflow_hidden()
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _cx| {
+                                paint_template_mini_graph(bounds, tid, &pal_clone, window);
+                            },
+                        )
+                        .size_full(),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pb(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(text_pri)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .line_height(px(18.0))
+                            .text_color(text_mut)
+                            .child(brief),
+                    ),
+            )
+    };
 
     let a_blank = on_action.clone();
+    let pal_blank = palette.clone();
+    let blank_card = div()
+        .id("wfn-start-blank-btn")
+        .cursor_pointer()
+        .flex_1()
+        .min_w(px(220.0))
+        .min_h(px(214.0))
+        .p(px(8.0))
+        .rounded(px(14.0))
+        .bg(bg_surface)
+        .border_1()
+        .border_color(card_border)
+        .hover(move |s| s.bg(bg_raised).border_color(card_hover_border))
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                a_blank(this, WorkflowUiAction::StartBlankCanvas, cx);
+            }),
+        )
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(116.0))
+                .rounded(px(8.0))
+                .bg(bg_frame)
+                .overflow_hidden()
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _cx| {
+                            paint_template_mini_graph(bounds, "blank", &pal_blank, window);
+                        },
+                    )
+                    .size_full(),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded(px(6.0))
+                                .bg(plus_tile_bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(tg_icon_rgba(IconName::WorkflowPlus, 13.0, text_mut)),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .px(px(8.0))
+                .pb(px(8.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(text_pri)
+                        .child(tr_str(lang, "空白画布", "Blank canvas")),
+                ),
+        );
+
+    let row1 = div()
+        .w_full()
+        .flex()
+        .gap(px(16.0))
+        .child(make_template_card(OPENBOT_WORKFLOW_TEMPLATES[0], cx))
+        .child(make_template_card(OPENBOT_WORKFLOW_TEMPLATES[1], cx))
+        .child(make_template_card(OPENBOT_WORKFLOW_TEMPLATES[2], cx));
+
+    let row2 = div()
+        .w_full()
+        .flex()
+        .gap(px(16.0))
+        .child(make_template_card(OPENBOT_WORKFLOW_TEMPLATES[3], cx))
+        .child(make_template_card(OPENBOT_WORKFLOW_TEMPLATES[4], cx))
+        .child(blank_card);
+
     div()
         .id("wfn-start-overlay")
         .absolute()
         .inset_0()
-        .pt(px(56.0))
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(16.0))
-        .px(px(24.0))
+        .px(px(32.0))
+        .py(px(36.0))
         .child(
             div()
-                .text_size(px(15.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(text_pri)
-                .child(tr_str(lang, "从模板开始", "Start from a template")),
-        )
-        .child(grid)
-        .child(
-            div()
-                .id("wfn-start-blank-btn")
-                .cursor_pointer()
-                .mt(px(4.0))
-                .h(px(34.0))
-                .px(px(14.0))
-                .rounded(px(10.0))
-                .bg(bg_surface)
-                .border_1()
-                .border_color(border_strong)
-                .hover(move |s| s.bg(bg_hover))
+                .w_full()
+                .max_w(px(920.0))
                 .flex()
+                .flex_col()
                 .items_center()
-                .gap(px(6.0))
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(text_pri)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        a_blank(this, WorkflowUiAction::StartBlankCanvas, cx);
-                    }),
+                .gap(px(26.0))
+                .child(
+                    div()
+                        .text_size(px(24.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(text_pri)
+                        .child(tr_str(lang, "从模板开始", "Start from a template")),
                 )
-                .child("+")
-                .child(tr_str(lang, "空白画布", "Blank canvas")),
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.0))
+                        .child(row1)
+                        .child(row2),
+                ),
         )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_top_hud_bar<V: 'static>(
+fn render_workflow_right_hud_group<V: 'static>(
     state: &WorkflowCanvasState,
-    palette: &OpenBotPalette,
     lang: &str,
     previewing: bool,
     loop_set: &BTreeSet<String>,
+    transparent_chrome: bool,
     bg_surface: Rgba,
     bg_raised: Rgba,
     bg_hover: Rgba,
-    bg_active: Rgba,
     border_hair: Rgba,
     border_strong: Rgba,
     text_pri: Rgba,
-    text_sec: Rgba,
     text_mut: Rgba,
+    cta_bg: Rgba,
+    cta_fg: Rgba,
     accent: Rgba,
-    on_accent: Rgba,
     success: Rgba,
     warning: Rgba,
     danger: Rgba,
     cx: &mut Context<V>,
     on_action: &Rc<dyn Fn(&mut V, WorkflowUiAction, &mut Context<V>)>,
-) -> Stateful<Div> {
+) -> Div {
     let is_zh = lang.starts_with("zh");
-    let a_toggle_sw = on_action.clone();
-    let a_commit = on_action.clone();
-    let a_cancel = on_action.clone();
-
-    // Top-left Pill #1: WorkflowCorner (`所有工作流 [N] ▾` or inline Rename input)
-    let corner_pill = if state.active_text_input == WorkflowTextInputTarget::RenameWorkflow {
-        div()
-            .id("wfn-corner-rename")
-            .h(px(36.0))
-            .px(px(8.0))
-            .rounded(px(12.0))
-            .bg(bg_surface)
-            .border_1()
-            .border_color(accent)
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .min_w(px(140.0))
-                    .max_w(px(220.0))
-                    .truncate()
-                    .text_size(px(12.5))
-                    .text_color(text_pri)
-                    .child(format!("{}|", state.input_buffer)),
-            )
-            .child(
-                div()
-                    .id("wfn-corner-rename-ok")
-                    .cursor_pointer()
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded(px(6.0))
-                    .bg(accent)
-                    .text_size(px(11.0))
-                    .text_color(on_accent)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            a_commit(this, WorkflowUiAction::CommitTextInput, cx);
-                        }),
-                    )
-                    .child(tr_str(lang, "确定", "Save")),
-            )
-            .child(
-                div()
-                    .id("wfn-corner-rename-cancel")
-                    .cursor_pointer()
-                    .px(px(5.0))
-                    .text_size(px(11.5))
-                    .text_color(text_mut)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            a_cancel(this, WorkflowUiAction::CancelTextInput, cx);
-                        }),
-                    )
-                    .child("×"),
-            )
-    } else {
-        div()
-            .id("wfn-corner-trigger")
-            .relative()
-            .h(px(36.0))
-            .px(px(10.0))
-            .rounded(px(12.0))
-            .bg(bg_surface)
-            .border_1()
-            .border_color(border_strong)
-            .cursor_pointer()
-            .hover(move |s| s.bg(bg_hover))
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    a_toggle_sw(this, WorkflowUiAction::ToggleSwitcher, cx);
-                }),
-            )
-            .child(tg_icon_rgba(IconName::WorkflowWaypoints, 14.0, text_sec))
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(text_pri)
-                    .child(tr_str(lang, "所有工作流", "All workflows")),
-            )
-            .child(
-                div()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(5.0))
-                    .bg(bg_raised)
-                    .text_size(px(11.0))
-                    .text_color(text_mut)
-                    .child(format!("{}", state.library.len().max(1))),
-            )
-            .child(tg_icon_rgba(IconName::ChevronDown, 12.0, text_mut))
-    };
-
-    // Top-left Pill #2: WorkflowTabs strip + `+`
-    let mut tabs_bar = div()
-        .id("wfn-tabs-pill")
-        .h(px(36.0))
-        .px(px(4.0))
-        .rounded(px(12.0))
-        .bg(bg_surface)
-        .border_1()
-        .border_color(border_strong)
-        .flex()
-        .items_center()
-        .gap(px(2.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-
-    let tab_ids: Vec<String> = if state.open_tab_ids.is_empty() && !state.workflow_id.is_empty() {
-        vec![state.workflow_id.clone()]
-    } else {
-        state.open_tab_ids.clone()
-    };
-    let show_close = tab_ids.len() > 1;
-    for tid in tab_ids {
-        let is_cur = tid == state.workflow_id;
-        let tab_title = if is_cur {
-            state.title.clone()
-        } else {
-            state
-                .library
-                .iter()
-                .find(|w| w.id == tid)
-                .map(|w| w.title.clone())
-                .unwrap_or_else(|| tid.clone())
-        };
-        let a_sel = on_action.clone();
-        let a_mid = on_action.clone();
-        let a_close = on_action.clone();
-        let tid_sel = tid.clone();
-        let tid_mid = tid.clone();
-        let tid_close = tid.clone();
-        tabs_bar = tabs_bar.child(
-            div()
-                .id(SharedString::from(format!("wfn-tab-{tid}")))
-                .h(px(28.0))
-                .max_w(px(176.0))
-                .pl(px(8.0))
-                .pr(px(if show_close { 4.0 } else { 9.0 }))
-                .rounded(px(8.0))
-                .cursor_pointer()
-                .when(is_cur, |el| el.bg(bg_active))
-                .when(!is_cur, |el| el.hover(move |s| s.bg(bg_hover)))
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        a_sel(this, WorkflowUiAction::SelectWorkflow(tid_sel.clone()), cx);
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Middle,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        a_mid(this, WorkflowUiAction::CloseTab(tid_mid.clone()), cx);
-                    }),
-                )
-                .child(tg_icon_rgba(
-                    IconName::WorkflowWaypoints,
-                    13.0,
-                    if is_cur { text_pri } else { text_mut },
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(12.5))
-                        .font_weight(if is_cur {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if is_cur { text_pri } else { text_mut })
-                        .child(tab_title),
-                )
-                .when(show_close, |el| {
-                    el.child(
-                        div()
-                            .id(SharedString::from(format!("wfn-tab-close-{tid}")))
-                            .w(px(16.0))
-                            .h(px(16.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(bg_hover))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.0))
-                            .text_color(text_mut)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    a_close(this, WorkflowUiAction::CloseTab(tid_close.clone()), cx);
-                                }),
-                            )
-                            .child("×"),
-                    )
-                }),
-        );
-    }
-
-    let a_new_tab = on_action.clone();
-    tabs_bar = tabs_bar.child(
-        div()
-            .id("wfn-tab-new-btn")
-            .w(px(28.0))
-            .h(px(28.0))
-            .rounded(px(8.0))
-            .cursor_pointer()
-            .hover(move |s| s.bg(bg_hover))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(15.0))
-            .text_color(text_mut)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    a_new_tab(this, WorkflowUiAction::CreateNewWorkflow, cx);
-                }),
-            )
-            .child("+"),
-    );
-
-    let mut left_group = div()
-        .relative()
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .child(corner_pill)
-        .child(tabs_bar);
-
-    if state.switcher_open {
-        left_group = left_group.child(render_workflow_switcher_menu(
-            state,
-            lang,
-            bg_surface,
-            bg_raised,
-            bg_hover,
-            bg_active,
-            border_hair,
-            border_strong,
-            text_pri,
-            text_mut,
-            accent,
-            danger,
-            cx,
-            on_action,
-        ));
-    }
-
-    // Top-right HUD group (`WorkflowCanvasHeader`)
-    let mut right_group = div().relative().flex().items_center().gap(px(8.0));
+    let pill_h = if transparent_chrome { 28.0 } else { 34.0 };
+    let mut right_group = div().relative().flex().items_center().gap(px(6.0));
 
     if !loop_set.is_empty() {
         right_group = right_group.child(
             div()
-                .h(px(36.0))
-                .px(px(10.0))
-                .rounded(px(12.0))
+                .h(px(pill_h))
+                .px(px(9.0))
+                .rounded(px(9.0))
                 .bg(bg_surface)
                 .border_1()
                 .border_color(warning)
@@ -3660,9 +4201,9 @@ fn render_top_hud_bar<V: 'static>(
         let a_latest = on_action.clone();
         right_group = right_group.child(
             div()
-                .h(px(36.0))
-                .px(px(10.0))
-                .rounded(px(12.0))
+                .h(px(pill_h))
+                .px(px(9.0))
+                .rounded(px(9.0))
                 .bg(bg_surface)
                 .border_1()
                 .border_color(border_strong)
@@ -3670,6 +4211,7 @@ fn render_top_hud_bar<V: 'static>(
                 .items_center()
                 .gap(px(6.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(tg_icon_rgba(IconName::WorkflowHistory, 12.0, text_mut))
                 .child(
                     div()
                         .text_size(px(12.0))
@@ -3703,9 +4245,9 @@ fn render_top_hud_bar<V: 'static>(
         let a_resume = on_action.clone();
         right_group = right_group.child(
             div()
-                .h(px(36.0))
-                .px(px(10.0))
-                .rounded(px(12.0))
+                .h(px(pill_h))
+                .px(px(9.0))
+                .rounded(px(9.0))
                 .bg(bg_surface)
                 .border_1()
                 .border_color(border_strong)
@@ -3727,8 +4269,8 @@ fn render_top_hud_bar<V: 'static>(
                         .px(px(6.0))
                         .py(px(2.0))
                         .rounded(px(6.0))
-                        .bg(bg_hover)
-                        .text_size(px(11.5))
+                        .hover(move |s| s.bg(bg_hover))
+                        .text_size(px(11.0))
                         .text_color(text_pri)
                         .on_mouse_down(
                             MouseButton::Left,
@@ -3737,12 +4279,11 @@ fn render_top_hud_bar<V: 'static>(
                                 a_resume(this, WorkflowUiAction::TogglePaused, cx);
                             }),
                         )
-                        .child("▶"),
+                        .child(tg_icon_rgba(IconName::Play, 11.0, text_pri)),
                 ),
         );
     }
 
-    // Live approval / failed / done status pill
     if !previewing {
         if let Some((ref run_id, ref appr_nid)) = state.pending_approval {
             let a_focus = on_action.clone();
@@ -3755,9 +4296,9 @@ fn render_top_hud_bar<V: 'static>(
             let nid_no = appr_nid.clone();
             right_group = right_group.child(
                 div()
-                    .h(px(36.0))
-                    .px(px(10.0))
-                    .rounded(px(12.0))
+                    .h(px(pill_h))
+                    .px(px(9.0))
+                    .rounded(px(9.0))
                     .bg(bg_surface)
                     .border_1()
                     .border_color(warning)
@@ -3769,7 +4310,10 @@ fn render_top_hud_bar<V: 'static>(
                         div()
                             .id("wfn-hud-approval-focus")
                             .cursor_pointer()
-                            .text_size(px(12.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.5))
                             .text_color(warning)
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -3778,11 +4322,8 @@ fn render_top_hud_bar<V: 'static>(
                                     a_focus(this, WorkflowUiAction::FocusNode(nid_f.clone()), cx);
                                 }),
                             )
-                            .child(format!(
-                                "{} {}",
-                                tr_str(lang, "等待审批", "Approval"),
-                                appr_nid
-                            )),
+                            .child(tg_icon_rgba(IconName::WorkflowUserCheck, 12.0, warning))
+                            .child(tr_str(lang, "待审批", "Approval")),
                     )
                     .child(
                         div()
@@ -3791,10 +4332,10 @@ fn render_top_hud_bar<V: 'static>(
                             .px(px(7.0))
                             .py(px(2.0))
                             .rounded(px(6.0))
-                            .bg(success)
+                            .bg(cta_bg)
                             .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0x0b160e))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cta_fg)
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
@@ -3819,7 +4360,7 @@ fn render_top_hud_bar<V: 'static>(
                             .px(px(7.0))
                             .py(px(2.0))
                             .rounded(px(6.0))
-                            .bg(bg_hover)
+                            .hover(move |s| s.bg(bg_hover))
                             .text_size(px(11.0))
                             .text_color(danger)
                             .on_mouse_down(
@@ -3842,69 +4383,103 @@ fn render_top_hud_bar<V: 'static>(
             );
         }
 
-        // Combined History + Run Workflow pill
         let has_steps = state.graph.nodes.iter().any(|n| n.kind.is_step());
-        let a_hist = on_action.clone();
-        let a_run = on_action.clone();
-        let mut run_pill = div()
-            .h(px(36.0))
-            .px(px(4.0))
-            .rounded(px(12.0))
-            .bg(bg_surface)
-            .border_1()
-            .border_color(border_strong)
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        let is_running = state
+            .hud_run
+            .as_ref()
+            .is_some_and(|r| r.status == WorkflowRunStatus::Running);
+        if !state.past_runs.is_empty() || has_steps || is_running {
+            let a_hist = on_action.clone();
+            let a_run = on_action.clone();
+            let a_stop = on_action.clone();
+            let mut run_pill = div()
+                .h(px(pill_h))
+                .px(px(if transparent_chrome { 0.0 } else { 4.0 }))
+                .rounded(px(10.0))
+                .when(!transparent_chrome, |el| {
+                    el.bg(bg_surface).border_1().border_color(border_strong)
+                })
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
-        if !state.past_runs.is_empty() {
-            run_pill = run_pill
-                .child(
+            if !state.past_runs.is_empty() {
+                run_pill = run_pill
+                    .child(
+                        div()
+                            .id("wfn-hud-history-btn")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(bg_hover))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(12.0))
+                            .text_color(text_pri)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a_hist(this, WorkflowUiAction::ToggleRunsMenu, cx);
+                                }),
+                            )
+                            .child(tg_icon_rgba(IconName::WorkflowHistory, 13.0, text_mut))
+                            .child(tr_str(lang, "历史", "History"))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(text_mut)
+                                    .child(format!("{}", state.past_runs.len())),
+                            ),
+                    )
+                    .child(div().w(px(1.0)).h(px(14.0)).bg(border_hair));
+            }
+
+            if is_running {
+                run_pill = run_pill.child(
                     div()
-                        .id("wfn-hud-history-btn")
-                        .h(px(28.0))
-                        .px(px(8.0))
-                        .rounded(px(8.0))
+                        .id("wfn-hud-stop-btn")
+                        .h(px(26.0))
+                        .px(px(10.0))
+                        .rounded(px(7.0))
                         .cursor_pointer()
-                        .hover(move |s| s.bg(bg_hover))
+                        .bg(Rgba { a: 0.16, ..danger })
+                        .border_1()
+                        .border_color(danger)
                         .flex()
                         .items_center()
                         .gap(px(5.0))
                         .text_size(px(12.0))
-                        .text_color(text_pri)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(danger)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                a_hist(this, WorkflowUiAction::ToggleRunsMenu, cx);
+                                a_stop(this, WorkflowUiAction::StopRun, cx);
                             }),
                         )
-                        .child(tg_icon_rgba(IconName::ClockSending, 13.0, text_mut))
-                        .child(tr_str(lang, "历史", "History"))
-                        .child(
-                            div()
-                                .px(px(5.0))
-                                .rounded(px(4.0))
-                                .bg(bg_raised)
-                                .text_size(px(10.5))
-                                .text_color(text_mut)
-                                .child(format!("{}", state.past_runs.len())),
-                        ),
-                )
-                .child(div().w(px(1.0)).h(px(16.0)).bg(border_hair));
-        }
-
-        run_pill = run_pill.child(
-            div()
-                .id("wfn-hud-run-btn")
-                .h(px(28.0))
-                .px(px(11.0))
-                .rounded(px(8.0))
-                .when(has_steps, |el| {
-                    el.cursor_pointer()
-                        .bg(accent)
-                        .text_color(on_accent)
+                        .child("■")
+                        .child(tr_str(lang, "停止", "Stop")),
+                );
+            } else if has_steps {
+                run_pill = run_pill.child(
+                    div()
+                        .id("wfn-hud-run-btn")
+                        .h(px(26.0))
+                        .px(px(10.0))
+                        .rounded(px(7.0))
+                        .cursor_pointer()
+                        .bg(cta_bg)
+                        .text_color(cta_fg)
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -3916,30 +4491,18 @@ fn render_top_hud_bar<V: 'static>(
                                 );
                             }),
                         )
-                })
-                .when(!has_steps, |el| {
-                    el.bg(bg_raised).text_color(text_mut)
-                })
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .child(tg_icon_rgba(
-                    IconName::Play,
-                    12.0,
-                    if has_steps { on_accent } else { text_mut },
-                ))
-                .child(tr_str(lang, "运行工作流", "Run workflow")),
-        );
-
-        right_group = right_group.child(run_pill);
+                        .child(tg_icon_rgba(IconName::Play, 11.0, cta_fg))
+                        .child(tr_str(lang, "运行工作流", "Run workflow")),
+                );
+            }
+            right_group = right_group.child(run_pill);
+        }
 
         if state.runs_menu_open {
             let mut menu = div()
                 .id("wfn-runs-history-menu")
                 .absolute()
-                .top(px(44.0))
+                .top(px(pill_h + 8.0))
                 .right(px(0.0))
                 .w(px(240.0))
                 .max_h(px(300.0))
@@ -4004,7 +4567,6 @@ fn render_top_hud_bar<V: 'static>(
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -4026,7 +4588,7 @@ fn render_top_hud_bar<V: 'static>(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
+                                .gap(px(6.0))
                                 .child(
                                     div()
                                         .text_size(px(11.0))
@@ -4043,13 +4605,361 @@ fn render_top_hud_bar<V: 'static>(
         }
     }
 
+    let _ = bg_raised;
+    right_group
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_top_hud_bar<V: 'static>(
+    state: &WorkflowCanvasState,
+    palette: &OpenBotPalette,
+    lang: &str,
+    previewing: bool,
+    loop_set: &BTreeSet<String>,
+    bg_glass: Rgba,
+    bg_surface: Rgba,
+    bg_raised: Rgba,
+    bg_hover: Rgba,
+    bg_active: Rgba,
+    border_hair: Rgba,
+    border_strong: Rgba,
+    text_pri: Rgba,
+    text_sec: Rgba,
+    text_mut: Rgba,
+    cta_bg: Rgba,
+    cta_fg: Rgba,
+    accent: Rgba,
+    success: Rgba,
+    warning: Rgba,
+    danger: Rgba,
+    cx: &mut Context<V>,
+    on_action: &Rc<dyn Fn(&mut V, WorkflowUiAction, &mut Context<V>)>,
+) -> Stateful<Div> {
+    let a_toggle_sw = on_action.clone();
+    let a_commit = on_action.clone();
+    let a_cancel = on_action.clone();
+
+    // Compact 28px frosted-glass OpenBot `WorkflowCorner` (`⊞ 所有工作流 N ∨`) matching image.png 1:1
+    let corner_pill = if state.active_text_input == WorkflowTextInputTarget::RenameWorkflow {
+        div()
+            .id("wfn-corner-rename")
+            .h(px(30.0))
+            .px(px(8.0))
+            .rounded(px(9.0))
+            .bg(bg_glass)
+            .border_1()
+            .border_color(accent)
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .min_w(px(140.0))
+                    .max_w(px(220.0))
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(text_pri)
+                    .child(format!("{}|", state.input_buffer)),
+            )
+            .child(
+                div()
+                    .id("wfn-corner-rename-ok")
+                    .cursor_pointer()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(6.0))
+                    .bg(cta_bg)
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cta_fg)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            a_commit(this, WorkflowUiAction::CommitTextInput, cx);
+                        }),
+                    )
+                    .child(tr_str(lang, "确定", "Save")),
+            )
+            .child(
+                div()
+                    .id("wfn-corner-rename-cancel")
+                    .cursor_pointer()
+                    .px(px(5.0))
+                    .text_size(px(11.5))
+                    .text_color(text_mut)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            a_cancel(this, WorkflowUiAction::CancelTextInput, cx);
+                        }),
+                    )
+                    .child("×"),
+            )
+    } else {
+        div()
+            .id("wfn-corner-trigger")
+            .relative()
+            .h(px(28.0))
+            .px(px(9.0))
+            .rounded(px(8.0))
+            .bg(bg_glass)
+            .border_1()
+            .border_color(border_hair)
+            .cursor_pointer()
+            .hover(move |s| s.bg(bg_hover))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    a_toggle_sw(this, WorkflowUiAction::ToggleSwitcher, cx);
+                }),
+            )
+            .child(tg_icon_rgba(IconName::WorkflowLayoutGrid, 13.0, text_sec))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(text_pri)
+                    .child(tr_str(lang, "所有工作流", "All workflows")),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(text_mut)
+                    .child(format!("{}", state.library.len().max(1))),
+            )
+            .child(tg_icon_rgba(IconName::ChevronDown, 11.0, text_mut))
+    };
+
+    // When hosted inside AppShell's window chrome, render ONLY the compact corner pill at top:10 left:10!
+    if state.window_topbar_hosted {
+        let mut corner_wrap = div()
+            .id("wfn-hud-corner-wrap")
+            .absolute()
+            .top(px(10.0))
+            .left(px(10.0))
+            .flex()
+            .flex_col()
+            .items_start()
+            .child(corner_pill);
+        if state.switcher_open {
+            corner_wrap = corner_wrap.child(render_workflow_switcher_menu(
+                state,
+                lang,
+                bg_surface,
+                bg_raised,
+                bg_hover,
+                bg_active,
+                border_hair,
+                border_strong,
+                text_pri,
+                text_mut,
+                accent,
+                danger,
+                cx,
+                on_action,
+            ));
+        }
+        return corner_wrap;
+    }
+
+    // Standalone fallback: render corner + inline tabs + right HUD inside canvas
+    let mut tabs_bar = div()
+        .id("wfn-tabs-pill")
+        .h(px(34.0))
+        .px(px(4.0))
+        .rounded(px(10.0))
+        .bg(bg_glass)
+        .border_1()
+        .border_color(border_strong)
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+    let tab_ids: Vec<String> = if state.open_tab_ids.is_empty() && !state.workflow_id.is_empty() {
+        vec![state.workflow_id.clone()]
+    } else {
+        state.open_tab_ids.clone()
+    };
+    let show_close = tab_ids.len() > 1;
+    for tid in tab_ids {
+        let is_cur = tid == state.workflow_id;
+        let tab_title = if is_cur {
+            state.title.clone()
+        } else {
+            state
+                .library
+                .iter()
+                .find(|w| w.id == tid)
+                .map(|w| w.title.clone())
+                .unwrap_or_else(|| tid.clone())
+        };
+        let a_sel = on_action.clone();
+        let a_mid = on_action.clone();
+        let a_close = on_action.clone();
+        let tid_sel = tid.clone();
+        let tid_mid = tid.clone();
+        let tid_close = tid.clone();
+        tabs_bar = tabs_bar.child(
+            div()
+                .id(SharedString::from(format!("wfn-tab-{tid}")))
+                .h(px(26.0))
+                .max_w(px(176.0))
+                .pl(px(8.0))
+                .pr(px(if show_close { 4.0 } else { 9.0 }))
+                .rounded(px(7.0))
+                .cursor_pointer()
+                .when(is_cur, |el| el.bg(bg_active))
+                .when(!is_cur, |el| el.hover(move |s| s.bg(bg_hover)))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        a_sel(this, WorkflowUiAction::SelectWorkflow(tid_sel.clone()), cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        a_mid(this, WorkflowUiAction::CloseTab(tid_mid.clone()), cx);
+                    }),
+                )
+                .child(tg_icon_rgba(
+                    IconName::WorkflowGraph,
+                    13.0,
+                    if is_cur { text_pri } else { text_mut },
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(if is_cur {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_cur { text_pri } else { text_mut })
+                        .child(tab_title),
+                )
+                .when(show_close, |el| {
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("wfn-tab-close-{tid}")))
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(bg_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .text_color(text_mut)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a_close(this, WorkflowUiAction::CloseTab(tid_close.clone()), cx);
+                                }),
+                            )
+                            .child("×"),
+                    )
+                }),
+        );
+    }
+
+    let a_new_tab = on_action.clone();
+    tabs_bar = tabs_bar.child(
+        div()
+            .id("wfn-tab-new-btn")
+            .w(px(26.0))
+            .h(px(26.0))
+            .rounded(px(7.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(bg_hover))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    a_new_tab(this, WorkflowUiAction::CreateNewWorkflow, cx);
+                }),
+            )
+            .child(tg_icon_rgba(IconName::WorkflowPlus, 14.0, text_mut)),
+    );
+
+    let mut left_group = div()
+        .relative()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(corner_pill)
+        .child(tabs_bar);
+
+    if state.switcher_open {
+        left_group = left_group.child(render_workflow_switcher_menu(
+            state,
+            lang,
+            bg_surface,
+            bg_raised,
+            bg_hover,
+            bg_active,
+            border_hair,
+            border_strong,
+            text_pri,
+            text_mut,
+            accent,
+            danger,
+            cx,
+            on_action,
+        ));
+    }
+
+    let right_group = render_workflow_right_hud_group(
+        state,
+        lang,
+        previewing,
+        loop_set,
+        false,
+        bg_glass,
+        bg_raised,
+        bg_hover,
+        border_hair,
+        border_strong,
+        text_pri,
+        text_mut,
+        cta_bg,
+        cta_fg,
+        accent,
+        success,
+        warning,
+        danger,
+        cx,
+        on_action,
+    );
+
     let _ = palette;
     div()
         .id("wfn-hud-top-bar")
         .absolute()
-        .top(px(14.0))
-        .left(px(14.0))
-        .right(px(14.0))
+        .top(px(12.0))
+        .left(px(12.0))
+        .right(px(12.0))
         .flex()
         .items_start()
         .justify_between()
@@ -4315,7 +5225,7 @@ fn render_workflow_switcher_menu<V: 'static>(
                         a_imp(this, WorkflowUiAction::OpenImportDialog, cx);
                     }),
                 )
-                .child(tg_icon_rgba(IconName::ArrowUp, 13.0, text_mut))
+                .child(tg_icon_rgba(IconName::WorkflowUpload, 13.0, text_mut))
                 .child(tr_str(lang, "导入工作流", "Import workflow")),
         )
         .child(div().h(px(1.0)).mx(px(4.0)).my(px(3.0)).bg(border_hair));
@@ -4348,7 +5258,7 @@ fn render_workflow_switcher_menu<V: 'static>(
                         .gap(px(8.0))
                         .text_size(px(12.5))
                         .text_color(text_pri)
-                        .child(tg_icon_rgba(IconName::ClockSending, 13.0, text_mut))
+                        .child(tg_icon_rgba(IconName::WorkflowHistory, 13.0, text_mut))
                         .child(tr_str(lang, "版本历史", "Version history")),
                 )
                 .child(tg_icon_rgba(
@@ -4452,7 +5362,7 @@ fn render_workflow_switcher_menu<V: 'static>(
                         .gap(px(8.0))
                         .text_size(px(12.5))
                         .text_color(text_pri)
-                        .child(tg_icon_rgba(IconName::FolderWork, 13.0, text_mut))
+                        .child(tg_icon_rgba(IconName::WorkflowFolder, 13.0, text_mut))
                         .child(tr_str(lang, "移动到文件夹", "Move to folder")),
                 )
                 .child(tg_icon_rgba(
@@ -4606,7 +5516,7 @@ fn render_workflow_switcher_menu<V: 'static>(
                     a_dup(this, WorkflowUiAction::DuplicateCurrent, cx);
                 }),
             )
-            .child(tg_icon_rgba(IconName::Copy, 13.0, text_mut))
+            .child(tg_icon_rgba(IconName::WorkflowCopyPlus, 13.0, text_mut))
             .child(tr_str(lang, "创建副本", "Duplicate")),
     )
     .child(
@@ -4629,7 +5539,7 @@ fn render_workflow_switcher_menu<V: 'static>(
                     a_exp(this, WorkflowUiAction::ExportCurrent, cx);
                 }),
             )
-            .child(tg_icon_rgba(IconName::FileDoc, 13.0, text_mut))
+            .child(tg_icon_rgba(IconName::WorkflowDownload, 13.0, text_mut))
             .child(tr_str(lang, "导出", "Export")),
     )
     .child(div().h(px(1.0)).mx(px(4.0)).my(px(3.0)).bg(border_hair))
@@ -4753,61 +5663,269 @@ fn render_interactive_node_card<V: 'static>(
     on_action: &Rc<dyn Fn(&mut V, WorkflowUiAction, &mut Context<V>)>,
     on_node_down: &Rc<dyn Fn(&mut V, String, bool, f32, f32, &mut Context<V>)>,
 ) -> Stateful<Div> {
+    let is_zh = lang.starts_with("zh");
     let is_dark = palette.scheme == OpenBotColorScheme::Dark;
+    let previewing = state.preview_version_id.is_some();
     let (nw, nh) = node_dimensions(node);
     let sx = (node.at.x as f32) * state.zoom + state.pan_x;
     let sy = (node.at.y as f32) * state.zoom + state.pan_y;
-    let sw = (nw * state.zoom).max(160.0);
-    let sh = (nh * state.zoom).max(88.0);
+    let sw = (nw * state.zoom).max(176.0);
+    let sh = (nh * state.zoom).max(92.0);
     let selected = state.selected_node_ids.iter().any(|id| id == &node.id);
     let is_locked = node.locked == Some(true);
+    let read_only = previewing || is_locked;
     let is_connecting_target = state
         .connecting_from
         .as_ref()
         .is_some_and(|c| c.from_node_id != node.id && !node.kind.ports().inputs.is_empty());
 
-    let accent = node_kind_accent(node.kind, palette);
+    let kind_accent = node_kind_accent(node.kind, palette);
+    let sel_accent = pal_rgba(palette, "--openbot-accent", 0x007cf7);
     let text_pri = pal_rgba(palette, "--openbot-text-primary", if is_dark { 0xffffff } else { 0x141414 });
     let text_sec = pal_rgba(palette, "--openbot-text-secondary", if is_dark { 0xd4d4d8 } else { 0x3f3f46 });
-    let text_mut = pal_rgba(palette, "--openbot-text-muted", if is_dark { 0x979797 } else { 0x71717a });
-    let border_col = if selected {
-        accent
-    } else if is_connecting_target {
-        pal_rgba(palette, "--openbot-accent", 0x007cf7)
+    let text_mut = pal_rgba(palette, "--openbot-text-muted", if is_dark { 0x8e8e93 } else { 0x71717a });
+    let cta_bg = pal_rgba(palette, "--openbot-surface-light", if is_dark { 0xf0f0f0 } else { 0x1c1c1e });
+    let cta_fg = pal_rgba(palette, "--openbot-text-on-light", if is_dark { 0x141414 } else { 0xffffff });
+    let bg_glass = if is_dark {
+        Rgba { r: 0.13, g: 0.13, b: 0.13, a: 0.88 }
     } else {
-        pal_rgba(
-            palette,
-            "--openbot-border-strong",
-            if is_dark { 0x343438 } else { 0xd8d8dc },
-        )
+        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.88 }
     };
+    let bg_hover = pal_rgba(
+        palette,
+        "--openbot-bg-control-hover",
+        if is_dark { 0x2f2f32 } else { 0xececee },
+    );
+    let border_hair = if is_dark {
+        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }
+    } else {
+        Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.09 }
+    };
+    let border_strong = if is_dark {
+        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.14 }
+    } else {
+        Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.14 }
+    };
+    let success = pal_rgba(palette, "--openbot-success", 0x31cf76);
+    let danger = pal_rgba(palette, "--openbot-danger", 0xfd2f3b);
+
+    let border_col = if selected {
+        sel_accent
+    } else if is_connecting_target {
+        sel_accent
+    } else if let Some(step) = hud_step {
+        match step.status {
+            WorkflowStepStatus::Running | WorkflowStepStatus::Approval | WorkflowStepStatus::Failed => {
+                step_status_color(step.status, palette)
+            }
+            _ => border_hair,
+        }
+    } else {
+        border_hair
+    };
+
     let card_bg = match node.kind {
         WorkflowNodeKind::Note => {
+            let tone_hex = node_field_str(node, "tone");
+            let base = parse_hex_rgb(
+                if tone_hex.is_empty() { "#e5a50a" } else { tone_hex },
+                0xe5a50a,
+            );
             if is_dark {
-                rgb(0x2a2310)
+                Rgba { r: base.r * 0.22 + 0.10, g: base.g * 0.22 + 0.09, b: base.b * 0.22 + 0.08, a: 0.96 }
             } else {
-                rgb(0xfef9e7)
+                Rgba { r: base.r * 0.18 + 0.82, g: base.g * 0.18 + 0.82, b: base.b * 0.18 + 0.82, a: 0.98 }
             }
         }
-        WorkflowNodeKind::Shape => pal_rgba(
-            palette,
-            "--openbot-bg-surface-raised",
-            if is_dark { 0x242428 } else { 0xf2f2f5 },
-        ),
+        WorkflowNodeKind::Shape => {
+            let fill_hex = node_field_str(node, "fill");
+            let base = parse_hex_rgb(
+                if fill_hex.is_empty() { "#3987e5" } else { fill_hex },
+                0x3987e5,
+            );
+            Rgba { a: if is_dark { 0.16 } else { 0.12 }, ..base }
+        }
+        WorkflowNodeKind::Text => Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
         _ => pal_rgba(
             palette,
             "--openbot-bg-surface",
-            if is_dark { 0x1e1e1f } else { 0xffffff },
+            if is_dark { 0x1c1c1e } else { 0xffffff },
         ),
     };
-    let field_bg = pal_rgba(
-        palette,
-        "--openbot-bg-surface-raised",
-        if is_dark { 0x262629 } else { 0xf4f4f6 },
-    );
+    let field_bg = if is_dark {
+        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.045 }
+    } else {
+        Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.035 }
+    };
     let ports = node.kind.ports();
 
-    // External OpenBot `.wfn-label` header directly above `.wfn-card`
+    // 1. Floating frosted-glass `.wfn-toolbar` directly above selected node
+    let show_toolbar = selected && !previewing && state.selected_node_ids.len() == 1;
+    let floating_toolbar = show_toolbar.then(|| {
+        let a_run = on_action.clone();
+        let a_dup = on_action.clone();
+        let a_lock = on_action.clone();
+        let a_disc = on_action.clone();
+        let a_del = on_action.clone();
+        let nid_run = node.id.clone();
+        let nid_disc = node.id.clone();
+        div()
+            .id(SharedString::from(format!("wfn-node-tb-{}", node.id)))
+            .absolute()
+            .top(px(-38.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .h(px(30.0))
+                    .px(px(4.0))
+                    .rounded(px(9.0))
+                    .bg(bg_glass)
+                    .border_1()
+                    .border_color(border_strong)
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(node.kind.is_step() && !is_locked, |bar| {
+                        bar.child(
+                            div()
+                                .id(SharedString::from(format!("wfn-tb-run-{}", node.id)))
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(bg_hover))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        a_run(
+                                            this,
+                                            WorkflowUiAction::RunWorkflow {
+                                                from_node_id: Some(nid_run.clone()),
+                                            },
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(tg_icon_rgba(IconName::Play, 12.0, text_pri)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("wfn-tb-dup-{}", node.id)))
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(bg_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a_dup(this, WorkflowUiAction::DuplicateSelected, cx);
+                                }),
+                            )
+                            .child(tg_icon_rgba(IconName::WorkflowCopyPlus, 13.0, text_pri)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("wfn-tb-lock-{}", node.id)))
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(bg_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a_lock(this, WorkflowUiAction::ToggleLockSelected, cx);
+                                }),
+                            )
+                            .child(tg_icon_rgba(
+                                if is_locked { IconName::WorkflowUnlock } else { IconName::Lock },
+                                13.0,
+                                if is_locked { sel_accent } else { text_pri },
+                            )),
+                    )
+                    .when(node.kind.is_step() && !is_locked, |bar| {
+                        bar.child(
+                            div()
+                                .id(SharedString::from(format!("wfn-tb-disc-{}", node.id)))
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(bg_hover))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        a_disc(
+                                            this,
+                                            WorkflowUiAction::DisconnectNodeEdges(nid_disc.clone()),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(tg_icon_rgba(IconName::Close, 12.0, text_mut)),
+                        )
+                    })
+                    .when(!is_locked, |bar| {
+                        bar.child(div().w(px(1.0)).h(px(14.0)).mx(px(1.0)).bg(border_hair))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("wfn-tb-del-{}", node.id)))
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            a_del(this, WorkflowUiAction::DeleteSelected, cx);
+                                        }),
+                                    )
+                                    .child(tg_icon_rgba(IconName::DeleteTrash, 13.0, danger)),
+                            )
+                    }),
+            )
+    });
+
+    // 2. External OpenBot `.wfn-label` above `.wfn-card` (editable stepName, NO raw node.id!)
+    let editing_name = matches!(
+        &state.active_text_input,
+        WorkflowTextInputTarget::EditStepName { node_id } if node_id == &node.id
+    );
+    let step_title = if editing_name {
+        format!("{}|", state.input_buffer)
+    } else {
+        display_step_name(node, lang)
+    };
+    let a_edit_name = on_action.clone();
+    let nid_name = node.id.clone();
+
     let mut external_label = div()
         .flex()
         .items_center()
@@ -4818,7 +5936,8 @@ fn render_interactive_node_card<V: 'static>(
             div()
                 .flex()
                 .items_center()
-                .gap(px(5.0))
+                .gap(px(6.0))
+                .min_w(px(0.0))
                 .child(if node.kind == WorkflowNodeKind::Agent {
                     let mut av_props =
                         AgentAvatarProps::new(node.agent_id().unwrap_or(node.id.as_str()))
@@ -4836,137 +5955,1321 @@ fn render_interactive_node_card<V: 'static>(
                     }
                     render_agent_avatar(&av_props, None, now_sec).into_any_element()
                 } else {
-                    tg_icon_rgba(node_kind_icon(node.kind), 13.0, accent).into_any_element()
+                    tg_icon_rgba(node_kind_icon(node.kind), 13.0, kind_accent).into_any_element()
                 })
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if selected { text_pri } else { text_mut })
-                        .child(localized_kind_label(node.kind, lang)),
+                        .id(SharedString::from(format!("wfn-label-name-{}", node.id)))
+                        .truncate()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if editing_name || selected { text_pri } else { text_sec })
+                        .when(!read_only, |el| {
+                            el.cursor_text().on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a_edit_name(
+                                        this,
+                                        WorkflowUiAction::StartEditStepName(nid_name.clone()),
+                                        cx,
+                                    );
+                                }),
+                            )
+                        })
+                        .child(step_title),
                 )
                 .when(is_locked, |el| {
                     el.child(tg_icon_rgba(IconName::Lock, 11.0, text_mut))
                 }),
-        )
-        .child(
-            div()
-                .text_size(px(10.0))
-                .text_color(text_mut)
-                .child(node.id.clone()),
         );
+
     if let Some(step) = hud_step {
         let sc = step_status_color(step.status, palette);
         external_label = external_label.child(
             div()
-                .px(px(5.0))
-                .py(px(1.0))
-                .rounded(px(999.0))
-                .bg(Rgba { a: 0.16, ..sc })
-                .text_size(px(9.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(sc)
-                .child(format!("{:?}", step.status)),
-        );
-    }
-
-    // Ports row with live click-to-connect handlers
-    let mut in_ports = div().flex().items_center().gap(px(4.0));
-    for (pi, &p) in ports.inputs.iter().enumerate() {
-        let a_conn = on_action.clone();
-        let target_id = node.id.clone();
-        let pc = port_color(p, palette);
-        in_ports = in_ports.child(
-            div()
-                .id(SharedString::from(format!("wfn-in-{}-{pi}", node.id)))
-                .cursor_pointer()
+                .flex_shrink_0()
                 .px(px(6.0))
                 .py(px(1.5))
                 .rounded(px(999.0))
-                .bg(if is_connecting_target {
-                    Rgba { a: 0.2, ..pc }
-                } else {
-                    field_bg
-                })
-                .border_1()
-                .border_color(pc)
-                .text_size(px(9.5))
-                .text_color(pc)
-                .on_mouse_down(
+                .bg(Rgba { a: 0.16, ..sc })
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(sc)
+                .child(localized_step_status(step.status, lang)),
+        );
+    }
+
+    // Helper closure for inline-editable text box inside card
+    let render_inline_field = |field_key: &'static str,
+                               placeholder: &'static str,
+                               min_h_px: f32,
+                               cx: &mut Context<V>| {
+        let is_editing = matches!(
+            &state.active_text_input,
+            WorkflowTextInputTarget::EditNodeField { node_id, field_key: fk }
+                if node_id == &node.id && fk == field_key
+        );
+        let raw_val = node_field_str(node, field_key);
+        let display = if is_editing {
+            format!("{}|", state.input_buffer)
+        } else if raw_val.is_empty() {
+            placeholder.to_string()
+        } else {
+            raw_val.to_string()
+        };
+        let a_start = on_action.clone();
+        let a_ok = on_action.clone();
+        let nid_f = node.id.clone();
+        div()
+            .id(SharedString::from(format!("wfn-field-{}-{field_key}", node.id)))
+            .w_full()
+            .min_h(px(min_h_px))
+            .p(px(9.0))
+            .rounded(px(10.0))
+            .bg(field_bg)
+            .border_1()
+            .border_color(if is_editing { sel_accent } else { border_hair })
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .when(!read_only && !is_editing, |el| {
+                el.cursor_text().on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        a_conn(
+                        a_start(
                             this,
-                            WorkflowUiAction::CompleteConnectTo {
-                                target_node_id: target_id.clone(),
+                            WorkflowUiAction::StartEditNodeField {
+                                node_id: nid_f.clone(),
+                                field_key: field_key.to_string(),
                             },
                             cx,
                         );
                     }),
                 )
-                .child(format!("● {}", p.as_str())),
-        );
+            })
+            .when(is_editing, |el| {
+                el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            })
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .line_height(px(17.0))
+                    .text_color(if raw_val.is_empty() && !is_editing {
+                        text_mut
+                    } else {
+                        text_pri
+                    })
+                    .child(display),
+            )
+            .when(is_editing, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("wfn-field-ok-{}-{field_key}", node.id)))
+                                .cursor_pointer()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(cta_bg)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cta_fg)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        a_ok(this, WorkflowUiAction::CommitTextInput, cx);
+                                    }),
+                                )
+                                .child(tr_str(lang, "完成", "Done")),
+                        ),
+                )
+            })
+    };
+
+    // Helper for full-width monochrome primary `.wfn-run` action button at card bottom
+    let render_card_run_btn = |label: &'static str, cx: &mut Context<V>| {
+        let a_run = on_action.clone();
+        let nid_r = node.id.clone();
+        div()
+            .id(SharedString::from(format!("wfn-card-run-{}", node.id)))
+            .w_full()
+            .h(px(30.0))
+            .rounded(px(8.0))
+            .bg(if read_only { field_bg } else { cta_bg })
+            .when(!read_only, |el| {
+                el.cursor_pointer().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        a_run(
+                            this,
+                            WorkflowUiAction::RunWorkflow {
+                                from_node_id: Some(nid_r.clone()),
+                            },
+                            cx,
+                        );
+                    }),
+                )
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(5.0))
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if read_only { text_mut } else { cta_fg })
+            .child(label)
+            .child(tg_icon_rgba(
+                IconName::Play,
+                11.0,
+                if read_only { text_mut } else { cta_fg },
+            ))
+    };
+
+    // 3. Build specialized OpenBot card interior per WorkflowNodeKind
+    let mut card_inner = div()
+        .w_full()
+        .min_h(px((sh - 24.0).max(64.0)))
+        .p(px(10.0))
+        .rounded(px(match node.kind {
+            WorkflowNodeKind::Shape => match node_field_str(node, "shape") {
+                "circle" | "pill" => 999.0,
+                "rectangle" => 4.0,
+                _ => 14.0,
+            },
+            WorkflowNodeKind::Note => 10.0,
+            WorkflowNodeKind::Text => 8.0,
+            _ => 16.0,
+        }))
+        .bg(card_bg)
+        .when(node.kind != WorkflowNodeKind::Text || selected, |el| {
+            el.border_1().border_color(border_col)
+        })
+        .flex()
+        .flex_col()
+        .justify_between()
+        .gap(px(8.0));
+
+    let picker_is = |key: &str| {
+        state
+            .open_node_picker
+            .as_ref()
+            .is_some_and(|(nid, k)| nid == &node.id && k == key)
+    };
+
+    match node.kind {
+        WorkflowNodeKind::Trigger => {
+            let cur_trig = {
+                let raw = node_field_str(node, "trigger");
+                if raw.is_empty() { "manual" } else { raw }
+            };
+            let trig_lbl = TRIGGER_TYPES
+                .iter()
+                .find(|(k, _, _)| *k == cur_trig)
+                .map(|(_, z, e)| if is_zh { *z } else { *e })
+                .unwrap_or(cur_trig);
+            let a_tog = on_action.clone();
+            let nid_t = node.id.clone();
+
+            let mut settings_box = div()
+                .rounded(px(10.0))
+                .bg(field_bg)
+                .border_1()
+                .border_color(border_hair)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("wfn-trig-pick-{}", node.id)))
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .when(!read_only, |el| {
+                            el.cursor_pointer()
+                                .hover(move |s| s.bg(bg_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        a_tog(
+                                            this,
+                                            WorkflowUiAction::ToggleNodePicker {
+                                                node_id: nid_t.clone(),
+                                                key: "trigger".to_string(),
+                                            },
+                                            cx,
+                                        );
+                                    }),
+                                )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(text_mut)
+                                .child(tr_str(lang, "触发方式", "Trigger")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(text_pri)
+                                .child(trig_lbl.to_string())
+                                .child(tg_icon_rgba(IconName::ChevronDown, 11.0, text_mut)),
+                        ),
+                );
+
+            if picker_is("trigger") {
+                let mut opts = div()
+                    .p(px(4.0))
+                    .border_t_1()
+                    .border_color(border_hair)
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.0));
+                for &(val, z, e) in &TRIGGER_TYPES {
+                    let active = cur_trig == val;
+                    let a_set = on_action.clone();
+                    let nid_s = node.id.clone();
+                    opts = opts.child(
+                        div()
+                            .id(SharedString::from(format!("wfn-trig-opt-{}-{val}", node.id)))
+                            .cursor_pointer()
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(if active { cta_bg } else { card_bg })
+                            .text_size(px(11.0))
+                            .text_color(if active { cta_fg } else { text_sec })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a_set(
+                                        this,
+                                        WorkflowUiAction::SetNodeFieldValue {
+                                            node_id: nid_s.clone(),
+                                            field_key: "trigger".to_string(),
+                                            value: val.to_string(),
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(if is_zh { z } else { e }),
+                    );
+                }
+                settings_box = settings_box.child(opts);
+            }
+
+            if cur_trig == "schedule" {
+                let sched_summary = format_schedule_summary(node.schedule.as_ref(), lang);
+                let a_stog = on_action.clone();
+                let nid_st = node.id.clone();
+                settings_box = settings_box
+                    .child(div().h(px(1.0)).bg(border_hair))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("wfn-sched-pick-{}", node.id)))
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .when(!read_only, |el| {
+                                el.cursor_pointer()
+                                    .hover(move |s| s.bg(bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            a_stog(
+                                                this,
+                                                WorkflowUiAction::ToggleNodePicker {
+                                                    node_id: nid_st.clone(),
+                                                    key: "schedule".to_string(),
+                                                },
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(text_mut)
+                                    .child(tr_str(lang, "计划", "Schedule")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(text_pri)
+                                    .child(sched_summary),
+                            ),
+                    );
+                if picker_is("schedule") {
+                    let presets: [(&str, &str, RoutineSchedule); 4] = [
+                        ("每天 08:00", "Daily 08:00", RoutineSchedule::Daily { time: "08:00".into() }),
+                        ("每天 09:00", "Daily 09:00", RoutineSchedule::Daily { time: "09:00".into() }),
+                        ("每周五 16:00", "Fri 16:00", RoutineSchedule::Weekly { weekday: 5, time: "16:00".into() }),
+                        ("每小时 :00", "Hourly :00", RoutineSchedule::Hourly { minute: 0 }),
+                    ];
+                    let mut prow = div()
+                        .p(px(4.0))
+                        .border_t_1()
+                        .border_color(border_hair)
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.0));
+                    for (idx, (z, e, sched)) in presets.into_iter().enumerate() {
+                        let a_sc = on_action.clone();
+                        let nid_sc = node.id.clone();
+                        prow = prow.child(
+                            div()
+                                .id(SharedString::from(format!("wfn-sched-p-{}-{idx}", node.id)))
+                                .cursor_pointer()
+                                .px(px(7.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .bg(card_bg)
+                                .hover(move |s| s.bg(bg_hover))
+                                .text_size(px(11.0))
+                                .text_color(text_sec)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        a_sc(
+                                            this,
+                                            WorkflowUiAction::SetTriggerSchedule {
+                                                node_id: nid_sc.clone(),
+                                                schedule: Some(sched.clone()),
+                                            },
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(if is_zh { z } else { e }),
+                        );
+                    }
+                    settings_box = settings_box.child(prow);
+                }
+            } else if cur_trig != "manual" {
+                let ev = node_field_str(node, "event");
+                let ev_txt = if ev.is_empty() {
+                    tr_str(lang, "接收事件后自动触发", "Starts automatically on event")
+                } else {
+                    ev
+                };
+                settings_box = settings_box
+                    .child(div().h(px(1.0)).bg(border_hair))
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(text_mut)
+                                    .child(tr_str(lang, "事件", "Event")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(text_pri)
+                                    .child(ev_txt.to_string()),
+                            ),
+                    );
+            }
+
+            let run_lbl = if cur_trig == "manual" {
+                tr_str(lang, "运行工作流", "Run workflow")
+            } else {
+                tr_str(lang, "立即运行", "Run now")
+            };
+            card_inner = card_inner
+                .child(settings_box)
+                .child(render_card_run_btn(run_lbl, cx));
+        }
+        WorkflowNodeKind::Agent => {
+            let cur_aid = node.agent_id().unwrap_or("");
+            let agent_name = state
+                .available_agents
+                .iter()
+                .find(|(id, _)| id == cur_aid)
+                .map(|(_, name)| name.clone())
+                .unwrap_or_else(|| {
+                    if cur_aid.is_empty() {
+                        tr_str(lang, "选择智能体", "Choose agent").to_string()
+                    } else {
+                        cur_aid.to_string()
+                    }
+                });
+            let a_atog = on_action.clone();
+            let nid_a = node.id.clone();
+            let mut av = AgentAvatarProps::new(if cur_aid.is_empty() { "default" } else { cur_aid })
+                .with_size(14.0);
+            av.dark_scheme = is_dark;
+            av.reduced_motion = state.reduced_motion;
+
+            let pills_row = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("wfn-agent-pill-{}", node.id)))
+                        .h(px(24.0))
+                        .px(px(7.0))
+                        .rounded(px(999.0))
+                        .bg(field_bg)
+                        .border_1()
+                        .border_color(border_hair)
+                        .when(!read_only, |el| {
+                            el.cursor_pointer()
+                                .hover(move |s| s.bg(bg_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        a_atog(
+                                            this,
+                                            WorkflowUiAction::ToggleNodePicker {
+                                                node_id: nid_a.clone(),
+                                                key: "agent".to_string(),
+                                            },
+                                            cx,
+                                        );
+                                    }),
+                                )
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(render_agent_avatar(&av, None, now_sec))
+                        .child(
+                            div()
+                                .max_w(px(140.0))
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(text_pri)
+                                .child(agent_name),
+                        )
+                        .child(tg_icon_rgba(IconName::ChevronDown, 10.0, text_mut)),
+                )
+                .child(
+                    div()
+                        .h(px(24.0))
+                        .px(px(7.0))
+                        .rounded(px(999.0))
+                        .bg(field_bg)
+                        .flex()
+                        .items_center()
+                        .text_size(px(10.5))
+                        .text_color(text_mut)
+                        .child(
+                            if node_field_str(node, "model").is_empty() {
+                                tr_str(lang, "自动模型", "Auto")
+                            } else {
+                                node_field_str(node, "model")
+                            }
+                            .to_string(),
+                        ),
+                );
+
+            card_inner = card_inner
+                .child(render_inline_field(
+                    "task",
+                    tr_str(lang, "输入智能体任务指令…", "Describe what the agent should do…"),
+                    64.0,
+                    cx,
+                ))
+                .child(pills_row);
+
+            if picker_is("agent") && !state.available_agents.is_empty() {
+                let mut opts = div().flex().flex_wrap().gap(px(4.0));
+                for (aid, aname) in state.available_agents.iter().take(6) {
+                    let active = cur_aid == aid;
+                    let a_set = on_action.clone();
+                    let nid_s = node.id.clone();
+                    let aid_c = aid.clone();
+                    opts = opts.child(
+                        div()
+                            .id(SharedString::from(format!("wfn-apick-{}-{aid}", node.id)))
+                            .cursor_pointer()
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(if active { cta_bg } else { field_bg })
+                            .text_size(px(11.0))
+                            .text_color(if active { cta_fg } else { text_sec })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a_set(
+                                        this,
+                                        WorkflowUiAction::SetNodeFieldValue {
+                                            node_id: nid_s.clone(),
+                                            field_key: "agentId".to_string(),
+                                            value: aid_c.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(aname.clone()),
+                    );
+                }
+                card_inner = card_inner.child(opts);
+            }
+
+            card_inner = card_inner.child(render_card_run_btn(
+                tr_str(lang, "运行步骤", "Run step"),
+                cx,
+            ));
+        }
+        WorkflowNodeKind::Llm => {
+            let cur_model = node_field_str(node, "model");
+            let cur_effort = node_field_str(node, "effort");
+            let a_mtog = on_action.clone();
+            let nid_m = node.id.clone();
+            card_inner = card_inner
+                .child(render_inline_field(
+                    "prompt",
+                    tr_str(lang, "输入大模型提示词…", "Write instructions for the model…"),
+                    64.0,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("wfn-llm-model-{}", node.id)))
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .rounded(px(999.0))
+                                .bg(field_bg)
+                                .border_1()
+                                .border_color(border_hair)
+                                .when(!read_only, |el| {
+                                    el.cursor_pointer()
+                                        .hover(move |s| s.bg(bg_hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                a_mtog(
+                                                    this,
+                                                    WorkflowUiAction::ToggleNodePicker {
+                                                        node_id: nid_m.clone(),
+                                                        key: "model".to_string(),
+                                                    },
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_size(px(11.0))
+                                .text_color(text_pri)
+                                .child(if cur_model.is_empty() {
+                                    tr_str(lang, "自动模型", "Auto model").to_string()
+                                } else {
+                                    cur_model.to_string()
+                                })
+                                .child(tg_icon_rgba(IconName::ChevronDown, 10.0, text_mut)),
+                        )
+                        .when(!cur_effort.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .h(px(24.0))
+                                    .px(px(7.0))
+                                    .rounded(px(999.0))
+                                    .bg(field_bg)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.5))
+                                    .text_color(text_mut)
+                                    .child(cur_effort.to_string()),
+                            )
+                        }),
+                );
+
+            if picker_is("model") {
+                let mut opts = div().flex().flex_wrap().gap(px(4.0));
+                for model_id in ["gpt-5.4", "claude-sonnet-4-6", "gemini-2.5-pro", "deepseek-r1"] {
+                    let active = cur_model == model_id;
+                    let a_set = on_action.clone();
+                    let nid_s = node.id.clone();
+                    opts = opts.child(
+                        div()
+                            .id(SharedString::from(format!("wfn-mopt-{}-{model_id}", node.id)))
+                            .cursor_pointer()
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(if active { cta_bg } else { field_bg })
+                            .text_size(px(11.0))
+                            .text_color(if active { cta_fg } else { text_sec })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a_set(
+                                        this,
+                                        WorkflowUiAction::SetNodeFieldValue {
+                                            node_id: nid_s.clone(),
+                                            field_key: "model".to_string(),
+                                            value: model_id.to_string(),
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(model_id),
+                    );
+                }
+                card_inner = card_inner.child(opts);
+            }
+
+            card_inner = card_inner.child(render_card_run_btn(tr_str(lang, "运行", "Run"), cx));
+        }
+        WorkflowNodeKind::Prompt => {
+            card_inner = card_inner.child(render_inline_field(
+                "text",
+                tr_str(lang, "输入提示词文本…", "Write prompt text…"),
+                78.0,
+                cx,
+            ));
+        }
+        WorkflowNodeKind::Condition => {
+            let taken = hud_step.and_then(|s| s.branch);
+            let branch_row = |br: WorkflowBranch, label: &'static str, col: Rgba, cx: &mut Context<V>| {
+                let a_start = on_action.clone();
+                let nid_b = node.id.clone();
+                let is_taken = taken == Some(br);
+                div()
+                    .relative()
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(if is_taken { Rgba { a: 0.14, ..col } } else { field_bg })
+                    .border_1()
+                    .border_color(if is_taken { col } else { border_hair })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_taken { col } else { text_pri })
+                            .child(label)
+                            .when(is_taken, |el| {
+                                el.child(tg_icon_rgba(IconName::SelectCheck, 11.0, col))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("wfn-out-{}-{}", node.id, br.as_str())))
+                            .cursor_pointer()
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded_full()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(col)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a_start(
+                                        this,
+                                        WorkflowUiAction::StartConnectFrom {
+                                            node_id: nid_b.clone(),
+                                            port_type: WorkflowPortType::Text,
+                                            branch: Some(br),
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(col)),
+                    )
+            };
+
+            card_inner = card_inner
+                .child(render_inline_field(
+                    "rule",
+                    tr_str(lang, "输入判断条件（是 / 否）…", "Write yes/no condition rule…"),
+                    52.0,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(branch_row(
+                            WorkflowBranch::Yes,
+                            tr_str(lang, "是", "Yes"),
+                            success,
+                            cx,
+                        ))
+                        .child(branch_row(
+                            WorkflowBranch::No,
+                            tr_str(lang, "否", "No"),
+                            danger,
+                            cx,
+                        )),
+                )
+                .child(render_card_run_btn(tr_str(lang, "运行", "Run"), cx));
+        }
+        WorkflowNodeKind::Approval => {
+            let approval_pair = state
+                .pending_approval
+                .as_ref()
+                .filter(|(_, nid)| nid == &node.id)
+                .cloned();
+            card_inner = card_inner.child(render_inline_field(
+                "question",
+                tr_str(lang, "输入需要人工确认的问题…", "What should the reviewer approve?"),
+                56.0,
+                cx,
+            ));
+            if let Some((run_id, appr_nid)) = approval_pair {
+                let a_ok = on_action.clone();
+                let a_no = on_action.clone();
+                let r1 = run_id.clone();
+                let n1 = appr_nid.clone();
+                card_inner = card_inner.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("wfn-node-approve-{}", node.id)))
+                                .cursor_pointer()
+                                .flex_1()
+                                .h(px(30.0))
+                                .rounded(px(8.0))
+                                .bg(cta_bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cta_fg)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        a_ok(
+                                            this,
+                                            WorkflowUiAction::DecideApproval {
+                                                run_id: r1.clone(),
+                                                node_id: n1.clone(),
+                                                approve: true,
+                                            },
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(tr_str(lang, "批准", "Approve")),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("wfn-node-reject-{}", node.id)))
+                                .cursor_pointer()
+                                .flex_1()
+                                .h(px(30.0))
+                                .rounded(px(8.0))
+                                .bg(field_bg)
+                                .border_1()
+                                .border_color(danger)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(danger)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        a_no(
+                                            this,
+                                            WorkflowUiAction::DecideApproval {
+                                                run_id: run_id.clone(),
+                                                node_id: appr_nid.clone(),
+                                                approve: false,
+                                            },
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(tr_str(lang, "拒绝", "Reject")),
+                        ),
+                );
+            }
+        }
+        WorkflowNodeKind::Output => {
+            let cur_target = {
+                let raw = node_field_str(node, "target");
+                if raw.is_empty() { "notify" } else { raw }
+            };
+            let target_lbl = OUTPUT_TARGETS
+                .iter()
+                .find(|(k, _, _)| *k == cur_target)
+                .map(|(_, z, e)| if is_zh { *z } else { *e })
+                .unwrap_or(cur_target);
+            let a_otog = on_action.clone();
+            let nid_o = node.id.clone();
+
+            let mut target_box = div()
+                .rounded(px(10.0))
+                .bg(field_bg)
+                .border_1()
+                .border_color(border_hair)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("wfn-out-pick-{}", node.id)))
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .when(!read_only, |el| {
+                            el.cursor_pointer()
+                                .hover(move |s| s.bg(bg_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        a_otog(
+                                            this,
+                                            WorkflowUiAction::ToggleNodePicker {
+                                                node_id: nid_o.clone(),
+                                                key: "target".to_string(),
+                                            },
+                                            cx,
+                                        );
+                                    }),
+                                )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(text_mut)
+                                .child(tr_str(lang, "发送到", "Deliver to")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(text_pri)
+                                .child(target_lbl.to_string())
+                                .child(tg_icon_rgba(IconName::ChevronDown, 11.0, text_mut)),
+                        ),
+                );
+            if picker_is("target") {
+                let mut opts = div()
+                    .p(px(4.0))
+                    .border_t_1()
+                    .border_color(border_hair)
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.0));
+                for &(val, z, e) in &OUTPUT_TARGETS {
+                    let active = cur_target == val;
+                    let a_set = on_action.clone();
+                    let nid_s = node.id.clone();
+                    opts = opts.child(
+                        div()
+                            .id(SharedString::from(format!("wfn-oopt-{}-{val}", node.id)))
+                            .cursor_pointer()
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(if active { cta_bg } else { card_bg })
+                            .text_size(px(11.0))
+                            .text_color(if active { cta_fg } else { text_sec })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a_set(
+                                        this,
+                                        WorkflowUiAction::SetNodeFieldValue {
+                                            node_id: nid_s.clone(),
+                                            field_key: "target".to_string(),
+                                            value: val.to_string(),
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(if is_zh { z } else { e }),
+                    );
+                }
+                target_box = target_box.child(opts);
+            }
+
+            let out_field = if !node_field_str(node, "title").is_empty() && node_field_str(node, "message").is_empty() {
+                "title"
+            } else {
+                "message"
+            };
+            card_inner = card_inner
+                .child(target_box)
+                .child(render_inline_field(
+                    out_field,
+                    tr_str(lang, "输出标题或消息内容…", "Title or message to send…"),
+                    44.0,
+                    cx,
+                ))
+                .child(render_card_run_btn(tr_str(lang, "运行", "Run"), cx));
+        }
+        WorkflowNodeKind::Image => {
+            let media = {
+                let raw = node_field_str(node, "media");
+                if raw.is_empty() { "image" } else { raw }
+            };
+            let aspect = {
+                let raw = node_field_str(node, "aspect");
+                if raw.is_empty() { "1:1" } else { raw }
+            };
+            let a_med = on_action.clone();
+            let nid_m = node.id.clone();
+            let next_media = if media == "video" { "image" } else { "video" };
+
+            let mut aspect_row = div().flex().items_center().gap(px(4.0)).child(
+                div()
+                    .id(SharedString::from(format!("wfn-img-med-{}", node.id)))
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .rounded(px(999.0))
+                    .bg(field_bg)
+                    .when(!read_only, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| s.bg(bg_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a_med(
+                                        this,
+                                        WorkflowUiAction::SetNodeFieldValue {
+                                            node_id: nid_m.clone(),
+                                            field_key: "media".to_string(),
+                                            value: next_media.to_string(),
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            )
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(10.5))
+                    .text_color(text_pri)
+                    .child(tg_icon_rgba(
+                        if media == "video" {
+                            IconName::WorkflowFilm
+                        } else {
+                            IconName::WorkflowImage
+                        },
+                        11.0,
+                        kind_accent,
+                    ))
+                    .child(if media == "video" {
+                        tr_str(lang, "视频", "Video")
+                    } else {
+                        tr_str(lang, "图片", "Image")
+                    }),
+            );
+            for ratio in ["1:1", "16:9", "9:16"] {
+                let active = aspect == ratio;
+                let a_ar = on_action.clone();
+                let nid_ar = node.id.clone();
+                aspect_row = aspect_row.child(
+                    div()
+                        .id(SharedString::from(format!("wfn-img-ar-{}-{ratio}", node.id)))
+                        .h(px(22.0))
+                        .px(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(if active { cta_bg } else { field_bg })
+                        .when(!read_only, |el| {
+                            el.cursor_pointer().on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a_ar(
+                                        this,
+                                        WorkflowUiAction::SetNodeFieldValue {
+                                            node_id: nid_ar.clone(),
+                                            field_key: "aspect".to_string(),
+                                            value: ratio.to_string(),
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            )
+                        })
+                        .flex()
+                        .items_center()
+                        .text_size(px(10.5))
+                        .text_color(if active { cta_fg } else { text_mut })
+                        .child(ratio),
+                );
+            }
+
+            card_inner = card_inner
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(64.0))
+                        .rounded(px(9.0))
+                        .bg(Rgba { r: 0.05, g: 0.05, b: 0.06, a: 0.72 })
+                        .border_1()
+                        .border_color(border_hair)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.0))
+                        .child(tg_icon_rgba(
+                            if media == "video" {
+                                IconName::WorkflowFilm
+                            } else {
+                                IconName::WorkflowImage
+                            },
+                            18.0,
+                            Rgba { a: 0.7, ..kind_accent },
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(text_mut)
+                                .child(aspect.to_string()),
+                        ),
+                )
+                .child(aspect_row)
+                .child(render_inline_field(
+                    "prompt",
+                    tr_str(lang, "描述要生成的画面…", "Describe the image or video…"),
+                    46.0,
+                    cx,
+                ))
+                .child(render_card_run_btn(tr_str(lang, "生成", "Generate"), cx));
+        }
+        WorkflowNodeKind::Asset => {
+            card_inner = card_inner.child(render_inline_field(
+                "fileId",
+                tr_str(lang, "输入素材路径或文件 ID…", "File path or asset ID…"),
+                52.0,
+                cx,
+            ));
+        }
+        WorkflowNodeKind::Note => {
+            card_inner = card_inner.child(render_inline_field(
+                "text",
+                tr_str(lang, "写下便签内容…", "Write a sticky note…"),
+                96.0,
+                cx,
+            ));
+            if selected && !read_only {
+                let mut tones = div().flex().items_center().gap(px(5.0));
+                for hex in NOTE_TONES {
+                    let a_t = on_action.clone();
+                    let nid_n = node.id.clone();
+                    let hs = hex.to_string();
+                    tones = tones.child(
+                        div()
+                            .id(SharedString::from(format!("wfn-ntone-{}-{hex}", node.id)))
+                            .cursor_pointer()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .rounded_full()
+                            .bg(parse_hex_rgb(hex, 0xe5a50a))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a_t(
+                                        this,
+                                        WorkflowUiAction::SetNodeFieldValue {
+                                            node_id: nid_n.clone(),
+                                            field_key: "tone".to_string(),
+                                            value: hs.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            ),
+                    );
+                }
+                card_inner = card_inner.child(tones);
+            }
+        }
+        WorkflowNodeKind::Shape => {
+            card_inner = card_inner.child(render_inline_field(
+                "text",
+                tr_str(lang, "输入区块标签…", "Shape label…"),
+                68.0,
+                cx,
+            ));
+        }
+        WorkflowNodeKind::Text => {
+            card_inner = card_inner.child(render_inline_field(
+                "text",
+                tr_str(lang, "画布标题文本…", "Canvas text…"),
+                36.0,
+                cx,
+            ));
+        }
     }
 
-    let mut out_ports = div().flex().items_center().gap(px(4.0));
-    if node.kind == WorkflowNodeKind::Condition {
-        let success = pal_rgba(palette, "--openbot-success", 0x31cf76);
-        let danger = pal_rgba(palette, "--openbot-danger", 0xfd2f3b);
-        for (br, lbl, col) in [
-            (WorkflowBranch::Yes, tr_str(lang, "是", "Yes"), success),
-            (WorkflowBranch::No, tr_str(lang, "否", "No"), danger),
-        ] {
-            let a_start = on_action.clone();
-            let nid = node.id.clone();
-            out_ports = out_ports.child(
+    // Inline `ResultField` preview when a step has output
+    if let Some(step) = hud_step {
+        if let Some(ref preview) = step.output_preview {
+            if !preview.trim().is_empty() {
+                let clipped: String = if preview.chars().count() > 96 {
+                    format!("{}…", preview.chars().take(95).collect::<String>())
+                } else {
+                    preview.clone()
+                };
+                let sc = step_status_color(step.status, palette);
+                card_inner = card_inner.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(Rgba { a: 0.10, ..sc })
+                        .border_1()
+                        .border_color(Rgba { a: 0.24, ..sc })
+                        .text_size(px(11.0))
+                        .line_height(px(15.0))
+                        .text_color(text_sec)
+                        .child(clipped),
+                );
+            }
+        }
+    }
+
+    // 4. External circular `.wfn-ports` outside left & right card edges
+    let mut card_shell = div().relative().w_full().child(card_inner);
+
+    if !ports.inputs.is_empty() {
+        let mut left_col = div()
+            .absolute()
+            .left(px(-13.0))
+            .top(px(0.0))
+            .bottom(px(0.0))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(6.0));
+        for (pi, &p) in ports.inputs.iter().enumerate() {
+            let a_conn = on_action.clone();
+            let target_id = node.id.clone();
+            let pc = port_color(p, palette);
+            left_col = left_col.child(
                 div()
-                    .id(SharedString::from(format!("wfn-out-{}-{}", node.id, br.as_str())))
+                    .id(SharedString::from(format!("wfn-in-{}-{pi}", node.id)))
                     .cursor_pointer()
-                    .px(px(7.0))
-                    .py(px(1.5))
-                    .rounded(px(999.0))
-                    .bg(Rgba { a: 0.16, ..col })
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded_full()
+                    .bg(if is_connecting_target {
+                        Rgba { a: 0.26, ..pc }
+                    } else {
+                        bg_glass
+                    })
                     .border_1()
-                    .border_color(col)
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(col)
+                    .border_color(if is_connecting_target { pc } else { border_strong })
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            a_start(
+                            a_conn(
                                 this,
-                                WorkflowUiAction::StartConnectFrom {
-                                    node_id: nid.clone(),
-                                    port_type: WorkflowPortType::Text,
-                                    branch: Some(br),
+                                WorkflowUiAction::CompleteConnectTo {
+                                    target_node_id: target_id.clone(),
                                 },
                                 cx,
                             );
                         }),
                     )
-                    .child(format!("{lbl} ●")),
+                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(pc)),
             );
         }
-    } else {
+        card_shell = card_shell.child(left_col);
+    }
+
+    if node.kind != WorkflowNodeKind::Condition && !ports.outputs.is_empty() {
+        let mut right_col = div()
+            .absolute()
+            .right(px(-13.0))
+            .top(px(0.0))
+            .bottom(px(0.0))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(6.0));
         for (pi, &p) in ports.outputs.iter().enumerate() {
             let a_start = on_action.clone();
             let nid = node.id.clone();
             let pc = port_color(p, palette);
-            out_ports = out_ports.child(
+            right_col = right_col.child(
                 div()
                     .id(SharedString::from(format!("wfn-out-{}-{pi}", node.id)))
                     .cursor_pointer()
-                    .px(px(6.0))
-                    .py(px(1.5))
-                    .rounded(px(999.0))
-                    .bg(field_bg)
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded_full()
+                    .bg(bg_glass)
                     .border_1()
-                    .border_color(pc)
-                    .text_size(px(9.5))
-                    .text_color(pc)
+                    .border_color(border_strong)
+                    .hover(move |s| s.border_color(pc))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -4982,149 +7285,11 @@ fn render_interactive_node_card<V: 'static>(
                             );
                         }),
                     )
-                    .child(format!("{} ●", p.as_str())),
+                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(pc)),
             );
         }
+        card_shell = card_shell.child(right_col);
     }
-
-    // Inline approval buttons right on Approval node card when paused at this node
-    let approval_pair = state
-        .pending_approval
-        .as_ref()
-        .filter(|(_, nid)| nid == &node.id)
-        .cloned();
-
-    let mut card = div()
-        .w_full()
-        .min_h(px(sh - 22.0))
-        .p(px(8.0))
-        .rounded(px(16.0))
-        .bg(card_bg)
-        .border_1()
-        .border_color(border_col)
-        .flex()
-        .flex_col()
-        .justify_between()
-        .gap(px(7.0))
-        .child(
-            div()
-                .w_full()
-                .p(px(9.0))
-                .rounded(px(10.0))
-                .bg(field_bg)
-                .text_size(px(12.0))
-                .text_color(text_sec)
-                .child(node_summary_text(node)),
-        );
-
-    if let Some((run_id, appr_nid)) = approval_pair {
-        let success = pal_rgba(palette, "--openbot-success", 0x31cf76);
-        let danger = pal_rgba(palette, "--openbot-danger", 0xfd2f3b);
-        let a_ok = on_action.clone();
-        let a_no = on_action.clone();
-        let r1 = run_id.clone();
-        let n1 = appr_nid.clone();
-        card = card.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("wfn-node-approve-{}", node.id)))
-                        .cursor_pointer()
-                        .flex_1()
-                        .py(px(5.0))
-                        .rounded(px(8.0))
-                        .bg(success)
-                        .flex()
-                        .justify_center()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0x0b160e))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                a_ok(
-                                    this,
-                                    WorkflowUiAction::DecideApproval {
-                                        run_id: r1.clone(),
-                                        node_id: n1.clone(),
-                                        approve: true,
-                                    },
-                                    cx,
-                                );
-                            }),
-                        )
-                        .child(tr_str(lang, "批准", "Approve")),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("wfn-node-reject-{}", node.id)))
-                        .cursor_pointer()
-                        .flex_1()
-                        .py(px(5.0))
-                        .rounded(px(8.0))
-                        .bg(field_bg)
-                        .border_1()
-                        .border_color(danger)
-                        .flex()
-                        .justify_center()
-                        .text_size(px(11.5))
-                        .text_color(danger)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                a_no(
-                                    this,
-                                    WorkflowUiAction::DecideApproval {
-                                        run_id: run_id.clone(),
-                                        node_id: appr_nid.clone(),
-                                        approve: false,
-                                    },
-                                    cx,
-                                );
-                            }),
-                        )
-                        .child(tr_str(lang, "拒绝", "Reject")),
-                ),
-        );
-    } else if let Some(step) = hud_step {
-        if let Some(ref preview) = step.output_preview {
-            if !preview.trim().is_empty() {
-                let clipped: String = if preview.chars().count() > 72 {
-                    format!("{}…", preview.chars().take(71).collect::<String>())
-                } else {
-                    preview.clone()
-                };
-                card = card.child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(4.0))
-                        .rounded(px(8.0))
-                        .bg(Rgba {
-                            a: 0.1,
-                            ..step_status_color(step.status, palette)
-                        })
-                        .text_size(px(10.5))
-                        .text_color(text_sec)
-                        .child(clipped),
-                );
-            }
-        }
-    }
-
-    card = card.child(
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(6.0))
-            .child(in_ports)
-            .child(out_ports),
-    );
 
     let nd = on_node_down.clone();
     let nid_down = node.id.clone();
@@ -5152,431 +7317,9 @@ fn render_interactive_node_card<V: 'static>(
                 );
             }),
         )
+        .when_some(floating_toolbar, |el, tb| el.child(tb))
         .child(external_label)
-        .child(card)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_selected_node_inspector<V: 'static>(
-    node: &WorkflowNode,
-    state: &WorkflowCanvasState,
-    palette: &OpenBotPalette,
-    lang: &str,
-    read_only: bool,
-    bg_surface: Rgba,
-    bg_raised: Rgba,
-    bg_hover: Rgba,
-    border_hair: Rgba,
-    border_strong: Rgba,
-    text_pri: Rgba,
-    text_sec: Rgba,
-    text_mut: Rgba,
-    accent: Rgba,
-    danger: Rgba,
-    cx: &mut Context<V>,
-    on_action: &Rc<dyn Fn(&mut V, WorkflowUiAction, &mut Context<V>)>,
-) -> Stateful<Div> {
-    let is_zh = lang.starts_with("zh");
-    let (field_key, lbl_zh, lbl_en) = primary_editable_field(node.kind);
-    let field_label = if is_zh { lbl_zh } else { lbl_en };
-    let editing_this = matches!(
-        &state.active_text_input,
-        WorkflowTextInputTarget::EditNodeField { node_id, field_key: fk }
-            if node_id == &node.id && fk == field_key
-    );
-    let current_text = if editing_this {
-        format!("{}|", state.input_buffer)
-    } else {
-        match node.fields.get(field_key) {
-            Some(WorkflowFieldValue::Text(s)) if !s.is_empty() => s.clone(),
-            _ => tr_str(lang, "点击输入内容…", "Click to edit…").to_string(),
-        }
-    };
-
-    let a_edit = on_action.clone();
-    let a_commit = on_action.clone();
-    let a_run_from = on_action.clone();
-    let a_dup = on_action.clone();
-    let a_lock = on_action.clone();
-    let a_disc = on_action.clone();
-    let a_del = on_action.clone();
-    let nid_edit = node.id.clone();
-    let nid_run = node.id.clone();
-    let nid_disc = node.id.clone();
-    let is_locked = node.locked == Some(true);
-
-    let mut panel = div()
-        .id("wfn-node-inspector")
-        .absolute()
-        .top(px(62.0))
-        .right(px(14.0))
-        .w(px(268.0))
-        .p(px(12.0))
-        .rounded(px(14.0))
-        .bg(bg_surface)
-        .border_1()
-        .border_color(border_strong)
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(tg_icon_rgba(
-                            node_kind_icon(node.kind),
-                            14.0,
-                            node_kind_accent(node.kind, palette),
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(text_pri)
-                                .child(localized_kind_label(node.kind, lang)),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(text_mut)
-                        .child(node.id.clone()),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(5.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(text_mut)
-                                .child(field_label),
-                        )
-                        .when(editing_this, |el| {
-                            el.child(
-                                div()
-                                    .id("wfn-insp-save-field")
-                                    .cursor_pointer()
-                                    .text_size(px(11.0))
-                                    .text_color(accent)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            a_commit(this, WorkflowUiAction::CommitTextInput, cx);
-                                        }),
-                                    )
-                                    .child(tr_str(lang, "保存 (Enter)", "Save")),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .id("wfn-insp-field-box")
-                        .min_h(px(54.0))
-                        .p(px(8.0))
-                        .rounded(px(9.0))
-                        .bg(bg_raised)
-                        .border_1()
-                        .border_color(if editing_this { accent } else { border_hair })
-                        .when(!read_only, |el| {
-                            el.cursor_text().on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    a_edit(
-                                        this,
-                                        WorkflowUiAction::StartEditNodeField {
-                                            node_id: nid_edit.clone(),
-                                            field_key: field_key.to_string(),
-                                        },
-                                        cx,
-                                    );
-                                }),
-                            )
-                        })
-                        .text_size(px(12.0))
-                        .text_color(text_sec)
-                        .child(current_text),
-                ),
-        );
-
-    // Quick option pills for Trigger / Output / Agent
-    if !read_only && node.kind == WorkflowNodeKind::Trigger {
-        let cur = match node.fields.get("trigger") {
-            Some(WorkflowFieldValue::Text(s)) => s.as_str(),
-            _ => "manual",
-        };
-        let mut pills = div().flex().flex_wrap().gap(px(5.0));
-        for (val, lbl_z, lbl_e) in [
-            ("manual", "手动", "Manual"),
-            ("schedule", "定时", "Schedule"),
-            ("webhook", "Webhook", "Webhook"),
-            ("github", "GitHub", "GitHub"),
-        ] {
-            let active = cur == val;
-            let a_set = on_action.clone();
-            let nid = node.id.clone();
-            pills = pills.child(
-                div()
-                    .id(SharedString::from(format!("wfn-trig-opt-{val}")))
-                    .cursor_pointer()
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(6.0))
-                    .bg(if active { accent } else { bg_raised })
-                    .text_size(px(11.0))
-                    .text_color(if active { rgb(0xffffff) } else { text_sec })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            a_set(
-                                this,
-                                WorkflowUiAction::SetNodeFieldValue {
-                                    node_id: nid.clone(),
-                                    field_key: "trigger".to_string(),
-                                    value: val.to_string(),
-                                },
-                                cx,
-                            );
-                        }),
-                    )
-                    .child(if is_zh { lbl_z } else { lbl_e }),
-            );
-        }
-        panel = panel.child(pills);
-    } else if !read_only && node.kind == WorkflowNodeKind::Output {
-        let cur = match node.fields.get("target") {
-            Some(WorkflowFieldValue::Text(s)) => s.as_str(),
-            _ => "notify",
-        };
-        let mut pills = div().flex().flex_wrap().gap(px(5.0));
-        for (val, lbl_z, lbl_e) in [
-            ("notify", "通知", "Notify"),
-            ("chat-channel", "频道", "Channel"),
-            ("telegram", "Telegram", "Telegram"),
-            ("github", "GitHub", "GitHub"),
-        ] {
-            let active = cur == val;
-            let a_set = on_action.clone();
-            let nid = node.id.clone();
-            pills = pills.child(
-                div()
-                    .id(SharedString::from(format!("wfn-out-opt-{val}")))
-                    .cursor_pointer()
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(6.0))
-                    .bg(if active { accent } else { bg_raised })
-                    .text_size(px(11.0))
-                    .text_color(if active { rgb(0xffffff) } else { text_sec })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            a_set(
-                                this,
-                                WorkflowUiAction::SetNodeFieldValue {
-                                    node_id: nid.clone(),
-                                    field_key: "target".to_string(),
-                                    value: val.to_string(),
-                                },
-                                cx,
-                            );
-                        }),
-                    )
-                    .child(if is_zh { lbl_z } else { lbl_e }),
-            );
-        }
-        panel = panel.child(pills);
-    } else if !read_only
-        && node.kind == WorkflowNodeKind::Agent
-        && !state.available_agents.is_empty()
-    {
-        let cur = node.agent_id().unwrap_or("");
-        let mut pills = div().flex().flex_wrap().gap(px(5.0));
-        for (aid, aname) in state.available_agents.iter().take(6) {
-            let active = cur == aid;
-            let a_set = on_action.clone();
-            let nid = node.id.clone();
-            let aid_c = aid.clone();
-            pills = pills.child(
-                div()
-                    .id(SharedString::from(format!("wfn-agent-opt-{aid}")))
-                    .cursor_pointer()
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(6.0))
-                    .bg(if active { accent } else { bg_raised })
-                    .text_size(px(11.0))
-                    .text_color(if active { rgb(0xffffff) } else { text_sec })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            a_set(
-                                this,
-                                WorkflowUiAction::SetNodeFieldValue {
-                                    node_id: nid.clone(),
-                                    field_key: "agentId".to_string(),
-                                    value: aid_c.clone(),
-                                },
-                                cx,
-                            );
-                        }),
-                    )
-                    .child(aname.clone()),
-            );
-        }
-        panel = panel.child(pills);
-    }
-
-    if !read_only {
-        panel = panel
-            .child(div().h(px(1.0)).bg(border_hair))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(6.0))
-                    .when(node.kind.is_step(), |el| {
-                        el.child(
-                            div()
-                                .id("wfn-insp-run-step")
-                                .cursor_pointer()
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(7.0))
-                                .bg(bg_raised)
-                                .hover(move |s| s.bg(bg_hover))
-                                .text_size(px(11.5))
-                                .text_color(text_pri)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        a_run_from(
-                                            this,
-                                            WorkflowUiAction::RunWorkflow {
-                                                from_node_id: Some(nid_run.clone()),
-                                            },
-                                            cx,
-                                        );
-                                    }),
-                                )
-                                .child(tr_str(lang, "▶ 从此运行", "▶ Run from here")),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("wfn-insp-dup")
-                            .cursor_pointer()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(7.0))
-                            .bg(bg_raised)
-                            .hover(move |s| s.bg(bg_hover))
-                            .text_size(px(11.5))
-                            .text_color(text_pri)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    a_dup(this, WorkflowUiAction::DuplicateSelected, cx);
-                                }),
-                            )
-                            .child(tr_str(lang, "复制", "Duplicate")),
-                    )
-                    .child(
-                        div()
-                            .id("wfn-insp-lock")
-                            .cursor_pointer()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(7.0))
-                            .bg(bg_raised)
-                            .hover(move |s| s.bg(bg_hover))
-                            .text_size(px(11.5))
-                            .text_color(text_pri)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    a_lock(this, WorkflowUiAction::ToggleLockSelected, cx);
-                                }),
-                            )
-                            .child(if is_locked {
-                                tr_str(lang, "解锁", "Unlock")
-                            } else {
-                                tr_str(lang, "锁定", "Lock")
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("wfn-insp-disconnect")
-                            .cursor_pointer()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(7.0))
-                            .bg(bg_raised)
-                            .hover(move |s| s.bg(bg_hover))
-                            .text_size(px(11.5))
-                            .text_color(text_mut)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    a_disc(
-                                        this,
-                                        WorkflowUiAction::DisconnectNodeEdges(nid_disc.clone()),
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .child(tr_str(lang, "断开连线", "Disconnect")),
-                    )
-                    .when(!is_locked, |el| {
-                        el.child(
-                            div()
-                                .id("wfn-insp-delete")
-                                .cursor_pointer()
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(7.0))
-                                .bg(bg_raised)
-                                .hover(move |s| s.bg(bg_hover))
-                                .text_size(px(11.5))
-                                .text_color(danger)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        a_del(this, WorkflowUiAction::DeleteSelected, cx);
-                                    }),
-                                )
-                                .child(tr_str(lang, "删除", "Delete")),
-                        )
-                    }),
-            );
-    }
-
-    panel
+        .child(card_shell)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5584,6 +7327,7 @@ fn render_bottom_tool_dock<V: 'static>(
     state: &WorkflowCanvasState,
     palette: &OpenBotPalette,
     lang: &str,
+    bg_glass: Rgba,
     bg_surface: Rgba,
     bg_raised: Rgba,
     bg_hover: Rgba,
@@ -5592,15 +7336,16 @@ fn render_bottom_tool_dock<V: 'static>(
     border_strong: Rgba,
     text_pri: Rgba,
     text_mut: Rgba,
+    cta_bg: Rgba,
+    cta_fg: Rgba,
     accent: Rgba,
-    on_accent: Rgba,
     cx: &mut Context<V>,
     on_action: &Rc<dyn Fn(&mut V, WorkflowUiAction, &mut Context<V>)>,
 ) -> Stateful<Div> {
     let mut container = div()
         .id("wfn-bottom-dock-wrap")
         .absolute()
-        .bottom(px(16.0))
+        .bottom(px(14.0))
         .left(px(0.0))
         .right(px(0.0))
         .flex()
@@ -5608,8 +7353,9 @@ fn render_bottom_tool_dock<V: 'static>(
         .items_center()
         .gap(px(8.0));
 
-    // Categorized `WorkflowAddMenu` popover directly above dock
+    // Searchable `WorkflowAddMenu` popover directly above dock with `.wfn-menu-icon` tinted tiles
     if state.add_menu_open {
+        let q = state.add_menu_query.trim().to_ascii_lowercase();
         let groups: [(&str, &[(&str, &str, WorkflowNodeKind, Option<&'static str>)]); 3] = [
             (
                 tr_str(lang, "输入", "Inputs"),
@@ -5640,7 +7386,7 @@ fn render_bottom_tool_dock<V: 'static>(
         let is_zh = lang.starts_with("zh");
         let mut pop = div()
             .id("wfn-add-node-popover")
-            .w(px(336.0))
+            .w(px(330.0))
             .p(px(10.0))
             .rounded(px(14.0))
             .bg(bg_surface)
@@ -5648,14 +7394,67 @@ fn render_bottom_tool_dock<V: 'static>(
             .border_color(border_strong)
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            .gap(px(9.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(bg_raised)
+                    .border_1()
+                    .border_color(if state.active_text_input == WorkflowTextInputTarget::SearchAddMenu {
+                        accent
+                    } else {
+                        border_hair
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(tg_icon_rgba(IconName::Search, 12.0, text_mut))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(12.0))
+                            .text_color(if state.add_menu_query.is_empty() {
+                                text_mut
+                            } else {
+                                text_pri
+                            })
+                            .child(if state.add_menu_query.is_empty() {
+                                tr_str(lang, "搜索要添加的节点…", "Search nodes to add…").to_string()
+                            } else {
+                                format!("{}|", state.add_menu_query)
+                            }),
+                    ),
+            );
 
+        let mut any_match = false;
         for (group_lbl, items) in groups {
+            let filtered: Vec<_> = items
+                .iter()
+                .copied()
+                .filter(|&(lz, le, _, _)| {
+                    q.is_empty()
+                        || lz.to_ascii_lowercase().contains(&q)
+                        || le.to_ascii_lowercase().contains(&q)
+                })
+                .collect();
+            if filtered.is_empty() {
+                continue;
+            }
+            any_match = true;
             let mut row = div().flex().flex_wrap().gap(px(6.0));
-            for &(lbl_z, lbl_e, kind, preset) in items {
+            for (lbl_z, lbl_e, kind, preset) in filtered {
                 let a_add = on_action.clone();
                 let icon_col = node_kind_accent(kind, palette);
+                let icon_name = if preset == Some("video") {
+                    IconName::WorkflowFilm
+                } else {
+                    node_kind_icon(kind)
+                };
                 row = row.child(
                     div()
                         .id(SharedString::from(format!(
@@ -5664,15 +7463,19 @@ fn render_bottom_tool_dock<V: 'static>(
                             preset.unwrap_or("std")
                         )))
                         .cursor_pointer()
-                        .px(px(9.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
+                        .pl(px(5.0))
+                        .pr(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(9.0))
                         .bg(bg_raised)
+                        .border_1()
+                        .border_color(border_hair)
                         .hover(move |s| s.bg(bg_hover))
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(7.0))
                         .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(text_pri)
                         .on_mouse_down(
                             MouseButton::Left,
@@ -5681,7 +7484,17 @@ fn render_bottom_tool_dock<V: 'static>(
                                 a_add(this, WorkflowUiAction::AddNode { kind, preset }, cx);
                             }),
                         )
-                        .child(tg_icon_rgba(node_kind_icon(kind), 13.0, icon_col))
+                        .child(
+                            div()
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(6.0))
+                                .bg(Rgba { a: 0.18, ..icon_col })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(tg_icon_rgba(icon_name, 13.0, icon_col)),
+                        )
                         .child(if is_zh { lbl_z } else { lbl_e }),
                 );
             }
@@ -5693,11 +7506,20 @@ fn render_bottom_tool_dock<V: 'static>(
                     .child(
                         div()
                             .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(text_mut)
                             .child(group_lbl),
                     )
                     .child(row),
+            );
+        }
+        if !any_match {
+            pop = pop.child(
+                div()
+                    .py(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(text_mut)
+                    .child(tr_str(lang, "没有匹配的节点类型", "No matching node kinds")),
             );
         }
         container = container.child(pop);
@@ -5711,17 +7533,17 @@ fn render_bottom_tool_dock<V: 'static>(
                 .h(px(36.0))
                 .px(px(6.0))
                 .rounded(px(12.0))
-                .bg(bg_surface)
+                .bg(bg_glass)
                 .border_1()
                 .border_color(border_strong)
                 .flex()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(3.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-            for (tool, lbl_z, lbl_e) in [
-                (WorkflowInkTool::Pen, "笔", "Pen"),
-                (WorkflowInkTool::Highlighter, "记号笔", "Marker"),
-                (WorkflowInkTool::Eraser, "橡皮擦", "Eraser"),
+            for (tool, icon) in [
+                (WorkflowInkTool::Pen, IconName::ComposePen),
+                (WorkflowInkTool::Highlighter, IconName::WorkflowHighlighter),
+                (WorkflowInkTool::Eraser, IconName::WorkflowEraser),
             ] {
                 let active = state.active_tool == tool;
                 let a_t = on_action.clone();
@@ -5729,15 +7551,14 @@ fn render_bottom_tool_dock<V: 'static>(
                     div()
                         .id(SharedString::from(format!("wfn-draw-{:?}", tool)))
                         .cursor_pointer()
-                        .h(px(26.0))
-                        .px(px(8.0))
+                        .w(px(28.0))
+                        .h(px(28.0))
                         .rounded(px(7.0))
                         .when(active, |el| el.bg(bg_active))
                         .when(!active, |el| el.hover(move |s| s.bg(bg_hover)))
                         .flex()
                         .items_center()
-                        .text_size(px(11.5))
-                        .text_color(if active { text_pri } else { text_mut })
+                        .justify_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -5745,7 +7566,7 @@ fn render_bottom_tool_dock<V: 'static>(
                                 a_t(this, WorkflowUiAction::SetTool(tool), cx);
                             }),
                         )
-                        .child(tr_str(lang, lbl_z, lbl_e)),
+                        .child(tg_icon_rgba(icon, 14.0, if active { text_pri } else { text_mut })),
                 );
             }
             sub = sub.child(div().w(px(1.0)).h(px(16.0)).mx(px(2.0)).bg(border_hair));
@@ -5757,8 +7578,8 @@ fn render_bottom_tool_dock<V: 'static>(
                     div()
                         .id(SharedString::from(format!("wfn-ink-{hex}")))
                         .cursor_pointer()
-                        .w(px(20.0))
-                        .h(px(20.0))
+                        .w(px(22.0))
+                        .h(px(22.0))
                         .rounded_full()
                         .border_1()
                         .border_color(if active { text_pri } else { border_hair })
@@ -5789,7 +7610,7 @@ fn render_bottom_tool_dock<V: 'static>(
                 .h(px(36.0))
                 .px(px(8.0))
                 .rounded(px(12.0))
-                .bg(bg_surface)
+                .bg(bg_glass)
                 .border_1()
                 .border_color(border_strong)
                 .flex()
@@ -5833,14 +7654,15 @@ fn render_bottom_tool_dock<V: 'static>(
                 .h(px(36.0))
                 .px(px(6.0))
                 .rounded(px(12.0))
-                .bg(bg_surface)
+                .bg(bg_glass)
                 .border_1()
                 .border_color(border_strong)
                 .flex()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(3.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
             for (kind_key, lbl_z, lbl_e) in SHAPE_KINDS {
+                let active = state.shape_kind == kind_key;
                 let a_set = on_action.clone();
                 let a_add = on_action.clone();
                 sub = sub.child(
@@ -5848,13 +7670,14 @@ fn render_bottom_tool_dock<V: 'static>(
                         .id(SharedString::from(format!("wfn-shape-{kind_key}")))
                         .cursor_pointer()
                         .h(px(26.0))
-                        .px(px(8.0))
+                        .px(px(7.0))
                         .rounded(px(7.0))
-                        .hover(move |s| s.bg(bg_hover))
+                        .when(active, |el| el.bg(bg_active))
+                        .when(!active, |el| el.hover(move |s| s.bg(bg_hover)))
                         .flex()
                         .items_center()
-                        .text_size(px(11.5))
-                        .text_color(text_pri)
+                        .text_size(px(11.0))
+                        .text_color(if active { text_pri } else { text_mut })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -5877,36 +7700,63 @@ fn render_bottom_tool_dock<V: 'static>(
                         .child(tr_str(lang, lbl_z, lbl_e)),
                 );
             }
+            sub = sub.child(div().w(px(1.0)).h(px(16.0)).mx(px(2.0)).bg(border_hair));
+            for hex in SHAPE_FILLS {
+                let active = state.shape_fill_hex.eq_ignore_ascii_case(hex);
+                let a_f = on_action.clone();
+                let hs = hex.to_string();
+                sub = sub.child(
+                    div()
+                        .id(SharedString::from(format!("wfn-sfill-{hex}")))
+                        .cursor_pointer()
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if active { text_pri } else { border_hair })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                a_f(this, WorkflowUiAction::SetShapeFill(hs.clone()), cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(10.0))
+                                .h(px(10.0))
+                                .rounded_full()
+                                .bg(parse_hex_rgb(hex, 0x3987e5)),
+                        ),
+                );
+            }
             container = container.child(sub);
         }
         WorkflowSubToolPanel::None => {}
     }
 
-    // Main floating tool dock pill (`wfn-hud-tools`)
-    let tool_btn = |id: &'static str,
-                    label: &'static str,
-                    active: bool,
-                    action: WorkflowUiAction,
-                    cx: &mut Context<V>| {
+    // Main floating frosted-glass icon tool dock (`wfn-hud-tools`, h: 44px, rounded: 16px)
+    let icon_tool_btn = |id: &'static str,
+                         icon: IconName,
+                         tint: Rgba,
+                         active: bool,
+                         action: WorkflowUiAction,
+                         cx: &mut Context<V>| {
         let cb = on_action.clone();
         div()
             .id(id)
             .cursor_pointer()
-            .h(px(30.0))
-            .px(px(9.0))
-            .rounded(px(8.0))
+            .w(px(32.0))
+            .h(px(32.0))
+            .rounded(px(9.0))
             .when(active, |el| el.bg(bg_active))
             .when(!active, |el| el.hover(move |s| s.bg(bg_hover)))
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(12.0))
-            .font_weight(if active {
-                FontWeight::MEDIUM
-            } else {
-                FontWeight::NORMAL
-            })
-            .text_color(if active { text_pri } else { text_mut })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -5914,66 +7764,78 @@ fn render_bottom_tool_dock<V: 'static>(
                     cb(this, action.clone(), cx);
                 }),
             )
-            .child(label)
+            .child(tg_icon_rgba(icon, 15.0, tint))
     };
 
+    let select_active = state.active_tool == WorkflowInkTool::Select
+        && state.sub_tool_panel == WorkflowSubToolPanel::None;
+    let pan_active = state.active_tool == WorkflowInkTool::Pan;
     let draw_active = matches!(
         state.active_tool,
         WorkflowInkTool::Pen | WorkflowInkTool::Highlighter | WorkflowInkTool::Eraser
     ) || state.sub_tool_panel == WorkflowSubToolPanel::Draw;
+    let ink_tint = parse_hex_rgb(&state.ink_color_hex, 0x42a0ff);
+    let note_tint = parse_hex_rgb(&state.note_tone_hex, 0xe5a50a);
+    let shape_tint = parse_hex_rgb(&state.shape_fill_hex, 0x3987e5);
     let a_add_menu = on_action.clone();
+
     let dock = div()
         .id("wfn-hud-tools")
-        .h(px(40.0))
+        .h(px(44.0))
         .px(px(6.0))
-        .rounded(px(14.0))
-        .bg(bg_surface)
+        .rounded(px(16.0))
+        .bg(bg_glass)
         .border_1()
         .border_color(border_strong)
         .flex()
         .items_center()
         .gap(px(3.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(tool_btn(
+        .child(icon_tool_btn(
             "wfn-tool-select",
-            tr_str(lang, "选择", "Select"),
-            state.active_tool == WorkflowInkTool::Select
-                && state.sub_tool_panel == WorkflowSubToolPanel::None,
+            IconName::WorkflowCursor,
+            if select_active { text_pri } else { text_mut },
+            select_active,
             WorkflowUiAction::SetTool(WorkflowInkTool::Select),
             cx,
         ))
-        .child(tool_btn(
+        .child(icon_tool_btn(
             "wfn-tool-pan",
-            tr_str(lang, "平移", "Pan"),
-            state.active_tool == WorkflowInkTool::Pan,
+            IconName::WorkflowHand,
+            if pan_active { text_pri } else { text_mut },
+            pan_active,
             WorkflowUiAction::SetTool(WorkflowInkTool::Pan),
             cx,
         ))
         .child(div().w(px(1.0)).h(px(18.0)).mx(px(2.0)).bg(border_hair))
-        .child(tool_btn(
+        .child(icon_tool_btn(
             "wfn-tool-draw",
-            tr_str(lang, "绘图", "Draw"),
+            IconName::ComposePen,
+            ink_tint,
             draw_active,
             WorkflowUiAction::ToggleSubToolPanel(WorkflowSubToolPanel::Draw),
             cx,
         ))
-        .child(tool_btn(
+        .child(icon_tool_btn(
             "wfn-tool-note",
-            tr_str(lang, "便签", "Note"),
+            IconName::WorkflowStickyNote,
+            note_tint,
             state.sub_tool_panel == WorkflowSubToolPanel::Note,
             WorkflowUiAction::ToggleSubToolPanel(WorkflowSubToolPanel::Note),
             cx,
         ))
-        .child(tool_btn(
+        .child(icon_tool_btn(
             "wfn-tool-shape",
-            tr_str(lang, "形状", "Shape"),
+            IconName::WorkflowShapes,
+            shape_tint,
             state.sub_tool_panel == WorkflowSubToolPanel::Shape,
             WorkflowUiAction::ToggleSubToolPanel(WorkflowSubToolPanel::Shape),
             cx,
         ))
-        .child(tool_btn(
+        .child(icon_tool_btn(
             "wfn-tool-text",
-            tr_str(lang, "文本", "Text"),
+            IconName::WorkflowType,
+            text_mut,
             false,
             WorkflowUiAction::AddNode {
                 kind: WorkflowNodeKind::Text,
@@ -5982,9 +7844,10 @@ fn render_bottom_tool_dock<V: 'static>(
             cx,
         ))
         .child(div().w(px(1.0)).h(px(18.0)).mx(px(2.0)).bg(border_hair))
-        .child(tool_btn(
+        .child(icon_tool_btn(
             "wfn-tool-search",
-            tr_str(lang, "搜索", "Search"),
+            IconName::Search,
+            if state.search_open { text_pri } else { text_mut },
             state.search_open,
             WorkflowUiAction::ToggleSearch,
             cx,
@@ -5993,17 +7856,17 @@ fn render_bottom_tool_dock<V: 'static>(
             div()
                 .id("wfn-tool-add-node")
                 .cursor_pointer()
-                .h(px(30.0))
-                .px(px(11.0))
-                .ml(px(2.0))
-                .rounded(px(9.0))
-                .bg(accent)
+                .h(px(32.0))
+                .px(px(12.0))
+                .ml(px(3.0))
+                .rounded(px(10.0))
+                .bg(cta_bg)
                 .flex()
                 .items_center()
-                .gap(px(4.0))
-                .text_size(px(12.0))
+                .gap(px(5.0))
+                .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(on_accent)
+                .text_color(cta_fg)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -6011,7 +7874,7 @@ fn render_bottom_tool_dock<V: 'static>(
                         a_add_menu(this, WorkflowUiAction::ToggleAddMenu, cx);
                     }),
                 )
-                .child("+")
+                .child(tg_icon_rgba(IconName::WorkflowPlus, 13.0, cta_fg))
                 .child(tr_str(lang, "添加节点", "Add node")),
         );
 
@@ -6021,16 +7884,18 @@ fn render_bottom_tool_dock<V: 'static>(
 #[allow(clippy::too_many_arguments)]
 fn render_zoom_menu_hud<V: 'static>(
     state: &WorkflowCanvasState,
-    lang: &str,
-    bg_surface: Rgba,
+    palette: &OpenBotPalette,
+    loop_set: &BTreeSet<String>,
+    _lang: &str,
+    bg_glass: Rgba,
     bg_hover: Rgba,
     bg_active: Rgba,
     border_hair: Rgba,
     border_strong: Rgba,
     text_pri: Rgba,
     text_mut: Rgba,
-    accent: Rgba,
-    on_accent: Rgba,
+    cta_bg: Rgba,
+    cta_fg: Rgba,
     cx: &mut Context<V>,
     on_action: &Rc<dyn Fn(&mut V, WorkflowUiAction, &mut Context<V>)>,
 ) -> Stateful<Div> {
@@ -6045,12 +7910,71 @@ fn render_zoom_menu_hud<V: 'static>(
     let mut wrap = div()
         .id("wfn-zoom-hud-wrap")
         .absolute()
-        .left(px(16.0))
-        .bottom(px(16.0))
+        .left(px(14.0))
+        .bottom(px(14.0))
         .flex()
         .flex_col()
         .items_start()
-        .gap(px(6.0));
+        .gap(px(8.0));
+
+    // Clickable `WorkflowMinimap` stacked directly above the bottom-left zoom bar (1:1 OpenBot)
+    if state.minimap_visible {
+        let mm_state = state.clone();
+        let mm_loops = loop_set.clone();
+        let mm_palette = palette.clone();
+        let vp_bounds = state.viewport_bounds.clone();
+        let a_pan = on_action.clone();
+        let mm_w = 184.0_f32;
+        let mm_h = 114.0_f32;
+        wrap = wrap.child(
+            div()
+                .id("wfn-minimap")
+                .w(px(mm_w))
+                .h(px(mm_h))
+                .rounded(px(12.0))
+                .bg(bg_glass)
+                .border_1()
+                .border_color(border_strong)
+                .overflow_hidden()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let (ox, oy, _, vh) = vp_bounds.get();
+                        let mm_origin_x = ox + 14.0;
+                        let mm_origin_y = oy + vh - 14.0 - 34.0 - 8.0 - mm_h;
+                        let local_x = (f32::from(ev.position.x) - mm_origin_x).clamp(0.0, mm_w);
+                        let local_y = (f32::from(ev.position.y) - mm_origin_y).clamp(0.0, mm_h);
+                        a_pan(
+                            this,
+                            WorkflowUiAction::ClickMinimapAt {
+                                local_x,
+                                local_y,
+                                width: mm_w,
+                                height: mm_h,
+                            },
+                            cx,
+                        );
+                    }),
+                )
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _cx| {
+                            paint_workflow_minimap(
+                                bounds,
+                                &mm_state,
+                                &mm_loops,
+                                &mm_palette,
+                                window,
+                            );
+                        },
+                    )
+                    .size_full(),
+                ),
+        );
+    }
 
     if state.zoom_menu_open {
         let mut presets = div().flex().items_center().gap(px(4.0));
@@ -6064,9 +7988,10 @@ fn render_zoom_menu_hud<V: 'static>(
                     .px(px(7.0))
                     .py(px(3.0))
                     .rounded(px(6.0))
-                    .bg(if cur { accent } else { bg_hover })
+                    .bg(if cur { cta_bg } else { bg_hover })
                     .text_size(px(11.0))
-                    .text_color(if cur { on_accent } else { text_pri })
+                    .font_weight(if cur { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                    .text_color(if cur { cta_fg } else { text_pri })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -6080,9 +8005,9 @@ fn render_zoom_menu_hud<V: 'static>(
         wrap = wrap.child(
             div()
                 .id("wfn-zoom-presets-pop")
-                .p(px(8.0))
-                .rounded(px(12.0))
-                .bg(bg_surface)
+                .p(px(7.0))
+                .rounded(px(11.0))
+                .bg(bg_glass)
                 .border_1()
                 .border_color(border_strong)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -6092,10 +8017,10 @@ fn render_zoom_menu_hud<V: 'static>(
 
     let bar = div()
         .id("wfn-hud-zoom")
-        .h(px(36.0))
+        .h(px(34.0))
         .px(px(4.0))
-        .rounded(px(12.0))
-        .bg(bg_surface)
+        .rounded(px(11.0))
+        .bg(bg_glass)
         .border_1()
         .border_color(border_strong)
         .flex()
@@ -6178,14 +8103,13 @@ fn render_zoom_menu_hud<V: 'static>(
             div()
                 .id("wfn-zoom-fit")
                 .cursor_pointer()
+                .w(px(26.0))
                 .h(px(26.0))
-                .px(px(7.0))
                 .rounded(px(7.0))
                 .hover(move |s| s.bg(bg_hover))
                 .flex()
                 .items_center()
-                .text_size(px(11.5))
-                .text_color(text_mut)
+                .justify_center()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -6193,21 +8117,20 @@ fn render_zoom_menu_hud<V: 'static>(
                         a_fit(this, WorkflowUiAction::FitToView, cx);
                     }),
                 )
-                .child(tr_str(lang, "适应", "Fit")),
+                .child(tg_icon_rgba(IconName::WorkflowScan, 13.0, text_mut)),
         )
         .when(can_tidy, |el| {
             el.child(
                 div()
                     .id("wfn-zoom-tidy")
                     .cursor_pointer()
+                    .w(px(26.0))
                     .h(px(26.0))
-                    .px(px(7.0))
                     .rounded(px(7.0))
                     .hover(move |s| s.bg(bg_hover))
                     .flex()
                     .items_center()
-                    .text_size(px(11.5))
-                    .text_color(text_mut)
+                    .justify_center()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -6215,22 +8138,21 @@ fn render_zoom_menu_hud<V: 'static>(
                             a_tidy(this, WorkflowUiAction::TidyLayout, cx);
                         }),
                     )
-                    .child(tr_str(lang, "整理", "Tidy")),
+                    .child(tg_icon_rgba(IconName::WorkflowNetwork, 13.0, text_mut)),
             )
         })
         .child(
             div()
                 .id("wfn-zoom-minimap")
                 .cursor_pointer()
+                .w(px(26.0))
                 .h(px(26.0))
-                .px(px(7.0))
                 .rounded(px(7.0))
                 .when(state.minimap_visible, |el| el.bg(bg_active))
                 .when(!state.minimap_visible, |el| el.hover(move |s| s.bg(bg_hover)))
                 .flex()
                 .items_center()
-                .text_size(px(11.5))
-                .text_color(if state.minimap_visible { text_pri } else { text_mut })
+                .justify_center()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -6238,7 +8160,11 @@ fn render_zoom_menu_hud<V: 'static>(
                         a_mm(this, WorkflowUiAction::ToggleMinimap, cx);
                     }),
                 )
-                .child(tr_str(lang, "小地图", "Map")),
+                .child(tg_icon_rgba(
+                    IconName::WorkflowMap,
+                    13.0,
+                    if state.minimap_visible { text_pri } else { text_mut },
+                )),
         );
 
     wrap.child(bar)
@@ -6247,8 +8173,9 @@ fn render_zoom_menu_hud<V: 'static>(
 #[allow(clippy::too_many_arguments)]
 fn render_workflow_search_popover<V: 'static>(
     state: &WorkflowCanvasState,
+    palette: &OpenBotPalette,
     lang: &str,
-    bg_surface: Rgba,
+    bg_glass: Rgba,
     bg_raised: Rgba,
     bg_hover: Rgba,
     border_strong: Rgba,
@@ -6265,6 +8192,7 @@ fn render_workflow_search_popover<V: 'static>(
         .iter()
         .filter(|n| {
             q.is_empty()
+                || display_step_name(n, lang).to_ascii_lowercase().contains(&q)
                 || n.id.to_ascii_lowercase().contains(&q)
                 || node_summary_text(n).to_ascii_lowercase().contains(&q)
                 || localized_kind_label(n.kind, lang)
@@ -6277,13 +8205,10 @@ fn render_workflow_search_popover<V: 'static>(
 
     let mut box_el = div()
         .id("wfn-search-popover")
-        .absolute()
-        .top(px(62.0))
-        .left(px(14.0))
-        .w(px(292.0))
+        .w(px(340.0))
         .p(px(10.0))
         .rounded(px(14.0))
-        .bg(bg_surface)
+        .bg(bg_glass)
         .border_1()
         .border_color(border_strong)
         .flex()
@@ -6302,6 +8227,7 @@ fn render_workflow_search_popover<V: 'static>(
                 .items_center()
                 .justify_between()
                 .gap(px(6.0))
+                .child(tg_icon_rgba(IconName::Search, 12.0, text_mut))
                 .child(
                     div()
                         .flex_1()
@@ -6350,17 +8276,18 @@ fn render_workflow_search_popover<V: 'static>(
         for node in matches {
             let nid = node.id.clone();
             let a_focus = on_action.clone();
+            let kind_col = node_kind_accent(node.kind, palette);
             box_el = box_el.child(
                 div()
                     .id(SharedString::from(format!("wfn-search-hit-{nid}")))
                     .cursor_pointer()
                     .px(px(8.0))
                     .py(px(6.0))
-                    .rounded(px(7.0))
+                    .rounded(px(8.0))
                     .hover(move |s| s.bg(bg_hover))
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
+                    .items_center()
+                    .gap(px(8.0))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -6370,26 +8297,52 @@ fn render_workflow_search_popover<V: 'static>(
                     )
                     .child(
                         div()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(6.0))
+                            .bg(Rgba { a: 0.18, ..kind_col })
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(text_pri)
-                            .child(localized_kind_label(node.kind, lang))
-                            .child(div().text_size(px(10.5)).text_color(text_mut).child(node.id.clone())),
+                            .justify_center()
+                            .child(tg_icon_rgba(node_kind_icon(node.kind), 12.0, kind_col)),
                     )
                     .child(
                         div()
-                            .truncate()
-                            .text_size(px(11.0))
-                            .text_color(text_mut)
-                            .child(node_summary_text(node)),
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(text_pri)
+                                    .child(display_step_name(node, lang)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(text_mut)
+                                    .child(node_summary_text(node)),
+                            ),
                     ),
             );
         }
     }
-    box_el
+
+    // Bottom-center floating directly above the tool dock (1:1 OpenBot `WorkflowSearch.tsx`)
+    div()
+        .id("wfn-search-popover-wrap")
+        .absolute()
+        .bottom(px(68.0))
+        .left(px(0.0))
+        .right(px(0.0))
+        .flex()
+        .justify_center()
+        .child(box_el)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6402,8 +8355,9 @@ fn render_folder_name_dialog<V: 'static>(
     border_strong: Rgba,
     text_pri: Rgba,
     text_mut: Rgba,
+    cta_bg: Rgba,
+    cta_fg: Rgba,
     accent: Rgba,
-    on_accent: Rgba,
     cx: &mut Context<V>,
     on_action: &Rc<dyn Fn(&mut V, WorkflowUiAction, &mut Context<V>)>,
 ) -> Stateful<Div> {
@@ -6421,7 +8375,7 @@ fn render_folder_name_dialog<V: 'static>(
             r: 0.0,
             g: 0.0,
             b: 0.0,
-            a: 0.32,
+            a: 0.36,
         })
         .flex()
         .items_center()
@@ -6493,10 +8447,10 @@ fn render_folder_name_dialog<V: 'static>(
                                 .px(px(12.0))
                                 .py(px(6.0))
                                 .rounded(px(8.0))
-                                .bg(accent)
+                                .bg(cta_bg)
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(on_accent)
+                                .text_color(cta_fg)
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
@@ -6520,8 +8474,9 @@ fn render_import_workflow_dialog<V: 'static>(
     border_strong: Rgba,
     text_pri: Rgba,
     text_mut: Rgba,
+    cta_bg: Rgba,
+    cta_fg: Rgba,
     accent: Rgba,
-    on_accent: Rgba,
     danger: Rgba,
     cx: &mut Context<V>,
     on_action: &Rc<dyn Fn(&mut V, WorkflowUiAction, &mut Context<V>)>,
@@ -6536,7 +8491,7 @@ fn render_import_workflow_dialog<V: 'static>(
             r: 0.0,
             g: 0.0,
             b: 0.0,
-            a: 0.36,
+            a: 0.40,
         })
         .flex()
         .items_center()
@@ -6623,10 +8578,10 @@ fn render_import_workflow_dialog<V: 'static>(
                                 .px(px(14.0))
                                 .py(px(6.0))
                                 .rounded(px(8.0))
-                                .bg(accent)
+                                .bg(cta_bg)
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(on_accent)
+                                .text_color(cta_fg)
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {

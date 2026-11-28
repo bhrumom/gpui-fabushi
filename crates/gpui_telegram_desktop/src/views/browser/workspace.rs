@@ -464,6 +464,7 @@ impl ActiveBrowserInput {
 
 pub struct BrowserWorkspaceConfig {
     pub data_dir: PathBuf,
+    pub account_scope_slug: Option<String>,
     pub client: Option<Arc<TelegramClient>>,
     pub session_registry: Arc<BrowserSessionRegistry>,
     pub orchestrator: Option<Arc<BotBrowserOrchestrator>>,
@@ -478,6 +479,7 @@ pub struct BrowserWorkspace {
     pub active_engine: BrowserEngineKind,
     pub active_session_id: String,
     pub active_profile_id: String,
+    pub account_scope_slug: Option<String>,
     pub data_dir: PathBuf,
     pub client: Option<Arc<TelegramClient>>,
     pub session_registry: Arc<BrowserSessionRegistry>,
@@ -608,6 +610,7 @@ impl BrowserWorkspace {
             active_engine: initial_engine,
             active_session_id: DEFAULT_BROWSER_SESSION_ID.to_string(),
             active_profile_id: "default".to_string(),
+            account_scope_slug: config.account_scope_slug,
             data_dir: config.data_dir,
             client: config.client,
             session_registry: config.session_registry,
@@ -735,6 +738,18 @@ impl BrowserWorkspace {
 
     pub fn set_unlocked_vault_key(&mut self, key: Option<Arc<UnlockedUserVaultKey>>) {
         self.unlocked_vault_key = key;
+    }
+
+    pub fn wkwebview_profile_id(&self) -> String {
+        match self
+            .account_scope_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(slug) => format!("acct:{slug}:{}", self.active_profile_id),
+            None => self.active_profile_id.clone(),
+        }
     }
 
     pub fn update_client(&mut self, client: Arc<TelegramClient>, cx: &mut Context<Self>) {
@@ -3658,7 +3673,8 @@ impl BrowserWorkspace {
             }
         }
         if self.wkwebview.is_none() {
-            let cfg = WkWebViewConfig::browser_profile(&self.active_profile_id);
+            let profile_id = self.wkwebview_profile_id();
+            let cfg = WkWebViewConfig::browser_profile(&profile_id);
             if let Some((wv, mut wakeup_rx)) = EmbeddedWkWebView::attach_with_config(window, cfg) {
                 let backend: Arc<dyn BrowserSessionBackend> = wv.backend();
                 wv.set_dom_recording(self.recorder.is_dom_recording);

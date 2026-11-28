@@ -5,28 +5,48 @@ use serde_json::Value;
 
 impl ServerDatabase {
     pub fn upsert_acp_task(&self, task_id: &str, payload: &Value, status: &str) -> Result<()> {
+        let owner_user_id = payload
+            .get("owner_user_id")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        self.upsert_acp_task_for_user(owner_user_id, task_id, payload, status)
+    }
+
+    pub fn upsert_acp_task_for_user(
+        &self,
+        owner_user_id: u64,
+        task_id: &str,
+        payload: &Value,
+        status: &str,
+    ) -> Result<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let json_str = serde_json::to_string(payload).unwrap_or_else(|_| "{}".into());
         self.pool.with_conn(|conn| {
             conn.execute(
-                "INSERT OR REPLACE INTO acp_tasks (task_id, payload_json, status, updated_at_ms) VALUES (?1, ?2, ?3, ?4)",
-                params![task_id, json_str, status, now_ms],
+                "INSERT OR REPLACE INTO acp_tasks (task_id, owner_user_id, payload_json, status, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![task_id, owner_user_id as i64, json_str, status, now_ms],
             ).map_db()?;
             Ok(())
         })
     }
 
     pub fn get_acp_task(&self, task_id: &str) -> Result<Option<Value>> {
+        Ok(self.get_acp_task_with_owner(task_id)?.map(|(_, v)| v))
+    }
+
+    pub fn get_acp_task_with_owner(&self, task_id: &str) -> Result<Option<(u64, Value)>> {
         self.pool.with_reader(|conn| {
-            let raw: Option<String> = conn
+            let row: Option<(i64, String)> = conn
                 .query_row(
-                    "SELECT payload_json FROM acp_tasks WHERE task_id = ?1",
+                    "SELECT owner_user_id, payload_json FROM acp_tasks WHERE task_id = ?1",
                     params![task_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
                 .map_db()?;
-            Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+            Ok(row.and_then(|(owner, s)| {
+                serde_json::from_str(&s).ok().map(|v| (owner.max(0) as u64, v))
+            }))
         })
     }
 
@@ -42,13 +62,40 @@ impl ServerDatabase {
         })
     }
 
+    pub fn load_acp_tasks_for_user(&self, owner_user_id: u64) -> Result<Vec<(String, Value)>> {
+        self.pool.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT task_id, payload_json FROM acp_tasks WHERE owner_user_id = ?1 ORDER BY updated_at_ms ASC")
+                .map_db()?;
+            let rows = stmt
+                .query_map(params![owner_user_id as i64], |r| {
+                    let id: String = r.get(0)?;
+                    let raw: String = r.get(1)?;
+                    Ok((id, serde_json::from_str(&raw).unwrap_or(Value::Null)))
+                })
+                .map_db()?;
+            rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
+        })
+    }
+
     pub fn upsert_approval_gate(&self, gate_id: &str, task_id: &str, decision: Option<&str>, payload: &Value) -> Result<()> {
+        self.upsert_approval_gate_for_user(0, gate_id, task_id, decision, payload)
+    }
+
+    pub fn upsert_approval_gate_for_user(
+        &self,
+        owner_user_id: u64,
+        gate_id: &str,
+        task_id: &str,
+        decision: Option<&str>,
+        payload: &Value,
+    ) -> Result<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let json_str = serde_json::to_string(payload).unwrap_or_else(|_| "{}".into());
         self.pool.with_conn(|conn| {
             conn.execute(
-                "INSERT OR REPLACE INTO acp_approval_gates (gate_id, task_id, decision, payload_json, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![gate_id, task_id, decision, json_str, now_ms],
+                "INSERT OR REPLACE INTO acp_approval_gates (gate_id, owner_user_id, task_id, decision, payload_json, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![gate_id, owner_user_id as i64, task_id, decision, json_str, now_ms],
             ).map_db()?;
             Ok(())
         })
@@ -121,12 +168,24 @@ impl ServerDatabase {
     }
 
     pub fn upsert_mcp_server(&self, server_id: &str, name: &str, endpoint: &str, status: &str, tools: &Value) -> Result<()> {
+        self.upsert_mcp_server_for_user(0, server_id, name, endpoint, status, tools)
+    }
+
+    pub fn upsert_mcp_server_for_user(
+        &self,
+        owner_user_id: u64,
+        server_id: &str,
+        name: &str,
+        endpoint: &str,
+        status: &str,
+        tools: &Value,
+    ) -> Result<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let tools_json = serde_json::to_string(tools).unwrap_or_else(|_| "[]".into());
         self.pool.with_conn(|conn| {
             conn.execute(
-                "INSERT OR REPLACE INTO mcp_servers_db (server_id, name, endpoint, status, tools_json, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![server_id, name, endpoint, status, tools_json, now_ms],
+                "INSERT OR REPLACE INTO mcp_servers_db (owner_user_id, server_id, name, endpoint, status, tools_json, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![owner_user_id as i64, server_id, name, endpoint, status, tools_json, now_ms],
             ).map_db()?;
             Ok(())
         })
@@ -143,9 +202,45 @@ impl ServerDatabase {
         })
     }
 
+    pub fn load_mcp_servers_for_user(
+        &self,
+        owner_user_id: u64,
+    ) -> Result<Vec<(String, String, String, String, Value)>> {
+        self.pool.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT server_id, name, endpoint, status, tools_json FROM mcp_servers_db WHERE owner_user_id = ?1 ORDER BY updated_at_ms ASC")
+                .map_db()?;
+            let rows = stmt
+                .query_map(params![owner_user_id as i64], |r| {
+                    let tools_raw: String = r.get(4)?;
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        serde_json::from_str(&tools_raw).unwrap_or(Value::Array(vec![])),
+                    ))
+                })
+                .map_db()?;
+            rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
+        })
+    }
+
     pub fn delete_mcp_server(&self, server_id: &str) -> Result<bool> {
         self.pool.with_conn(|conn| {
             let n = conn.execute("DELETE FROM mcp_servers_db WHERE server_id = ?1", params![server_id]).map_db()?;
+            Ok(n > 0)
+        })
+    }
+
+    pub fn delete_mcp_server_for_user(&self, owner_user_id: u64, server_id: &str) -> Result<bool> {
+        self.pool.with_conn(|conn| {
+            let n = conn
+                .execute(
+                    "DELETE FROM mcp_servers_db WHERE owner_user_id = ?1 AND server_id = ?2",
+                    params![owner_user_id as i64, server_id],
+                )
+                .map_db()?;
             Ok(n > 0)
         })
     }

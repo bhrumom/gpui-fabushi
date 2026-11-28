@@ -225,6 +225,7 @@ pub struct BotAttachWebView {
     pub webmcp_ready_probe_sent: bool,
     pub(crate) webmcp_internal_seq: u64,
     pub launching_short_name: String,
+    pub account_scope_slug: Option<String>,
     #[cfg(target_os = "macos")]
     pub(crate) macos_webview: Option<MacOsWkWebView>,
     #[cfg(target_os = "macos")]
@@ -289,10 +290,19 @@ impl BotAttachWebView {
             webmcp_ready_probe_sent: false,
             webmcp_internal_seq: 0,
             launching_short_name: String::new(),
+            account_scope_slug: None,
             #[cfg(target_os = "macos")]
             macos_webview: None,
             #[cfg(target_os = "macos")]
             bridge_listener_started: false,
+        }
+    }
+
+    pub fn set_account_scope_slug(&mut self, scope_slug: Option<String>) {
+        if self.account_scope_slug != scope_slug {
+            self.account_scope_slug = scope_slug;
+            #[cfg(target_os = "macos")]
+            self.destroy_native_webview();
         }
     }
 
@@ -1039,7 +1049,17 @@ impl BotAttachWebView {
                 }
             }
             if self.macos_webview.is_none() {
-                if let Some((wv, mut rx)) = MacOsWkWebView::attach(window) {
+                let profile_id = self.account_scope_slug.as_deref().map(|slug| {
+                    let bot_key = if self.bot_username.trim().is_empty() {
+                        self.bot_id.to_string()
+                    } else {
+                        self.bot_username.trim().to_string()
+                    };
+                    format!("acct:{slug}:miniapp:{bot_key}")
+                });
+                if let Some((wv, mut rx)) =
+                    MacOsWkWebView::attach_for_profile(window, profile_id.as_deref())
+                {
                     self.macos_webview = Some(wv);
                     if !self.bridge_listener_started {
                         self.bridge_listener_started = true;

@@ -336,3 +336,25 @@ CREATE TABLE IF NOT EXISTS mini_app_hosted_bundles (
 pub const MIGRATION_V38_CODING_AGENT_BOTS: &str = r#"
 ALTER TABLE bots_registry ADD COLUMN coding_agent_json TEXT NOT NULL DEFAULT '';
 "#;
+
+pub const MIGRATION_V45_ACCOUNT_ISOLATION_OWNERSHIP: &str = r#"
+ALTER TABLE acp_tasks ADD COLUMN owner_user_id INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_acp_tasks_owner ON acp_tasks(owner_user_id, updated_at_ms);
+ALTER TABLE acp_approval_gates ADD COLUMN owner_user_id INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS mcp_servers_db_v45 (
+    owner_user_id INTEGER NOT NULL DEFAULT 0,
+    server_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    status TEXT NOT NULL,
+    tools_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (owner_user_id, server_id)
+) STRICT;
+INSERT OR IGNORE INTO mcp_servers_db_v45 (owner_user_id, server_id, name, endpoint, status, tools_json, updated_at_ms)
+SELECT 0, server_id, name, endpoint, status, tools_json, updated_at_ms FROM mcp_servers_db;
+DROP TABLE mcp_servers_db;
+ALTER TABLE mcp_servers_db_v45 RENAME TO mcp_servers_db;
+CREATE INDEX IF NOT EXISTS idx_mcp_servers_owner ON mcp_servers_db(owner_user_id, updated_at_ms);
+"#;
+

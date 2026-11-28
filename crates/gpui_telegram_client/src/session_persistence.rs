@@ -345,6 +345,16 @@ impl SessionPersistenceBridge {
         }
     }
 
+    pub fn new_in_dir(server_url: impl Into<String>, dir: impl AsRef<Path>) -> Self {
+        let storage_path = Self::resolve_storage_path_in_dir(dir.as_ref());
+        let state = Self::load_from_disk(&storage_path).unwrap_or_else(PersistedClientState::empty);
+        Self {
+            client: TelegramClient::new_with_url(server_url.into()),
+            state,
+            storage_path,
+        }
+    }
+
     pub fn new_demo() -> Self {
         let storage_path = Self::resolve_storage_path();
         Self {
@@ -352,6 +362,10 @@ impl SessionPersistenceBridge {
             state: PersistedClientState::new_demo(),
             storage_path,
         }
+    }
+
+    pub fn resolve_storage_path_in_dir(dir: &Path) -> PathBuf {
+        dir.join("session_state_v1.json")
     }
 
     fn resolve_storage_path() -> PathBuf {
@@ -380,6 +394,19 @@ impl SessionPersistenceBridge {
         serde_json::from_str(&raw).ok()
     }
 
+    pub fn load_state_from_dir(dir: &Path) -> PersistedClientState {
+        let storage_path = Self::resolve_storage_path_in_dir(dir);
+        Self::load_from_disk(&storage_path).unwrap_or_else(PersistedClientState::empty)
+    }
+
+    pub fn save_state_to_dir(dir: &Path, state: &PersistedClientState) {
+        let _ = fs::create_dir_all(dir);
+        let storage_path = Self::resolve_storage_path_in_dir(dir);
+        if let Ok(serialized) = serde_json::to_string_pretty(state) {
+            let _ = fs::write(&storage_path, serialized);
+        }
+    }
+
     pub fn load_state_from_disk() -> PersistedClientState {
         let storage_path = Self::resolve_storage_path();
         Self::load_from_disk(&storage_path).unwrap_or_else(PersistedClientState::empty)
@@ -393,6 +420,9 @@ impl SessionPersistenceBridge {
     }
 
     pub fn save_to_disk(&self) {
+        if let Some(parent) = self.storage_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
         if let Ok(serialized) = serde_json::to_string_pretty(&self.state) {
             let _ = fs::write(&self.storage_path, serialized);
         }

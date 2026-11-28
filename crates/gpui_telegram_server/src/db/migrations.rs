@@ -74,6 +74,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             44,
             crate::db::marketplace_store::MIGRATION_V44_MARKETPLACE_CONNECTORS,
         ),
+        (
+            45,
+            crate::db::schema_parity_extra::MIGRATION_V45_ACCOUNT_ISOLATION_OWNERSHIP,
+        ),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {

@@ -877,6 +877,23 @@ impl WkWebViewConfig {
         }
     }
 
+    /// Mini App configuration isolated into an account-scoped `WKWebsiteDataStore` profile.
+    pub fn miniapp_for_profile(profile_id: impl Into<String>) -> Self {
+        let trimmed = profile_id.into().trim().to_string();
+        Self {
+            profile_id: if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            },
+            ephemeral: false,
+            inject_telegram_proxy: true,
+            enable_dom_recorder: false,
+            load_popups_in_same_tab: false,
+            allow_file_urls: false,
+        }
+    }
+
     pub fn browser_profile(profile_id: impl Into<String>) -> Self {
         let trimmed = profile_id.into().trim().to_string();
         Self {
@@ -3784,8 +3801,19 @@ impl MacOsWkWebView {
     /// Attaches a child `WKWebView` to `window`'s native `NSView` when running in a live macOS desktop window.
     /// Returns `(handle, wakeup_receiver)` or `None` under headless/offline test environments.
     pub fn attach(window: &Window) -> Option<(Self, UnboundedReceiver<()>)> {
-        let (inner, rx) =
-            EmbeddedWkWebView::attach_with_config(window, WkWebViewConfig::miniapp_default())?;
+        Self::attach_for_profile(window, None)
+    }
+
+    /// Attaches a child `WKWebView` isolated to an explicit account/bot `profile_id` data store.
+    pub fn attach_for_profile(
+        window: &Window,
+        profile_id: Option<&str>,
+    ) -> Option<(Self, UnboundedReceiver<()>)> {
+        let cfg = match profile_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(pid) => WkWebViewConfig::miniapp_for_profile(pid),
+            None => WkWebViewConfig::miniapp_default(),
+        };
+        let (inner, rx) = EmbeddedWkWebView::attach_with_config(window, cfg)?;
         Some((
             Self {
                 inner,

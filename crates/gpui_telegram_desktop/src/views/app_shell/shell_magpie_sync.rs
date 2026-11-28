@@ -572,36 +572,12 @@ impl AppShell {
             if !fence_pre.preflight_ui(&weak, app).await {
                 return;
             }
-            let scan_base = base_url.clone();
             let base_tok = base_url.clone();
             let tok_task = token.clone();
             let client_task = client.clone();
-            let Ok(Some((local_items, local_health, res, subs_res))) = client
+            let Ok(Some((res, subs_res))) = client
                 .runtime()
                 .spawn(async move {
-                    let mut local_items = tokio::task::spawn_blocking(move || {
-                        discover_local_subscriptions_for_server(&scan_base)
-                    })
-                    .await
-                    .unwrap_or_default();
-                    if client_task
-                        .ensure_pinned_session(expected_epoch, &tok_task)
-                        .is_err()
-                    {
-                        return None;
-                    }
-                    if let Ok(cat) = fetch_live_models_catalog_pinned(
-                        &client_task,
-                        expected_epoch,
-                        &base_tok,
-                        &tok_task,
-                        false,
-                    )
-                    .await
-                    {
-                        enrich_items_with_live_catalog(&mut local_items, &cat);
-                    }
-                    let local_health = verify_discovered_subscriptions(&local_items).await;
                     if client_task
                         .ensure_pinned_session(expected_epoch, &tok_task)
                         .is_err()
@@ -614,7 +590,7 @@ impl AppShell {
                     let subs_res =
                         http_fetch_subscriptions(&client_task, expected_epoch, &base_tok, &tok_task)
                             .await;
-                    Some((local_items, local_health, res, subs_res))
+                    Some((res, subs_res))
                 })
                 .await
             else {
@@ -624,8 +600,6 @@ impl AppShell {
                 if !fence.is_valid(shell) {
                     return;
                 }
-                shell.magpie_local.discovered_items = local_items;
-                shell.magpie_local.discovered_health = local_health;
                 match res {
                     Ok(state) => {
                         let subs = subs_res.ok();

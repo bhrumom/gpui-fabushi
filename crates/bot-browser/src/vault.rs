@@ -41,6 +41,18 @@ impl SystemKeyringMasterKeyStore {
             lock: Mutex::new(()),
         }
     }
+
+    /// Creates an account-scoped keyring master key store keyed by `(server_url, user_id)` slug
+    /// so different accounts on Linux/Windows/macOS never share a single OS keyring entry.
+    pub fn for_scope(scope_slug: &str) -> Self {
+        let clean = scope_slug.trim();
+        let user = if clean.is_empty() {
+            DEFAULT_KEYRING_USER.to_string()
+        } else {
+            format!("{DEFAULT_KEYRING_USER}:{clean}")
+        };
+        Self::new(DEFAULT_KEYRING_SERVICE, user)
+    }
 }
 
 impl Default for SystemKeyringMasterKeyStore {

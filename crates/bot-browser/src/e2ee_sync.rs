@@ -162,8 +162,16 @@ impl UnlockedUserVaultKey {
     }
 
     pub fn save_to_keyring(&self, user_id: u64) -> Result<(), BotBrowserError> {
-        let user_account = keyring_user_for(user_id);
-        let entry = keyring::Entry::new(USER_VAULT_KEYRING_SERVICE, &user_account).map_err(|e| {
+        self.save_to_keyring_account(&keyring_user_for(user_id))
+    }
+
+    pub fn save_to_keyring_for_scope(&self, scope_slug: &str) -> Result<(), BotBrowserError> {
+        let account = format!("user-vault-root-key-v2:{}", scope_slug.trim());
+        self.save_to_keyring_account(&account)
+    }
+
+    fn save_to_keyring_account(&self, user_account: &str) -> Result<(), BotBrowserError> {
+        let entry = keyring::Entry::new(USER_VAULT_KEYRING_SERVICE, user_account).map_err(|e| {
             BotBrowserError::Keyring(format!("failed to open user vault keyring entry: {e}"))
         })?;
         let encoded = Zeroizing::new(hex::encode(&*self.root_key));
@@ -177,8 +185,16 @@ impl UnlockedUserVaultKey {
     }
 
     pub fn load_from_keyring(user_id: u64) -> Result<Option<Self>, BotBrowserError> {
-        let user_account = keyring_user_for(user_id);
-        let entry = keyring::Entry::new(USER_VAULT_KEYRING_SERVICE, &user_account).map_err(|e| {
+        Self::load_from_keyring_account(&keyring_user_for(user_id))
+    }
+
+    pub fn load_from_keyring_for_scope(scope_slug: &str) -> Result<Option<Self>, BotBrowserError> {
+        let account = format!("user-vault-root-key-v2:{}", scope_slug.trim());
+        Self::load_from_keyring_account(&account)
+    }
+
+    fn load_from_keyring_account(user_account: &str) -> Result<Option<Self>, BotBrowserError> {
+        let entry = keyring::Entry::new(USER_VAULT_KEYRING_SERVICE, user_account).map_err(|e| {
             BotBrowserError::Keyring(format!("failed to open user vault keyring entry: {e}"))
         })?;
 
@@ -212,8 +228,16 @@ impl UnlockedUserVaultKey {
     }
 
     pub fn delete_from_keyring(user_id: u64) -> Result<(), BotBrowserError> {
-        let user_account = keyring_user_for(user_id);
-        let entry = keyring::Entry::new(USER_VAULT_KEYRING_SERVICE, &user_account).map_err(|e| {
+        Self::delete_from_keyring_account(&keyring_user_for(user_id))
+    }
+
+    pub fn delete_from_keyring_for_scope(scope_slug: &str) -> Result<(), BotBrowserError> {
+        let account = format!("user-vault-root-key-v2:{}", scope_slug.trim());
+        Self::delete_from_keyring_account(&account)
+    }
+
+    fn delete_from_keyring_account(user_account: &str) -> Result<(), BotBrowserError> {
+        let entry = keyring::Entry::new(USER_VAULT_KEYRING_SERVICE, user_account).map_err(|e| {
             BotBrowserError::Keyring(format!("failed to open user vault keyring entry: {e}"))
         })?;
         match entry.delete_credential() {

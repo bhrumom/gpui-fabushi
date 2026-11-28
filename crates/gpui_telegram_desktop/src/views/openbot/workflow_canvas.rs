@@ -79,10 +79,10 @@ pub const WORKFLOW_ALL_NODE_KIND_STRS: [&str; 12] = [
 /// Canonical string identifiers for the 3 annotation `WorkflowNodeKind`s.
 pub const WORKFLOW_ANNOTATION_KIND_STRS: [&str; 3] = ["text", "note", "shape"];
 
-pub const WORKFLOW_DEFAULT_NODE_WIDTH: f32 = 252.0;
-pub const WORKFLOW_DEFAULT_NODE_HEIGHT: f32 = 124.0;
-pub const WORKFLOW_TIDY_COL_GAP: f64 = 320.0;
-pub const WORKFLOW_TIDY_ROW_GAP: f64 = 180.0;
+pub const WORKFLOW_DEFAULT_NODE_WIDTH: f32 = 300.0;
+pub const WORKFLOW_DEFAULT_NODE_HEIGHT: f32 = 168.0;
+pub const WORKFLOW_TIDY_COL_GAP: f64 = 430.0;
+pub const WORKFLOW_TIDY_ROW_GAP: f64 = 270.0;
 pub const WORKFLOW_MAX_UNDO_DEPTH: usize = 100;
 
 /// Active pointer/ink tool selected on the `WorkflowCanvas` toolbar.
@@ -210,6 +210,10 @@ pub enum WorkflowTextInputTarget {
         folder_id: String,
     },
     SearchNodes,
+    SearchAddMenu,
+    EditStepName {
+        node_id: String,
+    },
     EditNodeField {
         node_id: String,
         field_key: String,
@@ -263,6 +267,43 @@ pub enum WorkflowPointerDrag {
     DrawStroke {
         stroke_id: String,
     },
+    MarqueeSelect {
+        start_x: f32,
+        start_y: f32,
+        cur_x: f32,
+        cur_y: f32,
+    },
+}
+
+/// Paint-updated live canvas viewport rectangle `(origin_x, origin_y, width, height)` in window pixels.
+/// Used to accurately map window pointer positions into canvas-local and world coordinates.
+#[derive(Debug, Clone)]
+pub struct SharedViewportBounds(pub std::sync::Arc<parking_lot::Mutex<(f32, f32, f32, f32)>>);
+
+impl Default for SharedViewportBounds {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(parking_lot::Mutex::new((
+            0.0, 0.0, 960.0, 600.0,
+        ))))
+    }
+}
+
+impl PartialEq for SharedViewportBounds {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl SharedViewportBounds {
+    pub fn get(&self) -> (f32, f32, f32, f32) {
+        *self.0.lock()
+    }
+
+    pub fn set(&self, ox: f32, oy: f32, w: f32, h: f32) {
+        if ox.is_finite() && oy.is_finite() && w.is_finite() && h.is_finite() && w > 2.0 && h > 2.0 {
+            *self.0.lock() = (ox, oy, w, h);
+        }
+    }
 }
 
 /// Complete interactive pan/zoom workflow DAG state controller.
@@ -327,6 +368,8 @@ pub struct WorkflowCanvasState {
     #[serde(default)]
     pub add_menu_open: bool,
     #[serde(default)]
+    pub add_menu_query: String,
+    #[serde(default)]
     pub search_open: bool,
     #[serde(default)]
     pub search_query: String,
@@ -347,6 +390,10 @@ pub struct WorkflowCanvasState {
     #[serde(default)]
     pub connecting_from: Option<WorkflowPortConnectStart>,
     #[serde(default)]
+    pub open_node_picker: Option<(String, String)>,
+    #[serde(default)]
+    pub tab_context_menu_id: Option<String>,
+    #[serde(default)]
     pub dismissed_starter_for: Option<String>,
     #[serde(default)]
     pub deleted_undo: Option<DeletedWorkflowUndo>,
@@ -360,8 +407,18 @@ pub struct WorkflowCanvasState {
     pub available_agents: Vec<(String, String)>,
     #[serde(default)]
     pub pending_approval: Option<(String, String)>,
+    #[serde(default)]
+    pub window_topbar_hosted: bool,
     #[serde(skip)]
     pub pointer_drag: Option<WorkflowPointerDrag>,
+    #[serde(skip)]
+    pub pointer_canvas_pos: Option<(f32, f32)>,
+    #[serde(skip)]
+    pub viewport_bounds: SharedViewportBounds,
+    #[serde(skip)]
+    pub clipboard_nodes: Vec<WorkflowNode>,
+    #[serde(skip)]
+    pub clipboard_edges: Vec<WorkflowEdge>,
 }
 
 impl Default for WorkflowCanvasState {
@@ -394,7 +451,7 @@ impl WorkflowCanvasState {
                 created_at: "2026-03-29T09:00:00Z".to_string(),
             }],
             hud_run: None,
-            minimap_visible: true,
+            minimap_visible: false,
             hud_visible: true,
             zoom_menu_open: false,
             version_bar_open: false,
@@ -418,16 +475,19 @@ impl WorkflowCanvasState {
             switcher_versions_open: false,
             runs_menu_open: false,
             add_menu_open: false,
+            add_menu_query: String::new(),
             search_open: false,
             search_query: String::new(),
             sub_tool_panel: WorkflowSubToolPanel::None,
             ink_color_hex: "#42a0ff".to_string(),
-            note_tone_hex: "#e5a50a".to_string(),
-            shape_kind: "rect".to_string(),
-            shape_fill_hex: "#8688ff".to_string(),
+            note_tone_hex: "#ff9412".to_string(),
+            shape_kind: "rectangle".to_string(),
+            shape_fill_hex: "#3987e5".to_string(),
             active_text_input: WorkflowTextInputTarget::None,
             input_buffer: String::new(),
             connecting_from: None,
+            open_node_picker: None,
+            tab_context_menu_id: None,
             dismissed_starter_for: None,
             deleted_undo: None,
             status_toast: None,
@@ -435,7 +495,12 @@ impl WorkflowCanvasState {
             import_error: None,
             available_agents: Vec::new(),
             pending_approval: None,
+            window_topbar_hosted: false,
             pointer_drag: None,
+            pointer_canvas_pos: None,
+            viewport_bounds: SharedViewportBounds::default(),
+            clipboard_nodes: Vec::new(),
+            clipboard_edges: Vec::new(),
         }
     }
 
@@ -453,14 +518,50 @@ impl WorkflowCanvasState {
         !matches!(self.active_text_input, WorkflowTextInputTarget::None)
     }
 
-    /// Closes all floating popovers (switcher, add menu, zoom menu, runs menu, sub-toolbars).
+    /// Closes all floating popovers (switcher, add menu, zoom menu, runs menu, node pickers, tab context menus).
     pub fn close_transient_menus(&mut self) {
         self.switcher_open = false;
         self.switcher_move_open = false;
         self.switcher_versions_open = false;
         self.runs_menu_open = false;
         self.add_menu_open = false;
+        self.add_menu_query.clear();
         self.zoom_menu_open = false;
+        self.open_node_picker = None;
+        self.tab_context_menu_id = None;
+    }
+
+    /// Converts window-space coordinates `(win_x, win_y)` into canvas-local coordinates.
+    pub fn window_to_local(&self, win_x: f32, win_y: f32) -> (f32, f32) {
+        let (ox, oy, _, _) = self.viewport_bounds.get();
+        (win_x - ox, win_y - oy)
+    }
+
+    /// Fits the current workflow graph cleanly inside the last painted canvas viewport bounds.
+    pub fn fit_to_live_viewport(&mut self) {
+        let (_, _, vw, vh) = self.viewport_bounds.get();
+        self.fit_to_view(vw.max(320.0), vh.max(240.0));
+    }
+
+    /// Zooms the camera toward canvas-local anchor `(anchor_x, anchor_y)`.
+    pub fn zoom_at(&mut self, next_zoom: f32, anchor_x: f32, anchor_y: f32) {
+        let old_zoom = self.zoom.max(0.05);
+        let clamped = next_zoom.clamp(WORKFLOW_ZOOM_MIN, WORKFLOW_ZOOM_MAX);
+        if (clamped - old_zoom).abs() < 1e-4 {
+            return;
+        }
+        let world_x = (anchor_x - self.pan_x) / old_zoom;
+        let world_y = (anchor_y - self.pan_y) / old_zoom;
+        self.zoom = clamped;
+        self.pan_x = anchor_x - world_x * clamped;
+        self.pan_y = anchor_y - world_y * clamped;
+    }
+
+    /// Pans the camera so that world point `(wx, wy)` is centered inside the live viewport.
+    pub fn pan_to_world_center(&mut self, wx: f32, wy: f32) {
+        let (_, _, vw, vh) = self.viewport_bounds.get();
+        self.pan_x = vw.max(320.0) * 0.5 - wx * self.zoom;
+        self.pan_y = vh.max(240.0) * 0.5 - wy * self.zoom;
     }
 
     /// Returns the graph currently visible on canvas (historical version preview or live graph).
@@ -1046,22 +1147,41 @@ pub fn parse_workflow_graph_json(graph_json: &serde_json::Value) -> Result<Workf
     serde_json::from_value(normalized).map_err(|e| format!("invalid workflow graph JSON: {e}"))
 }
 
+pub(crate) fn mix_rgba(fg: Rgba, bg: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    Rgba {
+        r: fg.r * t + bg.r * inv,
+        g: fg.g * t + bg.g * inv,
+        b: fg.b * t + bg.b * inv,
+        a: fg.a * t + bg.a * inv,
+    }
+}
+
 pub(crate) fn node_dimensions(node: &WorkflowNode) -> (f32, f32) {
-    let default_h = match node.kind {
-        WorkflowNodeKind::Note | WorkflowNodeKind::Text => 96.0,
-        WorkflowNodeKind::Shape => 112.0,
-        WorkflowNodeKind::Condition | WorkflowNodeKind::Image => 136.0,
-        _ => WORKFLOW_DEFAULT_NODE_HEIGHT,
+    let (default_w, default_h) = match node.kind {
+        WorkflowNodeKind::Trigger => (320.0, 206.0),
+        WorkflowNodeKind::Output => (320.0, 214.0),
+        WorkflowNodeKind::Agent => (350.0, 242.0),
+        WorkflowNodeKind::Llm => (350.0, 256.0),
+        WorkflowNodeKind::Prompt => (296.0, 158.0),
+        WorkflowNodeKind::Image => (300.0, 248.0),
+        WorkflowNodeKind::Condition => (300.0, 252.0),
+        WorkflowNodeKind::Approval => (300.0, 182.0),
+        WorkflowNodeKind::Asset => (240.0, 146.0),
+        WorkflowNodeKind::Note => (224.0, 196.0),
+        WorkflowNodeKind::Shape => (208.0, 128.0),
+        WorkflowNodeKind::Text => (240.0, 74.0),
     };
     let w = node
         .size
         .and_then(|s| s.width)
-        .map(|v| (v as f32).clamp(120.0, 640.0))
-        .unwrap_or(WORKFLOW_DEFAULT_NODE_WIDTH);
+        .map(|v| (v as f32).clamp(140.0, 640.0))
+        .unwrap_or(default_w);
     let h = node
         .size
         .and_then(|s| s.height)
-        .map(|v| (v as f32).clamp(72.0, 520.0))
+        .map(|v| (v as f32).clamp(72.0, 560.0))
         .unwrap_or(default_h);
     (w, h)
 }
@@ -1080,11 +1200,31 @@ pub(crate) fn parse_hex_rgb(hex: &str, fallback: u32) -> Rgba {
     rgb(fallback)
 }
 
+/// Exact OpenBot port accent colors (`workflow-nodes.css` L2144-2154).
 pub(crate) fn port_color(port: WorkflowPortType, palette: &OpenBotPalette) -> Rgba {
+    let is_light = palette.scheme == OpenBotColorScheme::Light;
     match port {
-        WorkflowPortType::Text => pal_rgba(palette, "--openbot-accent", 0x007cf7),
-        WorkflowPortType::Image => rgb(0xb474f4),
-        WorkflowPortType::File => rgb(0x6bc7d9),
+        WorkflowPortType::Text => {
+            if is_light {
+                rgb(0x127589)
+            } else {
+                rgb(0x6bc7d9)
+            }
+        }
+        WorkflowPortType::Image => {
+            if is_light {
+                rgb(0xa3478f)
+            } else {
+                rgb(0xd98ac9)
+            }
+        }
+        WorkflowPortType::File => {
+            if is_light {
+                rgb(0xa8521a)
+            } else {
+                rgb(0xf0a06a)
+            }
+        }
     }
 }
 
@@ -1105,37 +1245,45 @@ pub(crate) fn node_kind_label(kind: WorkflowNodeKind) -> &'static str {
     }
 }
 
+/// Exact 1:1 OpenBot `--wfn-kind` node accent colors (`workflow-nodes.css` L2772-2794 & L3153-3175,
+/// `tokens.css`, `tokens-light.css`) for both Dark and Light color schemes.
 pub(crate) fn node_kind_accent(kind: WorkflowNodeKind, palette: &OpenBotPalette) -> Rgba {
+    let is_light = palette.scheme == OpenBotColorScheme::Light;
     match kind {
-        WorkflowNodeKind::Trigger => pal_rgba(palette, "--openbot-success", 0x31cf76),
-        WorkflowNodeKind::Prompt => rgb(0x74b9ff),
-        WorkflowNodeKind::Asset => rgb(0x6bc7d9),
-        WorkflowNodeKind::Llm => rgb(0xd6adf2),
-        WorkflowNodeKind::Agent => pal_rgba(palette, "--openbot-accent", 0x007cf7),
-        WorkflowNodeKind::Image => rgb(0xd98ac9),
-        WorkflowNodeKind::Condition => pal_rgba(palette, "--openbot-warning", 0xff9412),
-        WorkflowNodeKind::Approval => pal_rgba(palette, "--openbot-danger", 0xfd2f3b),
-        WorkflowNodeKind::Output => rgb(0x31cf76),
-        WorkflowNodeKind::Text => pal_rgba(palette, "--openbot-text-secondary", 0xdcdcdc),
-        WorkflowNodeKind::Note => rgb(0xe5a50a),
-        WorkflowNodeKind::Shape => rgb(0x8688ff),
+        WorkflowNodeKind::Trigger => rgb(if is_light { 0x9c5200 } else { 0xff9412 }),
+        WorkflowNodeKind::Prompt => rgb(if is_light { 0x1a66c4 } else { 0x74b9ff }),
+        WorkflowNodeKind::Asset => rgb(if is_light { 0xa8521a } else { 0xf0a06a }),
+        WorkflowNodeKind::Llm => rgb(if is_light { 0x6f62d6 } else { 0x9085e9 }),
+        WorkflowNodeKind::Agent => rgb(if is_light { 0x187a41 } else { 0x31cf76 }),
+        WorkflowNodeKind::Image => rgb(if is_light { 0xa3478f } else { 0xd98ac9 }),
+        WorkflowNodeKind::Condition => rgb(if is_light { 0x8e4fc0 } else { 0xd6adf2 }),
+        WorkflowNodeKind::Approval => rgb(if is_light { 0xc64d1d } else { 0xd95926 }),
+        WorkflowNodeKind::Output => rgb(if is_light { 0x2f74c9 } else { 0x3987e5 }),
+        WorkflowNodeKind::Text => rgb(if is_light { 0x127589 } else { 0x6bc7d9 }),
+        WorkflowNodeKind::Note => rgb(if is_light { 0x9c5200 } else { 0xff9412 }),
+        WorkflowNodeKind::Shape => pal_rgba(
+            palette,
+            "--openbot-text-secondary",
+            if is_light { 0x3a3a3c } else { 0xdcdcdc },
+        ),
     }
 }
 
+/// Exact OpenBot Lucide icons per `WorkflowNodeKind` (`WorkflowAddMenu.tsx`).
 pub(crate) fn node_kind_icon(kind: WorkflowNodeKind) -> IconName {
     match kind {
-        WorkflowNodeKind::Trigger => IconName::Play,
-        WorkflowNodeKind::Prompt => IconName::ComposePen,
-        WorkflowNodeKind::Asset => IconName::Paperclip,
-        WorkflowNodeKind::Llm => IconName::PremiumStar,
+        WorkflowNodeKind::Trigger => IconName::WorkflowZap,
+        WorkflowNodeKind::Prompt => IconName::WorkflowMessageSquare,
+        WorkflowNodeKind::Asset => IconName::FileDoc,
+        WorkflowNodeKind::Llm => IconName::HubSparkles,
         WorkflowNodeKind::Agent => IconName::BotRobot,
-        WorkflowNodeKind::Image => IconName::Camera,
-        WorkflowNodeKind::Condition => IconName::Poll,
-        WorkflowNodeKind::Approval => IconName::Lock,
+        WorkflowNodeKind::Image => IconName::WorkflowImage,
+        WorkflowNodeKind::Condition => IconName::WorkflowSplit,
+        WorkflowNodeKind::Approval => IconName::WorkflowUserCheck,
         WorkflowNodeKind::Output => IconName::SendPlane,
-        WorkflowNodeKind::Text => IconName::Edit,
-        WorkflowNodeKind::Note => IconName::Pin,
-        WorkflowNodeKind::Shape => IconName::FolderWork,
+        WorkflowNodeKind::Text => IconName::WorkflowType,
+        WorkflowNodeKind::Note => IconName::WorkflowStickyNote,
+        WorkflowNodeKind::Shape => IconName::WorkflowShapes,
     }
 }
 
@@ -1147,6 +1295,206 @@ pub(crate) fn step_status_color(status: WorkflowStepStatus, palette: &OpenBotPal
         WorkflowStepStatus::Failed => pal_rgba(palette, "--openbot-danger", 0xfd2f3b),
         WorkflowStepStatus::Stopped => pal_rgba(palette, "--openbot-text-muted", 0x979797),
         WorkflowStepStatus::Skipped => pal_rgba(palette, "--openbot-text-dim", 0x6a6a6a),
+    }
+}
+
+fn eval_cubic(p0: (f32, f32), c1: (f32, f32), c2: (f32, f32), p3: (f32, f32), t: f32) -> (f32, f32) {
+    let mt = 1.0 - t;
+    let mt2 = mt * mt;
+    let t2 = t * t;
+    let a = mt2 * mt;
+    let b = 3.0 * mt2 * t;
+    let c = 3.0 * mt * t2;
+    let d = t2 * t;
+    (
+        a * p0.0 + b * c1.0 + c * c2.0 + d * p3.0,
+        a * p0.1 + b * c1.1 + c * c2.1 + d * p3.1,
+    )
+}
+
+fn paint_dashed_cubic_bezier(
+    window: &mut Window,
+    p0: (f32, f32),
+    c1: (f32, f32),
+    c2: (f32, f32),
+    p3: (f32, f32),
+    stroke_w: f32,
+    dash_len: f32,
+    gap_len: f32,
+    color: Hsla,
+) {
+    let steps = 40usize;
+    let mut pts: Vec<(f32, f32)> = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        pts.push(eval_cubic(p0, c1, c2, p3, t));
+    }
+    let cycle = (dash_len + gap_len).max(2.0);
+    let mut dist = 0.0_f32;
+    let mut builder = PathBuilder::stroke(px(stroke_w));
+    let mut drawing = false;
+    for w in pts.windows(2) {
+        let (x0, y0) = w[0];
+        let (x1, y1) = w[1];
+        let seg = (x1 - x0).hypot(y1 - y0);
+        if seg < 1e-4 {
+            continue;
+        }
+        let phase = dist % cycle;
+        let in_dash = phase < dash_len;
+        if in_dash {
+            if !drawing {
+                builder.move_to(point(px(x0), px(y0)));
+                drawing = true;
+            }
+            builder.line_to(point(px(x1), px(y1)));
+        } else {
+            drawing = false;
+        }
+        dist += seg;
+    }
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn add_rounded_rect_contour(b: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    if r <= 0.5 {
+        b.move_to(point(px(x), px(y)));
+        b.line_to(point(px(x + w), px(y)));
+        b.line_to(point(px(x + w), px(y + h)));
+        b.line_to(point(px(x), px(y + h)));
+        b.close();
+        return;
+    }
+    let k = r * 0.5522848;
+    b.move_to(point(px(x + r), px(y)));
+    b.line_to(point(px(x + w - r), px(y)));
+    b.cubic_bezier_to(
+        point(px(x + w), px(y + r)),
+        point(px(x + w - r + k), px(y)),
+        point(px(x + w), px(y + r - k)),
+    );
+    b.line_to(point(px(x + w), px(y + h - r)));
+    b.cubic_bezier_to(
+        point(px(x + w - r), px(y + h)),
+        point(px(x + w), px(y + h - r + k)),
+        point(px(x + w - r + k), px(y + h)),
+    );
+    b.line_to(point(px(x + r), px(y + h)));
+    b.cubic_bezier_to(
+        point(px(x), px(y + h - r)),
+        point(px(x + r - k), px(y + h)),
+        point(px(x), px(y + h - r + k)),
+    );
+    b.line_to(point(px(x), px(y + r)));
+    b.cubic_bezier_to(
+        point(px(x + r), px(y)),
+        point(px(x), px(y + r - k)),
+        point(px(x + r - k), px(y)),
+    );
+    b.close();
+}
+
+/// Paints OpenBot's radial-vignetted circular dot grid (`.wfn-dots` / `.wfn-start-thumb`).
+fn paint_radial_dot_grid(
+    window: &mut Window,
+    ox: f32,
+    oy: f32,
+    bw: f32,
+    bh: f32,
+    pan_x: f32,
+    pan_y: f32,
+    step: f32,
+    dot_size: f32,
+    dot_color: Hsla,
+    base_alpha: f32,
+    radial_fade: bool,
+) {
+    let step = step.clamp(8.0, 64.0);
+    let start_x = ((pan_x % step) + step) % step;
+    let start_y = ((pan_y % step) + step) % step;
+    let cx = bw * 0.5;
+    let cy = bh * 0.5;
+    let rx = (bw * 0.48).max(1.0);
+    let ry = (bh * 0.46).max(1.0);
+
+    if !radial_fade {
+        let mut b = PathBuilder::fill();
+        let mut gx = start_x;
+        while gx < bw {
+            let mut gy = start_y;
+            while gy < bh {
+                let x = ox + gx;
+                let y = oy + gy;
+                b.move_to(point(px(x), px(y)));
+                b.line_to(point(px(x + dot_size), px(y)));
+                b.line_to(point(px(x + dot_size), px(y + dot_size)));
+                b.line_to(point(px(x), px(y + dot_size)));
+                b.close();
+                gy += step;
+            }
+            gx += step;
+        }
+        if let Ok(path) = b.build() {
+            window.paint_path(path, dot_color.opacity(base_alpha));
+        }
+        return;
+    }
+
+    // Three radial bands approximate OpenBot's `mask-image: radial-gradient(ellipse 85% 75%, #fff 45%, transparent 100%)`
+    let mut inner = PathBuilder::fill();
+    let mut mid = PathBuilder::fill();
+    let mut outer = PathBuilder::fill();
+    let mut gx = start_x;
+    while gx < bw {
+        let dx = (gx - cx) / rx;
+        let dx2 = dx * dx;
+        let mut gy = start_y;
+        while gy < bh {
+            let dy = (gy - cy) / ry;
+            let r2 = dx2 + dy * dy;
+            if r2 <= 1.25 {
+                let target = if r2 <= 0.42 {
+                    &mut inner
+                } else if r2 <= 0.82 {
+                    &mut mid
+                } else {
+                    &mut outer
+                };
+                let x = ox + gx;
+                let y = oy + gy;
+                target.move_to(point(px(x), px(y)));
+                target.line_to(point(px(x + dot_size), px(y)));
+                target.line_to(point(px(x + dot_size), px(y + dot_size)));
+                target.line_to(point(px(x), px(y + dot_size)));
+                target.close();
+            }
+            gy += step;
+        }
+        gx += step;
+    }
+    if let Ok(p) = inner.build() {
+        window.paint_path(p, dot_color.opacity(base_alpha));
+    }
+    if let Ok(p) = mid.build() {
+        window.paint_path(p, dot_color.opacity(base_alpha * 0.62));
+    }
+    if let Ok(p) = outer.build() {
+        window.paint_path(p, dot_color.opacity(base_alpha * 0.25));
+    }
+}
+
+pub(crate) fn edge_anchor_y_fraction(node: &WorkflowNode, branch: Option<WorkflowBranch>) -> f32 {
+    if node.kind == WorkflowNodeKind::Condition {
+        match branch {
+            Some(WorkflowBranch::Yes) => 0.56,
+            Some(WorkflowBranch::No) => 0.72,
+            None => 0.56,
+        }
+    } else {
+        0.54
     }
 }
 
@@ -1164,63 +1512,82 @@ pub(crate) fn paint_workflow_edges_and_strokes(
     if !bw.is_finite() || !bh.is_finite() || bw <= 2.0 || bh <= 2.0 {
         return;
     }
+    // Cache live viewport bounds so pointer math, zoom-at-cursor, FitToView & Minimap lens stay pixel-accurate
+    state.viewport_bounds.set(ox, oy, bw, bh);
 
-    // 1. Pan/zoom dot-grid background (matching OpenBot 20px subtle radial dot grid)
-    let step = (20.0 * state.zoom).clamp(10.0, 56.0);
-    let dot_color: Hsla = pal_rgba(palette, "--openbot-text-primary", 0xffffff).into();
-    let dot_alpha = if palette.scheme == OpenBotColorScheme::Light {
-        0.13
-    } else {
-        0.14
-    };
-    let start_x = ((state.pan_x % step) + step) % step;
-    let start_y = ((state.pan_y % step) + step) % step;
-    let mut grid_builder = PathBuilder::fill();
-    let mut gx = start_x;
-    while gx < bw {
-        let mut gy = start_y;
-        while gy < bh {
-            let x = ox + gx;
-            let y = oy + gy;
-            grid_builder.move_to(point(px(x), px(y)));
-            grid_builder.line_to(point(px(x + 1.5), px(y)));
-            grid_builder.line_to(point(px(x + 1.5), px(y + 1.5)));
-            grid_builder.line_to(point(px(x), px(y + 1.5)));
-            grid_builder.close();
-            gy += step;
-        }
-        gx += step;
-    }
-    if let Ok(path) = grid_builder.build() {
-        window.paint_path(path, dot_color.opacity(dot_alpha));
-    }
+    let is_light = palette.scheme == OpenBotColorScheme::Light;
 
-    // 2. Group frames
+    // 1. OpenBot pan/zoom circular radial dot-grid (`DotGrid`, 20px base with zoom LOD)
+    let mut step = 20.0 * state.zoom;
+    while step < 12.0 {
+        step *= 2.0;
+    }
+    let dot_color: Hsla = pal_rgba(
+        palette,
+        "--openbot-text-primary",
+        if is_light { 0x141414 } else { 0xffffff },
+    )
+    .into();
+    let dot_alpha = if is_light { 0.14 } else { 0.145 };
+    paint_radial_dot_grid(
+        window,
+        ox,
+        oy,
+        bw,
+        bh,
+        state.pan_x,
+        state.pan_y,
+        step,
+        1.6,
+        dot_color,
+        dot_alpha,
+        true,
+    );
+
+    // 2. Group frames (`.wfn-frame`)
     for frame in &state.group_frames {
         let fx = ox + (frame.x as f32) * state.zoom + state.pan_x;
         let fy = oy + (frame.y as f32) * state.zoom + state.pan_y;
         let fw = (frame.width as f32) * state.zoom;
         let fh = (frame.height as f32) * state.zoom;
-        let tint: Hsla = parse_hex_rgb(&frame.color_hex, 0x007cf7).into();
+        let tint: Hsla = parse_hex_rgb(&frame.color_hex, 0x3987e5).into();
         let mut fb = PathBuilder::fill();
-        fb.move_to(point(px(fx), px(fy)));
-        fb.line_to(point(px(fx + fw), px(fy)));
-        fb.line_to(point(px(fx + fw), px(fy + fh)));
-        fb.line_to(point(px(fx), px(fy + fh)));
-        fb.close();
+        add_rounded_rect_contour(&mut fb, fx, fy, fw, fh, 18.0 * state.zoom.clamp(0.5, 1.5));
         if let Ok(path) = fb.build() {
-            window.paint_path(path, tint.opacity(0.08));
+            window.paint_path(path, tint.opacity(0.06));
+        }
+        let mut sb = PathBuilder::stroke(px(1.0));
+        add_rounded_rect_contour(&mut sb, fx, fy, fw, fh, 18.0 * state.zoom.clamp(0.5, 1.5));
+        if let Ok(path) = sb.build() {
+            window.paint_path(path, dot_color.opacity(0.14));
         }
     }
 
-    // 3. Cubic Bezier typed-port edges (loop edges highlighted in warning/danger)
+    // 3. OpenBot Cubic Bezier edges (translucent dashed idle -> solid done -> bright accent running -> under-routed amber loops)
     let graph = state.display_graph();
     let node_map: HashMap<&str, &WorkflowNode> =
         graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let step_status_map: HashMap<&str, WorkflowStepStatus> = state
+        .hud_run
+        .as_ref()
+        .map(|run| {
+            run.steps
+                .iter()
+                .map(|s| (s.node_id.as_str(), s.status))
+                .collect()
+        })
+        .unwrap_or_default();
     let warn_color: Hsla = pal_rgba(palette, "--openbot-warning", 0xff9412).into();
-    let danger_color: Hsla = pal_rgba(palette, "--openbot-danger", 0xfd2f3b).into();
     let success_color: Hsla = pal_rgba(palette, "--openbot-success", 0x31cf76).into();
+    let accent_color: Hsla = pal_rgba(palette, "--openbot-accent", 0x007cf7).into();
+    let neutral_edge: Hsla = pal_rgba(
+        palette,
+        "--openbot-text-primary",
+        if is_light { 0x141414 } else { 0xffffff },
+    )
+    .into();
 
+    let port_outset = 10.0 * state.zoom;
     for edge in &graph.edges {
         let (Some(src), Some(dst)) = (
             node_map.get(edge.from.as_str()),
@@ -1230,42 +1597,109 @@ pub(crate) fn paint_workflow_edges_and_strokes(
         };
         let (sw, sh) = node_dimensions(src);
         let (_, dh) = node_dimensions(dst);
-        let src_y_frac = match edge.branch {
-            Some(WorkflowBranch::Yes) => 0.36,
-            Some(WorkflowBranch::No) => 0.72,
-            None => 0.52,
-        };
-        let sx = ox + (src.at.x as f32 + sw) * state.zoom + state.pan_x;
+        let src_y_frac = edge_anchor_y_fraction(src, edge.branch);
+        let sx = ox + (src.at.x as f32 + sw) * state.zoom + state.pan_x + port_outset;
         let sy = oy + (src.at.y as f32 + sh * src_y_frac) * state.zoom + state.pan_y;
-        let tx = ox + (dst.at.x as f32) * state.zoom + state.pan_x;
-        let ty = oy + (dst.at.y as f32 + dh * 0.52) * state.zoom + state.pan_y;
+        let tx = ox + (dst.at.x as f32) * state.zoom + state.pan_x - port_outset;
+        let ty = oy + (dst.at.y as f32 + dh * 0.54) * state.zoom + state.pan_y;
         let is_loop = loop_set.contains(&edge.id);
-        let dx = ((tx - sx).abs() * 0.5).max(52.0 * state.zoom);
+        let is_selected_lineage = state
+            .selected_node_ids
+            .iter()
+            .any(|id| id == &edge.from || id == &edge.to);
+        let src_done = step_status_map.get(edge.from.as_str()) == Some(&WorkflowStepStatus::Done);
+        let dst_running =
+            step_status_map.get(edge.to.as_str()) == Some(&WorkflowStepStatus::Running);
+
+        let dx = ((tx - sx).abs() * 0.48).max(56.0 * state.zoom);
         let (c1, c2) = if is_loop {
-            let arch = 88.0 * state.zoom;
-            (
-                point(px(sx + dx), px(sy - arch)),
-                point(px(tx - dx), px(ty - arch)),
-            )
+            let under = (sh.max(dh) * 0.72 + 48.0) * state.zoom;
+            ((sx + dx * 0.8, sy + under), (tx - dx * 0.8, ty + under))
         } else {
-            (point(px(sx + dx), px(sy)), point(px(tx - dx), px(ty)))
+            ((sx + dx, sy), (tx - dx, ty))
         };
-        let stroke_w = if is_loop { 3.0 } else { 2.0 } * state.zoom.clamp(0.6, 1.5);
-        let edge_color: Hsla = if is_loop {
-            warn_color
-        } else {
-            match edge.branch {
-                Some(WorkflowBranch::Yes) => success_color,
-                Some(WorkflowBranch::No) => danger_color,
-                None => port_color(edge.port_type, palette).into(),
+        let stroke_w = (if is_loop || dst_running { 2.2 } else { 1.75 }) * state.zoom.clamp(0.7, 1.4);
+
+        if is_loop {
+            let mut eb = PathBuilder::stroke(px(stroke_w));
+            eb.move_to(point(px(sx), px(sy)));
+            eb.cubic_bezier_to(
+                point(px(tx), px(ty)),
+                point(px(c1.0), px(c1.1)),
+                point(px(c2.0), px(c2.1)),
+            );
+            if let Ok(path) = eb.build() {
+                window.paint_path(path, warn_color.opacity(0.88));
             }
-        };
-        let mut eb = PathBuilder::stroke(px(stroke_w));
-        eb.move_to(point(px(sx), px(sy)));
-        // GPUI 0.2.2 `cubic_bezier_to(to, ctrl1, ctrl2)` takes destination first.
-        eb.cubic_bezier_to(point(px(tx), px(ty)), c1, c2);
-        if let Ok(path) = eb.build() {
-            window.paint_path(path, edge_color.opacity(if is_loop { 0.95 } else { 0.82 }));
+        } else if dst_running {
+            let mut eb = PathBuilder::stroke(px(stroke_w + 0.5));
+            eb.move_to(point(px(sx), px(sy)));
+            eb.cubic_bezier_to(
+                point(px(tx), px(ty)),
+                point(px(c1.0), px(c1.1)),
+                point(px(c2.0), px(c2.1)),
+            );
+            if let Ok(path) = eb.build() {
+                window.paint_path(path, accent_color.opacity(0.92));
+            }
+        } else if src_done {
+            let color = match edge.branch {
+                Some(WorkflowBranch::Yes) => success_color.opacity(0.78),
+                _ => neutral_edge.opacity(if is_selected_lineage { 0.72 } else { 0.54 }),
+            };
+            let mut eb = PathBuilder::stroke(px(stroke_w));
+            eb.move_to(point(px(sx), px(sy)));
+            eb.cubic_bezier_to(
+                point(px(tx), px(ty)),
+                point(px(c1.0), px(c1.1)),
+                point(px(c2.0), px(c2.1)),
+            );
+            if let Ok(path) = eb.build() {
+                window.paint_path(path, color);
+            }
+        } else {
+            let dash_color = if is_selected_lineage {
+                let p_col: Hsla = port_color(edge.port_type, palette).into();
+                p_col.opacity(0.78)
+            } else {
+                neutral_edge.opacity(if is_light { 0.30 } else { 0.32 })
+            };
+            paint_dashed_cubic_bezier(
+                window,
+                (sx, sy),
+                c1,
+                c2,
+                (tx, ty),
+                stroke_w,
+                (6.0 * state.zoom).clamp(4.0, 10.0),
+                (5.0 * state.zoom).clamp(3.0, 8.0),
+                dash_color,
+            );
+        }
+    }
+
+    // 3b. Live dashed rubber-band Bezier wire while connecting from a port
+    if let (Some(conn), Some((cur_lx, cur_ly))) = (&state.connecting_from, state.pointer_canvas_pos) {
+        if let Some(src) = node_map.get(conn.from_node_id.as_str()) {
+            let (sw, sh) = node_dimensions(src);
+            let src_y_frac = edge_anchor_y_fraction(src, conn.branch);
+            let sx = ox + (src.at.x as f32 + sw) * state.zoom + state.pan_x + port_outset;
+            let sy = oy + (src.at.y as f32 + sh * src_y_frac) * state.zoom + state.pan_y;
+            let tx = ox + cur_lx;
+            let ty = oy + cur_ly;
+            let dx = ((tx - sx).abs() * 0.48).max(48.0 * state.zoom);
+            let p_col: Hsla = port_color(conn.port_type, palette).into();
+            paint_dashed_cubic_bezier(
+                window,
+                (sx, sy),
+                (sx + dx, sy),
+                (tx - dx, ty),
+                (tx, ty),
+                2.0,
+                6.0,
+                4.0,
+                p_col.opacity(0.9),
+            );
         }
     }
 
@@ -1277,9 +1711,9 @@ pub(crate) fn paint_workflow_edges_and_strokes(
         let width_px = ((stroke.width as f32) * state.zoom).clamp(1.0, 28.0);
         let ink_base: Hsla = parse_hex_rgb(&stroke.color, 0x42a0ff).into();
         let alpha = if stroke.brush.eq_ignore_ascii_case("highlighter") {
-            0.35
+            0.40
         } else {
-            0.9
+            0.92
         };
         let mut sb = PathBuilder::stroke(px(width_px));
         for (idx, pt) in stroke.points.iter().enumerate() {
@@ -1297,6 +1731,372 @@ pub(crate) fn paint_workflow_edges_and_strokes(
             window.paint_path(path, ink_base.opacity(alpha));
         }
     }
+
+    // 5. Marquee drag selection rectangle (`.wfn-marquee`)
+    if let Some(WorkflowPointerDrag::MarqueeSelect {
+        start_x,
+        start_y,
+        cur_x,
+        cur_y,
+    }) = state.pointer_drag
+    {
+        let rx0 = ox + start_x.min(cur_x);
+        let ry0 = oy + start_y.min(cur_y);
+        let rw = (cur_x - start_x).abs();
+        let rh = (cur_y - start_y).abs();
+        if rw > 2.0 && rh > 2.0 {
+            let mut mf = PathBuilder::fill();
+            add_rounded_rect_contour(&mut mf, rx0, ry0, rw, rh, 4.0);
+            if let Ok(path) = mf.build() {
+                window.paint_path(path, neutral_edge.opacity(0.06));
+            }
+            let mut ms = PathBuilder::stroke(px(1.0));
+            add_rounded_rect_contour(&mut ms, rx0, ry0, rw, rh, 4.0);
+            if let Ok(path) = ms.build() {
+                window.paint_path(path, neutral_edge.opacity(0.36));
+            }
+        }
+    }
+}
+
+/// Exact 1:1 OpenBot `templateThumb()` mini-graph painter (`workflow-start.tsx` & `workflows.css` L1070-1101).
+/// Renders the 10×10px dark dot-grid inset, scaled 2D branching cubic Bezier links, and
+/// kind-colored rounded rectangles (`fill: mix(kind 28%, bg_frame)`, `stroke: kind 70%`).
+pub(crate) fn paint_template_mini_graph(
+    bounds: Bounds<Pixels>,
+    template_id: &str,
+    palette: &OpenBotPalette,
+    window: &mut Window,
+) {
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let bw = f32::from(bounds.size.width);
+    let bh = f32::from(bounds.size.height);
+    if !bw.is_finite() || !bh.is_finite() || bw <= 4.0 || bh <= 4.0 {
+        return;
+    }
+
+    let is_light = palette.scheme == OpenBotColorScheme::Light;
+    let bg_frame = pal_rgba(
+        palette,
+        "--openbot-bg-frame",
+        if is_light { 0xe8e8eb } else { 0x0d0d0d },
+    );
+    let text_pri = pal_rgba(
+        palette,
+        "--openbot-text-primary",
+        if is_light { 0x141414 } else { 0xffffff },
+    );
+    let dot_hsla: Hsla = text_pri.into();
+
+    // 1. 10px × 10px subtle dot grid inside `.wfn-start-thumb`
+    paint_radial_dot_grid(
+        window,
+        ox,
+        oy,
+        bw,
+        bh,
+        5.0,
+        5.0,
+        10.0,
+        1.1,
+        dot_hsla,
+        if is_light { 0.13 } else { 0.12 },
+        false,
+    );
+
+    if template_id == "blank" {
+        return;
+    }
+
+    // Exact node coordinates & sizes from OpenBot `workflow-start.tsx`
+    let (steps, edges): (&[(&str, WorkflowNodeKind, f32, f32)], &[(&str, &str)]) = match template_id
+    {
+        "morningBrief" => (
+            &[
+                ("start", WorkflowNodeKind::Trigger, 0.0, 40.0),
+                ("collect", WorkflowNodeKind::Agent, 440.0, 0.0),
+                ("send", WorkflowNodeKind::Output, 920.0, 40.0),
+            ],
+            &[("start", "collect"), ("collect", "send")],
+        ),
+        "answerIssues" => (
+            &[
+                ("issue", WorkflowNodeKind::Trigger, 0.0, 60.0),
+                ("triage", WorkflowNodeKind::Agent, 440.0, 0.0),
+                ("reply", WorkflowNodeKind::Output, 920.0, -160.0),
+                ("label", WorkflowNodeKind::Output, 920.0, 240.0),
+            ],
+            &[("issue", "triage"), ("triage", "reply"), ("triage", "label")],
+        ),
+        "weeklyReport" => (
+            &[
+                ("friday", WorkflowNodeKind::Trigger, 0.0, 40.0),
+                ("sum", WorkflowNodeKind::Agent, 440.0, 0.0),
+                ("check", WorkflowNodeKind::Approval, 920.0, 40.0),
+                ("post", WorkflowNodeKind::Output, 1360.0, 40.0),
+            ],
+            &[("friday", "sum"), ("sum", "check"), ("check", "post")],
+        ),
+        "priceWatch" => (
+            &[
+                ("morning", WorkflowNodeKind::Trigger, 0.0, 40.0),
+                ("read", WorkflowNodeKind::Agent, 440.0, 0.0),
+                ("lower", WorkflowNodeKind::Condition, 920.0, 40.0),
+                ("alert", WorkflowNodeKind::Output, 1360.0, 40.0),
+            ],
+            &[("morning", "read"), ("read", "lower"), ("lower", "alert")],
+        ),
+        "socialPost" => (
+            &[
+                ("idea", WorkflowNodeKind::Prompt, 0.0, 160.0),
+                ("write", WorkflowNodeKind::Llm, 440.0, 0.0),
+                ("picture", WorkflowNodeKind::Image, 440.0, 380.0),
+            ],
+            &[("idea", "write"), ("idea", "picture")],
+        ),
+        _ => return,
+    };
+
+    let thumb_node_w = |kind: WorkflowNodeKind| -> f32 {
+        match kind {
+            WorkflowNodeKind::Agent | WorkflowNodeKind::Llm => 350.0,
+            WorkflowNodeKind::Trigger | WorkflowNodeKind::Output => 320.0,
+            _ => 300.0,
+        }
+    };
+    let thumb_node_h = 200.0_f32;
+
+    let mut left = f32::INFINITY;
+    let mut top = f32::INFINITY;
+    let mut right = f32::NEG_INFINITY;
+    let mut bottom = f32::NEG_INFINITY;
+    for &(_, kind, x, y) in steps {
+        let w = thumb_node_w(kind);
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x + w);
+        bottom = bottom.max(y + thumb_node_h);
+    }
+    let span_w = (right - left).max(1.0);
+    let span_h = (bottom - top).max(1.0);
+    let margin_x = (bw * 0.08).clamp(12.0, 22.0);
+    let margin_y = (bh * 0.14).clamp(12.0, 18.0);
+    let scale = ((bw - margin_x * 2.0) / span_w).min((bh - margin_y * 2.0) / span_h);
+    let off_x = ox + (bw - span_w * scale) * 0.5;
+    let off_y = oy + (bh - span_h * scale) * 0.5;
+
+    let mut placed: HashMap<&str, (WorkflowNodeKind, f32, f32, f32, f32)> = HashMap::new();
+    for &(id, kind, x, y) in steps {
+        let px_x = off_x + (x - left) * scale;
+        let px_y = off_y + (y - top) * scale;
+        let px_w = thumb_node_w(kind) * scale;
+        let px_h = thumb_node_h * scale;
+        placed.insert(id, (kind, px_x, px_y, px_w, px_h));
+    }
+
+    // 2. Smooth cubic Bezier edges (`.wfn-start-link`)
+    let link_color = dot_hsla.opacity(if is_light { 0.30 } else { 0.34 });
+    for &(from_id, to_id) in edges {
+        let (Some(&(_, fx, fy, fw, fh)), Some(&(_, tx, ty, _, th))) =
+            (placed.get(from_id), placed.get(to_id))
+        else {
+            continue;
+        };
+        let x1 = fx + fw;
+        let y1 = fy + fh * 0.5;
+        let x2 = tx;
+        let y2 = ty + th * 0.5;
+        let bend = ((x2 - x1) * 0.5).max(8.0);
+        let mut eb = PathBuilder::stroke(px(1.35));
+        eb.move_to(point(px(x1), px(y1)));
+        eb.cubic_bezier_to(
+            point(px(x2), px(y2)),
+            point(px(x1 + bend), px(y1)),
+            point(px(x2 - bend), px(y2)),
+        );
+        if let Ok(path) = eb.build() {
+            window.paint_path(path, link_color);
+        }
+    }
+
+    // 3. Kind-tinted rounded rectangles (`.wfn-start-node`)
+    for &(id, _, _, _) in steps {
+        let Some(&(kind, nx, ny, nw, nh)) = placed.get(id) else {
+            continue;
+        };
+        let kind_col = node_kind_accent(kind, palette);
+        let fill_col = mix_rgba(kind_col, bg_frame, 0.28);
+        let stroke_col: Hsla = kind_col.into();
+        let radius = (4.0_f32).min(nh * 0.22);
+
+        let mut fb = PathBuilder::fill();
+        add_rounded_rect_contour(&mut fb, nx, ny, nw, nh, radius);
+        if let Ok(path) = fb.build() {
+            window.paint_path(path, fill_col);
+        }
+
+        let mut sb = PathBuilder::stroke(px(1.1));
+        add_rounded_rect_contour(&mut sb, nx, ny, nw, nh, radius);
+        if let Ok(path) = sb.build() {
+            window.paint_path(path, stroke_col.opacity(0.72));
+        }
+    }
+}
+
+/// Exact 1:1 OpenBot `WorkflowsEmptyBackdrop` 5-node diamond DAG silhouette painter (`WorkflowsEmpty.tsx`).
+pub(crate) fn paint_empty_ambient_dag(
+    bounds: Bounds<Pixels>,
+    palette: &OpenBotPalette,
+    window: &mut Window,
+) {
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let bw = f32::from(bounds.size.width);
+    let bh = f32::from(bounds.size.height);
+    if !bw.is_finite() || !bh.is_finite() || bw <= 20.0 || bh <= 20.0 {
+        return;
+    }
+
+    let is_light = palette.scheme == OpenBotColorScheme::Light;
+    let text_pri = pal_rgba(
+        palette,
+        "--openbot-text-primary",
+        if is_light { 0x141414 } else { 0xffffff },
+    );
+    let card_bg = pal_rgba(
+        palette,
+        "--openbot-bg-canvas",
+        if is_light { 0xffffff } else { 0x1a1a1a },
+    );
+    let accent = pal_rgba(palette, "--openbot-accent", 0x007cf7);
+    let text_hsla: Hsla = text_pri.into();
+
+    // 24px radial dot grid matching `.wfn-none-backdrop`
+    paint_radial_dot_grid(
+        window,
+        ox,
+        oy,
+        bw,
+        bh,
+        12.0,
+        12.0,
+        24.0,
+        1.5,
+        text_hsla,
+        if is_light { 0.13 } else { 0.13 },
+        true,
+    );
+
+    // 5-node diamond DAG from `WorkflowsEmpty.tsx`: WORLD 1280×620, NODE_WIDTH 240, height 88
+    let world_w = 1280.0_f32;
+    let world_h = 620.0_f32;
+    let margin = 48.0_f32;
+    let scale = ((bw - margin * 2.0) / world_w)
+        .min((bh - margin * 2.0) / world_h)
+        .clamp(0.35, 1.0);
+    let off_x = ox + (bw - world_w * scale) * 0.5;
+    let off_y = oy + (bh - world_h * scale) * 0.5;
+    let nw = 240.0 * scale;
+    let nh = 84.0 * scale;
+
+    let nodes: [(&str, f32, f32, bool); 5] = [
+        ("trigger", 0.0, 260.0, false),
+        ("agent", 340.0, 20.0, true),
+        ("llm", 700.0, 20.0, false),
+        ("image", 700.0, 500.0, false),
+        ("output", 1040.0, 260.0, false),
+    ];
+    let pos_map: HashMap<&str, (f32, f32)> = nodes
+        .iter()
+        .map(|&(id, x, y, _)| (id, (off_x + x * scale, off_y + y * scale)))
+        .collect();
+    let edges = [
+        ("trigger", "agent"),
+        ("agent", "llm"),
+        ("agent", "image"),
+        ("llm", "output"),
+        ("image", "output"),
+    ];
+
+    for (from_id, to_id) in edges {
+        let (Some(&(x1, y1)), Some(&(x2, y2))) = (pos_map.get(from_id), pos_map.get(to_id)) else {
+            continue;
+        };
+        let sx = x1 + nw;
+        let sy = y1 + nh * 0.5;
+        let tx = x2;
+        let ty = y2 + nh * 0.5;
+        let bend = ((tx - sx) * 0.5).max(40.0 * scale);
+        let mut eb = PathBuilder::stroke(px(1.5));
+        eb.move_to(point(px(sx), px(sy)));
+        eb.cubic_bezier_to(
+            point(px(tx), px(ty)),
+            point(px(sx + bend), px(sy)),
+            point(px(tx - bend), px(ty)),
+        );
+        if let Ok(path) = eb.build() {
+            window.paint_path(path, text_hsla.opacity(0.14));
+        }
+    }
+
+    for &(_, wx, wy, highlight) in &nodes {
+        let nx = off_x + wx * scale;
+        let ny = off_y + wy * scale;
+        let mut fb = PathBuilder::fill();
+        add_rounded_rect_contour(&mut fb, nx, ny, nw, nh, 14.0 * scale);
+        if let Ok(path) = fb.build() {
+            let c: Hsla = card_bg.into();
+            window.paint_path(path, c.opacity(0.55));
+        }
+        let mut sb = PathBuilder::stroke(px(if highlight { 1.4 } else { 1.0 }));
+        add_rounded_rect_contour(&mut sb, nx, ny, nw, nh, 14.0 * scale);
+        if let Ok(path) = sb.build() {
+            let border: Hsla = if highlight {
+                let a: Hsla = accent.into();
+                a.opacity(0.45)
+            } else {
+                text_hsla.opacity(0.11)
+            };
+            window.paint_path(path, border);
+        }
+        // 3 subtle skeleton lines inside each ambient card
+        let line_h = (6.0 * scale).max(3.0);
+        let pad_x = 14.0 * scale;
+        let pad_y = 18.0 * scale;
+        for (i, frac) in [0.76_f32, 0.62, 0.44].into_iter().enumerate() {
+            let ly = ny + pad_y + (i as f32) * (line_h + 9.0 * scale);
+            let lw = (nw - pad_x * 2.0) * frac;
+            let mut lb = PathBuilder::fill();
+            add_rounded_rect_contour(&mut lb, nx + pad_x, ly, lw, line_h, line_h * 0.5);
+            if let Ok(path) = lb.build() {
+                window.paint_path(path, text_hsla.opacity(0.08));
+            }
+        }
+    }
+}
+
+/// Maps a click point `(local_x, local_y)` inside a `minimap_w × minimap_h` minimap back to world coords.
+pub(crate) fn minimap_local_to_world(
+    state: &WorkflowCanvasState,
+    local_x: f32,
+    local_y: f32,
+    minimap_w: f32,
+    minimap_h: f32,
+) -> (f32, f32) {
+    let bw = minimap_w.max(1.0);
+    let bh = minimap_h.max(1.0);
+    let (min_x, min_y, max_x, max_y) = state
+        .content_bounds()
+        .unwrap_or((0.0, 0.0, 1200.0, 720.0));
+    let span_x = (max_x - min_x + 160.0).max(480.0);
+    let span_y = (max_y - min_y + 160.0).max(320.0);
+    let scale = ((bw - 16.0) / span_x).min((bh - 16.0) / span_y).max(0.01);
+    let pad_x = (bw - span_x * scale) * 0.5;
+    let pad_y = (bh - span_y * scale) * 0.5;
+    let wx = (local_x - pad_x) / scale + min_x - 80.0;
+    let wy = (local_y - pad_y) / scale + min_y - 80.0;
+    (wx, wy)
 }
 
 pub(crate) fn paint_workflow_minimap(
@@ -1314,23 +2114,29 @@ pub(crate) fn paint_workflow_minimap(
     let (min_x, min_y, max_x, max_y) = state
         .content_bounds()
         .unwrap_or((0.0, 0.0, 1200.0, 720.0));
-    let span_x = (max_x - min_x + 120.0).max(400.0);
-    let span_y = (max_y - min_y + 120.0).max(300.0);
+    let span_x = (max_x - min_x + 160.0).max(480.0);
+    let span_y = (max_y - min_y + 160.0).max(320.0);
     let scale = ((bw - 16.0) / span_x).min((bh - 16.0) / span_y).max(0.01);
     let pad_x = ox + (bw - span_x * scale) * 0.5;
     let pad_y = oy + (bh - span_y * scale) * 0.5;
 
     let map_pt = |wx: f32, wy: f32| -> (f32, f32) {
         (
-            pad_x + (wx - min_x + 60.0) * scale,
-            pad_y + (wy - min_y + 60.0) * scale,
+            pad_x + (wx - min_x + 80.0) * scale,
+            pad_y + (wy - min_y + 80.0) * scale,
         )
     };
 
+    let is_light = palette.scheme == OpenBotColorScheme::Light;
     let node_map: HashMap<&str, &WorkflowNode> =
         graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let warn_c: Hsla = pal_rgba(palette, "--openbot-warning", 0xff9412).into();
-    let muted_c: Hsla = pal_rgba(palette, "--openbot-text-muted", 0x979797).into();
+    let text_pri: Hsla = pal_rgba(
+        palette,
+        "--openbot-text-primary",
+        if is_light { 0x141414 } else { 0xffffff },
+    )
+    .into();
 
     for edge in &graph.edges {
         let (Some(src), Some(dst)) = (
@@ -1343,16 +2149,21 @@ pub(crate) fn paint_workflow_minimap(
         let (_, dh) = node_dimensions(dst);
         let (x1, y1) = map_pt(src.at.x as f32 + sw, src.at.y as f32 + sh * 0.5);
         let (x2, y2) = map_pt(dst.at.x as f32, dst.at.y as f32 + dh * 0.5);
-        let mut eb = PathBuilder::stroke(px(if loop_set.contains(&edge.id) { 1.6 } else { 1.0 }));
+        let bend = ((x2 - x1) * 0.5).max(5.0);
+        let mut eb = PathBuilder::stroke(px(if loop_set.contains(&edge.id) { 1.4 } else { 1.0 }));
         eb.move_to(point(px(x1), px(y1)));
-        eb.line_to(point(px(x2), px(y2)));
+        eb.cubic_bezier_to(
+            point(px(x2), px(y2)),
+            point(px(x1 + bend), px(y1)),
+            point(px(x2 - bend), px(y2)),
+        );
         if let Ok(path) = eb.build() {
             window.paint_path(
                 path,
                 if loop_set.contains(&edge.id) {
-                    warn_c.opacity(0.95)
+                    warn_c.opacity(0.92)
                 } else {
-                    muted_c.opacity(0.55)
+                    text_pri.opacity(0.28)
                 },
             );
         }
@@ -1361,37 +2172,40 @@ pub(crate) fn paint_workflow_minimap(
     for node in &graph.nodes {
         let (nw, nh) = node_dimensions(node);
         let (x0, y0) = map_pt(node.at.x as f32, node.at.y as f32);
-        let rw = (nw * scale).max(6.0);
-        let rh = (nh * scale).max(4.0);
-        let color: Hsla = node_kind_accent(node.kind, palette).into();
+        let rw = (nw * scale).max(7.0);
+        let rh = (nh * scale).max(5.0);
+        let selected = state.selected_node_ids.iter().any(|id| id == &node.id);
+        let fill: Hsla = if selected {
+            text_pri.opacity(0.92)
+        } else {
+            let c: Hsla = node_kind_accent(node.kind, palette).into();
+            c.opacity(0.45)
+        };
         let mut nb = PathBuilder::fill();
-        nb.move_to(point(px(x0), px(y0)));
-        nb.line_to(point(px(x0 + rw), px(y0)));
-        nb.line_to(point(px(x0 + rw), px(y0 + rh)));
-        nb.line_to(point(px(x0), px(y0 + rh)));
-        nb.close();
+        add_rounded_rect_contour(&mut nb, x0, y0, rw, rh, 2.0);
         if let Ok(path) = nb.build() {
-            window.paint_path(path, color.opacity(0.85));
+            window.paint_path(path, fill);
         }
     }
 
-    // Viewport lens box
+    // OpenBot viewport lens box (`.wfn-minimap-view`: 4% fill, 64% white stroke) using live viewport bounds
+    let (_, _, live_vw, live_vh) = state.viewport_bounds.get();
     let vp_wx = -state.pan_x / state.zoom.max(0.05);
     let vp_wy = -state.pan_y / state.zoom.max(0.05);
-    let vp_ww = 960.0 / state.zoom.max(0.05);
-    let vp_wh = 600.0 / state.zoom.max(0.05);
+    let vp_ww = live_vw.max(320.0) / state.zoom.max(0.05);
+    let vp_wh = live_vh.max(240.0) / state.zoom.max(0.05);
     let (vx0, vy0) = map_pt(vp_wx, vp_wy);
-    let vw = (vp_ww * scale).clamp(16.0, bw);
+    let vw = (vp_ww * scale).clamp(18.0, bw);
     let vh = (vp_wh * scale).clamp(12.0, bh);
-    let accent: Hsla = pal_rgba(palette, "--openbot-accent", 0x007cf7).into();
-    let mut vb = PathBuilder::stroke(px(1.2));
-    vb.move_to(point(px(vx0), px(vy0)));
-    vb.line_to(point(px(vx0 + vw), px(vy0)));
-    vb.line_to(point(px(vx0 + vw), px(vy0 + vh)));
-    vb.line_to(point(px(vx0), px(vy0 + vh)));
-    vb.close();
+    let mut vf = PathBuilder::fill();
+    add_rounded_rect_contour(&mut vf, vx0, vy0, vw, vh, 3.0);
+    if let Ok(path) = vf.build() {
+        window.paint_path(path, text_pri.opacity(0.05));
+    }
+    let mut vb = PathBuilder::stroke(px(1.3));
+    add_rounded_rect_contour(&mut vb, vx0, vy0, vw, vh, 3.0);
     if let Ok(path) = vb.build() {
-        window.paint_path(path, accent.opacity(0.8));
+        window.paint_path(path, text_pri.opacity(0.62));
     }
 }
 

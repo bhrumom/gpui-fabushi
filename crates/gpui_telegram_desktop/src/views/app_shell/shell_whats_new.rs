@@ -298,7 +298,8 @@ impl AppShell {
         if version.is_empty() {
             return;
         }
-        let _ = claim_whats_new_version(&self.preferences_dir, &version);
+        let wn_dir = self.whats_new_storage_dir();
+        let _ = claim_whats_new_version(&wn_dir, &version);
         self.overlays.whats_new.auto_started = true;
         self.overlays.whats_new.pending_auto_trigger = false;
         self.overlays.whats_new.fixes_expanded = false;
@@ -405,7 +406,8 @@ impl AppShell {
                 let force_preview = std::env::var("FABUSHI_FORCE_WHATS_NEW")
                     .ok()
                     .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-                if automatic && !force_preview && !claim_whats_new_version(&shell.preferences_dir, &version)
+                let wn_dir = shell.whats_new_storage_dir();
+                if automatic && !force_preview && !claim_whats_new_version(&wn_dir, &version)
                 {
                     return;
                 }

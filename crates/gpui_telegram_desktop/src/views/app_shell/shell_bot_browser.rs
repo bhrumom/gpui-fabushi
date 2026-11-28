@@ -40,6 +40,7 @@ use gpui_telegram_agent::hermes::browser_session::BrowserSessionRegistry;
 use gpui_telegram_agent::hermes::security::ApprovalMode;
 use gpui_telegram_agent::hermes::toolsets::ToolsetPreset;
 use gpui_telegram_agent::hermes::{HermesEngineConfig, HermesTurnRequest};
+use gpui_telegram_client::AccountScopeKey;
 use gpui_telegram_core::types::ChatId;
 use gpui_telegram_proto::miniapp_contracts::BOTFATHER_USER_ID;
 use gpui_telegram_proto::user_vault::{
@@ -53,8 +54,8 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::i18n::tr_str;
 use crate::views::app_shell::local_subscription_bridge::{
-    build_ai_oauth_vault_bundle, discover_local_subscriptions_for_server,
-    discovered_subscriptions_fingerprint, has_usable_local_fabushi_provider_for_user,
+    build_ai_oauth_vault_bundle, discovered_subscriptions_fingerprint,
+    has_usable_local_fabushi_provider_for_user,
     hydrate_ai_oauth_vault_bundle_into_fabushi_for_user,
     hydrate_local_subscriptions_into_fabushi_for_user,
 };
@@ -407,13 +408,16 @@ fn use_local_file_keystore() -> bool {
 fn open_default_local_vault(
     vault_db_path: &Path,
     fallback_key_path: &Path,
+    scope_slug: Option<&str>,
 ) -> Result<CredentialVault, BotBrowserError> {
     if !use_local_file_keystore() {
-        let keyring_store = SystemKeyringMasterKeyStore::default();
-        match CredentialVault::open(vault_db_path, &keyring_store) {
-            Ok(vault) => return Ok(vault),
-            Err(BotBrowserError::Keyring(_)) => {}
-            Err(err) => return Err(err),
+        if let Some(slug) = scope_slug.map(str::trim).filter(|s| !s.is_empty()) {
+            let keyring_store = SystemKeyringMasterKeyStore::for_scope(slug);
+            match CredentialVault::open(vault_db_path, &keyring_store) {
+                Ok(vault) => return Ok(vault),
+                Err(BotBrowserError::Keyring(_)) => {}
+                Err(err) => return Err(err),
+            }
         }
     }
     let file_store = FileMasterKeyStore::new(fallback_key_path);
@@ -425,7 +429,7 @@ fn user_vault_root_key_file_path(user_browser_dir: &Path) -> PathBuf {
 }
 
 fn save_device_vault_root_key(
-    user_id: u64,
+    scope_slug: &str,
     user_browser_dir: &Path,
     key: &UnlockedUserVaultKey,
 ) -> bool {
@@ -436,10 +440,13 @@ fn save_device_vault_root_key(
     if use_local_file_keystore() {
         return key.save_to_file(&file_path).is_ok();
     }
-    key.save_to_keychain(user_id).is_ok() || key.save_to_file(&file_path).is_ok()
+    key.save_to_keyring_for_scope(scope_slug).is_ok() || key.save_to_file(&file_path).is_ok()
 }
 
-fn load_device_vault_root_key(user_id: u64, user_browser_dir: &Path) -> Option<UnlockedUserVaultKey> {
+fn load_device_vault_root_key(
+    scope_slug: &str,
+    user_browser_dir: &Path,
+) -> Option<UnlockedUserVaultKey> {
     if use_headless_file_keystore_directly() {
         return None;
     }
@@ -449,7 +456,7 @@ fn load_device_vault_root_key(user_id: u64, user_browser_dir: &Path) -> Option<U
             .ok()
             .flatten();
     }
-    UnlockedUserVaultKey::load_from_keychain(user_id)
+    UnlockedUserVaultKey::load_from_keyring_for_scope(scope_slug)
         .ok()
         .flatten()
         .or_else(|| {
@@ -459,10 +466,10 @@ fn load_device_vault_root_key(user_id: u64, user_browser_dir: &Path) -> Option<U
         })
 }
 
-fn delete_device_vault_root_key(user_id: u64, user_browser_dir: &Path) {
+fn delete_device_vault_root_key(scope_slug: &str, user_browser_dir: &Path) {
     let _ = UnlockedUserVaultKey::delete_file(&user_vault_root_key_file_path(user_browser_dir));
     if !use_local_file_keystore() {
-        let _ = UnlockedUserVaultKey::delete_from_keychain(user_id);
+        let _ = UnlockedUserVaultKey::delete_from_keyring_for_scope(scope_slug);
     }
 }
 
@@ -1019,13 +1026,16 @@ fn current_epoch_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-fn export_unmigrated_local_credentials_if_any(user_browser_dir: &Path) -> Vec<VaultSyncCredentialPayload> {
+fn export_unmigrated_local_credentials_if_any(
+    user_browser_dir: &Path,
+    scope_slug: Option<&str>,
+) -> Vec<VaultSyncCredentialPayload> {
     let vault_db_path = user_browser_dir.join("vault.db");
     let fallback_key_path = user_browser_dir.join("vault.key");
     if !vault_db_path.exists() {
         return Vec::new();
     }
-    open_default_local_vault(&vault_db_path, &fallback_key_path)
+    open_default_local_vault(&vault_db_path, &fallback_key_path, scope_slug)
         .and_then(|v| v.export_all_for_sync())
         .unwrap_or_default()
 }
@@ -1093,7 +1103,7 @@ async fn finalize_unlocked_vault_runtime(
     let profiles_root = user_browser_dir.join("profiles");
     let user_browser_dir_owned = user_browser_dir.to_path_buf();
     let fabushi_dir_owned = fabushi_dir.to_path_buf();
-    let base_url_owned = base_url.to_string();
+    let scope_slug = AccountScopeKey::new(base_url, user_id).slug;
     let cached_subs_owned = cached_subs.to_vec();
     let key_for_open = Arc::clone(&unlocked_key);
 
@@ -1101,7 +1111,7 @@ async fn finalize_unlocked_vault_runtime(
         let saved = if already_in_keychain {
             true
         } else if save_to_keychain {
-            save_device_vault_root_key(user_id, &user_browser_dir_owned, &key_for_open)
+            save_device_vault_root_key(&scope_slug, &user_browser_dir_owned, &key_for_open)
         } else {
             false
         };
@@ -1119,11 +1129,7 @@ async fn finalize_unlocked_vault_runtime(
             Arc::clone(&vault),
         ));
         let host = build_local_fabushi_host(&fabushi_dir_owned, Arc::clone(&orch)).ok();
-        let subs = if !cached_subs_owned.is_empty() {
-            cached_subs_owned
-        } else {
-            discover_local_subscriptions_for_server(&base_url_owned)
-        };
+        let subs = cached_subs_owned;
         Ok((vault, orch, host, subs, saved))
     })
     .await
@@ -1389,10 +1395,15 @@ impl AppShell {
             Some(uid) => user_bot_browser_dir(&self.preferences_dir, uid),
             None => self.preferences_dir.join("bot_browser"),
         };
+        let scope_slug = self.active_account_scope_slug();
         let vault = if let Some(ref key) = self.bot_browser.unlocked_vault_key {
             CredentialVault::open(data_dir.join("vault.db"), key.as_ref())?
         } else {
-            open_default_local_vault(&data_dir.join("vault.db"), &data_dir.join("vault.key"))?
+            open_default_local_vault(
+                &data_dir.join("vault.db"),
+                &data_dir.join("vault.key"),
+                scope_slug.as_deref(),
+            )?
         };
         let orch = Arc::new(BotBrowserOrchestrator::new(
             OrchestratorConfig::new(data_dir),
@@ -1708,6 +1719,7 @@ impl AppShell {
             let outcome_res = runtime
                 .spawn(async move {
                     let fence = fence_task;
+                    let scope_slug = AccountScopeKey::new(&base_url, user_id).slug;
                     let is_new_reg = matches!(
                         auth_bootstrap.as_ref(),
                         Some(PendingAuthVaultBootstrap::SplitKeyV2 {
@@ -1720,8 +1732,9 @@ impl AppShell {
                             None
                         } else {
                             let dir_for_load = user_browser_dir.clone();
+                            let scope_for_load = scope_slug.clone();
                             tokio::task::spawn_blocking(move || {
-                                load_device_vault_root_key(user_id, &dir_for_load)
+                                load_device_vault_root_key(&scope_for_load, &dir_for_load)
                             })
                             .await
                             .unwrap_or(None)
@@ -1741,8 +1754,9 @@ impl AppShell {
                             .is_ok_and(|resp| resp.envelope.is_none());
                         if server_explicitly_empty && auth_bootstrap.is_some() {
                             let dir_for_del = user_browser_dir.clone();
+                            let scope_for_del = scope_slug.clone();
                             let _ = tokio::task::spawn_blocking(move || {
-                                delete_device_vault_root_key(user_id, &dir_for_del);
+                                delete_device_vault_root_key(&scope_for_del, &dir_for_del);
                             })
                             .await;
                         } else {
@@ -1802,11 +1816,13 @@ impl AppShell {
                                 let salt_clone = auth_salt_b64.clone();
                                 let params_copy = *kdf_params;
                                 let browser_dir_clone = user_browser_dir.clone();
+                                let scope_clone = scope_slug.clone();
                                 let (pre_exported, envelope, unlocked_key, recovery_key) =
                                     tokio::task::spawn_blocking(move || -> Result<_, String> {
                                         let pre_exported =
                                             export_unmigrated_local_credentials_if_any(
                                                 &browser_dir_clone,
+                                                Some(&scope_clone),
                                             );
                                         let (env, key, ek) =
                                             UserVaultCrypto::initialize_with_split_key(
@@ -1864,11 +1880,13 @@ impl AppShell {
                             }
                             Some(PendingAuthVaultBootstrap::PasswordlessDeviceOnly) => {
                                 let browser_dir_clone = user_browser_dir.clone();
+                                let scope_clone = scope_slug.clone();
                                 let (pre_exported, envelope, unlocked_key, recovery_key) =
                                     tokio::task::spawn_blocking(move || -> Result<_, String> {
                                         let pre_exported =
                                             export_unmigrated_local_credentials_if_any(
                                                 &browser_dir_clone,
+                                                Some(&scope_clone),
                                             );
                                         let (env, key, ek) =
                                             UserVaultCrypto::initialize_keychain_only(user_id)
@@ -1917,12 +1935,14 @@ impl AppShell {
                             None => {
                                 // Restored session without password bootstrap and no cloud envelope yet:
                                 // keep local orchestrator + Fabushi operational cleanly.
+                                let scope_clone = scope_slug.clone();
                                 let (orch, host, local_subs, metas) =
                                     tokio::task::spawn_blocking(move || -> Result<_, String> {
                                         let vault = Arc::new(
                                             open_default_local_vault(
                                                 &user_browser_dir.join("vault.db"),
                                                 &user_browser_dir.join("vault.key"),
+                                                Some(&scope_clone),
                                             )
                                             .map_err(|e| format!("local vault open error: {e}"))?,
                                         );
@@ -1931,11 +1951,7 @@ impl AppShell {
                                             OrchestratorConfig::new(&user_browser_dir),
                                             vault,
                                         ));
-                                        let subs = if !cached_subs.is_empty() {
-                                            cached_subs
-                                        } else {
-                                            discover_local_subscriptions_for_server(&base_url)
-                                        };
+                                        let subs = cached_subs;
                                         let host =
                                             build_local_fabushi_host(&fabushi_dir, Arc::clone(&orch))
                                                 .ok();
@@ -2037,12 +2053,14 @@ impl AppShell {
                                 .client
                                 .ensure_pinned_session(fence.client_epoch, &fence.token)
                                 .map_err(|e| format!("Session changed during vault bootstrap: {e}"))?;
+                            let scope_clone = scope_slug.clone();
                             let (orch, host, local_subs, metas) =
                                 tokio::task::spawn_blocking(move || -> Result<_, String> {
                                     let vault = Arc::new(
                                         open_default_local_vault(
                                             &user_browser_dir.join("vault.db"),
                                             &user_browser_dir.join("vault.key"),
+                                            Some(&scope_clone),
                                         )
                                         .map_err(|e| format!("local vault open error: {e}"))?,
                                     );
@@ -2051,11 +2069,7 @@ impl AppShell {
                                         OrchestratorConfig::new(&user_browser_dir),
                                         vault,
                                     ));
-                                    let subs = if !cached_subs.is_empty() {
-                                        cached_subs
-                                    } else {
-                                        discover_local_subscriptions_for_server(&base_url)
-                                    };
+                                    let subs = cached_subs;
                                     let host =
                                         build_local_fabushi_host(&fabushi_dir, Arc::clone(&orch))
                                             .ok();
@@ -3091,6 +3105,7 @@ impl AppShell {
         let existing_fabushi = self.bot_browser.local_fabushi.clone();
         let cached_subs = self.magpie_local.discovered_items.clone();
         let base_url = self.client.http_client.base_url.clone();
+        let scope_slug = AccountScopeKey::new(&base_url, user_id).slug;
         let Some(fence) = self.capture_client_fence() else {
             return;
         };
@@ -3114,7 +3129,7 @@ impl AppShell {
                 let pre_exported = if let Some(ref orch) = existing_orch {
                     orch.vault().export_all_for_sync().unwrap_or_default()
                 } else if vault_db_path.exists() {
-                    open_default_local_vault(&vault_db_path, &fallback_key_path)
+                    open_default_local_vault(&vault_db_path, &fallback_key_path, Some(&scope_slug))
                         .and_then(|v| v.export_all_for_sync())
                         .unwrap_or_default()
                 } else {
@@ -3132,7 +3147,7 @@ impl AppShell {
                 drop(passphrase);
 
                 let keychain_saved =
-                    save_device_vault_root_key(user_id, &user_browser_dir, &unlocked_key);
+                    save_device_vault_root_key(&scope_slug, &user_browser_dir, &unlocked_key);
 
                 let vault = Arc::new(
                     open_vault_with_e2ee_key_preserving(
@@ -3149,11 +3164,7 @@ impl AppShell {
                     Arc::clone(&vault),
                 ));
                 let host = build_local_fabushi_host(&fabushi_dir, Arc::clone(&orch))?;
-                let subs = if !cached_subs.is_empty() {
-                    cached_subs
-                } else {
-                    discover_local_subscriptions_for_server(&base_url)
-                };
+                let subs = cached_subs;
                 let uid_str = user_id.to_string();
                 if !subs.is_empty() {
                     hydrate_local_subscriptions_into_fabushi_for_user(&host, &subs, Some(&uid_str));
@@ -3347,6 +3358,7 @@ impl AppShell {
         let fabushi_dir = user_local_fabushi_dir(&prefs_dir, user_id);
         let cached_subs = self.magpie_local.discovered_items.clone();
         let base_url = self.client.http_client.base_url.clone();
+        let scope_slug = AccountScopeKey::new(&base_url, user_id).slug;
         let Some(fence) = self.capture_client_fence() else {
             return;
         };
@@ -3433,7 +3445,7 @@ impl AppShell {
                 .map_err(|e| format!("Vault unlock failed: {e}"))?;
 
                 let keychain_saved =
-                    save_device_vault_root_key(user_id, &user_browser_dir, &unlocked);
+                    save_device_vault_root_key(&scope_slug, &user_browser_dir, &unlocked);
 
                 let vault_db_path = user_browser_dir.join("vault.db");
                 let vault = Arc::new(
@@ -3450,11 +3462,7 @@ impl AppShell {
                     Arc::clone(&vault),
                 ));
                 let host = build_local_fabushi_host(&fabushi_dir, Arc::clone(&orch))?;
-                let local_subs = if !cached_subs.is_empty() {
-                    cached_subs
-                } else {
-                    discover_local_subscriptions_for_server(&base_url)
-                };
+                let local_subs = cached_subs;
                 Ok((
                     Arc::new(unlocked),
                     vault,
@@ -3634,19 +3642,11 @@ impl AppShell {
         let since_rev = self.bot_browser.vault_sync_revision;
         let profiles_root = user_bot_browser_dir(&self.preferences_dir, user_id).join("profiles");
         let cached_subs = self.magpie_local.discovered_items.clone();
-        let base_url = self.client.http_client.base_url.clone();
         let local_fabushi = self.bot_browser.local_fabushi.clone();
         let runtime = self.client.runtime().clone();
 
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            let subs = if !cached_subs.is_empty() {
-                cached_subs
-            } else {
-                runtime
-                    .spawn_blocking(move || discover_local_subscriptions_for_server(&base_url))
-                    .await
-                    .unwrap_or_default()
-            };
+            let subs = cached_subs;
 
             if !fence.preflight_ui(&weak, app).await {
                 return;
@@ -5321,6 +5321,7 @@ impl AppShell {
         let shared_fabushi = Arc::clone(&self.bot_browser.shared_local_fabushi);
         let cfg = BrowserWorkspaceConfig {
             data_dir,
+            account_scope_slug: self.active_account_scope_slug(),
             client: Some(Arc::clone(&self.client)),
             session_registry: Arc::clone(&self.bot_browser.browser_registry),
             orchestrator: self.bot_browser.orchestrator.clone(),

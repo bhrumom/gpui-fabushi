@@ -198,10 +198,12 @@ impl AppShell {
         self.occlude_browser_for_overlay(cx);
         let pal = self.theme_state.palette;
         let lang = self.active_lang_id().to_string();
+        let scope_slug = self.active_account_scope_slug();
         if let Some(ref existing) = self.miniapps.miniapp_overlay {
             existing.update(cx, |w, _| {
                 w.set_palette(pal);
                 w.set_language(lang);
+                w.set_account_scope_slug(scope_slug);
             });
             return existing.clone();
         }
@@ -209,6 +211,7 @@ impl AppShell {
             let mut w = BotAttachWebView::new();
             w.set_palette(pal);
             w.set_language(lang);
+            w.set_account_scope_slug(scope_slug);
             w
         });
         let mut prev_miniapp_input: Option<BotWebViewInputTarget> = None;

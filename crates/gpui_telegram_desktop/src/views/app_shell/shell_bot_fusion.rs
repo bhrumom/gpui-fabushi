@@ -133,6 +133,7 @@ impl OpenBotRightSidePanelState {
         self.add_menu_open = false;
         self.more_menu_open = false;
         self.side_question_last_error = None;
+        self.browser_url_draft = crate::views::browser::BROWSER_NEW_TAB_URL.to_string();
         self.hovered_browser_preview_tab_id = None;
         self.browser_page_tabs_shown = false;
         self.files_filter_draft.clear();
@@ -531,6 +532,16 @@ impl ShellBotFusionState {
         self.open_waits_count = 0;
         self.side_panel.reset_ui();
     }
+
+    /// Full account-boundary reset: drops the local OpenBot runtime, agent map,
+    /// workflow canvas, companion tab, and all transient UI state.
+    pub fn reset_for_account_boundary(&mut self) {
+        self.runtime = None;
+        self.agent_map.clear();
+        self.workflow_canvas = None;
+        self.companion_tab = BotCompanionTab::default();
+        self.reset_ui();
+    }
 }
 
 /// Converts any human-readable skill name into a valid OpenBot skill slug (`[a-z0-9-]`, max 64 chars).
@@ -749,12 +760,15 @@ fn workflow_node_display_label(node: &WorkflowNode) -> String {
 }
 
 impl AppShell {
-    /// Lazily opens the local `OpenBotHostRuntime` under `<preferences_dir>/openbot`.
+    /// Lazily opens the local `OpenBotHostRuntime` under the active account's `openbot_data_dir()`.
     pub fn ensure_native_openbot_runtime(&mut self) -> Option<Arc<OpenBotHostRuntime>> {
+        if !self.is_authenticated || self.session_sync.user_id.is_none() {
+            return None;
+        }
         if let Some(ref rt) = self.bot_fusion.runtime {
             return Some(Arc::clone(rt));
         }
-        let dir = self.preferences_dir.join("openbot");
+        let dir = self.openbot_data_dir();
         match OpenBotHostRuntime::open(&dir) {
             Ok(rt) => {
                 self.bot_fusion.runtime = Some(Arc::clone(&rt));

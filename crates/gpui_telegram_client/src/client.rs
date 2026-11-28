@@ -672,6 +672,7 @@ impl TelegramClient {
         self.sync_coordinator.clear();
         self.pending_events.lock().clear();
         self.gap_chats.lock().clear();
+        self.ws_channel.reset();
         self.ws_transport.stop();
         self.stop_tailnet_mesh();
     }

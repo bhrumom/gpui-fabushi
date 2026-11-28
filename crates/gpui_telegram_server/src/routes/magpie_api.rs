@@ -956,10 +956,6 @@ pub async fn magpie_subscriptions_get(
     State(state): State<Arc<AppState>>,
 ) -> Response {
     let router = user_router(&state, auth.user_id);
-    let snap = router.snapshot();
-    if snap.subscriptions.is_empty() && is_loopback_bind_host(&state.config.host) {
-        let _ = router.refresh_discovered_subscriptions();
-    }
     if router.verify_all_providers_availability(false).await {
         persist_user_router(&state, auth.user_id);
     }

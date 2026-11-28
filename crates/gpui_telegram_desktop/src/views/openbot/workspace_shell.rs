@@ -523,6 +523,9 @@ impl OpenBotWorkspaceShell {
             WorkflowTextInputTarget::SearchNodes => {
                 self.workflow_canvas.search_query.clear();
             }
+            WorkflowTextInputTarget::SearchAddMenu => {
+                self.workflow_canvas.add_menu_query.clear();
+            }
             _ => {
                 self.workflow_canvas.input_buffer.clear();
                 self.workflow_canvas.import_error = None;
@@ -733,6 +736,7 @@ impl OpenBotWorkspaceShell {
         match self.workflow_canvas.active_text_input {
             WorkflowTextInputTarget::None => "",
             WorkflowTextInputTarget::SearchNodes => &self.workflow_canvas.search_query,
+            WorkflowTextInputTarget::SearchAddMenu => &self.workflow_canvas.add_menu_query,
             _ => &self.workflow_canvas.input_buffer,
         }
     }
@@ -765,6 +769,8 @@ impl OpenBotWorkspaceShell {
             if self.workflow_canvas.has_active_text_input() {
                 if self.workflow_canvas.active_text_input == WorkflowTextInputTarget::SearchNodes {
                     self.workflow_canvas.search_query.push_str(text);
+                } else if self.workflow_canvas.active_text_input == WorkflowTextInputTarget::SearchAddMenu {
+                    self.workflow_canvas.add_menu_query.push_str(text);
                 } else {
                     self.workflow_canvas.input_buffer.push_str(text);
                     self.workflow_canvas.import_error = None;
@@ -863,6 +869,8 @@ impl OpenBotWorkspaceShell {
             if self.workflow_canvas.has_active_text_input() {
                 if self.workflow_canvas.active_text_input == WorkflowTextInputTarget::SearchNodes {
                     self.workflow_canvas.search_query.pop();
+                } else if self.workflow_canvas.active_text_input == WorkflowTextInputTarget::SearchAddMenu {
+                    self.workflow_canvas.add_menu_query.pop();
                 } else {
                     self.workflow_canvas.input_buffer.pop();
                     self.workflow_canvas.import_error = None;
@@ -994,9 +1002,12 @@ impl OpenBotWorkspaceShell {
                 || self.workflow_canvas.add_menu_open
                 || self.workflow_canvas.runs_menu_open
                 || self.workflow_canvas.zoom_menu_open
+                || self.workflow_canvas.open_node_picker.is_some()
+                || self.workflow_canvas.tab_context_menu_id.is_some()
                 || self.workflow_canvas.sub_tool_panel != WorkflowSubToolPanel::None
             {
                 self.workflow_canvas.close_transient_menus();
+                self.workflow_canvas.sub_tool_panel = WorkflowSubToolPanel::None;
             } else if self.workflow_canvas.preview_version_id.is_some() {
                 self.dispatch_workflow_action(WorkflowUiAction::CloseVersionPreview);
             } else if !self.workflow_canvas.selected_node_ids.is_empty() {
@@ -1050,6 +1061,32 @@ impl OpenBotWorkspaceShell {
             if !chord.shift && chord.code.eq_ignore_ascii_case("Minus") {
                 self.dispatch_workflow_action(WorkflowUiAction::ZoomOut);
                 return true;
+            }
+            if !self.workflow_canvas.has_active_text_input() {
+                if !chord.shift && chord.code.eq_ignore_ascii_case("KeyA") {
+                    self.dispatch_workflow_action(WorkflowUiAction::SelectAllNodes);
+                    return true;
+                }
+                if !chord.shift && chord.code.eq_ignore_ascii_case("KeyC") {
+                    self.dispatch_workflow_action(WorkflowUiAction::CopySelected);
+                    return true;
+                }
+                if !chord.shift && chord.code.eq_ignore_ascii_case("KeyV") {
+                    self.dispatch_workflow_action(WorkflowUiAction::PasteClipboard);
+                    return true;
+                }
+                if !chord.shift && chord.code.eq_ignore_ascii_case("KeyD") {
+                    self.dispatch_workflow_action(WorkflowUiAction::DuplicateSelected);
+                    return true;
+                }
+                if chord.shift && chord.code.eq_ignore_ascii_case("KeyL") {
+                    self.dispatch_workflow_action(WorkflowUiAction::ToggleLockSelected);
+                    return true;
+                }
+                if !chord.shift && chord.code.eq_ignore_ascii_case("Slash") {
+                    self.dispatch_workflow_action(WorkflowUiAction::ToggleHud);
+                    return true;
+                }
             }
         }
         if primary_mod && !chord.alt && !chord.shift && chord.code.eq_ignore_ascii_case("Comma") {

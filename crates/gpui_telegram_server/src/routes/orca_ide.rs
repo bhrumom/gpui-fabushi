@@ -200,10 +200,11 @@ fn folder_workspace_to_wire_json(fw: &FolderWorkspace) -> Value {
 
 /// `GET /api/v1/orca/ide/worktrees` (`200 OK`).
 pub async fn list_worktrees(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let mgr = state.orca_ide.worktrees();
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let mgr = orca_ctx.ide.worktrees();
     let git_list = match mgr.list_worktrees() {
         Ok(list) => list,
         Err(err) => return map_ide_err(err),
@@ -358,10 +359,11 @@ fn materialize_git_worktree(
 
 /// `POST /api/v1/orca/ide/worktrees` (`201 Created`).
 pub async fn create_worktree(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: CreateWorktreeBody = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -413,7 +415,7 @@ pub async fn create_worktree(
             checkpoint_comment: None,
             workspace_status: Some(WorkspaceStatus::Todo.as_str().to_string()),
         };
-        return match state.orca_ide.worktrees().create_folder_workspace(folder) {
+        return match orca_ctx.ide.worktrees().create_folder_workspace(folder) {
             Ok(saved) => (StatusCode::CREATED, Json(folder_workspace_to_wire_json(&saved)))
                 .into_response(),
             Err(err) => map_ide_err(err),
@@ -428,7 +430,7 @@ pub async fn create_worktree(
         );
     };
     let repo_root = PathBuf::from(&repo_root_str);
-    let mgr = state.orca_ide.worktrees();
+    let mgr = orca_ctx.ide.worktrees();
 
     let resolved_branch = match req
         .branch_name
@@ -449,8 +451,7 @@ pub async fn create_worktree(
                 .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
                 .collect();
             let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
-            state
-                .orca_ide
+            orca_ctx.ide
                 .config()
                 .workspaces_root
                 .join(format!("{safe_slug}-{short}"))
@@ -511,11 +512,12 @@ pub struct PatchWorktreeBody {
 
 /// `PATCH /api/v1/orca/ide/worktrees/{id}` (`200 OK`).
 pub async fn patch_worktree(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: PatchWorktreeBody = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -528,8 +530,7 @@ pub async fn patch_worktree(
         None => None,
     };
     let now_ms = req.now_ms.unwrap_or_else(now_epoch_ms);
-    match state
-        .orca_ide
+    match orca_ctx.ide
         .worktrees()
         .set_worktree_checkpoint(&id, req.checkpoint_comment, status, now_ms)
     {
@@ -595,23 +596,23 @@ pub struct WorktreePortsQuery {
 
 /// `GET /api/v1/orca/ide/worktrees/ports` (`200 OK`).
 pub async fn worktree_ports(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(query): Query<WorktreePortsQuery>,
 ) -> Response {
-    let worktrees = match state.orca_ide.worktrees().list_worktrees() {
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let worktrees = match orca_ctx.ide.worktrees().list_worktrees() {
         Ok(list) => list
             .into_iter()
             .map(|w| (w.branch_name, PathBuf::from(w.worktree_path)))
             .collect::<Vec<_>>(),
         Err(err) => return map_ide_err(err),
     };
-    let attributed = state
-        .orca_ide
+    let attributed = orca_ctx.ide
         .port_scanner()
         .attribute_ports_to_worktrees(&worktrees);
-    let proxy_port = state.orca_ide.label_proxy_port();
-    let mut registered = state.orca_ide.registered_worktree_ports();
+    let proxy_port = orca_ctx.ide.label_proxy_port();
+    let mut registered = orca_ctx.ide.registered_worktree_ports();
     if let Some(ref wid) = query.worktree_id
         && !wid.trim().is_empty()
     {
@@ -659,16 +660,17 @@ pub struct CleanupWorktreeBody {
 
 /// `POST /api/v1/orca/ide/worktrees/cleanup` (`200 OK`).
 pub async fn cleanup_worktree(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: CleanupWorktreeBody = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     if req.preview || req.worktree_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
-        let mgr = state.orca_ide.worktrees();
+        let mgr = orca_ctx.ide.worktrees();
         let all = match mgr.list_worktrees() {
             Ok(list) => list,
             Err(err) => return map_ide_err(err),
@@ -716,7 +718,7 @@ pub async fn cleanup_worktree(
         remove_directory_on_disk: req.remove_directory_on_disk,
         now_ms: req.now_ms.unwrap_or_else(now_epoch_ms),
     };
-    match state.orca_ide.worktrees().cleanup_worktree(&cleanup) {
+    match orca_ctx.ide.worktrees().cleanup_worktree(&cleanup) {
         Ok(outcome) => Json(outcome).into_response(),
         Err(err) => map_ide_err(err),
     }
@@ -741,10 +743,11 @@ pub struct DiffAnnotationsQuery {
 /// `GET /api/v1/orca/ide/diff-annotations` (`200 OK`).
 /// Supports `?repo_path=&file_path=&include_resolved=&batch=true`.
 pub async fn list_diff_annotations(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(query): Query<DiffAnnotationsQuery>,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let rp = query
         .repo_path
         .as_deref()
@@ -755,7 +758,7 @@ pub async fn list_diff_annotations(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let diff = state.orca_ide.diff_review();
+    let diff = orca_ctx.ide.diff_review();
     if query.batch {
         let prompt = diff.build_agent_batch_prompt_scoped(rp, fp);
         return Json(json!({ "prompt": prompt })).into_response();
@@ -777,10 +780,11 @@ pub async fn list_diff_annotations(
 
 /// `GET /api/v1/orca/ide/diff-annotations/batch` (`200 OK`, or `400 invalid_argument` if empty).
 pub async fn diff_annotations_batch(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(query): Query<DiffAnnotationsQuery>,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let rp = query
         .repo_path
         .as_deref()
@@ -791,7 +795,7 @@ pub async fn diff_annotations_batch(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let diff = state.orca_ide.diff_review();
+    let diff = orca_ctx.ide.diff_review();
     let unresolved = diff.list_annotations_scoped(rp, fp, false);
     if unresolved.is_empty() {
         return orca_err(
@@ -833,10 +837,11 @@ pub struct CreateDiffAnnotationBody {
 
 /// `POST /api/v1/orca/ide/diff-annotations` (`201 Created`).
 pub async fn create_diff_annotation(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: CreateDiffAnnotationBody = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -865,8 +870,7 @@ pub async fn create_diff_annotation(
         created_at_ms: req.created_at_ms.unwrap_or(now_ms),
         updated_at_ms: req.updated_at_ms.unwrap_or(now_ms),
     };
-    match state
-        .orca_ide
+    match orca_ctx.ide
         .diff_review()
         .add_annotation_with_context(ann, repo_path.as_deref(), None)
     {
@@ -897,7 +901,8 @@ pub struct VaultSearchQuery {
     pub limit: Option<usize>,
 }
 
-fn run_vault_index(state: &AppState, val: &Value) -> Response {
+fn run_vault_index(state: &AppState, user_id: gpui_telegram_core::types::UserId, val: &Value) -> Response {
+    let orca_ctx = state.orca_for_user(user_id);
     let Some(session_id) = val
         .get("session_id")
         .or_else(|| val.get("sessionId"))
@@ -931,7 +936,7 @@ fn run_vault_index(state: &AppState, val: &Value) -> Response {
         .and_then(Value::as_i64)
         .unwrap_or_else(now_epoch_ms);
 
-    let vault = state.orca_ide.vault_search();
+    let vault = orca_ctx.ide.vault_search();
     if let Some(fp) = val
         .get("file_path")
         .or_else(|| val.get("transcript_path"))
@@ -979,10 +984,11 @@ fn run_vault_index(state: &AppState, val: &Value) -> Response {
 
 /// `GET /api/v1/orca/ide/vault/search` (`200 OK`).
 pub async fn vault_search_get(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(query): Query<VaultSearchQuery>,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let q = query
         .q
         .or(query.query)
@@ -994,7 +1000,7 @@ pub async fn vault_search_get(
         limit: query.limit.unwrap_or(20),
         cursor: None,
     };
-    match state.orca_ide.vault_search().search(&req) {
+    match orca_ctx.ide.vault_search().search(&req) {
         Ok(resp) => Json(resp).into_response(),
         Err(err) => map_ide_err(err),
     }
@@ -1003,10 +1009,11 @@ pub async fn vault_search_get(
 /// `POST /api/v1/orca/ide/vault/search` (`200 OK`).
 /// Supports `VaultSearchRequest` AND `{action: "index", ...}`.
 pub async fn vault_search_post(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let mut val: Value = match parse_json_body(&body) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1016,7 +1023,7 @@ pub async fn vault_search_post(
         .and_then(Value::as_str)
         .is_some_and(|a| a.eq_ignore_ascii_case("index"))
     {
-        return run_vault_index(&state, &val);
+        return run_vault_index(&state, auth.user_id, &val);
     }
     if val.get("query").is_none()
         && let Some(q) = val.get("q").cloned()
@@ -1034,7 +1041,7 @@ pub async fn vault_search_post(
             );
         }
     };
-    match state.orca_ide.vault_search().search(&req) {
+    match orca_ctx.ide.vault_search().search(&req) {
         Ok(resp) => Json(resp).into_response(),
         Err(err) => map_ide_err(err),
     }
@@ -1042,7 +1049,7 @@ pub async fn vault_search_post(
 
 /// `POST /api/v1/orca/ide/vault/index` (`200 OK`).
 pub async fn vault_index_post(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
@@ -1050,7 +1057,7 @@ pub async fn vault_index_post(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    run_vault_index(&state, &val)
+    run_vault_index(&state, auth.user_id, &val)
 }
 
 // ---------------------------------------------------------------------------
@@ -1059,11 +1066,11 @@ pub async fn vault_index_post(
 
 /// `GET /api/v1/orca/ide/plugins` (`200 OK`).
 pub async fn list_plugins(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let items: Vec<Value> = state
-        .orca_ide
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let items: Vec<Value> = orca_ctx.ide
         .plugin_host()
         .list_plugins()
         .iter()
@@ -1121,10 +1128,11 @@ fn parse_manifest_and_contributions(
 /// `POST /api/v1/orca/ide/plugins` (`200`/`201`, `403 approval_required`).
 /// Supports `action: "validate" | "install" | "approve" | "evaluate"` (default `"install"`).
 pub async fn manage_plugins(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let val: Value = match parse_json_body(&body) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1140,7 +1148,7 @@ pub async fn manage_plugins(
         .or_else(|| val.get("nowMs"))
         .and_then(Value::as_i64)
         .unwrap_or_else(now_epoch_ms);
-    let host = state.orca_ide.plugin_host();
+    let host = orca_ctx.ide.plugin_host();
 
     match action.as_str() {
         "validate" => {
@@ -1279,11 +1287,12 @@ fn artifact_to_wire_json(view: &orca_ide::system_services::ArtifactPublicView) -
 /// `GET /api/v1/orca/ide/artifacts` (`200 OK`) — returns strictly `ArtifactPublicView`
 /// (NEVER contains `edit_token`).
 pub async fn list_artifacts(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(query): Query<ListArtifactsQuery>,
 ) -> Response {
-    let store = state.orca_ide.artifacts();
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let store = orca_ctx.ide.artifacts();
     if let Some(id) = query
         .artifact_id
         .as_deref()
@@ -1341,6 +1350,7 @@ pub async fn publish_artifact(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: PublishArtifactBody = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -1386,7 +1396,7 @@ pub async fn publish_artifact(
         base_url: req.base_url,
         now_ms: req.now_ms.unwrap_or_else(now_epoch_ms),
     };
-    match state.orca_ide.artifacts().publish_artifact(publish) {
+    match orca_ctx.ide.artifacts().publish_artifact(publish) {
         Ok(view) => (StatusCode::CREATED, Json(artifact_to_wire_json(&view))).into_response(),
         Err(err) => map_ide_err(err),
     }
@@ -1395,11 +1405,12 @@ pub async fn publish_artifact(
 /// `GET /api/v1/orca/ide/artifacts/{artifact_id}` (`200 OK`, `404 not_found`).
 /// NEVER exposes sealed `edit_token`.
 pub async fn get_artifact_by_id(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     AxumPath(artifact_id): AxumPath<String>,
 ) -> Response {
-    match state.orca_ide.artifacts().get_artifact(&artifact_id) {
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    match orca_ctx.ide.artifacts().get_artifact(&artifact_id) {
         Ok(Some(view)) => Json(artifact_to_wire_json(&view)).into_response(),
         Ok(None) => orca_err(
             StatusCode::NOT_FOUND,
@@ -1429,11 +1440,12 @@ pub async fn update_artifact_by_id(
     AxumPath(artifact_id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: UpdateArtifactBody = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let store = state.orca_ide.artifacts();
+    let store = orca_ctx.ide.artifacts();
     let existing = match store.get_artifact(&artifact_id) {
         Ok(Some(a)) => a,
         Ok(None) => {
@@ -1483,7 +1495,8 @@ pub async fn delete_artifact_by_id(
     State(state): State<Arc<AppState>>,
     AxumPath(artifact_id): AxumPath<String>,
 ) -> Response {
-    let store = state.orca_ide.artifacts();
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let store = orca_ctx.ide.artifacts();
     let existing = match store.get_artifact(&artifact_id) {
         Ok(Some(a)) => a,
         Ok(None) => {
@@ -1512,10 +1525,11 @@ pub async fn delete_artifact_by_id(
 
 /// `POST /api/v1/orca/ide/computer/guard` (`200 OK`, `403 system_shortcut_blocked` / `emulator_input_blocked`).
 pub async fn computer_guard(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let val: Value = match parse_json_body(&body) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1560,7 +1574,7 @@ pub async fn computer_guard(
             },
             _ => ComputerUseTargetKind::NormalWindow,
         };
-        let mut policy = state.orca_ide.computer_use().policy();
+        let mut policy = orca_ctx.ide.computer_use().policy();
         policy.allow_system_shortcut = allow_sys;
         policy.approved_targets.insert(target_id.clone());
         let req = ComputerUseRequest {
@@ -1568,8 +1582,7 @@ pub async fn computer_guard(
             target_kind,
             action: ComputerUseAction::Hotkey { chord: chord.clone() },
         };
-        return match state
-            .orca_ide
+        return match orca_ctx.ide
             .computer_use()
             .evaluate_guard(&req, Some(&policy))
         {
@@ -1610,8 +1623,7 @@ pub async fn computer_guard(
         },
         _ => None,
     };
-    match state
-        .orca_ide
+    match orca_ctx.ide
         .computer_use()
         .evaluate_guard(&req, policy_override.as_ref())
     {
@@ -1638,12 +1650,13 @@ pub struct UsageQuery {
 
 /// `GET /api/v1/orca/ide/usage` (`200 OK` — tightest-first 9-provider roster).
 pub async fn usage_roster_get(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(query): Query<UsageQuery>,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let now_ms = query.now_ms.unwrap_or_else(now_epoch_ms);
-    let rows = state.orca_ide.usage_roster().sorted_roster_wire_json(now_ms);
+    let rows = orca_ctx.ide.usage_roster().sorted_roster_wire_json(now_ms);
     Json(json!({
         "providers": rows,
         "usage": rows,
@@ -1654,10 +1667,11 @@ pub async fn usage_roster_get(
 
 /// `POST /api/v1/orca/ide/usage` (`200 OK` — ingests a provider quota snapshot or Claude status line).
 pub async fn usage_roster_post(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let val: Value = match parse_json_body(&body) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1677,8 +1691,7 @@ pub async fn usage_roster_post(
             .or_else(|| val.get("nowMs"))
             .and_then(Value::as_i64)
             .unwrap_or_else(now_epoch_ms);
-        return match state
-            .orca_ide
+        return match orca_ctx.ide
             .usage_roster()
             .ingest_claude_status_line(acct, status_line, now_ms)
         {
@@ -1696,7 +1709,7 @@ pub async fn usage_roster_post(
             );
         }
     };
-    match state.orca_ide.usage_roster().ingest_snapshot(snap) {
+    match orca_ctx.ide.usage_roster().ingest_snapshot(snap) {
         Ok(saved) => Json(saved).into_response(),
         Err(err) => map_ide_err(err),
     }
@@ -1800,19 +1813,21 @@ impl HibernationCheckParams {
 
 fn hibernation_check_response(
     state: &AppState,
+    user_id: gpui_telegram_core::types::UserId,
     mut candidate: HibernationCandidateState,
     win_override: Option<u64>,
     dispatch_id: Option<&str>,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(user_id);
     if let Some(did) = dispatch_id {
-        match state.orca_ide.orchestration().is_dispatch_unsettled(did) {
+        match orca_ctx.ide.orchestration().is_dispatch_unsettled(did) {
             Ok(true) => candidate.unsettled_orchestration_dispatch = true,
             Ok(false) => {}
             Err(err) => return map_ide_err(err),
         }
     }
-    let (eligible, passed, failed, decision) = state
-        .orca_ide
+    let (eligible, passed, failed, decision) = orca_ctx
+        .ide
         .hibernation()
         .evaluate_8_checks(&candidate, win_override);
     if eligible {
@@ -1843,17 +1858,17 @@ fn hibernation_check_response(
 
 /// `GET /api/v1/orca/ide/hibernation/check` (`200 OK` if eligible, `409 Conflict` with `hibernation_blocked` if blocked).
 pub async fn hibernation_check_get(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(params): Query<HibernationCheckParams>,
 ) -> Response {
     let (candidate, win_override, dispatch_id) = params.into_candidate_window_and_dispatch();
-    hibernation_check_response(&state, candidate, win_override, dispatch_id.as_deref())
+    hibernation_check_response(&state, auth.user_id, candidate, win_override, dispatch_id.as_deref())
 }
 
 /// `POST /api/v1/orca/ide/hibernation/check` (`200 OK` if eligible, `409 Conflict` with `hibernation_blocked` if blocked).
 pub async fn hibernation_check_post(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
@@ -1876,7 +1891,7 @@ pub async fn hibernation_check_post(
                 Err(resp) => return resp,
             },
         };
-    hibernation_check_response(&state, candidate, win_override, dispatch_id.as_deref())
+    hibernation_check_response(&state, auth.user_id, candidate, win_override, dispatch_id.as_deref())
 }
 
 // ---------------------------------------------------------------------------
@@ -1885,15 +1900,16 @@ pub async fn hibernation_check_post(
 
 /// `POST /api/v1/orca/ide/e2ee/handshake` (`200 OK`).
 pub async fn e2ee_handshake(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: E2eeHandshakeInitRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match state.orca_ide.e2ee().server_handshake(&req) {
+    match orca_ctx.ide.e2ee().server_handshake(&req) {
         Ok(resp) => Json(resp).into_response(),
         Err(err) => map_ide_err(err),
     }
@@ -1911,11 +1927,12 @@ pub struct ProfileStateQuery {
 
 /// `GET /api/v1/orca/ide/profile-state` (`200 OK`).
 pub async fn profile_state_get(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(query): Query<ProfileStateQuery>,
 ) -> Response {
-    let profile = state.orca_ide.profile_state();
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let profile = orca_ctx.ide.profile_state();
     if query.recover_status {
         return Json(profile.inspect_recovery(None, None)).into_response();
     }
@@ -1951,10 +1968,11 @@ pub async fn profile_state_get(
 /// `PUT /api/v1/orca/ide/profile-state` & `POST /api/v1/orca/ide/profile-state`
 /// (`200 OK`, `409 conflict` on optimistic revision mismatch).
 pub async fn profile_state_put(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let val: Value = match parse_json_body(&body) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1964,7 +1982,7 @@ pub async fn profile_state_put(
         .or_else(|| val.get("nowMs"))
         .and_then(Value::as_i64)
         .unwrap_or_else(now_epoch_ms);
-    let profile = state.orca_ide.profile_state();
+    let profile = orca_ctx.ide.profile_state();
 
     if let Some(mutations_val) = val.get("mutations") {
         let mutations: Vec<DirtyDomainMutation> = match serde_json::from_value(mutations_val.clone())

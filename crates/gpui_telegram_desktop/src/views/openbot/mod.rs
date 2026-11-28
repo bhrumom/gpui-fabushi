@@ -72,7 +72,7 @@ pub use ui_probe::{
 pub use workflow_canvas::WorkflowCanvasState;
 pub use workflow_interactive::{
     OPENBOT_WORKFLOW_TEMPLATES, WorkflowUiAction, build_openbot_template_graph,
-    hydrate_workflows_from_runtime,
+    hydrate_workflows_from_runtime, render_workflow_window_topbar,
 };
 pub use workspace_shell::{
     ActiveOpenBotTarget, DualSurfaceFusionSnapshot, LEGACY_GROK_AVATAR_SHAPES,

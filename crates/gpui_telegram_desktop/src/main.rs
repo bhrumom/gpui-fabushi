@@ -1,8 +1,9 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 use gpui::*;
-use gpui_telegram_client::{ClientConfig, TelegramClient};
+use gpui_telegram_client::{AccountScopeKey, ClientConfig, TelegramClient};
 use gpui_telegram_desktop::theme::TelegramAssetSource;
+use gpui_telegram_desktop::views::app_shell::account_isolation::AccountStorageLayout;
 use gpui_telegram_desktop::views::AppShell;
 use std::sync::Arc;
 
@@ -43,11 +44,19 @@ fn main() {
         config.server_url, config.config_source
     );
 
-    let cache_dir = ClientConfig::get_app_dir();
-    let client = Arc::new(
-        TelegramClient::open_with_dir(config.clone(), cache_dir)
-            .unwrap_or_else(|_| TelegramClient::new(config)),
-    );
+    let app_root_dir = ClientConfig::get_app_dir();
+    let storage_layout = AccountStorageLayout::new(&app_root_dir);
+    let client = if let Some(active_session) = storage_layout.load_active_session(&config.server_url)
+    {
+        let scope = AccountScopeKey::new(&config.server_url, active_session.user_id);
+        let account_dir = storage_layout.prepare_account_dir(&scope);
+        Arc::new(
+            TelegramClient::open_with_dir(config.clone(), account_dir)
+                .unwrap_or_else(|_| TelegramClient::new(config)),
+        )
+    } else {
+        Arc::new(TelegramClient::new(config))
+    };
     let _tokio_guard = client.runtime().enter();
 
     Application::new()
@@ -56,6 +65,7 @@ fn main() {
         cx.activate(true);
         let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
         let app_client = client.clone();
+        let root_dir = app_root_dir.clone();
 
         let titlebar = if cfg!(target_os = "macos") {
             Some(TitlebarOptions {
@@ -91,7 +101,7 @@ fn main() {
             },
             |window, cx| {
                 window.activate_window();
-                cx.new(|cx| AppShell::new_with_client(app_client, cx))
+                cx.new(|cx| AppShell::new_with_app_dir(root_dir.clone(), app_client, cx))
             },
         )
         .expect("Failed to open main window");

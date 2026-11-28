@@ -134,14 +134,15 @@ fn ensure_mirrored_telegram_bot(
 
 /// `GET /api/v1/orca/bots/{bot_id}/telegram/link` (`200 OK`).
 pub async fn get_telegram_link(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
 ) -> Response {
-    if let Err(err) = state.orca_bots.controller().get_bot(&bot_id).await {
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    if let Err(err) = orca_ctx.bots.controller().get_bot(&bot_id).await {
         return map_bots_err(err);
     }
-    let chat_id = state.orca_telegram_links.read().get(&bot_id).copied();
+    let chat_id = orca_ctx.telegram_links.read().get(&bot_id).copied();
     Json(json!({
         "bot_id": bot_id,
         "linked": chat_id.is_some(),
@@ -159,7 +160,8 @@ pub async fn link_telegram_chat(
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let bot = match state.orca_bots.controller().get_bot(&bot_id).await {
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
     };
@@ -195,7 +197,7 @@ pub async fn link_telegram_chat(
         },
     };
 
-    state.orca_telegram_links.write().insert(bot_id.clone(), chat_id.0);
+    orca_ctx.telegram_links.write().insert(bot_id.clone(), chat_id.0);
 
     let mut welcome_message_id: Option<i64> = None;
     if let Some(welcome) = req
@@ -227,8 +229,8 @@ pub async fn bind_bot_to_telegram_chat(
     bot_id: &str,
     explicit_chat_id: Option<i64>,
 ) -> Result<(i64, u64, String), (String, String)> {
-    let bot = state
-        .orca_bots
+    let orca_ctx = state.orca_for_user(owner_user_id);
+    let bot = orca_ctx.bots
         .controller()
         .get_bot(bot_id)
         .await
@@ -256,8 +258,7 @@ pub async fn bind_bot_to_telegram_chat(
             .map_err(|e| ("internal".to_string(), e.to_string()))?,
     };
 
-    state
-        .orca_telegram_links
+    orca_ctx.telegram_links
         .write()
         .insert(bot_id.to_string(), chat_id.0);
     Ok((chat_id.0, bot_user_id.0, bot_username))
@@ -302,8 +303,9 @@ pub async fn post_ask_decision_card_to_chat(
     item: &orca_core::bot_items::BotItem,
     chat_id_raw: i64,
 ) -> Option<i64> {
+    let orca_ctx = state.orca_for_user(caller_user_id);
     let ask = item.ask.as_ref()?;
-    let bot = state.orca_bots.controller().get_bot(&item.owner_bot_id).await.ok()?;
+    let bot = orca_ctx.bots.controller().get_bot(&item.owner_bot_id).await.ok()?;
     let chat_id = ChatId(chat_id_raw);
     if check_active_membership(state, chat_id, caller_user_id).is_err() {
         return None;
@@ -350,7 +352,8 @@ pub async fn post_telegram_card(
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let bot = match state.orca_bots.controller().get_bot(&bot_id).await {
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
     };
@@ -361,7 +364,7 @@ pub async fn post_telegram_card(
 
     let chat_id_raw = req
         .chat_id
-        .or_else(|| state.orca_telegram_links.read().get(&bot_id).copied());
+        .or_else(|| orca_ctx.telegram_links.read().get(&bot_id).copied());
     let Some(cid_raw) = chat_id_raw else {
         return orca_err(
             StatusCode::BAD_REQUEST,
@@ -388,7 +391,7 @@ pub async fn post_telegram_card(
                     "Missing required 'item_number' for ask card.",
                 );
             };
-            let item = match state.orca_bots.items_store().get_item_by_number(item_num) {
+            let item = match orca_ctx.bots.items_store().get_item_by_number(item_num) {
                 Ok(it) => it,
                 Err(err) => return map_bots_err(err),
             };
@@ -471,8 +474,7 @@ pub async fn post_telegram_card(
                     "Missing required 'request_id' for access card.",
                 );
             };
-            let requester_name = state
-                .orca_bots
+            let requester_name = orca_ctx.bots
                 .access_host()
                 .list_requests(None, None)
                 .ok()
@@ -614,6 +616,7 @@ pub async fn handle_orca_chat_callback(
     req: &ChatCallbackRequest,
     rest: &str,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(user_id);
     let now_ms = now_epoch_ms();
     let actor_name = state
         .db
@@ -639,7 +642,7 @@ pub async fn handle_orca_chat_callback(
                 format!("Invalid item number '{num_str}' in orca:ask callback."),
             );
         };
-        let item = match state.orca_bots.items_store().get_item_by_number(item_num) {
+        let item = match orca_ctx.bots.items_store().get_item_by_number(item_num) {
             Ok(it) => it,
             Err(err) => return map_bots_err(err),
         };
@@ -678,8 +681,7 @@ pub async fn handle_orca_chat_callback(
             reply_text,
             files: Vec::new(),
         };
-        return match state
-            .orca_bots
+        return match orca_ctx.bots
             .items_store()
             .answer_question(&item.uid, answer_req, now_ms)
         {
@@ -722,8 +724,7 @@ pub async fn handle_orca_chat_callback(
                 );
             }
         };
-        return match state
-            .orca_ide
+        return match orca_ctx.ide
             .orchestration()
             .resolve_gate(gate_id.trim(), action, Some(now_ms))
         {
@@ -760,14 +761,13 @@ pub async fn handle_orca_chat_callback(
                 );
             }
         };
-        return match state
-            .orca_bots
+        return match orca_ctx.bots
             .access_host()
             .decide_request(
                 req_id.trim(),
                 approve,
                 now_ms,
-                state.orca_bots.controller(),
+                orca_ctx.bots.controller(),
             )
             .await
         {

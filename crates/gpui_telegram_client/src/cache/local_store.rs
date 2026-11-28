@@ -170,9 +170,38 @@ impl LocalStore {
         self.sqlite.as_ref().map(|db| db.base_dir().to_path_buf())
     }
 
+    pub fn owner_scope(&self) -> Option<(String, u64)> {
+        self.state.read().owner_scope.clone()
+    }
+
+    pub fn has_any_cached_data(&self) -> bool {
+        let g = self.state.read();
+        !g.messages.is_empty()
+            || !g.message_reactions.is_empty()
+            || !g.chats.is_empty()
+            || !g.drafts.is_empty()
+            || !g.folders.is_empty()
+            || !g.chat_ttls.is_empty()
+            || !g.pinned_ids.is_empty()
+            || !g.read_inbox_max.is_empty()
+            || !g.read_outbox_max.is_empty()
+            || !g.media_entries.is_empty()
+            || !g.mem_media_bytes.is_empty()
+            || !g.user_creations.is_empty()
+            || !g.user_creation_states.is_empty()
+            || !g.installed_automation_apps.is_empty()
+            || !g.cached_dialog_summaries.is_empty()
+            || !g.cached_rich_chats.is_empty()
+            || !g.cached_chat_histories.is_empty()
+            || !g.cached_contacts.is_empty()
+            || g.last_active_chat_id.is_some()
+            || g.cached_user_display_name.is_some()
+    }
+
     /// Binds `(server_url, user_id)` as the owner of this cache, automatically clearing any
-    /// prior account's private messages, `is_chosen_by_me` reactions, chats, drafts, and read cursors
-    /// if a different account or server previously owned the SQLite store.
+    /// prior account's (or unscoped legacy) private messages, `is_chosen_by_me` reactions,
+    /// chats, drafts, media index, and read cursors if a different account or server previously
+    /// owned or populated the SQLite store.
     pub fn bind_account_scope(&self, server_url: &str, user_id: u64) {
         if user_id == 0 {
             return;
@@ -185,7 +214,25 @@ impl LocalStore {
                     *prev_uid != user_id
                         || (!norm_srv.is_empty() && !prev_srv.is_empty() && *prev_srv != norm_srv)
                 }
-                None => false,
+                None => {
+                    // Never adopt pre-existing unscoped rows into a newly authenticated account.
+                    !guard.messages.is_empty()
+                        || !guard.message_reactions.is_empty()
+                        || !guard.chats.is_empty()
+                        || !guard.drafts.is_empty()
+                        || !guard.folders.is_empty()
+                        || !guard.media_entries.is_empty()
+                        || !guard.mem_media_bytes.is_empty()
+                        || !guard.user_creations.is_empty()
+                        || !guard.user_creation_states.is_empty()
+                        || !guard.installed_automation_apps.is_empty()
+                        || !guard.cached_dialog_summaries.is_empty()
+                        || !guard.cached_rich_chats.is_empty()
+                        || !guard.cached_chat_histories.is_empty()
+                        || !guard.cached_contacts.is_empty()
+                        || guard.last_active_chat_id.is_some()
+                        || guard.cached_user_display_name.is_some()
+                }
             }
         };
         if should_clear {
@@ -228,6 +275,7 @@ impl LocalStore {
             guard.pinned_ids.clear();
             guard.read_inbox_max.clear();
             guard.read_outbox_max.clear();
+            guard.media_entries.clear();
             guard.user_creations.clear();
             guard.creations_last_revision = 0;
             guard.user_creation_states.clear();

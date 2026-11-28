@@ -1514,20 +1514,15 @@ impl AppShell {
                 self.proxy_op_generation = self.proxy_op_generation.wrapping_add(1);
                 let wizard_client = self.auth_wizard.read(cx).client.clone();
                 let reuse_wizard_client = !Arc::ptr_eq(&wizard_client, &self.client)
-                    && wizard_client.config.server_url == *url;
-                self.client.local_store.clear_all();
-                self.client.clear_session();
+                    && wizard_client.config.server_url == *url
+                    && wizard_client.local_store.cache_dir().is_none();
+                self.teardown_active_account_state(true, cx);
                 let next_client = if reuse_wizard_client {
                     wizard_client
                 } else {
-                    let cache_dir = self.client.local_store.cache_dir().map(|p| p.to_path_buf());
                     let mut new_cfg = self.client.config.clone();
                     new_cfg.server_url = url.clone();
-                    Arc::new(match cache_dir {
-                        Some(dir) => TelegramClient::open_with_dir(new_cfg.clone(), dir)
-                            .unwrap_or_else(|_| TelegramClient::new(new_cfg)),
-                        None => TelegramClient::new(new_cfg),
-                    })
+                    Arc::new(TelegramClient::new(new_cfg))
                 };
                 next_client
                     .ws_transport
@@ -1541,40 +1536,7 @@ impl AppShell {
                 self.auth_wizard.update(cx, |w, _| {
                     w.sync_client_for_server_url(client_for_wizard, url.clone());
                 });
-                self.computers.reset_on_logout();
-                self.session_sync.ws_stream_started = false;
-                self.coding_host.registered_for_auth_gen = None;
-                self.active_panel = ActiveWorkspacePanel::Chats;
-                self.panel_state.reset();
-                self.window_runtime.controller.clear_all_toasts();
-                self.scheduled_toast_id = None;
-                self.last_observed_toast_chat_id = None;
-                self.compose_isolation_snapshot = None;
                 self.reset_conversation_views(url, None, cx);
-                self.reset_composer_for_account_boundary(cx);
-                self.reset_tasks_workspace_for_account_boundary(cx);
-                self.community_workspace = None;
-                self.community_pending_share = None;
-                self.community_ime_preedit_input_gen = None;
-                self.reset_content_hub_for_logout_or_account_switch(cx);
-                self.reset_nav_rail_for_logout_or_account_switch(cx);
-                self.main_menu_drawer.update(cx, |m, _| {
-                    m.close();
-                    m.accounts.clear();
-                    m.active_account_id = 0;
-                });
-                self.modal_container.update(cx, |m, mcx| {
-                    let was_active = m.is_modal_active();
-                    m.reset_for_logout_or_account_switch();
-                    if was_active {
-                        mcx.notify();
-                    }
-                });
-                self.clear_all_ime_preedits(cx);
-                self.stop_settings_mic_test_capture(cx);
-                self.settings_router.update(cx, |r, rcx| {
-                    r.reset_for_logout_or_account_switch(rcx);
-                });
                 self.spawn_ws_status_observer(cx);
                 self.sync_settings_advanced_to_active_proxy(cx);
                 cx.notify();

@@ -386,8 +386,13 @@ async fn body_cold_startup_offline_preserves_cache(app: &mut gpui::AsyncApp) -> 
     if !saw_waiting {
         return Err("Expected WaitingForNetwork status after transient 503 outage".into());
     }
-    if ClientConfig::load_session_in_dir(dir.path()).is_none() {
-        return Err("Transient outage must NOT delete saved session.json".into());
+    if gpui_telegram_desktop::views::app_shell::account_isolation::AccountStorageLayout::new(
+        dir.path(),
+    )
+    .load_active_session(&server_url)
+    .is_none()
+    {
+        return Err("Transient outage must NOT delete saved active account session".into());
     }
     Ok(())
 }
@@ -443,8 +448,14 @@ async fn body_cold_startup_401_logs_out(app: &mut gpui::AsyncApp) -> Result<(), 
     if !logged_out {
         return Err("401 Unauthorized from /api/v1/auth/me must log out and clear cache".into());
     }
-    if ClientConfig::load_session_in_dir(dir.path()).is_some() {
-        return Err("401 Unauthorized must delete saved session.json".into());
+    if ClientConfig::load_session_in_dir(dir.path()).is_some()
+        || gpui_telegram_desktop::views::app_shell::account_isolation::AccountStorageLayout::new(
+            dir.path(),
+        )
+        .load_active_session(&server_url)
+        .is_some()
+    {
+        return Err("401 Unauthorized must delete saved session".into());
     }
     Ok(())
 }

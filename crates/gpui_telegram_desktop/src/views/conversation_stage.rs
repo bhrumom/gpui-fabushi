@@ -1455,6 +1455,11 @@ impl ConversationStage {
         self.chat_bg_tint_hex = None;
         self.explicit_bubble_accent_hex = None;
         self.active_side_panel_width_px = 0.0;
+        self.is_bot_companion_open = false;
+        self.is_channel_isolated = false;
+        self.is_archived_chat = false;
+        self.direct_dm = DirectDmState::default();
+        self.direct_dm_draft.clear();
         self.channel_activity =
             crate::components::bloub_avatar::ChannelActivityIndicatorState::default();
     }

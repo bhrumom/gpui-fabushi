@@ -193,16 +193,17 @@ fn parse_flexible_webhook_filters(val: &Value) -> Result<WebhookFilters, Respons
 /// `GET /api/v1/orca/webhooks` — returns strictly secret-free `Vec<WebhookCliView>`.
 /// NEVER exposes `url`, `ingestUrl`, `secret`, or `signingSecret`.
 pub async fn list_webhooks(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(query): Query<ListWebhooksQuery>,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let bot_id = query
         .bot_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    match state.orca_bots.webhook_engine().list_cli_views(bot_id) {
+    match orca_ctx.bots.webhook_engine().list_cli_views(bot_id) {
         Ok(views) => {
             let wire: Vec<Value> = views.iter().map(webhook_cli_view_to_json).collect();
             Json(wire).into_response()
@@ -217,7 +218,7 @@ pub async fn list_webhooks(
 /// subsequent `GET /webhooks`, `GET /webhooks/{id}`, `GET /webhooks/{id}/calls`, and ALL
 /// `fabushi webhooks` CLI commands strictly omit them.
 pub async fn create_webhook(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
@@ -246,12 +247,14 @@ pub async fn create_webhook(
         require_signature: req.require_signature.unwrap_or(false),
         now_ms: req.now_ms.unwrap_or_else(now_epoch_ms),
     };
-    match state
-        .orca_bots
+    let orca = state.orca_for_user(auth.user_id);
+    match orca
+        .bots
         .webhook_engine()
         .create_hook_named(create_req, req.name)
     {
         Ok((cli_view, copy_card)) => {
+            state.register_orca_webhook_owner(cli_view.hook_id.clone(), auth.user_id);
             let mut created = webhook_cli_view_to_json(&cli_view);
             if let Some(obj) = created.as_object_mut() {
                 obj.insert("url".into(), json!(copy_card.ingest_url));
@@ -271,11 +274,16 @@ pub async fn create_webhook(
 
 /// `GET /api/v1/orca/webhooks/{hook_id}` — returns strictly secret-free `WebhookCliView`.
 pub async fn show_webhook(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(hook_id): Path<String>,
 ) -> Response {
-    match state.orca_bots.webhook_engine().show_cli_view(&hook_id) {
+    match state
+        .orca_for_user(auth.user_id)
+        .bots
+        .webhook_engine()
+        .show_cli_view(&hook_id)
+    {
         Ok(view) => Json(webhook_cli_view_to_json(&view)).into_response(),
         Err(err) => map_bots_err(err),
     }
@@ -283,7 +291,7 @@ pub async fn show_webhook(
 
 /// `PATCH /api/v1/orca/webhooks/{hook_id}` — updates JSON-path filters and/or paused state.
 pub async fn patch_webhook(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(hook_id): Path<String>,
     body: Bytes,
@@ -292,7 +300,8 @@ pub async fn patch_webhook(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let engine = state.orca_bots.webhook_engine();
+    let orca = state.orca_for_user(auth.user_id);
+    let engine = orca.bots.webhook_engine();
     let mut latest = None;
     if let Some(ref fval) = req.filters {
         let filters = match parse_flexible_webhook_filters(fval) {
@@ -322,12 +331,13 @@ pub async fn patch_webhook(
 /// `POST /api/v1/orca/webhooks/{hook_id}/rotate-secret` — UI-only secret rotation
 /// advancing `epoch` to fence stale deliveries.
 pub async fn rotate_webhook_secret(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(hook_id): Path<String>,
 ) -> Response {
     match state
-        .orca_bots
+        .orca_for_user(auth.user_id)
+        .bots
         .webhook_engine()
         .rotate_hook_secret(&hook_id)
     {
@@ -360,10 +370,10 @@ fn header_map_to_btree(headers: &HeaderMap) -> BTreeMap<String, String> {
 ///
 /// Uses `OptionalAuthBearer` (NO Bearer token required; authenticated via adapter HMAC/key).
 /// Enforces 200/hook & 300/account rolling-hour caps, local payload spooling, per-hook call
-/// tracking in `state.orca_webhook_calls`, content-free `WakeFrameKind::WebhookCall` push,
+/// tracking in the owning user's `UserOrcaContext.webhook_calls`, content-free `WakeFrameKind::WebhookCall` push,
 /// and returns a strictly zero-leak receipt (NEVER echoes raw body, headers, or secret).
 pub async fn ingest_webhook(
-    _opt_auth: OptionalAuthBearer,
+    opt_auth: OptionalAuthBearer,
     State(state): State<Arc<AppState>>,
     Path(hook_id): Path<String>,
     Query(query): Query<IngestWebhookQuery>,
@@ -395,7 +405,14 @@ pub async fn ingest_webhook(
         });
 
     let now_ms = query.now_ms.unwrap_or_else(now_epoch_u64);
-    let engine = state.orca_bots.webhook_engine();
+    let Some(orca) = state.resolve_orca_for_webhook(&hook_id, opt_auth.0.map(|a| a.user_id)) else {
+        return orca_err(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("Webhook '{hook_id}' not found."),
+        );
+    };
+    let engine = orca.bots.webhook_engine();
 
     let outcome = match engine.ingest_call(IngestWebhookCallRequest {
         hook_id: hook_id.clone(),
@@ -410,7 +427,7 @@ pub async fn ingest_webhook(
     };
 
     if let Ok(call_rec) = engine.get_call(&outcome.call_id) {
-        let mut calls_map = state.orca_webhook_calls.write();
+        let mut calls_map = orca.webhook_calls.write();
         let entries = calls_map.entry(hook_id.clone()).or_default();
         if let Some(existing) = entries.iter_mut().find(|c| c.call_id == call_rec.call_id) {
             *existing = call_rec;
@@ -421,7 +438,7 @@ pub async fn ingest_webhook(
 
     state
         .orca_wake_hub
-        .notify_host("*", WakeFrameKind::WebhookCall);
+        .notify_user_host(orca.user_id, "*", WakeFrameKind::WebhookCall);
 
     // ZERO-LEAK: never echo raw body, headers, spool_path, ingest_url, or secret_key.
     (
@@ -467,12 +484,13 @@ fn webhook_call_to_wire_json(rec: &WebhookCallRecord) -> Value {
 /// `GET /api/v1/orca/webhooks/{hook_id}/calls` — lists tracked calls for `hook_id`
 /// (or a single call when `?call_id=` is specified). NEVER exposes URL/secret/raw body.
 pub async fn list_webhook_calls(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(hook_id): Path<String>,
     Query(query): Query<WebhookCallsQuery>,
 ) -> Response {
-    let engine = state.orca_bots.webhook_engine();
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let engine = orca_ctx.bots.webhook_engine();
     if let Err(err) = engine.show_cli_view(&hook_id) {
         return map_bots_err(err);
     }
@@ -494,8 +512,7 @@ pub async fn list_webhook_calls(
         };
     }
 
-    let tracked = state
-        .orca_webhook_calls
+    let tracked = orca_ctx.webhook_calls
         .read()
         .get(&hook_id)
         .cloned()
@@ -722,16 +739,17 @@ pub struct ListAutomationsQuery {
 
 /// `GET /api/v1/orca/automations` — lists automations, optionally filtered by `bot_id` / `local_only`.
 pub async fn list_automations(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(query): Query<ListAutomationsQuery>,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let bot_id = query
         .bot_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let engine = state.orca_bots.automation_engine();
+    let engine = orca_ctx.bots.automation_engine();
     if query.local_only {
         match engine.list_local_host_automations() {
             Ok(mut list) => {
@@ -756,10 +774,11 @@ pub async fn list_automations(
 
 /// `POST /api/v1/orca/automations` — registers a validated bot automation (`201 Created`).
 pub async fn create_automation(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaAutomationCreateRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -896,8 +915,7 @@ pub async fn create_automation(
         once,
         now_ms,
     };
-    match state
-        .orca_bots
+    match orca_ctx.bots
         .automation_engine()
         .register_automation(create_req)
     {
@@ -908,17 +926,18 @@ pub async fn create_automation(
 
 /// `PATCH /api/v1/orca/automations/{id}` — enables/disables or edits an existing automation.
 pub async fn patch_automation(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaAutomationPatchRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     let now_ms = req.now_ms.map(|v| v.max(0) as u64).unwrap_or_else(now_epoch_u64);
-    let engine = state.orca_bots.automation_engine();
+    let engine = orca_ctx.bots.automation_engine();
 
     let has_field_edits = req.name.is_some()
         || req.prompt.is_some()
@@ -1012,11 +1031,12 @@ pub async fn patch_automation(
 
 /// `DELETE /api/v1/orca/automations/{id}` — removes an automation (`404 not_found` if absent).
 pub async fn delete_automation(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
-    match state.orca_bots.automation_engine().remove_automation(&id) {
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    match orca_ctx.bots.automation_engine().remove_automation(&id) {
         Ok(true) => Json(json!({ "removed": true, "automation_id": id })).into_response(),
         Ok(false) => orca_err(
             StatusCode::NOT_FOUND,
@@ -1029,10 +1049,11 @@ pub async fn delete_automation(
 
 /// `POST /api/v1/orca/automations/watch-pr` — starts a 2-attempt bounded PR watch (`201 Created`).
 pub async fn start_watch_pr(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaWatchPrRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -1058,7 +1079,7 @@ pub async fn start_watch_pr(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("home");
-    match state.orca_bots.automation_engine().watch_pr().start_watch(
+    match orca_ctx.bots.automation_engine().watch_pr().start_watch(
         req.bot_id,
         session_id,
         &pr_target,
@@ -1171,11 +1192,12 @@ fn watch_pr_action_to_json(action: WatchPrStepAction) -> Value {
 
 /// `GET /api/v1/orca/automations/watch-pr/{watch_id}` — inspects an active or stopped PR watch.
 pub async fn get_watch_pr(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(watch_id): Path<String>,
 ) -> Response {
-    let coordinator = state.orca_bots.automation_engine().watch_pr();
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let coordinator = orca_ctx.bots.automation_engine().watch_pr();
     match coordinator.get_watch(&watch_id) {
         Ok(watch) => {
             let events = coordinator.required_github_events(&watch_id).unwrap_or_default();
@@ -1192,11 +1214,12 @@ pub async fn get_watch_pr(
 /// `POST /api/v1/orca/automations/watch-pr/{watch_id}/wake` — evaluates a PR wake step,
 /// enforcing the hard 2-attempt worker-fix cap and deadline expiry.
 pub async fn wake_watch_pr(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(watch_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let val: Value = match parse_json_body(&body) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1211,7 +1234,7 @@ pub async fn wake_watch_pr(
         .and_then(Value::as_u64)
         .unwrap_or_else(now_epoch_u64);
 
-    let coordinator = state.orca_bots.automation_engine().watch_pr();
+    let coordinator = orca_ctx.bots.automation_engine().watch_pr();
     let step = match coordinator.handle_wake(&watch_id, outcome, now_ms) {
         Ok(s) => s,
         Err(err) => return map_bots_err(err),

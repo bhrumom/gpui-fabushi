@@ -164,7 +164,16 @@ impl AuthWizardView {
         self.client = client;
         self.is_authenticated = false;
         self.is_authenticating = false;
+        self.username_input.clear();
         self.password_input.zeroize();
+        self.first_name_input.clear();
+        self.email_input.clear();
+        self.email_code_input.clear();
+        self.phone_number.clear();
+        self.alipay_attempt_id = None;
+        self.alipay_auth_url = None;
+        self.alipay_qr_payload = None;
+        self.alipay_status_text.clear();
         self.pending_vault_bootstrap = None;
         self.login_step = LoginWizardStep::Start;
         self.verification_code.clear();

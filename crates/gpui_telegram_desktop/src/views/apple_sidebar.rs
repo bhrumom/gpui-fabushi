@@ -536,6 +536,35 @@ impl AppleAppSidebar {
         self.language_id = lang_id.into();
     }
 
+    /// Resets all account-scoped state (badges, usage ring metrics, creations filters/drawer,
+    /// identity, menus, undo toast) across logout / account switch boundaries.
+    pub fn reset_for_account_boundary(&mut self, pins: Vec<AppleSidebarSection>) {
+        let default_ring = default_usage_ring_metric();
+        self.active_section = AppleSidebarSection::Chats;
+        self.highlight_active_section = true;
+        self.settings_active = false;
+        self.creations_drawer_open = false;
+        self.creations_filters_expanded = false;
+        self.active_creation_kind_filter = None;
+        self.unread_chats_count = 0;
+        self.community_unread_count = 0;
+        self.creations_count = 0;
+        self.pending_review_count = 0;
+        self.account_name.clear();
+        self.account_initials.clear();
+        self.is_connected = false;
+        self.highlighted_destination = Some(AppleSidebarSection::Chats);
+        self.pinned_sections = sanitize_pinned_sections(pins);
+        self.more_menu_open = false;
+        self.help_menu_open = false;
+        self.usage_ring_metric = default_ring.clone();
+        self.usage_ring_metrics = vec![default_ring];
+        self.undo_toast_item = None;
+        self.hovered_tooltip = None;
+        self.hovered_more_row = None;
+        self.usage_hover_open = false;
+    }
+
     pub fn set_active_section(&mut self, section: AppleSidebarSection) {
         self.active_section = section;
         self.highlight_active_section = true;

@@ -740,7 +740,6 @@ impl AppShell {
                 if let Some(ms) = magpie_res {
                     shell.apply_magpie_state_to_views(ms, cx);
                 }
-                shell.bootstrap_local_subscriptions_on_startup(cx);
                 shell.sync_vault_custody_to_settings(cx);
                 shell.refresh_pending_device_sync_requests(cx);
 

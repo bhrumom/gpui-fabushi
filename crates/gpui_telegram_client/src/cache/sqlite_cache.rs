@@ -383,45 +383,56 @@ impl SqliteClientCache {
     }
 
     pub(crate) fn clear_all(&self) {
-        let mut conn = self.conn.lock();
-        let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) else {
-            return;
-        };
-        const TABLES: &[&str] = &[
-            "messages",
-            "message_reactions",
-            "chats",
-            "drafts",
-            "read_states",
-            "cache_meta",
-            "outbox_messages",
-            "file_transfers",
-            "folders",
-            "chat_ttls",
-            "e2ee_identity",
-            "e2ee_signed_prekeys",
-            "e2ee_one_time_prekeys",
-            "e2ee_sessions",
-            "e2ee_sender_keys",
-            "e2ee_sender_key_history",
-            "e2ee_distributed_keys",
-            "user_creations_cache",
-            "user_creation_states_cache",
-            "public_catalog_cache",
-            "installed_automation_apps",
-            "automation_app_cache",
-            "cached_dialog_summaries",
-            "cached_rich_chats",
-            "cached_chat_histories",
-            "cached_contacts",
-        ];
-        for table in TABLES {
-            let sql = format!("DELETE FROM {table}");
-            if tx.execute(&sql, []).is_err() {
-                return;
+        {
+            let mut conn = self.conn.lock();
+            if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                const TABLES: &[&str] = &[
+                    "messages",
+                    "message_reactions",
+                    "chats",
+                    "drafts",
+                    "read_states",
+                    "cache_meta",
+                    "media_cas",
+                    "outbox_messages",
+                    "file_transfers",
+                    "folders",
+                    "chat_ttls",
+                    "e2ee_identity",
+                    "e2ee_signed_prekeys",
+                    "e2ee_one_time_prekeys",
+                    "e2ee_sessions",
+                    "e2ee_sender_keys",
+                    "e2ee_sender_key_history",
+                    "e2ee_distributed_keys",
+                    "user_creations_cache",
+                    "user_creation_states_cache",
+                    "public_catalog_cache",
+                    "installed_automation_apps",
+                    "automation_app_cache",
+                    "cached_dialog_summaries",
+                    "cached_rich_chats",
+                    "cached_chat_histories",
+                    "cached_contacts",
+                ];
+                for table in TABLES {
+                    let sql = format!("DELETE FROM {table}");
+                    let _ = tx.execute(&sql, []);
+                }
+                let _ = tx.commit();
             }
         }
-        let _ = tx.commit();
+        let media_dir = self.base_dir.join("media");
+        if let Ok(entries) = std::fs::read_dir(&media_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let _ = std::fs::remove_file(&path);
+                } else if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            }
+        }
     }
 
     pub(crate) fn max_outbox_nonce(&self) -> u64 {

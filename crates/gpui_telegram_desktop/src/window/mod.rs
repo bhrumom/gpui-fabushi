@@ -119,11 +119,17 @@ impl WindowSubsystemRuntime {
         }
     }
 
-    /// Clears session-scoped navigation history, menu profile strings, and chat switch transient state.
+    /// Clears session-scoped navigation history, menu profile strings, notifications, locks, and chat switch transient state.
     pub fn clear_session_user(&mut self) {
+        self.main_window = MainWindow::new();
         self.session_controller = WindowSessionController::new();
-        self.main_menu.accounts.clear();
+        self.main_menu = WindowMainMenu::new();
+        self.lock_widgets = WindowLockWidgets::new();
         self.notifications.clear_all();
+        self.mac_notifications = crate::platform::mac::MacNotificationManager::new(1);
         self.chat_switch.abort_switch();
+        self.history_hider = WindowHistoryHider::new();
+        self.filters_menu = WindowFiltersMenu::new();
+        self.peer_menu = WindowPeerMenu::new();
     }
 }

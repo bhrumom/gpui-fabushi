@@ -19,8 +19,11 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use gpui_telegram_client::net::shared_remote_engine;
 use gpui_telegram_client::storage::Localstorage;
-use gpui_telegram_client::{AuthResponse, ClientConfig, StoredSession, TelegramClient};
+use gpui_telegram_client::{
+    AccountScopeKey, AuthResponse, ClientConfig, StoredSession, TelegramClient,
+};
 use gpui_telegram_core::types::ChatId;
 
 use crate::app::session::send_as_peers::SendAsKey;
@@ -34,6 +37,7 @@ use crate::theme::{
     tg_icon, tg_icon_rgba, IconName, OpenBotColorScheme, TdesktopThemeMode, TdesktopThemePalette,
 };
 use crate::views::boxes::modal_types::ModalDialogKind;
+use crate::views::app_shell::account_isolation::AccountStorageLayout;
 use crate::views::app_shell::{
     build_account_record, compute_shell_palette,
     local_subscription_bridge::ShellMagpieLocalState,
@@ -170,6 +174,9 @@ pub struct AppShell {
     pub auth_wizard: Entity<AuthWizardView>,
     pub settings_router: Entity<SettingsRouter>,
     pub client: Arc<TelegramClient>,
+    pub app_root_dir: PathBuf,
+    pub active_account_scope: Option<AccountScopeKey>,
+    pub(crate) persist_account_stores: bool,
     pub preferences_dir: PathBuf,
     pub preferences: AppPreferences,
     pub local_storage: Localstorage,
@@ -217,34 +224,69 @@ impl AppShell {
         Self::new_with_client(Arc::new(TelegramClient::new(ClientConfig::resolve())), cx)
     }
 
+    /// Creates a desktop `AppShell` anchored at `app_root_dir` with full per-account on-disk
+    /// isolation (`<app_root_dir>/global/` and `<app_root_dir>/accounts/<scope.slug>/`).
+    pub fn new_with_app_dir(
+        app_root_dir: PathBuf,
+        client: Arc<TelegramClient>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build_shell(app_root_dir, true, client, cx)
+    }
+
     /// Creates an `AppShell` bound to `client`, loads persisted preferences, wires observers,
     /// and attempts startup session hydration if a stored session is present.
     pub fn new_with_client(client: Arc<TelegramClient>, cx: &mut Context<Self>) -> Self {
-        client.ws_transport.set_max_reconnect_attempts(client.config.max_reconnect_attempts);
+        let persist_account_stores = client.local_store.cache_dir().is_some();
+        let app_root_dir = if let Some(cache_dir) = client.local_store.cache_dir() {
+            AccountStorageLayout::normalize_app_root_dir(&cache_dir)
+        } else {
+            AccountStorageLayout::normalize_app_root_dir(&ClientConfig::get_app_dir())
+        };
+        Self::build_shell(app_root_dir, persist_account_stores, client, cx)
+    }
+
+    fn build_shell(
+        app_root_dir: PathBuf,
+        persist_account_stores: bool,
+        client: Arc<TelegramClient>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        client
+            .ws_transport
+            .set_max_reconnect_attempts(client.config.max_reconnect_attempts);
         let srv = client.config.server_url.clone();
 
         let nav_rail = cx.new(|_| NavRail::new());
-        let sidebar = cx.new(|_| { let mut sb = ChatSidebar::new(); sb.configure_for_cloud_workspace(&srv); sb });
-        let stage = cx.new(|_| { let mut st = ConversationStage::new(); st.configure_for_cloud_workspace(&srv, None); st });
+        let sidebar = cx.new(|_| {
+            let mut sb = ChatSidebar::new();
+            sb.configure_for_cloud_workspace(&srv);
+            sb
+        });
+        let stage = cx.new(|_| {
+            let mut st = ConversationStage::new();
+            st.configure_for_cloud_workspace(&srv, None);
+            st
+        });
         let composer = cx.new(|_| CanonicalComposer::new());
-        let inspector = cx.new(|_| { let mut insp = ContextInspector::new(); insp.configure_for_cloud_workspace(&srv); insp });
+        let inspector = cx.new(|_| {
+            let mut insp = ContextInspector::new();
+            insp.configure_for_cloud_workspace(&srv);
+            insp
+        });
         let modal_container = cx.new(|_| ModalContainer::new());
         let focus_handle = cx.focus_handle();
 
-        let app_dir = if std::env::var_os("GPUI_TELEGRAM_CONFIG_DIR").is_some() {
-            ClientConfig::get_app_dir()
-        } else if let Some(cache_dir) = client.local_store.cache_dir() {
-            if cache_dir.file_name().and_then(|s| s.to_str()) == Some("cache") {
-                cache_dir.parent().unwrap_or(&cache_dir).to_path_buf()
-            } else {
-                cache_dir.to_path_buf()
-            }
+        let layout = AccountStorageLayout::new(app_root_dir);
+        let app_root_dir = layout.app_root_dir().to_path_buf();
+        let init_prefs_dir = if persist_account_stores {
+            layout.ensure_global_dir()
         } else {
-            ClientConfig::get_app_dir()
+            app_root_dir.clone()
         };
-        let mut local_storage = Localstorage::new(&app_dir);
+        let mut local_storage = Localstorage::new(&init_prefs_dir);
         let _ = local_storage.start();
-        let preferences = AppPreferences::load(&app_dir, &local_storage);
+        let preferences = AppPreferences::load(&init_prefs_dir, &local_storage);
         let is_chinese_locale = preferences.localization.language_code.starts_with("zh");
         let init_radius = preferences.appearance.bubble_radius;
         let (theme_mode, raw_init_palette) =
@@ -272,7 +314,7 @@ impl AppShell {
                 sb, wiring,
             );
             sb.set_collapsed(preferences.appearance.sidebar_collapsed);
-            let _ = sb.load_openbot_width_prefs(&app_dir);
+            let _ = sb.load_openbot_width_prefs(&init_prefs_dir);
             sb.folder_tags_enabled = preferences.folder_tags_enabled;
             sb.set_notification_badge_rules(
                 preferences.notifications.badge_count_messages,
@@ -280,7 +322,7 @@ impl AppShell {
             );
         });
 
-        let init_pins = load_page_rail_pins(&app_dir);
+        let init_pins = load_page_rail_pins(&init_prefs_dir);
         let apple_sidebar = cx.new(|_| {
             AppleAppSidebar::new_with_pins(init_palette, init_lang, init_pins)
         });
@@ -302,7 +344,7 @@ impl AppShell {
         let mut overlays = ShellOverlayState::new();
         overlays.whats_new =
             crate::views::app_shell::shell_whats_new::ShellWhatsNewState::new_for_startup(
-                &app_dir,
+                &init_prefs_dir,
                 crate::app::updater::CURRENT_APP_VERSION,
             );
 
@@ -330,7 +372,10 @@ impl AppShell {
             auth_wizard,
             settings_router,
             client: client.clone(),
-            preferences_dir: app_dir,
+            app_root_dir,
+            active_account_scope: None,
+            persist_account_stores,
+            preferences_dir: init_prefs_dir,
             preferences,
             local_storage,
             app: TelegramApp::new(),
@@ -396,6 +441,7 @@ impl AppShell {
             };
             shell_instance.apply_authenticated_session(provisional_auth, cx);
 
+            let verify_client = shell_instance.client.clone();
             let verify_auth_gen = shell_instance.session_sync.auth_generation;
             let verify_token = stored.token.clone();
             let verify_user_id = stored.user_id;
@@ -403,13 +449,13 @@ impl AppShell {
             let verify_username = stored.username.clone();
 
             cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
-                let verify_res = client.http_client.get_me(&verify_token).await;
+                let verify_res = verify_client.http_client.get_me(&verify_token).await;
                 let _ = weak_shell.update(app, |shell, cx| {
                     if !shell.is_authenticated
                         || shell.session_sync.auth_generation != verify_auth_gen
                         || shell.session_sync.session_token.as_deref() != Some(verify_token.as_str())
                         || shell.session_sync.user_id != Some(verify_user_id)
-                        || !Arc::ptr_eq(&shell.client, &client)
+                        || !Arc::ptr_eq(&shell.client, &verify_client)
                     {
                         return;
                     }
@@ -474,10 +520,23 @@ impl AppShell {
                             shell.nav_rail.update(cx, |r, _| {
                                 r.set_account(&acc.avatar_initials, &acc.display_name);
                             });
-                            shell.main_menu_drawer.update(cx, |m, _| {
-                                m.accounts = vec![acc];
-                                m.active_account_id = verify_user_id as u32;
-                            });
+                            shell.save_stored_session_for_shell(
+                                &StoredSession {
+                                    server_url: shell.client.config.server_url.clone(),
+                                    user_id: verify_user_id,
+                                    username: resolved_username.clone(),
+                                    token: verify_token.clone(),
+                                    session_id: verify_session_id.clone(),
+                                    created_at_ms: stored.created_at_ms,
+                                },
+                                Some(&full_name),
+                            );
+                            shell.refresh_main_menu_accounts(
+                                verify_user_id,
+                                &full_name,
+                                &resolved_username,
+                                cx,
+                            );
                             cx.notify();
                         }
                         Err(
@@ -514,36 +573,58 @@ impl AppShell {
         shell_instance
     }
 
-    fn session_persistence_dir_for_client(client: &TelegramClient) -> Option<PathBuf> {
-        let cache_dir = client.local_store.cache_dir()?;
-        if cache_dir.file_name().and_then(|s| s.to_str()) == Some("cache") {
-            Some(cache_dir.parent().unwrap_or(&cache_dir).to_path_buf())
+    pub fn storage_layout(&self) -> AccountStorageLayout {
+        AccountStorageLayout::new(&self.app_root_dir)
+    }
+
+    pub(crate) fn whats_new_storage_dir(&self) -> PathBuf {
+        if self.persist_account_stores {
+            self.storage_layout().ensure_global_dir()
         } else {
-            Some(cache_dir)
+            self.app_root_dir.clone()
         }
+    }
+
+    pub fn active_account_scope_slug(&self) -> Option<String> {
+        if let Some(ref scope) = self.active_account_scope {
+            return Some(scope.slug.clone());
+        }
+        self.session_sync
+            .user_id
+            .filter(|&uid| uid > 0)
+            .map(|uid| AccountScopeKey::new(&self.client.config.server_url, uid).slug)
     }
 
     fn load_stored_session_for_shell(&self) -> Option<StoredSession> {
-        let dir = Self::session_persistence_dir_for_client(&self.client)?;
-        let stored = ClientConfig::load_session_in_dir(&dir)?;
-        if stored.token.trim().is_empty() || stored.user_id == 0 {
+        if !self.persist_account_stores {
             return None;
         }
-        if !ClientConfig::server_urls_match(&stored.server_url, &self.client.config.server_url) {
-            return None;
-        }
-        Some(stored)
+        self.storage_layout()
+            .load_active_session(&self.client.config.server_url)
     }
 
-    fn save_stored_session_for_shell(&self, session: &StoredSession) {
-        if let Some(dir) = Self::session_persistence_dir_for_client(&self.client) {
-            let _ = ClientConfig::save_session_in_dir(&dir, session);
+    fn save_stored_session_for_shell(
+        &self,
+        session: &StoredSession,
+        display_name: Option<&str>,
+    ) {
+        if !self.persist_account_stores {
+            return;
         }
+        let _ = self
+            .storage_layout()
+            .save_active_session(session, display_name);
     }
 
-    fn clear_stored_session_for_shell(&self) {
-        if let Some(dir) = Self::session_persistence_dir_for_client(&self.client) {
-            ClientConfig::clear_session_in_dir(&dir);
+    fn clear_stored_session_for_shell(&self, scope: Option<&AccountScopeKey>) {
+        if !self.persist_account_stores {
+            return;
+        }
+        let layout = self.storage_layout();
+        if let Some(sc) = scope {
+            layout.remove_account_session(sc);
+        } else {
+            layout.deactivate_active_account();
         }
     }
 
@@ -934,6 +1015,297 @@ impl AppShell {
         self.last_handled_nav_trigger = nav_trigger;
     }
 
+    fn reload_preferences_from_dir(
+        &mut self,
+        dir: &Path,
+        inherit_prelogin_theme_and_lang: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = std::fs::create_dir_all(dir);
+        self.preferences_dir = dir.to_path_buf();
+        let mut storage = Localstorage::new(dir);
+        let _ = storage.start();
+        let prefs_file = dir.join("preferences.json");
+        let mut prefs = AppPreferences::load(dir, &storage);
+        if inherit_prelogin_theme_and_lang && !prefs_file.exists() {
+            prefs.appearance.theme_mode = self.preferences.appearance.theme_mode;
+            prefs.localization.language_code = self.preferences.localization.language_code.clone();
+        }
+        self.local_storage = storage;
+        self.preferences = prefs;
+
+        let is_zh = self.preferences.localization.language_code.starts_with("zh");
+        let radius = self.preferences.appearance.bubble_radius;
+        let system_mode = self
+            .last_window_appearance
+            .map(tdesktop_mode_for_window_appearance);
+        let (mode, raw_pal) =
+            compute_shell_palette(&self.preferences, system_mode, None, radius, None);
+        self.theme_state.theme_mode = mode;
+        self.theme_state.is_chinese_locale = is_zh;
+        self.theme_state.bubble_radius_px = radius;
+        self.theme_state.palette = raw_pal;
+        self.ensure_openbot_chrome_palette(cx);
+
+        self.composer.update(cx, |comp, _| {
+            comp.send_on_enter = self.preferences.appearance.send_on_enter;
+            comp.suggest_stickers_by_emoji = self.preferences.appearance.suggest_stickers_by_emoji;
+            comp.loop_animated_stickers = self.preferences.appearance.loop_animated_stickers;
+            comp.stickers_list.loop_animated = self.preferences.appearance.loop_animated_stickers;
+        });
+        self.stage.update(cx, |st, _| {
+            st.loop_animated_stickers = self.preferences.appearance.loop_animated_stickers;
+            st.blur_wallpaper = self.preferences.appearance.blur_wallpaper;
+        });
+        self.sidebar.update(cx, |sb, _| {
+            sb.openbot_width = crate::views::chat_sidebar::OPENBOT_SIDEBAR_DEFAULT_WIDTH;
+            sb.is_sidebar_closed = false;
+            sb.set_collapsed(self.preferences.appearance.sidebar_collapsed);
+            let _ = sb.load_openbot_width_prefs(dir);
+            sb.folder_tags_enabled = self.preferences.folder_tags_enabled;
+            sb.set_notification_badge_rules(
+                self.preferences.notifications.badge_count_messages,
+                self.preferences.notifications.include_muted_in_badge,
+            );
+        });
+        let pins = load_page_rail_pins(dir);
+        self.apple_sidebar.update(cx, |sb, scx| {
+            sb.reset_for_account_boundary(pins);
+            scx.notify();
+        });
+        self.overlays.is_passcode_locked = self.has_local_passcode_configured();
+        self.sync_theme_and_locale_to_views(cx);
+        self.hydrate_settings_from_preferences(cx);
+    }
+
+    fn bind_account_storage_dir(&mut self, scope: &AccountScopeKey, cx: &mut Context<Self>) {
+        self.active_account_scope = Some(scope.clone());
+        if !self.persist_account_stores {
+            self.client
+                .local_store
+                .bind_account_scope(&scope.server_url, scope.user_id);
+            return;
+        }
+        let layout = self.storage_layout();
+        let account_dir = layout.prepare_account_dir(scope);
+        let needs_reopen = self
+            .client
+            .local_store
+            .cache_dir()
+            .as_deref()
+            != Some(account_dir.as_path());
+        if needs_reopen {
+            let cfg = self.client.config.clone();
+            let next_client = Arc::new(
+                TelegramClient::open_with_dir(cfg.clone(), &account_dir)
+                    .unwrap_or_else(|_| TelegramClient::new(cfg)),
+            );
+            next_client
+                .ws_transport
+                .set_max_reconnect_attempts(next_client.config.max_reconnect_attempts);
+            self.client = next_client;
+            self.session_sync.ws_stream_started = false;
+            let client_for_wizard = self.client.clone();
+            self.auth_wizard.update(cx, |w, _| {
+                w.client = client_for_wizard;
+            });
+            if let Some(ref handler) = self.remote_host.ipc_handler {
+                handler.set_client(self.client.clone());
+                handler.set_local_node_id(None);
+            }
+            self.spawn_ws_status_observer(cx);
+        }
+        self.client
+            .local_store
+            .bind_account_scope(&scope.server_url, scope.user_id);
+        self.client.bind_persistent_identity_dir(&account_dir);
+        if self.preferences_dir != account_dir {
+            self.reload_preferences_from_dir(&account_dir, true, cx);
+        }
+    }
+
+    fn refresh_main_menu_accounts(
+        &mut self,
+        active_user_id: u64,
+        active_display_name: &str,
+        active_username: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let active_record = build_account_record(
+            active_user_id,
+            active_display_name,
+            active_username,
+            "",
+            "",
+        );
+        let accounts = if self.persist_account_stores {
+            let srv = self.client.config.server_url.clone();
+            let mut list: Vec<_> = self
+                .storage_layout()
+                .list_saved_accounts_for_server(&srv)
+                .into_iter()
+                .map(|entry| {
+                    if entry.user_id == active_user_id {
+                        active_record.clone()
+                    } else {
+                        let name = if entry.display_name.trim().is_empty() {
+                            entry.username.as_str()
+                        } else {
+                            entry.display_name.as_str()
+                        };
+                        build_account_record(entry.user_id, name, &entry.username, "", "")
+                    }
+                })
+                .collect();
+            if !list.iter().any(|a| a.account_id == active_user_id as u32) {
+                list.insert(0, active_record);
+            }
+            list
+        } else {
+            vec![active_record]
+        };
+        self.main_menu_drawer.update(cx, |m, _| {
+            m.accounts = accounts;
+            m.active_account_id = active_user_id as u32;
+        });
+    }
+
+    /// Hermetically tears down all active account in-memory workspaces, caches, background
+    /// runtimes, remote sessions, overlays, and child view drafts across any account boundary
+    /// (logout, account switch, add-account, or server URL switch).
+    pub(crate) fn teardown_active_account_state(
+        &mut self,
+        clear_local_store: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let srv_url = self.client.config.server_url.clone();
+        self.client.stop_tailnet_mesh();
+        let remote_engine = shared_remote_engine();
+        let _ = remote_engine.hub.disconnect_all();
+        for pty in remote_engine.pty_mux.list_sessions() {
+            let _ = remote_engine.pty_mux.kill_session(&pty.session_id);
+        }
+
+        self.session_sync.reset_on_logout();
+        self.active_account_scope = None;
+        self.is_authenticated = false;
+        self.clear_all_ime_preedits(cx);
+        self.ime.clear_commit_fence();
+        self.rtc_talk.reset_on_logout();
+        self.overlays.clear_overlays();
+        self.overlays.is_passcode_locked = false;
+        if let Some(ov) = self.miniapps.miniapp_overlay.take() {
+            ov.update(cx, |w, _| {
+                w.close();
+                w.set_account_scope_slug(None);
+            });
+        }
+        self.miniapps.reset();
+        self.computers.reset_on_logout();
+        if let Some(ref handler) = self.remote_host.ipc_handler {
+            handler.set_local_node_id(None);
+        }
+        self.magpie_local.reset_on_logout();
+        self.magpie_local.discovered_items.clear();
+        self.magpie_local.bootstrapped_auth_generation = None;
+        self.magpie_local.legacy_keepalive_generation =
+            self.magpie_local.legacy_keepalive_generation.wrapping_add(1);
+        self.magpie_local.active_legacy_subscription_id = None;
+        self.magpie_local.active_legacy_model = None;
+        self.sync_remote_tray_status(cx);
+        if let Some(coding_rt) = self.coding_host.reset_on_logout() {
+            let rt = self.client.runtime().clone();
+            rt.spawn(async move {
+                coding_rt.shutdown().await;
+            });
+        }
+        if let Some(bw) = self.browser_workspace.take() {
+            bw.update(cx, |w, wcx| {
+                w.set_workspace_visible(false, wcx);
+                w.set_occluded(true, wcx);
+            });
+        }
+        self.openbot_workspace = None;
+        self.community_workspace = None;
+        self.community_pending_share = None;
+        self.community_ime_preedit_input_gen = None;
+        self.orca_runtime = None;
+        self.orca_bots_workspace = None;
+        self.orca_ide_workspace = None;
+        self.orca_jump_palette = None;
+        self.orca_security_modal = None;
+        self.bot_browser.reset_on_logout();
+        self.bot_fusion.reset_for_account_boundary();
+        self.global_search_modal = None;
+        self.channel_create_dialog = None;
+        self.chat_nav_history.clear();
+        self.last_nav_observed_selection_rev = 0;
+        self.active_panel = ActiveWorkspacePanel::Chats;
+        self.last_handled_nav_dest = Some(NavDestination::Chats);
+        self.panel_state.reset();
+        self.window_runtime.controller.clear_all_toasts();
+        self.window_runtime.clear_session_user();
+        self.window_runtime
+            .set_connection_status(BannerConnectionStatus::Connecting, None);
+        self.scheduled_toast_id = None;
+        self.last_observed_toast_chat_id = None;
+        self.compose_isolation_snapshot = None;
+        self.app.reset_session();
+        self.reset_content_hub_for_logout_or_account_switch(cx);
+        self.reset_composer_for_account_boundary(cx);
+        self.reset_tasks_workspace_for_account_boundary(cx);
+        self.tasks_workspace.update(cx, |w, wcx| {
+            w.reset_on_logout();
+            wcx.notify();
+        });
+        self.stop_settings_mic_test_capture(cx);
+        self.settings_router.update(cx, |r, rcx| {
+            if let Some(ap) = r.settings_ai_providers.clone() {
+                ap.update(rcx, |sec, sec_cx| {
+                    sec.reset_on_logout();
+                    sec_cx.notify();
+                });
+            }
+            if let Some(sm) = r.settings_main.clone() {
+                sm.update(rcx, |main, mcx| {
+                    main.sync_ai_providers_status(None, false);
+                    mcx.notify();
+                });
+            }
+            r.reset_for_logout_or_account_switch(rcx);
+        });
+        self.main_menu_drawer.update(cx, |m, _| {
+            m.close();
+            m.accounts.clear();
+            m.active_account_id = 0;
+        });
+        self.modal_container.update(cx, |m, mcx| {
+            let was_active = m.is_modal_active();
+            m.reset_for_logout_or_account_switch();
+            if was_active {
+                mcx.notify();
+            }
+        });
+        self.reset_nav_rail_for_logout_or_account_switch(cx);
+        let default_pins_dir = if self.persist_account_stores {
+            self.storage_layout().global_dir()
+        } else {
+            self.app_root_dir.clone()
+        };
+        let default_pins = load_page_rail_pins(&default_pins_dir);
+        self.apple_sidebar.update(cx, |sb, scx| {
+            sb.reset_for_account_boundary(default_pins);
+            scx.notify();
+        });
+        self.reset_conversation_views(&srv_url, None, cx);
+        self.inspector.update(cx, |insp, _| insp.clear_ai_models());
+        self.stage.update(cx, |st, _| st.clear_model_picker_state());
+        if clear_local_store {
+            self.client.local_store.clear_all();
+        }
+        self.client.clear_session();
+    }
+
     /// Binds an authenticated `AuthResponse`, opens WebSocket streaming, resets peer views,
     /// hydrates persisted cache synchronously for Frame-0 painting, triggers parallel server
     /// data syncs, and persists the session to disk.
@@ -949,59 +1321,19 @@ impl AppShell {
         vault_bootstrap: Option<PendingAuthVaultBootstrap>,
         cx: &mut Context<Self>,
     ) {
-        let prev_user_id = self.session_sync.user_id;
-        let is_user_switch = prev_user_id.is_some_and(|p| p != auth.user_id);
-        if prev_user_id != Some(auth.user_id) {
-            self.session_sync.clear_peer_and_draft_caches();
-            self.bot_browser.reset_on_logout();
-            if let Some(ov) = self.miniapps.miniapp_overlay.take() {
-                ov.update(cx, |w, _| w.close());
-            }
-            self.miniapps.reset();
-            self.computers.reset_on_logout();
-            self.magpie_local.discovered_items.clear();
-            self.magpie_local.bootstrapped_auth_generation = None;
-            self.magpie_local.legacy_keepalive_generation =
-                self.magpie_local.legacy_keepalive_generation.wrapping_add(1);
-            self.magpie_local.active_legacy_subscription_id = None;
-            self.magpie_local.active_legacy_model = None;
-            self.community_workspace = None;
-            self.community_pending_share = None;
-            self.community_ime_preedit_input_gen = None;
-            self.reset_nav_rail_for_logout_or_account_switch(cx);
-        }
-        if is_user_switch {
-            self.client.local_store.clear_all();
-            self.rtc_talk.reset_on_logout();
-            self.overlays.clear_overlays();
-            self.sync_remote_tray_status(cx);
-            self.active_panel = ActiveWorkspacePanel::Chats;
-            self.last_handled_nav_dest = Some(NavDestination::Chats);
-            self.reset_content_hub_for_logout_or_account_switch(cx);
-            self.window_runtime.controller.clear_all_toasts();
-            self.scheduled_toast_id = None;
-            self.last_observed_toast_chat_id = None;
-            self.compose_isolation_snapshot = None;
-            self.reset_composer_for_account_boundary(cx);
-            self.reset_tasks_workspace_for_account_boundary(cx);
-            self.main_menu_drawer.update(cx, |m, _| m.close());
-            self.modal_container.update(cx, |m, mcx| {
-                let was_active = m.is_modal_active();
-                m.reset_for_logout_or_account_switch();
-                if was_active {
-                    mcx.notify();
-                }
-            });
-            self.stop_settings_mic_test_capture(cx);
-            self.settings_router.update(cx, |r, rcx| {
-                r.reset_for_logout_or_account_switch(rcx);
-            });
-            self.global_search_modal = None;
-            self.channel_create_dialog = None;
-            self.chat_nav_history.clear();
-            self.last_nav_observed_selection_rev = 0;
-        }
         let srv_url = self.client.config.server_url.clone();
+        let new_scope = AccountScopeKey::new(&srv_url, auth.user_id);
+        let prev_user_id = self.session_sync.user_id;
+        let prev_scope = self.active_account_scope.clone();
+        let is_user_switch = prev_user_id.is_some_and(|p| p != auth.user_id);
+        let is_scope_boundary = prev_scope.as_ref() != Some(&new_scope) || prev_user_id != Some(auth.user_id);
+
+        if is_scope_boundary {
+            let clear_in_memory_store = !self.persist_account_stores && is_user_switch;
+            self.teardown_active_account_state(clear_in_memory_store, cx);
+        }
+
+        self.bind_account_storage_dir(&new_scope, cx);
         self.proxy_op_generation = self.proxy_op_generation.wrapping_add(1);
         self.sync_settings_advanced_to_active_proxy(cx);
         self.session_sync.begin_session(
@@ -1023,7 +1355,7 @@ impl AppShell {
         self.client.set_auth_session(auth.clone());
         if let Some(ref handler) = self.remote_host.ipc_handler {
             handler.set_client(self.client.clone());
-            if prev_user_id != Some(auth.user_id) {
+            if is_scope_boundary {
                 handler.set_local_node_id(None);
             }
         }
@@ -1052,10 +1384,20 @@ impl AppShell {
         self.window_runtime.set_connection_status(BannerConnectionStatus::Connecting, None);
         self.schedule_connecting_banner_grace_refresh(cx);
         self.nav_rail.update(cx, |r, _| r.set_account(&acc.avatar_initials, &acc.display_name));
-        self.main_menu_drawer.update(cx, |m, _| {
-            m.accounts = vec![acc];
-            m.active_account_id = auth.user_id as u32;
-        });
+
+        self.save_stored_session_for_shell(
+            &StoredSession {
+                server_url: srv_url.clone(),
+                user_id: auth.user_id,
+                username: auth.username.clone(),
+                token: auth.token.clone(),
+                session_id: auth.session_id.clone(),
+                created_at_ms: chrono::Utc::now().timestamp_millis(),
+            },
+            Some(&full_name),
+        );
+        self.refresh_main_menu_accounts(auth.user_id, &full_name, &auth.username, cx);
+
         self.session_sync.clear_message_tracking();
         self.reset_conversation_views(&srv_url, Some(&auth.username), cx);
         if self.overlays.is_passcode_locked {
@@ -1067,8 +1409,9 @@ impl AppShell {
         self.prev_composer_focused.set(init_comp_focused);
         self.maybe_start_auto_whats_new(cx);
 
+        let restore_last_chat = self.persist_account_stores || prev_user_id.is_none();
         let (hydrated_dialogs, restored_chat_id) =
-            self.hydrate_workspace_from_local_store(auth.user_id, prev_user_id.is_none(), cx);
+            self.hydrate_workspace_from_local_store(auth.user_id, restore_last_chat, cx);
         if !hydrated_dialogs {
             self.sidebar.update(cx, |sb, sb_cx| {
                 sb.is_loading_dialogs = true;
@@ -1080,67 +1423,6 @@ impl AppShell {
             });
         }
 
-        if prev_user_id != Some(auth.user_id) {
-            if let Some(bw) = self.browser_workspace.take() {
-                bw.update(cx, |w, wcx| {
-                    w.set_workspace_visible(false, wcx);
-                    w.set_occluded(true, wcx);
-                });
-            }
-            self.openbot_workspace = None;
-            self.apple_sidebar.update(cx, |sb, _| {
-                sb.set_usage_ring_metric(default_usage_ring_metric());
-            });
-            self.community_workspace = None;
-            self.orca_runtime = None;
-            self.orca_bots_workspace = None;
-            self.orca_ide_workspace = None;
-            self.orca_jump_palette = None;
-            self.orca_security_modal = None;
-            self.community_pending_share = None;
-            self.community_ime_preedit_input_gen = None;
-            if matches!(
-                self.active_panel,
-                ActiveWorkspacePanel::Browser
-                    | ActiveWorkspacePanel::Community
-                    | ActiveWorkspacePanel::OrcaBots
-                    | ActiveWorkspacePanel::OrcaIde
-                    | ActiveWorkspacePanel::OpenBot
-            ) {
-                self.active_panel = ActiveWorkspacePanel::Chats;
-                self.sync_nav_rail_destination_silent(NavDestination::Chats, cx);
-                self.sync_apple_sidebar_to_active_panel(cx);
-            }
-            self.bot_browser.reset_on_logout();
-            self.miniapps.reset();
-            self.computers.reset_on_logout();
-            self.magpie_local.reset_on_logout();
-            if let Some(old_rt) = self.coding_host.reset_on_logout() {
-                self.client.runtime().spawn(async move {
-                    old_rt.shutdown().await;
-                });
-            }
-            self.inspector.update(cx, |insp, _| insp.clear_ai_models());
-            self.stage.update(cx, |st, _| st.clear_model_picker_state());
-            self.tasks_workspace.update(cx, |w, wcx| {
-                w.reset_on_logout();
-                wcx.notify();
-            });
-            self.settings_router.update(cx, |r, rcx| {
-                if let Some(ap) = r.settings_ai_providers.clone() {
-                    ap.update(rcx, |sec, sec_cx| {
-                        sec.reset_on_logout();
-                        sec_cx.notify();
-                    });
-                }
-                if let Some(sm) = r.settings_main.clone() {
-                    sm.update(rcx, |main, mcx| {
-                        main.sync_ai_providers_status(None, false);
-                        mcx.notify();
-                    });
-                }
-            });
-        }
         self.refresh_chats(cx);
         if let Some(cid) = restored_chat_id {
             self.load_historical_messages(cid, cx);
@@ -1166,16 +1448,64 @@ impl AppShell {
         self.ensure_coding_host_runtime(cx);
         self.announce_coding_host_to_server(cx);
         self.bootstrap_local_bot_browser_and_vault_with_auth(vault_bootstrap, cx);
-
-        self.save_stored_session_for_shell(&StoredSession {
-            server_url: srv_url,
-            user_id: auth.user_id,
-            username: auth.username,
-            token: auth.token,
-            session_id: auth.session_id,
-            created_at_ms: chrono::Utc::now().timestamp_millis(),
-        });
         cx.notify();
+    }
+
+    /// Enters the login flow to add another account without revoking or deleting the currently
+    /// signed-in account's isolated local store or registry entry.
+    pub fn begin_add_account(&mut self, cx: &mut Context<Self>) {
+        self.proxy_op_generation = self.proxy_op_generation.wrapping_add(1);
+        self.teardown_active_account_state(!self.persist_account_stores, cx);
+        if self.persist_account_stores {
+            self.storage_layout().deactivate_active_account();
+            let cfg = self.client.config.clone();
+            let fresh_client = Arc::new(TelegramClient::new(cfg));
+            fresh_client
+                .ws_transport
+                .set_max_reconnect_attempts(fresh_client.config.max_reconnect_attempts);
+            self.client = fresh_client;
+            self.session_sync.ws_stream_started = false;
+            if let Some(ref handler) = self.remote_host.ipc_handler {
+                handler.set_client(self.client.clone());
+                handler.set_local_node_id(None);
+            }
+            self.spawn_ws_status_observer(cx);
+            let global_dir = self.storage_layout().ensure_global_dir();
+            self.reload_preferences_from_dir(&global_dir, false, cx);
+        }
+        let reset_client = self.client.clone();
+        self.auth_wizard.update(cx, |w, wcx| {
+            w.reset_after_logout(reset_client);
+            wcx.notify();
+        });
+        self.sync_settings_advanced_to_active_proxy(cx);
+        cx.notify();
+    }
+
+    /// Switches seamlessly to another saved account on the active server while preserving
+    /// both accounts' isolated disk stores and wiping all transient in-memory UI state.
+    pub fn switch_to_saved_account(&mut self, target_user_id: u64, cx: &mut Context<Self>) {
+        if Some(target_user_id) == self.session_sync.user_id {
+            return;
+        }
+        let srv_url = self.client.config.server_url.clone();
+        let Some(entry) = self
+            .storage_layout()
+            .find_saved_account(&srv_url, target_user_id)
+        else {
+            self.begin_add_account(cx);
+            return;
+        };
+        let auth = AuthResponse {
+            token: entry.token,
+            session_id: entry.session_id,
+            user_id: entry.user_id,
+            username: entry.username,
+            first_name: (!entry.display_name.trim().is_empty()).then_some(entry.display_name),
+            created_at: None,
+            expires_at: None,
+        };
+        self.apply_authenticated_session(auth, cx);
     }
 
     /// Clears session credentials, tears down calls/overlays/Mini Apps, resets views,
@@ -1183,115 +1513,47 @@ impl AppShell {
     pub fn logout(&mut self, cx: &mut Context<Self>) {
         let token = self.session_sync.session_token.clone();
         let session_id = self.session_sync.session_id.clone();
+        let active_scope = self.active_account_scope.clone().or_else(|| {
+            self.session_sync
+                .user_id
+                .filter(|&uid| uid > 0)
+                .map(|uid| AccountScopeKey::new(&self.client.config.server_url, uid))
+        });
         let client = self.client.clone();
-        let srv_url = self.client.config.server_url.clone();
 
-        self.session_sync.reset_on_logout();
         self.proxy_op_generation = self.proxy_op_generation.wrapping_add(1);
-        self.is_authenticated = false;
-        self.clear_all_ime_preedits(cx);
-        self.ime.clear_commit_fence();
-        self.rtc_talk.reset_on_logout();
-        self.overlays.clear_overlays();
-        if let Some(ov) = self.miniapps.miniapp_overlay.take() {
-            ov.update(cx, |w, _| w.close());
+        self.teardown_active_account_state(true, cx);
+        self.clear_stored_session_for_shell(active_scope.as_ref());
+
+        if self.persist_account_stores {
+            let cfg = self.client.config.clone();
+            let fresh_client = Arc::new(TelegramClient::new(cfg));
+            fresh_client
+                .ws_transport
+                .set_max_reconnect_attempts(fresh_client.config.max_reconnect_attempts);
+            self.client = fresh_client;
+            self.session_sync.ws_stream_started = false;
+            if let Some(ref handler) = self.remote_host.ipc_handler {
+                handler.set_client(self.client.clone());
+                handler.set_local_node_id(None);
+            }
+            self.spawn_ws_status_observer(cx);
+            let global_dir = self.storage_layout().ensure_global_dir();
+            self.reload_preferences_from_dir(&global_dir, false, cx);
         }
-        self.miniapps.reset();
-        self.computers.reset_on_logout();
-        if let Some(ref handler) = self.remote_host.ipc_handler {
-            handler.set_local_node_id(None);
-        }
-        self.magpie_local.reset_on_logout();
-        self.inspector.update(cx, |insp, _| insp.clear_ai_models());
-        self.stage.update(cx, |st, _| st.clear_model_picker_state());
-        self.tasks_workspace.update(cx, |w, wcx| {
-            w.reset_on_logout();
-            wcx.notify();
-        });
-        self.sync_remote_tray_status(cx);
-        if let Some(coding_rt) = self.coding_host.reset_on_logout() {
-            client.runtime().spawn(async move {
-                coding_rt.shutdown().await;
-            });
-        }
-        if let Some(bw) = self.browser_workspace.take() {
-            bw.update(cx, |w, wcx| {
-                w.set_workspace_visible(false, wcx);
-                w.set_occluded(true, wcx);
-            });
-        }
-        self.openbot_workspace = None;
-        self.apple_sidebar.update(cx, |sb, _| {
-            sb.set_usage_ring_metric(default_usage_ring_metric());
-        });
-        self.global_search_modal = None;
-        self.channel_create_dialog = None;
-        self.chat_nav_history.clear();
-        self.last_nav_observed_selection_rev = 0;
-        self.community_workspace = None;
-        self.orca_runtime = None;
-        self.orca_bots_workspace = None;
-        self.orca_ide_workspace = None;
-        self.orca_jump_palette = None;
-        self.orca_security_modal = None;
-        self.community_pending_share = None;
-        self.community_ime_preedit_input_gen = None;
-        self.bot_browser.reset_on_logout();
-        self.bot_fusion.reset_ui();
-        self.active_panel = ActiveWorkspacePanel::Chats;
-        self.last_handled_nav_dest = Some(NavDestination::Chats);
-        self.reset_content_hub_for_logout_or_account_switch(cx);
 
         let reset_client = self.client.clone();
         self.auth_wizard.update(cx, |w, wcx| {
             w.reset_after_logout(reset_client);
             wcx.notify();
         });
-        self.stop_settings_mic_test_capture(cx);
-        self.settings_router.update(cx, |r, rcx| {
-            if let Some(ap) = r.settings_ai_providers.clone() {
-                ap.update(rcx, |sec, sec_cx| {
-                    sec.reset_on_logout();
-                    sec_cx.notify();
-                });
-            }
-            r.reset_for_logout_or_account_switch(rcx);
-        });
         self.sync_settings_advanced_to_active_proxy(cx);
-
-        self.client.local_store.clear_all();
-        self.client.clear_session();
-        self.app.reset_session();
-        self.window_runtime.clear_session_user();
-        self.window_runtime.controller.clear_all_toasts();
-        self.scheduled_toast_id = None;
-        self.last_observed_toast_chat_id = None;
-        self.compose_isolation_snapshot = None;
-        self.window_runtime.set_connection_status(BannerConnectionStatus::Connecting, None);
-        self.panel_state.reset();
-        self.magpie_local.discovered_items.clear();
-        self.magpie_local.bootstrapped_auth_generation = None;
-        self.magpie_local.legacy_keepalive_generation =
-            self.magpie_local.legacy_keepalive_generation.wrapping_add(1);
-        self.magpie_local.active_legacy_subscription_id = None;
-        self.magpie_local.active_legacy_model = None;
-        self.reset_conversation_views(&srv_url, None, cx);
-        self.reset_composer_for_account_boundary(cx);
-        self.reset_tasks_workspace_for_account_boundary(cx);
-        self.main_menu_drawer.update(cx, |m, _| { m.close(); m.accounts.clear(); m.active_account_id = 0; });
-        self.modal_container.update(cx, |m, mcx| {
-            let was_active = m.is_modal_active();
-            m.reset_for_logout_or_account_switch();
-            if was_active {
-                mcx.notify();
-            }
-        });
-        self.reset_nav_rail_for_logout_or_account_switch(cx);
-        self.clear_stored_session_for_shell();
 
         if let (Some(token), Some(session_id)) = (token, session_id) {
             let http = client.http_client.clone();
-            client.runtime().spawn(async move { let _ = http.revoke_session(&token, &session_id).await; });
+            client.runtime().spawn(async move {
+                let _ = http.revoke_session(&token, &session_id).await;
+            });
         }
         cx.notify();
     }
@@ -1671,33 +1933,6 @@ impl AppShell {
             .unwrap_or(7);
         let data_dir = self.openbot_data_dir();
         let Some(fence) = self.capture_client_fence() else {
-            let local_analytics = load_openbot_host_analytics(&data_dir, range_days);
-            if let Some(ws) = self.openbot_workspace.clone() {
-                let (cost, toks, cached, top_prov) = ws.update(cx, |w, wcx| {
-                    w.usage_credits
-                        .apply_live_sources(None, local_analytics.as_ref(), range_days);
-                    let top = w
-                        .usage_credits
-                        .series
-                        .first()
-                        .map(|s| s.provider_id.clone());
-                    let res = (
-                        w.usage_credits.total_cost_usd(),
-                        w.usage_credits.total_tokens(),
-                        w.usage_credits.total_cached_tokens(),
-                        top,
-                    );
-                    wcx.notify();
-                    res
-                });
-                self.sync_apple_sidebar_usage_ring_from_live_data(
-                    cost,
-                    toks,
-                    cached,
-                    top_prov.as_deref(),
-                    cx,
-                );
-            }
             return;
         };
 
@@ -3404,6 +3639,13 @@ impl Render for AppShell {
         let want_external_topbar = show_chat_sidebar && !is_narrow_viewport && pal.is_apple_style();
         let want_external_stage_header =
             want_external_topbar && !is_apple_compose_mode;
+        let want_external_workflow_topbar = self.active_panel == ActiveWorkspacePanel::OpenBot
+            && !is_narrow_viewport
+            && pal.is_apple_style()
+            && self
+                .openbot_workspace
+                .as_ref()
+                .is_some_and(|ws| ws.read(cx).active_page == crate::views::openbot::OpenBotPage::Workflows);
         if self.sidebar.read(cx).external_topbar_hosted != want_external_topbar {
             self.sidebar.update(cx, |sb, _| {
                 sb.external_topbar_hosted = want_external_topbar;
@@ -3413,6 +3655,13 @@ impl Render for AppShell {
             self.stage.update(cx, |st, _| {
                 st.external_header_hosted = want_external_stage_header;
             });
+        }
+        if let Some(ws) = self.openbot_workspace.clone() {
+            if ws.read(cx).workflow_canvas.window_topbar_hosted != want_external_workflow_topbar {
+                ws.update(cx, |w, _| {
+                    w.workflow_canvas.window_topbar_hosted = want_external_workflow_topbar;
+                });
+            }
         }
         let stage_agent_busy = {
             let st = self.stage.read(cx);
@@ -3554,7 +3803,7 @@ impl Render for AppShell {
             .w_full()
             .flex()
             .overflow_hidden()
-            .bg(if is_browser_full_view {
+            .bg(if is_browser_full_view || want_external_workflow_topbar {
                 ob_frame
             } else {
                 ob_canvas
@@ -4129,14 +4378,67 @@ impl Render for AppShell {
                                                     }
                                                 })
                                         })
-                                        .when(!want_external_stage_header, |strip| {
-                                            strip.child(
-                                                div()
-                                                    .flex_1()
-                                                    .h_full()
-                                                    .window_control_area(WindowControlArea::Drag),
-                                            )
-                                        }),
+                                        .when(want_external_workflow_topbar, |strip| {
+                                            if let Some(ws_entity) = self.openbot_workspace.clone() {
+                                                let (wf_snap, wf_palette, wf_lang) = {
+                                                    let w = ws_entity.read(cx);
+                                                    (
+                                                        w.workflow_canvas.clone(),
+                                                        w.palette.clone(),
+                                                        w.lang_id.clone(),
+                                                    )
+                                                };
+                                                let ws_for_action = ws_entity.clone();
+                                                strip.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .h_full()
+                                                        .child(
+                                                            crate::views::openbot::render_workflow_window_topbar(
+                                                                &wf_snap,
+                                                                &wf_palette,
+                                                                &wf_lang,
+                                                                sidebar_can_back,
+                                                                sidebar_can_forward,
+                                                                cx,
+                                                                |this, cx| {
+                                                                    this.navigate_chat_history(-1, cx)
+                                                                },
+                                                                |this, cx| {
+                                                                    this.navigate_chat_history(1, cx)
+                                                                },
+                                                                move |_this, action, cx| {
+                                                                    ws_for_action.update(
+                                                                        cx,
+                                                                        |w, wcx| {
+                                                                            w.dispatch_workflow_action(action);
+                                                                            wcx.notify();
+                                                                        },
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            ),
+                                                        ),
+                                                )
+                                            } else {
+                                                strip
+                                            }
+                                        })
+                                        .when(
+                                            !want_external_stage_header
+                                                && !want_external_workflow_topbar,
+                                            |strip| {
+                                                strip.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .h_full()
+                                                        .window_control_area(
+                                                            WindowControlArea::Drag,
+                                                        ),
+                                                )
+                                            },
+                                        ),
                                 )
                             })
                             .child(workspace_card),

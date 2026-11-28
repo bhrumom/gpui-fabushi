@@ -41,8 +41,9 @@ fn now_epoch_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-fn resolve_item(state: &AppState, item_num_or_uid: &str) -> Result<BotItem, Response> {
-    let store = state.orca_bots.items_store();
+fn resolve_item(state: &AppState, user_id: gpui_telegram_core::types::UserId, item_num_or_uid: &str) -> Result<BotItem, Response> {
+    let orca_ctx = state.orca_for_user(user_id);
+    let store = orca_ctx.bots.items_store();
     if let Ok(num) = item_num_or_uid.trim().parse::<u64>() {
         match store.get_item_by_number(num) {
             Ok(it) => return Ok(it),
@@ -73,12 +74,13 @@ pub struct ListItemsQuery {
 }
 
 pub async fn list_bot_items(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
     Query(query): Query<ListItemsQuery>,
 ) -> Response {
-    let bot = match state.orca_bots.controller().get_bot(&bot_id).await {
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
     };
@@ -109,7 +111,7 @@ pub async fn list_bot_items(
         limit: query.limit,
         offset: query.offset.unwrap_or(0),
     };
-    match state.orca_bots.items_store().list_items(filter) {
+    match orca_ctx.bots.items_store().list_items(filter) {
         Ok(items) => {
             let out: Vec<Value> = items
                 .iter()
@@ -122,16 +124,17 @@ pub async fn list_bot_items(
 }
 
 pub async fn create_bot_item(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaCreateItemRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let bot = match state.orca_bots.controller().get_bot(&bot_id).await {
+    let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
     };
@@ -178,7 +181,7 @@ pub async fn create_bot_item(
     create.made_by = req.made_by;
     create.links = parsed_links;
 
-    match state.orca_bots.items_store().create_item(create, now_ms) {
+    match orca_ctx.bots.items_store().create_item(create, now_ms) {
         Ok((item, event)) => (
             StatusCode::CREATED,
             Json(json!({
@@ -192,23 +195,23 @@ pub async fn create_bot_item(
 }
 
 pub async fn get_item(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(item_num): Path<String>,
 ) -> Response {
-    let item = match resolve_item(&state, &item_num) {
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let item = match resolve_item(&state, auth.user_id, &item_num) {
         Ok(it) => it,
         Err(resp) => return resp,
     };
-    let stale_policy = state
-        .orca_bots
+    let stale_policy = orca_ctx.bots
         .controller()
         .get_bot(&item.owner_bot_id)
         .await
         .ok()
         .and_then(|b| b.items_stale)
         .unwrap_or_default();
-    let store = state.orca_bots.items_store();
+    let store = orca_ctx.bots.items_store();
     let events = match store.list_events(&item.uid, None, None) {
         Ok(e) => e,
         Err(err) => return map_bots_err(err),
@@ -239,17 +242,18 @@ pub async fn patch_item(
     Path(item_num): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaUpdateItemRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let mut item = match resolve_item(&state, &item_num) {
+    let mut item = match resolve_item(&state, auth.user_id, &item_num) {
         Ok(it) => it,
         Err(resp) => return resp,
     };
     let now_ms = req.now_ms.unwrap_or_else(now_epoch_ms);
     let actor = req.actor.unwrap_or(BotItemActor::Owner);
-    let store = state.orca_bots.items_store();
+    let store = orca_ctx.bots.items_store();
     let mut expected_version = req.expected_version;
     let mut emitted_events = Vec::new();
     let mut unsnoozed_early = false;
@@ -291,8 +295,7 @@ pub async fn patch_item(
                 }]),
                 _ => JournalCloseAttribution::Owner,
             };
-            state
-                .orca_bots
+            orca_ctx.bots
                 .close_item(
                     &item.uid,
                     actor.clone(),
@@ -366,7 +369,7 @@ pub async fn patch_item(
                     .as_deref()
                     .and_then(|s| s.trim().parse::<i64>().ok())
             })
-            .or_else(|| state.orca_telegram_links.read().get(&item.owner_bot_id).copied());
+            .or_else(|| orca_ctx.telegram_links.read().get(&item.owner_bot_id).copied());
         if let Some(cid_raw) = target_chat_id {
             posted_card_msg_id =
                 crate::routes::orca_telegram_bridge::post_ask_decision_card_to_chat(
@@ -379,8 +382,7 @@ pub async fn patch_item(
         }
     }
 
-    let stale_policy = state
-        .orca_bots
+    let stale_policy = orca_ctx.bots
         .controller()
         .get_bot(&item.owner_bot_id)
         .await
@@ -442,11 +444,12 @@ pub async fn comment_item(
     Path(item_num): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaItemCommentRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let item = match resolve_item(&state, &item_num) {
+    let item = match resolve_item(&state, auth.user_id, &item_num) {
         Ok(it) => it,
         Err(resp) => return resp,
     };
@@ -480,7 +483,7 @@ pub async fn comment_item(
     }
     let now_ms = req.now_ms.unwrap_or_else(now_epoch_ms);
     let actor = req.actor.unwrap_or(BotItemActor::Owner);
-    let store = state.orca_bots.items_store();
+    let store = orca_ctx.bots.items_store();
 
     let res = if let Some(question_event) = req.question_event {
         let selections = req.selections.or_else(|| {
@@ -513,8 +516,7 @@ pub async fn comment_item(
         )
     };
 
-    let stale_policy = state
-        .orca_bots
+    let stale_policy = orca_ctx.bots
         .controller()
         .get_bot(&item.owner_bot_id)
         .await
@@ -532,22 +534,23 @@ pub async fn comment_item(
 }
 
 pub async fn snooze_item(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(item_num): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaItemSnoozeRequest = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let item = match resolve_item(&state, &item_num) {
+    let item = match resolve_item(&state, auth.user_id, &item_num) {
         Ok(it) => it,
         Err(resp) => return resp,
     };
     let now_ms = req.now_ms.unwrap_or_else(now_epoch_ms);
     let actor = req.actor.unwrap_or(BotItemActor::Owner);
-    let store = state.orca_bots.items_store();
+    let store = orca_ctx.bots.items_store();
 
     let resolved_until_ms = if let Some(ms) = req.until_ms {
         Some(ms)
@@ -570,8 +573,7 @@ pub async fn snooze_item(
         store.snooze_item(&item.uid, actor, resolved_until_ms.unwrap_or(now_ms), now_ms)
     };
 
-    let stale_policy = state
-        .orca_bots
+    let stale_policy = orca_ctx.bots
         .controller()
         .get_bot(&item.owner_bot_id)
         .await
@@ -602,10 +604,11 @@ pub struct NeedsYouQuery {
 }
 
 pub async fn needs_you(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(query): Query<NeedsYouQuery>,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let now_ms = query.now_ms.unwrap_or_else(now_epoch_ms);
     let decorate = |it: &BotItem| -> Value {
         let mut v = serde_json::to_value(it).unwrap_or_else(|_| json!({}));
@@ -625,7 +628,7 @@ pub async fn needs_you(
         }
         v
     };
-    match state.orca_bots.items_store().needs_you_inbox_with_predicate(
+    match orca_ctx.bots.items_store().needs_you_inbox_with_predicate(
         query.bot_id.as_deref(),
         query.focused_uid.as_deref(),
         query.cap,
@@ -684,27 +687,27 @@ pub struct LookAroundQuery {
 }
 
 pub async fn look_around_get(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
     Query(query): Query<LookAroundQuery>,
 ) -> Response {
-    let bot = match state.orca_bots.controller().get_bot(&bot_id).await {
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
     };
-    let persisted = match state.orca_bots.up_next_store().get_state(&bot.id) {
+    let persisted = match orca_ctx.bots.up_next_store().get_state(&bot.id) {
         Ok(s) => s,
         Err(err) => return map_bots_err(err),
     };
-    let suggestions = match state.orca_bots.up_next_store().list_suggestions(&bot.id) {
+    let suggestions = match orca_ctx.bots.up_next_store().list_suggestions(&bot.id) {
         Ok(s) => s,
         Err(err) => return map_bots_err(err),
     };
     let now_ms = query.now_ms.unwrap_or_else(now_epoch_ms);
     let utc_offset = query.utc_offset_seconds.unwrap_or(0);
-    let evaluation = state
-        .orca_bots
+    let evaluation = orca_ctx.bots
         .look_around()
         .evaluate_due(&bot.id, bot.agent, now_ms, utc_offset)
         .ok();
@@ -724,16 +727,17 @@ pub async fn look_around_get(
 }
 
 pub async fn look_around_post(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaLookAroundRequest = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let bot = match state.orca_bots.controller().get_bot(&bot_id).await {
+    let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
     };
@@ -804,8 +808,7 @@ pub async fn look_around_post(
             focus: patch_dto.focus,
             since_ms,
         };
-        match state
-            .orca_bots
+        match orca_ctx.bots
             .up_next_store()
             .patch_schedule(&bot.id, bot.agent, patch, now_ms)
         {
@@ -818,7 +821,7 @@ pub async fn look_around_post(
         .run
         .unwrap_or(schedule_opt.is_none() || req.force || req.suggestions.is_some());
     if !should_run {
-        let up_next = match state.orca_bots.up_next_store().list_suggestions(&bot.id) {
+        let up_next = match orca_ctx.bots.up_next_store().list_suggestions(&bot.id) {
             Ok(s) => s,
             Err(err) => return map_bots_err(err),
         };
@@ -840,14 +843,13 @@ pub async fn look_around_post(
     let provider = ServerLookAroundProvider {
         suggestions: req.suggestions.unwrap_or_default(),
     };
-    match state
-        .orca_bots
+    match orca_ctx.bots
         .look_around()
         .run_look_around(&bot, &provider, now_ms, utc_offset, req.force)
         .await
     {
         Ok(LookAroundRunOutcome::SkippedNotDue) => {
-            let up_next = state.orca_bots.up_next_store().list_suggestions(&bot.id).ok();
+            let up_next = orca_ctx.bots.up_next_store().list_suggestions(&bot.id).ok();
             Json(json!({
                 "schedule": schedule_opt,
                 "outcome": "skipped_not_due",
@@ -874,26 +876,28 @@ pub async fn look_around_post(
 }
 
 pub async fn up_next_get(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
 ) -> Response {
-    if let Err(err) = state.orca_bots.controller().get_bot(&bot_id).await {
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    if let Err(err) = orca_ctx.bots.controller().get_bot(&bot_id).await {
         return map_bots_err(err);
     }
-    match state.orca_bots.up_next_store().list_suggestions(&bot_id) {
+    match orca_ctx.bots.up_next_store().list_suggestions(&bot_id) {
         Ok(up_next) => Json(up_next).into_response(),
         Err(err) => map_bots_err(err),
     }
 }
 
 pub async fn up_next_post(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let bot = match state.orca_bots.controller().get_bot(&bot_id).await {
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
     };
@@ -903,7 +907,7 @@ pub async fn up_next_post(
     };
     let now_ms = req.now_ms.unwrap_or_else(now_epoch_ms);
     if req.action.is_none() && (req.title.is_some() || req.why.is_some() || req.ask.is_some()) {
-        return match state.orca_bots.up_next_store().submit_suggestion(
+        return match orca_ctx.bots.up_next_store().submit_suggestion(
             &bot.id,
             bot.agent,
             req.title.unwrap_or_default(),
@@ -939,8 +943,7 @@ pub async fn up_next_post(
         );
     };
     match action.as_str() {
-        "start" => match state
-            .orca_bots
+        "start" => match orca_ctx.bots
             .up_next_store()
             .start_suggestion(&bot_id, suggestion_id)
         {
@@ -952,8 +955,7 @@ pub async fn up_next_post(
             .into_response(),
             Err(err) => map_bots_err(err),
         },
-        "dismiss" => match state
-            .orca_bots
+        "dismiss" => match orca_ctx.bots
             .up_next_store()
             .dismiss_suggestion(&bot_id, suggestion_id, now_ms)
         {

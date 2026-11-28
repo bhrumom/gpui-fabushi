@@ -36,10 +36,10 @@ impl AppShell {
         if let Some(ref rt) = self.orca_runtime {
             return Arc::clone(rt);
         }
-        let orca_dir = match self.session_sync.user_id {
-            Some(uid) if uid > 0 => self.preferences_dir.join(format!("orca_u{uid}")),
-            _ => self.preferences_dir.join("orca"),
-        };
+        let orca_dir = self.preferences_dir.join("orca");
+        let scope_tag = self
+            .active_account_scope_slug()
+            .unwrap_or_else(|| "unauthenticated".to_string());
         let tokio_handle = self.client.runtime().handle().clone();
         let remote = self
             .session_sync
@@ -49,8 +49,11 @@ impl AppShell {
             .map(|_| self.build_orca_client());
         let runtime = OrcaDesktopRuntime::open_default(&orca_dir, remote, tokio_handle.clone())
             .or_else(|_| {
-                let fallback = std::env::temp_dir()
-                    .join(format!("fabushi-orca-runtime-{}", std::process::id()));
+                let fallback = std::env::temp_dir().join(format!(
+                    "fabushi-orca-runtime-{}-{}",
+                    scope_tag,
+                    std::process::id()
+                ));
                 OrcaDesktopRuntime::open_isolated(&fallback, tokio_handle)
             })
             .expect("open OrcaDesktopRuntime");

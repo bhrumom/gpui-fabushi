@@ -111,19 +111,21 @@ fn parse_group_requester(val: Option<Value>) -> Result<Option<GroupMessageReques
 // 1. Multi-Bot Group Rooms (`/api/v1/orca/groups*`)
 // ---------------------------------------------------------------------------
 
-pub async fn list_groups(_auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
-    match state.orca_bots.group_runtime().list_groups() {
+pub async fn list_groups(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    match orca_ctx.bots.group_runtime().list_groups() {
         Ok(groups) => Json(groups).into_response(),
         Err(err) => map_bots_err(err),
     }
 }
 
 pub async fn get_group(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(group_id): Path<String>,
 ) -> Response {
-    match state.orca_bots.group_runtime().get_group(&group_id) {
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    match orca_ctx.bots.group_runtime().get_group(&group_id) {
         Ok(Some(group)) => Json(group).into_response(),
         Ok(None) => orca_err(
             StatusCode::NOT_FOUND,
@@ -135,10 +137,11 @@ pub async fn get_group(
 }
 
 pub async fn create_group(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaCreateGroupRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -150,8 +153,7 @@ pub async fn create_group(
         },
         None => None,
     };
-    match state
-        .orca_bots
+    match orca_ctx.bots
         .group_runtime()
         .create_group(CreateBotGroupRequest {
             name: req.name,
@@ -166,17 +168,17 @@ pub async fn create_group(
 }
 
 pub async fn create_group_thread(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(group_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaCreateGroupThreadRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match state
-        .orca_bots
+    match orca_ctx.bots
         .group_runtime()
         .create_thread(&group_id, &req.first_post)
     {
@@ -186,11 +188,12 @@ pub async fn create_group_thread(
 }
 
 pub async fn send_group_message(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(group_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaSendGroupMessageRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -213,7 +216,7 @@ pub async fn send_group_message(
         Err(resp) => return resp,
     };
 
-    let all_bots = state.orca_bots.controller().list_bots().await;
+    let all_bots = orca_ctx.bots.controller().list_bots().await;
     let active_local_candidates: Vec<MentionCandidate> = all_bots
         .iter()
         .map(|b| MentionCandidate {
@@ -228,8 +231,7 @@ pub async fn send_group_message(
         .map(|b| b.id.clone())
         .collect();
 
-    match state
-        .orca_bots
+    match orca_ctx.bots
         .group_runtime()
         .post_message(PostGroupMessageRequest {
             group_id,
@@ -270,21 +272,20 @@ pub struct GroupMessagesQuery {
 }
 
 pub async fn list_group_messages(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(group_id): Path<String>,
     Query(query): Query<GroupMessagesQuery>,
 ) -> Response {
-    let msgs = match state
-        .orca_bots
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let msgs = match orca_ctx.bots
         .group_runtime()
         .list_messages(&group_id, query.thread_id.as_deref())
     {
         Ok(m) => m,
         Err(err) => return map_bots_err(err),
     };
-    let ops = state
-        .orca_bots
+    let ops = orca_ctx.bots
         .group_runtime()
         .list_operations(&group_id)
         .unwrap_or_default();
@@ -336,16 +337,16 @@ fn parse_access_status(raw: Option<&str>) -> Result<Option<ConnectorAccessReques
 }
 
 pub async fn access_list_all(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(query): Query<AccessListQuery>,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let status = match parse_access_status(query.status.as_deref()) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    match state
-        .orca_bots
+    match orca_ctx.bots
         .access_host()
         .list_requests(query.bot_id.as_deref(), status)
     {
@@ -363,11 +364,12 @@ fn access_req_to_wire_json(req: &orca_bots::ConnectorAccessRequest) -> Value {
 }
 
 pub async fn access_list(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
     Query(query): Query<AccessListQuery>,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let status = match parse_access_status(query.status.as_deref()) {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -377,8 +379,7 @@ pub async fn access_list(
     } else {
         Some(bot_id.as_str())
     };
-    match state
-        .orca_bots
+    match orca_ctx.bots
         .access_host()
         .list_requests(filter_bot, status)
     {
@@ -391,11 +392,12 @@ pub async fn access_list(
 }
 
 pub async fn access_create(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaCreateAccessRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -440,7 +442,7 @@ pub async fn access_create(
         ttl_ms: req.ttl_ms,
         now_ms: req.now_ms.unwrap_or_else(now_epoch_ms),
     };
-    let host = state.orca_bots.access_host();
+    let host = orca_ctx.bots.access_host();
     let res = match req
         .target_host_id
         .as_deref()
@@ -454,7 +456,7 @@ pub async fn access_create(
         Ok(created) => {
             state
                 .orca_wake_hub
-                .notify_host(&created.host_id, WakeFrameKind::AccessRequest);
+                .notify_user_host(auth.user_id, &created.host_id, WakeFrameKind::AccessRequest);
             (StatusCode::CREATED, Json(access_req_to_wire_json(&created))).into_response()
         }
         Err(err) => map_bots_err(err),
@@ -462,18 +464,19 @@ pub async fn access_create(
 }
 
 pub async fn access_decide(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(_bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaDecideAccessRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     let now_ms = req.now_ms.unwrap_or_else(now_epoch_ms);
-    let host = state.orca_bots.access_host();
-    let ctrl = state.orca_bots.controller();
+    let host = orca_ctx.bots.access_host();
+    let ctrl = orca_ctx.bots.controller();
 
     let resolved_approve = if let Some(ref dec) = req.decision {
         match dec.trim().to_ascii_lowercase().as_str() {
@@ -530,17 +533,18 @@ pub async fn access_decide(
 // ---------------------------------------------------------------------------
 
 pub async fn hand_over(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaHandOverRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
 
-    let lineage = state.orca_handover_lineage.as_ref();
+    let lineage = orca_ctx.handover_lineage.as_ref();
     if let Some(ref initial_parent) = req.expected_initial_parent {
         let parent_opt = if initial_parent.trim().is_empty() {
             None
@@ -627,8 +631,7 @@ pub async fn hand_over(
         }
     };
 
-    match state
-        .orca_bots
+    match orca_ctx.bots
         .hand_over_workspace(lineage, &req.workspace_id, target)
         .await
     {
@@ -640,8 +643,7 @@ pub async fn hand_over(
             if let HandOverOutcome::Attached { bot_id: ref bid }
             | HandOverOutcome::Created { bot_id: ref bid, .. } = outcome
             {
-                let _ = state
-                    .orca_bots
+                let _ = orca_ctx.bots
                     .controller()
                     .update_bot(
                         bid,
@@ -697,7 +699,7 @@ pub struct ChatTreeQuery {
 }
 
 fn default_chat_tree_nodes(
-    state: &AppState,
+    orca_ide: &orca_ide::OrcaIdeFacade,
     bot: &orca_core::bot_types::OrcaBotRecord,
 ) -> Vec<BotChatNode> {
     let ws_key = bot_workspace_key(&bot.id);
@@ -719,7 +721,7 @@ fn default_chat_tree_nodes(
         });
     }
 
-    if let Ok(sessions) = state.orca_ide.chat_journal().list_sessions(Some(&ws_key)) {
+    if let Ok(sessions) = orca_ide.chat_journal().list_sessions(Some(&ws_key)) {
         for sess in sessions {
             if !seen.insert(sess.session_id.clone()) {
                 continue;
@@ -781,24 +783,23 @@ fn default_chat_tree_nodes(
 }
 
 pub async fn chat_tree_get(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
     Query(query): Query<ChatTreeQuery>,
 ) -> Response {
-    let bot = match state.orca_bots.controller().get_bot(&bot_id).await {
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
     };
-    let nodes = default_chat_tree_nodes(&state, &bot);
+    let nodes = default_chat_tree_nodes(&orca_ctx.ide, &bot);
     let now_ms = query.now_ms.unwrap_or_else(now_epoch_ms);
-    let usage_limit = state
-        .orca_bots
+    let usage_limit = orca_ctx.bots
         .get_usage_limit_continue(&bot.id)
         .ok()
         .flatten();
-    match state
-        .orca_bots
+    match orca_ctx.bots
         .build_chat_tree(&bot.id, &nodes, usage_limit.clone(), Vec::new(), now_ms)
     {
         Ok(view) => Json(chat_tree_to_wire_json(&bot, &view, usage_limit.as_ref())).into_response(),
@@ -807,34 +808,33 @@ pub async fn chat_tree_get(
 }
 
 pub async fn chat_tree_post(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaChatTreeRequest = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let bot = match state.orca_bots.controller().get_bot(&bot_id).await {
+    let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
     };
     let nodes = if req.nodes.is_empty() {
-        default_chat_tree_nodes(&state, &bot)
+        default_chat_tree_nodes(&orca_ctx.ide, &bot)
     } else {
         req.nodes
     };
     let now_ms = req.now_ms.unwrap_or_else(now_epoch_ms);
     let usage_limit = req.usage_limit.or_else(|| {
-        state
-            .orca_bots
+        orca_ctx.bots
             .get_usage_limit_continue(&bot.id)
             .ok()
             .flatten()
     });
-    match state
-        .orca_bots
+    match orca_ctx.bots
         .build_chat_tree(&bot.id, &nodes, usage_limit.clone(), req.cards, now_ms)
     {
         Ok(view) => Json(chat_tree_to_wire_json(&bot, &view, usage_limit.as_ref())).into_response(),
@@ -847,16 +847,17 @@ pub async fn chat_tree_post(
 // ---------------------------------------------------------------------------
 
 pub async fn bot_chats_list(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
 ) -> Response {
-    let bot = match state.orca_bots.controller().get_bot(&bot_id).await {
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
     };
     let ws_key = bot_workspace_key(&bot.id);
-    match state.orca_ide.chat_journal().list_sessions(Some(&ws_key)) {
+    match orca_ctx.ide.chat_journal().list_sessions(Some(&ws_key)) {
         Ok(chats) => Json(json!({
             "bot_id": bot.id,
             "home_session_id": bot.chat_session_id,
@@ -868,23 +869,23 @@ pub async fn bot_chats_list(
 }
 
 pub async fn bot_chats_create(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaCreateBotChatRequest = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let bot = match state.orca_bots.controller().get_bot(&bot_id).await {
+    let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
     };
     let now_ms = req.now_ms.unwrap_or_else(now_epoch_ms);
     let ws_key = bot_workspace_key(&bot.id);
-    let snap = match state
-        .orca_ide
+    let snap = match orca_ctx.ide
         .chat_journal()
         .create_session(CreateAgentSessionRequest {
             session_id: req.session_id,
@@ -903,8 +904,7 @@ pub async fn bot_chats_create(
     if let Some(ref title) = req.title
         && !title.trim().is_empty()
     {
-        let _ = state
-            .orca_ide
+        let _ = orca_ctx.ide
             .chat_journal()
             .append_item(AppendJournalItemRequest {
                 session_id: snap.session.session_id.clone(),
@@ -916,8 +916,7 @@ pub async fn bot_chats_create(
             });
     }
     if bot.chat_session_id.is_none() {
-        let _ = state
-            .orca_bots
+        let _ = orca_ctx.bots
             .controller()
             .update_bot(
                 &bot.id,
@@ -928,7 +927,7 @@ pub async fn bot_chats_create(
             )
             .await;
     } else {
-        let _ = state.orca_bots.home_store().sync_generated_home_files(&bot);
+        let _ = orca_ctx.bots.home_store().sync_generated_home_files(&bot);
     }
     (
         StatusCode::CREATED,
@@ -946,16 +945,17 @@ pub async fn bot_chats_create(
 }
 
 pub async fn bot_reply(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaBotChatReplyRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let bot = match state.orca_bots.controller().get_bot(&bot_id).await {
+    let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
     };
@@ -967,7 +967,7 @@ pub async fn bot_reply(
     }
 
     let now_ms = req.now_ms.unwrap_or_else(now_epoch_ms);
-    let journal = state.orca_ide.chat_journal();
+    let journal = orca_ctx.ide.chat_journal();
     let ws_key = bot_workspace_key(&bot.id);
 
     let chat_id = match req.chat_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1022,7 +1022,7 @@ pub async fn bot_reply(
 
     let leave_thread_decision = if req.leave_thread {
         let mut other_owned: Vec<String> = req.other_bot_names.clone();
-        for other in state.orca_bots.controller().list_bots().await {
+        for other in orca_ctx.bots.controller().list_bots().await {
             if other.id != bot.id {
                 other_owned.push(other.name.as_str().to_string());
             }

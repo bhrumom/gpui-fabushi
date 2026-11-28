@@ -1,5 +1,6 @@
 use crate::net::proxy::ClientProxyConfig;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -7,6 +8,48 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Canonical, filesystem-safe account isolation identity scoped by `(normalized_server_url, user_id)`.
+///
+/// Guarantees that:
+/// - Two different users on the same server have disjoint storage roots (`<hash>_u<uid>`).
+/// - Two users with the same numeric `user_id` on different servers (e.g. prod vs staging) never collide.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AccountScopeKey {
+    pub server_url: String,
+    pub user_id: u64,
+    pub slug: String,
+}
+
+impl AccountScopeKey {
+    pub fn new(server_url: &str, user_id: u64) -> Self {
+        let trimmed = server_url.trim();
+        let normalized = if trimmed.is_empty() {
+            String::new()
+        } else {
+            ClientConfig::normalize_url(trimmed).to_ascii_lowercase()
+        };
+        let digest = Sha256::digest(normalized.as_bytes());
+        let mut srv_hex = String::with_capacity(12);
+        for b in &digest[..6] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut srv_hex, "{:02x}", b);
+        }
+        let slug = format!("{srv_hex}_u{user_id}");
+        Self {
+            server_url: normalized,
+            user_id,
+            slug,
+        }
+    }
+
+    pub fn matches(&self, server_url: &str, user_id: u64) -> bool {
+        if self.user_id != user_id {
+            return false;
+        }
+        let other = Self::new(server_url, user_id);
+        self.slug == other.slug
+    }
+}
 
 pub const DEFAULT_SERVER_URL: &str = "http://34.46.77.133:8080";
 pub const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 10;

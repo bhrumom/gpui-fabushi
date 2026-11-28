@@ -363,3 +363,162 @@ fn test_openbot_workflows_studio_full_sqlite_e2e_lifecycle() {
     assert_eq!(shell.workflow_canvas.library.len(), 2);
     assert!(shell.workflow_canvas.deleted_undo.is_none());
 }
+
+#[test]
+fn test_openbot_workflow_1_to_1_alignment_icons_templates_tabs_marquee_copy_paste_stepname_and_minimap() {
+    // 1. Preserve IconName::ALL.len() == 64 invariant while loading all new Lucide workflow SVGs in EXTRA
+    assert_eq!(IconName::ALL.len(), 64);
+    assert!(IconName::EXTRA.len() >= 25);
+    for icon in IconName::EXTRA {
+        let path = icon.path();
+        let bytes = TelegramAssetSource
+            .load(path)
+            .unwrap_or_else(|e| panic!("failed loading {path}: {e}"))
+            .unwrap_or_else(|| panic!("missing embedded svg asset: {path}"));
+        let svg = std::str::from_utf8(&bytes).expect("valid utf-8 svg");
+        assert!(
+            svg.contains("<svg"),
+            "embedded icon {path} must contain <svg"
+        );
+    }
+
+    // 2. Untitled default workflow titles & blank canvas
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let rt = OpenBotHostRuntime::open(tmp.path()).expect("open sqlite openbot.db");
+    let mut shell = OpenBotWorkspaceShell::with_data_dir(tmp.path());
+    shell.sync_locale("zh-CN");
+    shell.set_workflow_runtime(rt.clone());
+    shell.open_workflows_page();
+
+    shell.dispatch_workflow_action(WorkflowUiAction::CreateNewWorkflow);
+    assert_eq!(shell.workflow_canvas.title, "未命名工作流");
+    let wf1 = shell.workflow_canvas.workflow_id.clone();
+
+    // StartBlankCanvas exits WorkflowStart into an editable empty canvas
+    shell.dispatch_workflow_action(WorkflowUiAction::StartBlankCanvas);
+    assert!(!shell.workflow_canvas.showing_start_templates());
+    assert!(shell.workflow_canvas.graph.nodes.is_empty());
+
+    // Create 2 more workflows for tab bar management (CloseTabsToRight / CloseOtherTabs)
+    shell.dispatch_workflow_action(WorkflowUiAction::CreateNewWorkflow);
+    let wf2 = shell.workflow_canvas.workflow_id.clone();
+    shell.dispatch_workflow_action(WorkflowUiAction::ApplyTemplate("morningBrief"));
+    shell.dispatch_workflow_action(WorkflowUiAction::CreateNewWorkflow);
+    let wf3 = shell.workflow_canvas.workflow_id.clone();
+    shell.dispatch_workflow_action(WorkflowUiAction::ApplyTemplate("answerIssues"));
+    assert_eq!(shell.workflow_canvas.open_tab_ids, vec![wf1.clone(), wf2.clone(), wf3.clone()]);
+
+    shell.dispatch_workflow_action(WorkflowUiAction::CloseTabsToRight(wf2.clone()));
+    assert_eq!(shell.workflow_canvas.open_tab_ids, vec![wf1.clone(), wf2.clone()]);
+    shell.dispatch_workflow_action(WorkflowUiAction::CloseOtherTabs(wf2.clone()));
+    assert_eq!(shell.workflow_canvas.open_tab_ids, vec![wf2.clone()]);
+    assert_eq!(shell.workflow_canvas.workflow_id, wf2);
+
+    // 3. Marquee box-select selects multiple nodes, and dragging moves ALL selected nodes together
+    let all_count = shell.workflow_canvas.graph.nodes.len();
+    assert!(all_count >= 3);
+    let min_x = shell
+        .workflow_canvas
+        .graph
+        .nodes
+        .iter()
+        .map(|n| n.at.x)
+        .fold(f64::INFINITY, f64::min);
+    let min_y = shell
+        .workflow_canvas
+        .graph
+        .nodes
+        .iter()
+        .map(|n| n.at.y)
+        .fold(f64::INFINITY, f64::min);
+    let max_x = shell
+        .workflow_canvas
+        .graph
+        .nodes
+        .iter()
+        .map(|n| n.at.x)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let max_y = shell
+        .workflow_canvas
+        .graph
+        .nodes
+        .iter()
+        .map(|n| n.at.y)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let z = shell.workflow_canvas.zoom;
+    let px = shell.workflow_canvas.pan_x;
+    let py = shell.workflow_canvas.pan_y;
+    let sx0 = (min_x as f32 - 40.0) * z + px;
+    let sy0 = (min_y as f32 - 40.0) * z + py;
+    let sx1 = (max_x as f32 + 360.0) * z + px;
+    let sy1 = (max_y as f32 + 240.0) * z + py;
+    shell.dispatch_workflow_action(WorkflowUiAction::SetTool(WorkflowInkTool::Select));
+    handle_canvas_pointer_down(&mut shell.workflow_canvas, sx0, sy0);
+    handle_canvas_pointer_move(&mut shell.workflow_canvas, sx1, sy1);
+    handle_canvas_pointer_up(&mut shell.workflow_canvas, Some(&rt), "zh-CN");
+    assert_eq!(
+        shell.workflow_canvas.selected_node_ids.len(),
+        all_count,
+        "marquee selection should capture all nodes inside rect"
+    );
+
+    let orig_xs: Vec<f64> = shell.workflow_canvas.graph.nodes.iter().map(|n| n.at.x).collect();
+    let anchor_id = shell.workflow_canvas.graph.nodes[0].id.clone();
+    handle_node_pointer_down(&mut shell.workflow_canvas, &anchor_id, false, 100.0, 100.0);
+    handle_canvas_pointer_move(&mut shell.workflow_canvas, 180.0, 140.0);
+    handle_canvas_pointer_up(&mut shell.workflow_canvas, Some(&rt), "zh-CN");
+    let moved_xs: Vec<f64> = shell.workflow_canvas.graph.nodes.iter().map(|n| n.at.x).collect();
+    for (o, m) in orig_xs.iter().zip(moved_xs.iter()) {
+        assert!(*m > *o + 10.0, "multi-node drag must move every selected node");
+    }
+
+    // 4. CopySelected + PasteClipboard duplicates selected subgraph with internal edges
+    let nodes_before_paste = shell.workflow_canvas.graph.nodes.len();
+    let edges_before_paste = shell.workflow_canvas.graph.edges.len();
+    shell.dispatch_workflow_action(WorkflowUiAction::CopySelected);
+    shell.dispatch_workflow_action(WorkflowUiAction::PasteClipboard);
+    assert_eq!(shell.workflow_canvas.graph.nodes.len(), nodes_before_paste * 2);
+    assert_eq!(shell.workflow_canvas.graph.edges.len(), edges_before_paste * 2);
+
+    // 5. Inline stepName editing commits to graph and persists to SQLite
+    let target_node_id = shell.workflow_canvas.graph.nodes[0].id.clone();
+    shell.dispatch_workflow_action(WorkflowUiAction::StartEditStepName(target_node_id.clone()));
+    assert!(matches!(
+        shell.workflow_canvas.active_text_input,
+        WorkflowTextInputTarget::EditStepName { .. }
+    ));
+    shell.clear_workflow_active_input();
+    shell.handle_text_input("每日晨报触发器");
+    shell.handle_enter(false);
+    let saved_wf = rt
+        .workflows()
+        .get_workflow(&wf2)
+        .expect("read workflow")
+        .expect("workflow exists");
+    let step_name = saved_wf
+        .graph
+        .nodes
+        .iter()
+        .find(|n| n.id == target_node_id)
+        .and_then(|n| n.fields.get("stepName"))
+        .and_then(|v| match v {
+            WorkflowFieldValue::Text(s) => Some(s.as_str()),
+            _ => None,
+        });
+    assert_eq!(step_name, Some("每日晨报触发器"));
+
+    // 6. Minimap toggle and click-to-pan updates canvas pan offset
+    let was_shown = shell.workflow_canvas.minimap_visible;
+    shell.dispatch_workflow_action(WorkflowUiAction::ToggleMinimap);
+    assert_ne!(shell.workflow_canvas.minimap_visible, was_shown);
+    let pan_before = (shell.workflow_canvas.pan_x, shell.workflow_canvas.pan_y);
+    shell.dispatch_workflow_action(WorkflowUiAction::ClickMinimapAt {
+        local_x: 10.0,
+        local_y: 10.0,
+        width: 160.0,
+        height: 100.0,
+    });
+    let pan_after = (shell.workflow_canvas.pan_x, shell.workflow_canvas.pan_y);
+    assert_ne!(pan_before, pan_after, "clicking minimap must pan the canvas");
+}
+

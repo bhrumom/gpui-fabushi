@@ -49,9 +49,10 @@ fn now_epoch_ms() -> i64 {
 // 1. Bot Fleet CRUD (`/api/v1/orca/bots`, `/api/v1/orca/bots/{bot_id}`)
 // ---------------------------------------------------------------------------
 
-pub async fn list_bots(_auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
-    let bots = state.orca_bots.controller().list_bots().await;
-    let home = state.orca_bots.home_store();
+pub async fn list_bots(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let bots = orca_ctx.bots.controller().list_bots().await;
+    let home = orca_ctx.bots.home_store();
     let out: Vec<Value> = bots
         .iter()
         .map(|b| bot_record_to_wire_json(b, home))
@@ -60,10 +61,11 @@ pub async fn list_bots(_auth: AuthBearer, State(state): State<Arc<AppState>>) ->
 }
 
 pub async fn create_bot(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaCreateBotRequest = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -132,17 +134,17 @@ pub async fn create_bot(
         look_around: req.look_around,
         ..CreateBotRequest::default()
     };
-    match state.orca_bots.create_bot(create_req).await {
+    match orca_ctx.bots.create_bot(create_req).await {
         Ok(bot) => {
             if let Some((enabled, sched)) = tidy_up_cfg_sched {
-                let _ = state.orca_bots.memory_service().configure_tidy_up(
+                let _ = orca_ctx.bots.memory_service().configure_tidy_up(
                     &bot.id,
                     enabled,
                     sched,
                     now_epoch_ms(),
                 );
             }
-            let wire = bot_record_to_wire_json(&bot, state.orca_bots.home_store());
+            let wire = bot_record_to_wire_json(&bot, orca_ctx.bots.home_store());
             (StatusCode::CREATED, Json(wire)).into_response()
         }
         Err(err) => map_bots_err(err),
@@ -150,22 +152,24 @@ pub async fn create_bot(
 }
 
 pub async fn get_bot(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
 ) -> Response {
-    match state.orca_bots.controller().get_bot(&bot_id).await {
-        Ok(bot) => Json(bot_record_to_wire_json(&bot, state.orca_bots.home_store())).into_response(),
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    match orca_ctx.bots.controller().get_bot(&bot_id).await {
+        Ok(bot) => Json(bot_record_to_wire_json(&bot, orca_ctx.bots.home_store())).into_response(),
         Err(err) => map_bots_err(err),
     }
 }
 
 pub async fn update_bot(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaUpdateBotRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -184,7 +188,7 @@ pub async fn update_bot(
         None => None,
     };
 
-    let ctrl = state.orca_bots.controller();
+    let ctrl = orca_ctx.bots.controller();
     let mut latest = None;
 
     if let Some(png_b64) = req.avatar_png_b64 {
@@ -302,7 +306,7 @@ pub async fn update_bot(
         match ctrl.update_bot(&bot_id, patch).await {
             Ok(bot) => {
                 if req.paused == Some(false) {
-                    let _ = state.orca_bots.group_runtime().flush_pending_for_bot(&bot.id);
+                    let _ = orca_ctx.bots.group_runtime().flush_pending_for_bot(&bot.id);
                 }
                 latest = Some(bot);
             }
@@ -325,7 +329,7 @@ pub async fn update_bot(
     if let Some(ul_val) = req.usage_limit_continue {
         match parse_usage_limit_continue(&ul_val, final_bot.agent.as_str(), now_epoch_ms()) {
             Ok(ul) => {
-                if let Err(err) = state.orca_bots.set_usage_limit_continue(&final_bot.id, ul) {
+                if let Err(err) = orca_ctx.bots.set_usage_limit_continue(&final_bot.id, ul) {
                     return map_bots_err(err);
                 }
             }
@@ -333,15 +337,16 @@ pub async fn update_bot(
         }
     }
 
-    Json(bot_record_to_wire_json(&final_bot, state.orca_bots.home_store())).into_response()
+    Json(bot_record_to_wire_json(&final_bot, orca_ctx.bots.home_store())).into_response()
 }
 
 pub async fn delete_bot(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
 ) -> Response {
-    match state.orca_bots.delete_bot(&bot_id).await {
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    match orca_ctx.bots.delete_bot(&bot_id).await {
         Ok(release) => Json(OrcaDeleteBotResponse {
             deleted: true,
             bot_id,
@@ -388,22 +393,22 @@ pub async fn list_templates(
 }
 
 pub async fn from_template(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaFromTemplateRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match state
-        .orca_bots
+    match orca_ctx.bots
         .install_from_template(&req.template_id, req.custom_name.as_deref())
         .await
     {
         Ok(installed) => {
             let mut bot_wire =
-                bot_record_to_wire_json(&installed.bot, state.orca_bots.home_store());
+                bot_record_to_wire_json(&installed.bot, orca_ctx.bots.home_store());
             if let Some(obj) = bot_wire.as_object_mut() {
                 obj.insert("skills".into(), json!(installed.installed_skills));
                 obj.insert("schedules".into(), json!(installed.suggested_schedules));
@@ -433,21 +438,22 @@ pub async fn from_template(
 // ---------------------------------------------------------------------------
 
 pub async fn memory_get(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
 ) -> Response {
-    let bot = match state.orca_bots.controller().get_bot(&bot_id).await {
+    let orca_ctx = state.orca_for_user(auth.user_id);
+    let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
     };
-    let home = state.orca_bots.home_store();
+    let home = orca_ctx.bots.home_store();
     let mem_path = home.bot_dir(&bot.folder).join("MEMORY.md");
     let markdown = match home.read_text_optional(&mem_path) {
         Ok(opt) => opt.unwrap_or_default(),
         Err(err) => return map_bots_err(err),
     };
-    let svc = state.orca_bots.memory_service();
+    let svc = orca_ctx.bots.memory_service();
     let history = match svc.list_history(&bot.id) {
         Ok(h) => h,
         Err(err) => return map_bots_err(err),
@@ -469,20 +475,21 @@ pub async fn memory_get(
 }
 
 pub async fn memory_write(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaMemoryWriteRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let bot = match state.orca_bots.controller().get_bot(&bot_id).await {
+    let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
     };
-    let home = state.orca_bots.home_store();
+    let home = orca_ctx.bots.home_store();
     if let Err(err) = home.assert_bot_owns_home(&bot.folder, &bot.id) {
         return map_bots_err(err);
     }
@@ -532,7 +539,7 @@ pub async fn memory_write(
         req.turn_source.is_none() && req.session_id.is_none() && !had_before_md,
     );
 
-    match state.orca_bots.memory_service().apply_turn_end_memory_governance(
+    match orca_ctx.bots.memory_service().apply_turn_end_memory_governance(
         &bot,
         &before_md,
         req.turn_source.as_deref(),
@@ -557,23 +564,23 @@ pub async fn memory_write(
 }
 
 pub async fn memory_forget(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaMemoryForgetRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let bot = match state.orca_bots.controller().get_bot(&bot_id).await {
+    let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
     };
     let now_ms = req.now_ms.unwrap_or_else(now_epoch_ms);
     let by = req.by.unwrap_or(BotMemoryAuthor::Owner);
-    match state
-        .orca_bots
+    match orca_ctx.bots
         .memory_service()
         .forget_fact(&bot, &req.query, by, now_ms)
     {
@@ -589,21 +596,22 @@ pub async fn memory_forget(
 }
 
 pub async fn memory_undo(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaMemoryUndoRequest = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let bot = match state.orca_bots.controller().get_bot(&bot_id).await {
+    let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
     };
     let now_ms = req.now_ms.unwrap_or_else(now_epoch_ms);
-    let svc = state.orca_bots.memory_service();
+    let svc = orca_ctx.bots.memory_service();
     let row_id = match req.row_id.filter(|s| !s.trim().is_empty()) {
         Some(id) => id,
         None => {
@@ -707,21 +715,22 @@ fn parse_tidy_up_error_code(raw: &str) -> TidyUpErrorCode {
 }
 
 pub async fn tidy_up_run(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaTidyUpRequest = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let bot = match state.orca_bots.controller().get_bot(&bot_id).await {
+    let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
     };
     let now_ms = req.now_ms.unwrap_or_else(now_epoch_ms);
-    let svc = state.orca_bots.memory_service();
+    let svc = orca_ctx.bots.memory_service();
 
     if let Some(cfg) = req.configure {
         let sched = match cfg.schedule.trim().to_ascii_lowercase().as_str() {
@@ -772,13 +781,11 @@ pub async fn tidy_up_run(
     }
 
     let parsed_draft = if let Some(ref draft_val) = req.draft {
-        let mem_path = state
-            .orca_bots
+        let mem_path = orca_ctx.bots
             .home_store()
             .bot_dir(&bot.folder)
             .join("MEMORY.md");
-        let before_md = state
-            .orca_bots
+        let before_md = orca_ctx.bots
             .home_store()
             .read_text_optional(&mem_path)
             .ok()
@@ -851,21 +858,22 @@ pub async fn tidy_up_run(
 }
 
 pub async fn tidy_up_undo(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let orca_ctx = state.orca_for_user(auth.user_id);
     let req: OrcaTidyUpUndoRequest = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let bot = match state.orca_bots.controller().get_bot(&bot_id).await {
+    let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
     };
     let now_ms = req.now_ms.unwrap_or_else(now_epoch_ms);
-    let svc = state.orca_bots.memory_service();
+    let svc = orca_ctx.bots.memory_service();
     match svc.undo_tidy_up(&bot, req.row_id.as_deref(), now_ms) {
         Ok(res) => {
             let st = svc.get_tidy_up_state(&bot.id).ok();

@@ -179,7 +179,7 @@ impl AppShell {
         };
         self.sync_updater_state_to_views(cx);
 
-        let staging_root = self.preferences_dir.join("updates");
+        let staging_root = self.app_root_dir.join("updates");
         let net_opts = self.updater_network_options();
         let runtime = self.client.runtime().clone();
         let (tx, mut rx) = mpsc::unbounded_channel::<DownloadProgressEvent>();
@@ -276,8 +276,9 @@ impl AppShell {
         };
         self.sync_updater_state_to_views(cx);
 
+        let wn_dir = self.whats_new_storage_dir();
         let _ = crate::app::whats_new::save_pending_update_handoff(
-            &self.preferences_dir,
+            &wn_dir,
             crate::app::whats_new::PendingUpdateHandoff {
                 from_version: CURRENT_APP_VERSION.to_string(),
                 target_version: version.to_string(),

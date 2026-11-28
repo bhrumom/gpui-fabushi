@@ -23,7 +23,7 @@ pub use community_runtime::{
     CommunityClientFacade, CommunityRuntimeMode, LocalCommunityRuntime, COMMUNITY_DB_FILENAME,
     LOCAL_GUEST_ACTOR_ID, LOCAL_GUEST_USER_ID,
 };
-pub use config::{ClientConfig, ConfigSource, StoredSession};
+pub use config::{AccountScopeKey, ClientConfig, ConfigSource, StoredSession};
 pub use gpui_telegram_community::{TelegramBotSyncInput, TelegramHumanSyncInput};
 pub use e2ee::{
     compute_safety_number_emojis, verify_signed_prekey, DeviceIdentityKeys, DoubleRatchetSession,

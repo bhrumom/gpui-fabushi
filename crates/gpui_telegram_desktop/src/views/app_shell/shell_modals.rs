@@ -331,10 +331,10 @@ impl AppShell {
         match cmd {
             MainMenuCommand::SwitchAccount(acc_id) => {
                 if Some(acc_id as u64) != self.session_sync.user_id {
-                    self.show_non_chat_toast(tr_str(lang, "正在切换账号…", "Switching account…"), 2000, cx);
+                    self.switch_to_saved_account(acc_id as u64, cx);
                 }
             }
-            MainMenuCommand::AddAccount => self.logout(cx),
+            MainMenuCommand::AddAccount => self.begin_add_account(cx),
             MainMenuCommand::SetEmojiStatus(emoji) => {
                 let Some(fence) = self.capture_client_fence() else {
                     return;

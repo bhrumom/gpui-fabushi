@@ -236,7 +236,12 @@ pub fn hydrate_marketplace_connections_into_mcp_registry(
     count
 }
 
-fn sync_mcp_servers_db_row(db: &ServerDatabase, conn: &MarketplaceConnectionDto, server_id: &str) {
+fn sync_mcp_servers_db_row(
+    db: &ServerDatabase,
+    owner_user_id: u64,
+    conn: &MarketplaceConnectionDto,
+    server_id: &str,
+) {
     let defs: Vec<McpToolDefinition> = conn
         .discovered_tools
         .iter()
@@ -252,7 +257,14 @@ fn sync_mcp_servers_db_row(db: &ServerDatabase, conn: &MarketplaceConnectionDto,
         .collect();
     let endpoint = conn.endpoint.as_deref().unwrap_or("");
     let tools_val = serde_json::to_value(&defs).unwrap_or_else(|_| json!([]));
-    let _ = db.upsert_mcp_server(server_id, &conn.name, endpoint, &conn.status, &tools_val);
+    let _ = db.upsert_mcp_server_for_user(
+        owner_user_id,
+        server_id,
+        &conn.name,
+        endpoint,
+        &conn.status,
+        &tools_val,
+    );
 }
 
 /// `GET /api/v1/marketplace/catalog` — returns full server-published OpenBot Marketplace catalog
@@ -541,7 +553,7 @@ pub async fn marketplace_connections_connect(
             .db
             .increment_marketplace_app_installs(app_id)
             .unwrap_or(0);
-        sync_mcp_servers_db_row(&state.db, &dto, &server_id);
+        sync_mcp_servers_db_row(&state.db, auth.user_id.0, &dto, &server_id);
         register_live_connection_in_mcp_registry(
             &state.mcp_registry,
             &HydratedMarketplaceConnection {
@@ -752,7 +764,7 @@ pub async fn marketplace_connections_connect(
     };
 
     let install_count = if status == "connected" {
-        sync_mcp_servers_db_row(&state.db, &dto, &server_id);
+        sync_mcp_servers_db_row(&state.db, auth.user_id.0, &dto, &server_id);
         register_live_connection_in_mcp_registry(
             &state.mcp_registry,
             &HydratedMarketplaceConnection {
@@ -842,7 +854,7 @@ pub async fn marketplace_connection_probe(
                     Ok(d) => d,
                     Err(err) => return map_telegram_err(err),
                 };
-                sync_mcp_servers_db_row(&state.db, &dto, &server_id);
+                sync_mcp_servers_db_row(&state.db, auth.user_id.0, &dto, &server_id);
                 register_live_connection_in_mcp_registry(
                     &state.mcp_registry,
                     &HydratedMarketplaceConnection {
@@ -935,7 +947,7 @@ pub async fn marketplace_connection_probe(
         Ok(d) => d,
         Err(err) => return map_telegram_err(err),
     };
-    sync_mcp_servers_db_row(&state.db, &dto, &server_id);
+    sync_mcp_servers_db_row(&state.db, auth.user_id.0, &dto, &server_id);
     register_live_connection_in_mcp_registry(
         &state.mcp_registry,
         &HydratedMarketplaceConnection {
@@ -1075,7 +1087,9 @@ pub async fn marketplace_connection_disconnect(
     {
         Ok(Some(mcp_server_id)) => {
             if !mcp_server_id.is_empty() {
-                let _ = state.db.delete_mcp_server(&mcp_server_id);
+                let _ = state
+                    .db
+                    .delete_mcp_server_for_user(auth.user_id.0, &mcp_server_id);
                 if let Ok(mut reg) = state.mcp_registry.write() {
                     reg.remove_by_server_id(&mcp_server_id);
                 }

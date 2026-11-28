@@ -105,6 +105,45 @@ pub(crate) fn resolve_hermes_for_bot(state: &AppState, bot_id: Option<u64>) -> A
     state.fabushi_core()
 }
 
+pub(crate) fn resolve_hermes_for_user_scope(
+    state: &AppState,
+    user_id: UserId,
+    bot_id: Option<u64>,
+) -> Result<Arc<HermesEngine>, Response> {
+    if let Some(bid) = bot_id {
+        caller_owns_bot_or_admin(state, user_id, bid)?;
+        return Ok(resolve_hermes_for_bot(state, Some(bid)));
+    }
+    Ok(state.hermes_core_for_user(user_id))
+}
+
+fn engines_owned_by_user(state: &AppState, user_id: UserId) -> Vec<Arc<HermesEngine>> {
+    let mut out = vec![state.hermes_core_for_user(user_id)];
+    let is_admin = caller_is_admin(state, user_id);
+    for (bid_opt, eng) in state.fabushi_bots.all_engines() {
+        let Some(bid) = bid_opt else {
+            if is_admin {
+                out.push(eng);
+            }
+            continue;
+        };
+        let owns = state
+            .fabushi_bots
+            .get_by_user_id(bid)
+            .is_some_and(|inst| inst.settings().owner_user_id == user_id.0 as i64)
+            || state
+                .db
+                .get_bot_by_user_id(bid)
+                .ok()
+                .flatten()
+                .is_some_and(|b| b.owner_user_id == user_id.0 as i64);
+        if owns || is_admin {
+            out.push(eng);
+        }
+    }
+    out
+}
+
 fn resolve_hermes_for_session(
     state: &AppState,
     bot_id: Option<u64>,
@@ -4402,12 +4441,10 @@ pub async fn hermes_memory_get(
     State(state): State<Arc<AppState>>,
     Query(q): Query<OptionalBotScopeQuery>,
 ) -> Response {
-    if let Some(bid) = q.bot_id {
-        if let Err(resp) = caller_owns_bot_or_admin(&state, auth.user_id, bid) {
-            return resp;
-        }
-    }
-    let engine = resolve_hermes_for_bot(&state, q.bot_id);
+    let engine = match resolve_hermes_for_user_scope(&state, auth.user_id, q.bot_id) {
+        Ok(e) => e,
+        Err(resp) => return resp,
+    };
     match build_memory_state_json(&engine) {
         Ok(val) => (StatusCode::OK, Json(val)).into_response(),
         Err(resp) => resp,
@@ -4421,12 +4458,10 @@ pub async fn hermes_memory_put(
     Json(payload): Json<Value>,
 ) -> Response {
     let bot_id_u64 = q.bot_id.or_else(|| parse_bot_id_u64(payload.get("bot_id")));
-    if let Some(bid) = bot_id_u64 {
-        if let Err(resp) = caller_owns_bot_or_admin(&state, auth.user_id, bid) {
-            return resp;
-        }
-    }
-    let engine = resolve_hermes_for_bot(&state, bot_id_u64);
+    let engine = match resolve_hermes_for_user_scope(&state, auth.user_id, bot_id_u64) {
+        Ok(e) => e,
+        Err(resp) => return resp,
+    };
     if let Some(mem_md) = payload.get("memory_markdown").and_then(|v| v.as_str()) {
         if let Err(e) = engine.memory().set_raw(MemoryTarget::Memory, mem_md) {
             return map_telegram_err(e);
@@ -4450,12 +4485,10 @@ pub async fn hermes_memory_action(
     Json(payload): Json<Value>,
 ) -> Response {
     let bot_id_u64 = q.bot_id.or_else(|| parse_bot_id_u64(payload.get("bot_id")));
-    if let Some(bid) = bot_id_u64 {
-        if let Err(resp) = caller_owns_bot_or_admin(&state, auth.user_id, bid) {
-            return resp;
-        }
-    }
-    let engine = resolve_hermes_for_bot(&state, bot_id_u64);
+    let engine = match resolve_hermes_for_user_scope(&state, auth.user_id, bot_id_u64) {
+        Ok(e) => e,
+        Err(resp) => return resp,
+    };
     let action = payload
         .get("action")
         .and_then(|v| v.as_str())
@@ -4599,7 +4632,7 @@ pub async fn hermes_soul_get(
         }
     }
 
-    match state.fabushi_core().memory().read_soul() {
+    match state.hermes_core_for_user(auth.user_id).memory().read_soul() {
         Ok(profile) => (
             StatusCode::OK,
             Json(json!({
@@ -4735,7 +4768,7 @@ pub async fn hermes_soul_put(
         return (StatusCode::OK, Json(dto)).into_response();
     }
 
-    let core = state.fabushi_core();
+    let core = state.hermes_core_for_user(auth.user_id);
     let profile = if !content.trim().is_empty() {
         match core.memory().write_soul_raw(&content) {
             Ok(p) => p,
@@ -4831,12 +4864,10 @@ pub async fn hermes_honcho_get(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HonchoQuery>,
 ) -> Response {
-    if let Some(bid) = q.bot_id {
-        if let Err(resp) = caller_owns_bot_or_admin(&state, auth.user_id, bid) {
-            return resp;
-        }
-    }
-    let engine = resolve_hermes_for_bot(&state, q.bot_id);
+    let engine = match resolve_hermes_for_user_scope(&state, auth.user_id, q.bot_id) {
+        Ok(e) => e,
+        Err(resp) => return resp,
+    };
     let uid = q
         .user_id
         .or(q.peer_name)
@@ -4858,12 +4889,10 @@ pub async fn hermes_honcho_post(
     Json(payload): Json<Value>,
 ) -> Response {
     let bot_id_u64 = q.bot_id.or_else(|| parse_bot_id_u64(payload.get("bot_id")));
-    if let Some(bid) = bot_id_u64 {
-        if let Err(resp) = caller_owns_bot_or_admin(&state, auth.user_id, bid) {
-            return resp;
-        }
-    }
-    let engine = resolve_hermes_for_bot(&state, bot_id_u64);
+    let engine = match resolve_hermes_for_user_scope(&state, auth.user_id, bot_id_u64) {
+        Ok(e) => e,
+        Err(resp) => return resp,
+    };
     let uid = payload
         .get("peer_name")
         .or_else(|| payload.get("user_id"))
@@ -4937,12 +4966,10 @@ pub async fn hermes_skills_list(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SkillsQuery>,
 ) -> Response {
-    if let Some(bid) = q.bot_id {
-        if let Err(resp) = caller_owns_bot_or_admin(&state, auth.user_id, bid) {
-            return resp;
-        }
-    }
-    let engine = resolve_hermes_for_bot(&state, q.bot_id);
+    let engine = match resolve_hermes_for_user_scope(&state, auth.user_id, q.bot_id) {
+        Ok(e) => e,
+        Err(resp) => return resp,
+    };
     let now_ms = Utc::now().timestamp_millis();
     let skills: Vec<Value> = engine
         .skills()
@@ -4964,12 +4991,10 @@ pub async fn hermes_skills_create(
     Json(payload): Json<Value>,
 ) -> Response {
     let bot_id_u64 = q.bot_id.or_else(|| parse_bot_id_u64(payload.get("bot_id")));
-    if let Some(bid) = bot_id_u64 {
-        if let Err(resp) = caller_owns_bot_or_admin(&state, auth.user_id, bid) {
-            return resp;
-        }
-    }
-    let engine = resolve_hermes_for_bot(&state, bot_id_u64);
+    let engine = match resolve_hermes_for_user_scope(&state, auth.user_id, bot_id_u64) {
+        Ok(e) => e,
+        Err(resp) => return resp,
+    };
     let name = payload
         .get("name")
         .and_then(|v| v.as_str())
@@ -5038,12 +5063,10 @@ pub async fn hermes_skill_get(
     Path(name): Path<String>,
     Query(q): Query<OptionalBotScopeQuery>,
 ) -> Response {
-    if let Some(bid) = q.bot_id {
-        if let Err(resp) = caller_owns_bot_or_admin(&state, auth.user_id, bid) {
-            return resp;
-        }
-    }
-    let engine = resolve_hermes_for_bot(&state, q.bot_id);
+    let engine = match resolve_hermes_for_user_scope(&state, auth.user_id, q.bot_id) {
+        Ok(e) => e,
+        Err(resp) => return resp,
+    };
     match engine.skills().skill_view(&name) {
         Ok(doc) => (
             StatusCode::OK,
@@ -5062,12 +5085,10 @@ pub async fn hermes_skill_patch(
     Json(payload): Json<Value>,
 ) -> Response {
     let bot_id_u64 = q.bot_id.or_else(|| parse_bot_id_u64(payload.get("bot_id")));
-    if let Some(bid) = bot_id_u64 {
-        if let Err(resp) = caller_owns_bot_or_admin(&state, auth.user_id, bid) {
-            return resp;
-        }
-    }
-    let engine = resolve_hermes_for_bot(&state, bot_id_u64);
+    let engine = match resolve_hermes_for_user_scope(&state, auth.user_id, bot_id_u64) {
+        Ok(e) => e,
+        Err(resp) => return resp,
+    };
     if let (Some(old_text), Some(new_text)) = (
         payload.get("old_text").and_then(|v| v.as_str()),
         payload.get("new_text").and_then(|v| v.as_str()),
@@ -5140,12 +5161,10 @@ pub async fn hermes_skill_delete(
     Path(name): Path<String>,
     Query(q): Query<OptionalBotScopeQuery>,
 ) -> Response {
-    if let Some(bid) = q.bot_id {
-        if let Err(resp) = caller_owns_bot_or_admin(&state, auth.user_id, bid) {
-            return resp;
-        }
-    }
-    let engine = resolve_hermes_for_bot(&state, q.bot_id);
+    let engine = match resolve_hermes_for_user_scope(&state, auth.user_id, q.bot_id) {
+        Ok(e) => e,
+        Err(resp) => return resp,
+    };
     match engine.skills().skill_delete(&name) {
         Ok(true) => (
             StatusCode::OK,
@@ -5169,12 +5188,10 @@ pub async fn hermes_skill_approve(
             .as_ref()
             .and_then(|Json(v)| parse_bot_id_u64(v.get("bot_id")))
     });
-    if let Some(bid) = bot_id_u64 {
-        if let Err(resp) = caller_owns_bot_or_admin(&state, auth.user_id, bid) {
-            return resp;
-        }
-    }
-    let engine = resolve_hermes_for_bot(&state, bot_id_u64);
+    let engine = match resolve_hermes_for_user_scope(&state, auth.user_id, bot_id_u64) {
+        Ok(e) => e,
+        Err(resp) => return resp,
+    };
     let allow_high_risk = payload
         .as_ref()
         .and_then(|Json(v)| v.get("allow_high_risk").and_then(|b| b.as_bool()))
@@ -5228,10 +5245,15 @@ pub async fn hermes_skill_approve(
 // ============================================================================
 
 pub async fn hermes_toolsets_get(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(q): Query<OptionalBotScopeQuery>,
 ) -> Response {
+    if let Some(bid) = q.bot_id {
+        if let Err(resp) = caller_owns_bot_or_admin(&state, auth.user_id, bid) {
+            return resp;
+        }
+    }
     let engine = resolve_hermes_for_bot(&state, q.bot_id);
     let items = toolsets_list_json(&engine);
     (
@@ -6231,42 +6253,47 @@ pub async fn hermes_heartbeat_post(
 
 fn resolve_engine_for_kanban_board(
     state: &AppState,
+    user_id: UserId,
     bot_id: Option<u64>,
     board_id: &str,
-) -> Arc<HermesEngine> {
+) -> Result<Arc<HermesEngine>, Response> {
     if bot_id.is_some() {
-        return resolve_hermes_for_bot(state, bot_id);
+        return resolve_hermes_for_user_scope(state, user_id, bot_id);
     }
-    for (_, eng) in state.fabushi_bots.all_engines() {
+    for eng in engines_owned_by_user(state, user_id) {
         if eng.store().get_kanban_board(board_id).ok().flatten().is_some() {
-            return eng;
+            return Ok(eng);
         }
     }
-    state.fabushi_core()
+    Ok(state.hermes_core_for_user(user_id))
 }
 
 fn resolve_engine_for_kanban_card(
     state: &AppState,
+    user_id: UserId,
     bot_id: Option<u64>,
     card_id: &str,
-) -> Arc<HermesEngine> {
+) -> Result<Arc<HermesEngine>, Response> {
     if bot_id.is_some() {
-        return resolve_hermes_for_bot(state, bot_id);
+        return resolve_hermes_for_user_scope(state, user_id, bot_id);
     }
-    for (_, eng) in state.fabushi_bots.all_engines() {
+    for eng in engines_owned_by_user(state, user_id) {
         if eng.store().get_kanban_card(card_id).ok().flatten().is_some() {
-            return eng;
+            return Ok(eng);
         }
     }
-    state.fabushi_core()
+    Ok(state.hermes_core_for_user(user_id))
 }
 
 pub async fn hermes_kanban_boards_list(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(q): Query<OptionalBotScopeQuery>,
 ) -> Response {
-    let engine = resolve_hermes_for_bot(&state, q.bot_id);
+    let engine = match resolve_hermes_for_user_scope(&state, auth.user_id, q.bot_id) {
+        Ok(e) => e,
+        Err(resp) => return resp,
+    };
     let boards = match engine.store().list_kanban_boards() {
         Ok(b) => b,
         Err(e) => return map_telegram_err(e),
@@ -6289,12 +6316,16 @@ pub async fn hermes_kanban_boards_list(
 }
 
 pub async fn hermes_kanban_boards_create(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(q): Query<OptionalBotScopeQuery>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let engine = resolve_hermes_for_bot(&state, q.bot_id.or_else(|| parse_bot_id_u64(payload.get("bot_id"))));
+    let scoped_bid = q.bot_id.or_else(|| parse_bot_id_u64(payload.get("bot_id")));
+    let engine = match resolve_hermes_for_user_scope(&state, auth.user_id, scoped_bid) {
+        Ok(e) => e,
+        Err(resp) => return resp,
+    };
     let name = payload
         .get("name")
         .and_then(|v| v.as_str())
@@ -6322,12 +6353,15 @@ pub async fn hermes_kanban_boards_create(
 }
 
 pub async fn hermes_kanban_board_get(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(board_id): Path<String>,
     Query(q): Query<OptionalBotScopeQuery>,
 ) -> Response {
-    let engine = resolve_engine_for_kanban_board(&state, q.bot_id, &board_id);
+    let engine = match resolve_engine_for_kanban_board(&state, auth.user_id, q.bot_id, &board_id) {
+        Ok(e) => e,
+        Err(resp) => return resp,
+    };
     match engine.store().get_kanban_board(&board_id) {
         Ok(Some(board)) => {
             let cards = engine
@@ -6342,7 +6376,7 @@ pub async fn hermes_kanban_board_get(
 }
 
 pub async fn hermes_kanban_cards_create(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(q): Query<OptionalBotScopeQuery>,
     Json(payload): Json<Value>,
@@ -6353,7 +6387,10 @@ pub async fn hermes_kanban_cards_create(
         .unwrap_or("")
         .to_string();
     let scoped_bid = q.bot_id.or_else(|| parse_bot_id_u64(payload.get("bot_id")));
-    let engine = resolve_engine_for_kanban_board(&state, scoped_bid, &board_id);
+    let engine = match resolve_engine_for_kanban_board(&state, auth.user_id, scoped_bid, &board_id) {
+        Ok(e) => e,
+        Err(resp) => return resp,
+    };
     let title = payload
         .get("title")
         .and_then(|v| v.as_str())
@@ -6390,14 +6427,17 @@ pub async fn hermes_kanban_cards_create(
 }
 
 pub async fn hermes_kanban_cards_patch(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(card_id): Path<String>,
     Query(q): Query<OptionalBotScopeQuery>,
     Json(payload): Json<Value>,
 ) -> Response {
     let scoped_bid = q.bot_id.or_else(|| parse_bot_id_u64(payload.get("bot_id")));
-    let engine = resolve_engine_for_kanban_card(&state, scoped_bid, &card_id);
+    let engine = match resolve_engine_for_kanban_card(&state, auth.user_id, scoped_bid, &card_id) {
+        Ok(e) => e,
+        Err(resp) => return resp,
+    };
     let patch = KanbanCardPatch {
         title: payload
             .get("title")
@@ -6430,12 +6470,15 @@ pub async fn hermes_kanban_cards_patch(
 }
 
 pub async fn hermes_kanban_cards_delete(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(card_id): Path<String>,
     Query(q): Query<OptionalBotScopeQuery>,
 ) -> Response {
-    let engine = resolve_engine_for_kanban_card(&state, q.bot_id, &card_id);
+    let engine = match resolve_engine_for_kanban_card(&state, auth.user_id, q.bot_id, &card_id) {
+        Ok(e) => e,
+        Err(resp) => return resp,
+    };
     match engine.store().delete_kanban_card(&card_id) {
         Ok(true) => (
             StatusCode::OK,
@@ -6731,19 +6774,31 @@ pub async fn hermes_usage_get(
         .map(|dt| dt.and_utc().timestamp_millis())
         .unwrap_or(0);
 
-    let engines: Vec<Arc<HermesEngine>> = if q.bot_id.is_some() {
-        vec![resolve_hermes_for_bot(&state, q.bot_id)]
-    } else {
-        state
-            .fabushi_bots
-            .all_engines()
-            .into_iter()
-            .map(|(_, eng)| eng)
-            .collect()
-    };
-
     let caller_uid_str = auth.user_id.0.to_string();
     let is_admin = caller_is_admin(&state, auth.user_id);
+
+    let (engines, owned_engines_for_tools): (Vec<Arc<HermesEngine>>, Vec<Arc<HermesEngine>>) =
+        if let Some(bid) = q.bot_id {
+            if let Err(resp) = caller_owns_bot_or_admin(&state, auth.user_id, bid) {
+                return resp;
+            }
+            let eng = resolve_hermes_for_bot(&state, Some(bid));
+            (vec![Arc::clone(&eng)], vec![eng])
+        } else {
+            let owned = engines_owned_by_user(&state, auth.user_id);
+            let mut scan = owned.clone();
+            if !is_admin {
+                // Include shared core engine for session-scoped event lookup only (filtered by auth below),
+                // WITHOUT counting another user's tool_calls.
+                scan.push(state.fabushi_core());
+                for (_, eng) in state.fabushi_bots.all_engines() {
+                    if !scan.iter().any(|e| Arc::ptr_eq(e, &eng)) {
+                        scan.push(eng);
+                    }
+                }
+            }
+            (scan, owned)
+        };
 
     let mut sessions_by_id: HashMap<String, SessionRecord> = HashMap::new();
     let mut authorized_session_ids: HashSet<String> = HashSet::new();
@@ -6769,6 +6824,8 @@ pub async fn hermes_usage_get(
                 }
             }
         }
+    }
+    for engine in &owned_engines_for_tools {
         tool_calls = tool_calls.saturating_add(
             engine
                 .store()
@@ -7110,17 +7167,20 @@ pub async fn hermes_rollback_post(
 }
 
 pub async fn hermes_terminal_processes_get(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(q): Query<OptionalBotScopeQuery>,
 ) -> Response {
     let mut list = Vec::new();
     let mut seen = HashSet::new();
     if q.bot_id.is_some() {
-        let engine = resolve_hermes_for_bot(&state, q.bot_id);
+        let engine = match resolve_hermes_for_user_scope(&state, auth.user_id, q.bot_id) {
+            Ok(e) => e,
+            Err(resp) => return resp,
+        };
         list.extend(engine.processes().list().await);
     } else {
-        for (_, engine) in state.fabushi_bots.all_engines() {
+        for engine in engines_owned_by_user(&state, auth.user_id) {
             for p in engine.processes().list().await {
                 if seen.insert(p.process_id.clone()) {
                     list.push(p);

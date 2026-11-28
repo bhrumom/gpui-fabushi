@@ -1,5 +1,6 @@
 //! Module definitions for `crates/gpui_telegram_desktop/src/views/settings/sections`
 
+pub mod openbot_providers_catalog;
 pub mod settings_active_sessions;
 pub mod settings_advanced;
 pub mod settings_ai_providers;

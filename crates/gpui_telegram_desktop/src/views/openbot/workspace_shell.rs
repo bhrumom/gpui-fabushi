@@ -59,9 +59,10 @@ use super::page_rail::render_page_rail;
 use super::queue_and_voice::{QueuePanelState, VoicePillState, render_queue_panel, render_voice_pill};
 use super::secondary_pages::{
     CreditLedgerEntry, CrmPageState, LibraryPanelState, MarketplacePageState, RoutineCalendarState,
-    TasksPanelState, UsageAndCreditsState, UsageAndCreditsUiAction, render_crm_page,
-    render_library_panel, render_marketplace_page, render_routine_calendar, render_tasks_panel,
-    render_usage_and_credits, render_usage_and_credits_interactive,
+    TasksPanelState, UsageAndCreditsState, UsageAndCreditsUiAction,
+    render_credits_wallet_interactive, render_crm_page, render_library_panel,
+    render_marketplace_page, render_routine_calendar, render_tasks_panel, render_usage_and_credits,
+    render_usage_and_credits_interactive,
 };
 use super::server_rail::render_server_rail;
 use super::settings_and_shortcuts::{
@@ -344,7 +345,7 @@ pub struct OpenBotWorkspaceShell {
 }
 
 /// Interactive events emitted by [`OpenBotWorkspaceShell`] to host [`crate::views::AppShell`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenBotWorkspaceEvent {
     UsageAction(UsageAndCreditsUiAction),
 }
@@ -1545,12 +1546,27 @@ impl OpenBotWorkspaceShell {
         action: UsageAndCreditsUiAction,
         cx: &mut Context<Self>,
     ) {
-        match action {
+        match &action {
             UsageAndCreditsUiAction::SelectRangeDays(days) => {
-                let clamped = days.clamp(1, 90);
+                let clamped = (*days).clamp(1, 365);
                 self.usage_credits.selected_range_days = clamped;
                 self.usage_credits.is_loading = true;
                 self.usage_credits.sync_error = None;
+            }
+            UsageAndCreditsUiAction::SelectMetricMode(mode) => {
+                self.usage_credits.metric_mode = *mode;
+            }
+            UsageAndCreditsUiAction::SelectAgentFilter(agent_id) => {
+                self.usage_credits.selected_agent_id = agent_id.clone();
+            }
+            UsageAndCreditsUiAction::SelectBreakdownTab(tab) => {
+                self.usage_credits.breakdown_tab = *tab;
+            }
+            UsageAndCreditsUiAction::ToggleMachinePopover => {
+                self.usage_credits.machine_popover_open = !self.usage_credits.machine_popover_open;
+            }
+            UsageAndCreditsUiAction::ToggleAboutEstimates => {
+                self.usage_credits.about_estimates_open = !self.usage_credits.about_estimates_open;
             }
             UsageAndCreditsUiAction::Refresh => {
                 self.usage_credits.is_loading = true;
@@ -1659,9 +1675,22 @@ impl OpenBotWorkspaceShell {
             OpenBotPage::Schedule => {
                 render_routine_calendar(&self.routine_calendar, &self.palette, self.now_sec)
             }
-            OpenBotPage::Usage | OpenBotPage::Credits => {
+            OpenBotPage::Usage => {
                 if let Some(cx) = cx {
                     render_usage_and_credits_interactive(
+                        &self.usage_credits,
+                        &self.palette,
+                        &self.lang_id,
+                        cx,
+                        |this, act, cx| this.apply_usage_credits_action(act, cx),
+                    )
+                } else {
+                    render_usage_and_credits(&self.usage_credits, &self.palette)
+                }
+            }
+            OpenBotPage::Credits => {
+                if let Some(cx) = cx {
+                    render_credits_wallet_interactive(
                         &self.usage_credits,
                         &self.palette,
                         &self.lang_id,
@@ -1893,6 +1922,7 @@ impl OpenBotWorkspaceShell {
     }
 
     fn render_providers_surface(&self) -> Div {
+        let is_zh = self.lang_id.starts_with("zh");
         let bg_canvas = self
             .palette
             .rgba("--openbot-bg-canvas")
@@ -1929,9 +1959,13 @@ impl OpenBotWorkspaceShell {
             .p(px(20.0));
 
         for desc in &AGENT_PROVIDER_DESCRIPTORS {
+            let icon_key = crate::components::openbot_model_picker::canonical_provider_icon_key(
+                desc.id.as_str(),
+            );
+            let managed_dl = openbot_runtime::is_managed_runtime_provider(desc.id.as_str());
             cards = cards.child(
                 div()
-                    .w(px(260.0))
+                    .w(px(268.0))
                     .p(px(14.0))
                     .rounded(px(12.0))
                     .bg(bg_surface)
@@ -1945,12 +1979,27 @@ impl OpenBotWorkspaceShell {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(text_primary)
-                                    .child(desc.display_name.to_string()),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        crate::components::openbot_model_picker::render_provider_icon(
+                                            icon_key,
+                                            18.0,
+                                            text_primary,
+                                            true,
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(14.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(text_primary)
+                                            .child(desc.display_name.to_string()),
+                                    ),
                             )
                             .child(
                                 div()
@@ -1961,14 +2010,32 @@ impl OpenBotWorkspaceShell {
                                     .border_color(accent)
                                     .text_size(px(10.0))
                                     .text_color(accent)
-                                    .child(desc.auth_kind.to_string()),
+                                    .child(if managed_dl {
+                                        if is_zh {
+                                            "运行时"
+                                        } else {
+                                            "Runtime"
+                                        }
+                                    } else {
+                                        desc.auth_kind
+                                    }),
                             ),
                     )
                     .child(
                         div()
                             .text_size(px(11.0))
                             .text_color(text_muted)
-                            .child(format!("Default: {}", desc.default_model)),
+                            .child(if desc.default_model.is_empty() {
+                                if is_zh {
+                                    "打开「设置 → 服务商」配置".to_string()
+                                } else {
+                                    "Configure in Settings → Providers".to_string()
+                                }
+                            } else if is_zh {
+                                format!("默认模型：{}", desc.default_model)
+                            } else {
+                                format!("Default: {}", desc.default_model)
+                            }),
                     )
                     .child(
                         div()
@@ -2000,16 +2067,21 @@ impl OpenBotWorkspaceShell {
                             .text_size(px(16.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(text_primary)
-                            .child(format!(
-                                "Providers ({} built-in)",
-                                AGENT_PROVIDER_DESCRIPTORS.len()
-                            )),
+                            .child(if is_zh {
+                                format!("服务商（{} 个内置服务商 + 自定义服务商）", AGENT_PROVIDER_DESCRIPTORS.len())
+                            } else {
+                                format!("Providers ({} built-in + Custom)", AGENT_PROVIDER_DESCRIPTORS.len())
+                            }),
                     )
                     .child(
                         div()
                             .text_size(px(12.0))
                             .text_color(text_muted)
-                            .child(format!("Locale: {}", self.lang_id)),
+                            .child(if is_zh {
+                                "在「设置 → 服务商」中下载运行时、连接账号或配置自定义 API 密钥"
+                            } else {
+                                "Download runtimes, connect accounts or add Custom API keys in Settings → Providers"
+                            }),
                     ),
             )
             .child(cards)

@@ -451,6 +451,9 @@ fn ui_f04_page_rail_52px_geometry_pins_and_narrow_hide() {
         unavailable: false,
         reset_label: None,
         detail_summary: None,
+        windows: Vec::new(),
+        provider_icon_key: "codex".to_string(),
+        account_label: None,
     }).collect());
     assert!(rail.compute_layout(360.0).bottom_items.collapsed_more_rings_count > 0);
 

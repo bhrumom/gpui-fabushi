@@ -2319,6 +2319,203 @@ pub fn discover_syncable_subscriptions_in_home(
     dedup_syncable_items(items)
 }
 
+/// Scans an isolated local multi-account directory (`<accounts_root>/<provider>/<account_id>/`)
+/// matching OpenBot's `ProviderAccountStore` layout (up to 20 accounts per provider).
+fn scan_isolated_provider_accounts(
+    accounts_root: &Path,
+    now_ms: i64,
+    out: &mut Vec<SubscriptionAccount>,
+) {
+    let codex_root = accounts_root.join("codex");
+    if let Ok(entries) = std::fs::read_dir(&codex_root) {
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs.into_iter().take(19) {
+            if let Some(mut acc) = scan_codex_dir(&dir, now_ms) {
+                if let Some(slot) = dir.file_name().and_then(|s| s.to_str()) {
+                    acc.id = format!("codex_acct:{slot}");
+                }
+                if acc.active {
+                    out.push(acc);
+                }
+            }
+        }
+    }
+
+    let claude_root = accounts_root.join("claude");
+    if let Ok(entries) = std::fs::read_dir(&claude_root) {
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs.into_iter().take(19) {
+            let mut slot_accs = Vec::new();
+            scan_claude_dirs(&dir, now_ms, &mut slot_accs);
+            if let Some(slot) = dir.file_name().and_then(|s| s.to_str()) {
+                for mut acc in slot_accs {
+                    acc.id = format!("claude_acct:{slot}");
+                    if acc.active {
+                        out.push(acc);
+                    }
+                }
+            }
+        }
+    }
+
+    let grok_root = accounts_root.join("grok");
+    if let Ok(entries) = std::fs::read_dir(&grok_root) {
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs.into_iter().take(19) {
+            if let Some(mut acc) = scan_grok_dir(&dir) {
+                if let Some(slot) = dir.file_name().and_then(|s| s.to_str()) {
+                    acc.id = format!("grok_acct:{slot}");
+                }
+                if acc.active {
+                    out.push(acc);
+                }
+            }
+        }
+    }
+}
+
+/// OpenBot-aligned native local account discovery for this machine ONLY.
+///
+/// Unlike legacy `discover_subscriptions_in_home`:
+/// - Does NOT scrape third-party `~/.config/magpie/logins.json` or `~/.config/magpie/providers.json`
+///   (which caused stale/duplicate ChatGPT & Gemini accounts to appear).
+/// - Does NOT auto-import `~/.config/gcloud/application_default_credentials.json` (`Google Vertex AI`).
+/// - Skips inactive/expired credentials without a refresh token and skips local loopback proxy wrappers
+///   (`127.0.0.1`, `localhost`, `codex/*`, `auto/*`).
+/// - Scans canonical native CLI auth files (`~/.codex/auth.json`, `~/.claude/`, `~/.grok/`,
+///   `~/.antigravity/`, `~/.gemini/oauth_creds.json`, `~/.config/github-copilot/`) plus optional
+///   isolated multi-account slots under `accounts_root` (up to 20 per provider).
+pub fn discover_openbot_native_local_accounts_in_home(
+    home: &Path,
+    codex_home_override: Option<&Path>,
+    accounts_root: Option<&Path>,
+) -> Vec<ClientSubscriptionSyncItem> {
+    let now_ms = Utc::now().timestamp_millis();
+    let mut accounts = Vec::new();
+
+    // 1. Codex / ChatGPT native default account (~/.codex/auth.json)
+    let codex_dir = codex_home_override
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"));
+    if let Some(codex_acc) = scan_codex_dir(&codex_dir, now_ms) {
+        accounts.push(codex_acc);
+    }
+
+    // 2. Claude Code (~/.claude/.credentials.json & non-loopback settings.json)
+    scan_claude_dirs(home, now_ms, &mut accounts);
+
+    // 3. Grok (~/.grok)
+    if let Some(grok_acc) = scan_grok_dir(&home.join(".grok")) {
+        accounts.push(grok_acc);
+    }
+
+    // 4. Gemini / Antigravity (~/.antigravity, ~/.gemini/antigravity, ~/.gemini/oauth_creds.json)
+    if let Some(agy_acc) = scan_antigravity_dir(&home.join(".antigravity"))
+        .or_else(|| scan_antigravity_dir(&home.join(".gemini").join("antigravity")))
+    {
+        accounts.push(agy_acc);
+    }
+    if let Some(gem_acc) = scan_gemini_dir(&home.join(".gemini"), now_ms) {
+        accounts.push(gem_acc);
+    }
+
+    // 5. GitHub Copilot (~/.config/github-copilot)
+    scan_copilot_dir(&home.join(".config").join("github-copilot"), &mut accounts);
+
+    // 6. Isolated user-added multi-accounts (<accounts_root>/<provider>/<slot>/)
+    if let Some(root) = accounts_root {
+        scan_isolated_provider_accounts(root, now_ms, &mut accounts);
+    }
+
+    // Drop inactive accounts, local loopback proxy wrappers, and local proxy model aliases.
+    accounts.retain(|acc| {
+        if !acc.active {
+            return false;
+        }
+        if acc.base_url.as_deref().is_some_and(is_loopback_server_url) {
+            return false;
+        }
+        if acc
+            .default_model
+            .as_deref()
+            .is_some_and(is_local_proxy_model_alias)
+        {
+            return false;
+        }
+        true
+    });
+
+    let cached_codex_models = read_local_codex_cached_models(home, codex_home_override);
+    let (_cached_vertex_models, cached_gemini_models) =
+        read_local_vertex_and_gemini_cached_models(home, codex_home_override);
+
+    let mut items = Vec::with_capacity(accounts.len());
+    for mut acc in accounts {
+        let access_token = acc.access_token.clone();
+        let raw_headers = acc.headers.clone();
+        let mut codex_oauth = None;
+
+        acc.label = normalize_sync_display_label(&acc.label, acc.kind);
+        acc.plan = normalize_sync_plan_label(acc.plan.take(), acc.kind);
+
+        if acc.kind == SubscriptionKind::CodexChatGpt {
+            // For isolated accounts under `<accounts_root>/codex/<slot>/`, read `auth.json` directly
+            // from the account's own `source_path` rather than falling back to `~/.codex/auth.json`.
+            if acc.id.starts_with("codex_acct:") {
+                let path = PathBuf::from(&acc.source_path);
+                if let Ok(raw) = std::fs::read_to_string(&path) {
+                    codex_oauth = CodexTokenManager::from_auth_json_str(&raw).map(|mgr| {
+                        CodexOAuthCredentials {
+                            refresh_token: mgr.refresh_token().to_string(),
+                            client_id: Some(mgr.client_id().to_string()),
+                            token_url: Some(mgr.token_url().to_string()),
+                        }
+                    });
+                }
+            } else {
+                codex_oauth = read_codex_oauth_for_account(&acc, home, codex_home_override);
+            }
+        }
+
+        let extra_models: &[String] = match acc.kind {
+            SubscriptionKind::CodexChatGpt => &cached_codex_models,
+            SubscriptionKind::GeminiCodeAssist | SubscriptionKind::Antigravity => {
+                &cached_gemini_models
+            }
+            _ => &[],
+        };
+        let available_models =
+            build_available_models(acc.kind, acc.default_model.as_deref(), extra_models);
+
+        items.push(ClientSubscriptionSyncItem {
+            account: acc,
+            access_token,
+            raw_headers,
+            vertex_adc: None,
+            codex_oauth,
+            region_id: None,
+            available_models,
+        });
+    }
+
+    dedup_syncable_items(items)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2751,5 +2948,138 @@ http_headers = { "x-openai-actor-authorization" = "magpie" }
 
             let _ = std::fs::remove_dir_all(&tmp);
         });
+    }
+
+    #[test]
+    fn test_openbot_native_local_discovery_dedups_and_ignores_third_party_magpie_and_gcloud() {
+        use base64::Engine as _;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "magpie-openbot-native-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+
+        let make_jwt = |email: &str, acct: &str| {
+            let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+            let payload_json = format!(
+                r#"{{"email":"{email}","exp":4102444800,"https://api.openai.com/auth":{{"chatgpt_account_id":"{acct}","chatgpt_plan_type":"plus"}}}}"#
+            );
+            let payload =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload_json.as_bytes());
+            format!("{header}.{payload}.sig")
+        };
+
+        // 1. Canonical OpenBot/Codex CLI local auth (~/.codex/auth.json) -> 1 account
+        let codex_dir = tmp.join(".codex");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        let jwt_primary = make_jwt("primary@example.com", "acct_primary_1");
+        std::fs::write(
+            codex_dir.join("auth.json"),
+            serde_json::json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "id_token": jwt_primary,
+                    "access_token": jwt_primary,
+                    "refresh_token": "rt_primary_1",
+                    "account_id": "acct_primary_1"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 2. Third-party ~/.config/magpie/logins.json containing 3 extra ChatGPT accounts (MUST BE IGNORED!)
+        let magpie_dir = tmp.join(".config").join("magpie");
+        std::fs::create_dir_all(&magpie_dir).unwrap();
+        std::fs::write(
+            magpie_dir.join("logins.json"),
+            serde_json::json!({
+                "codex_extra_1": { "kind": "codex", "email": "ghost1@example.com", "account_id": "acct_ghost_1", "access_token": make_jwt("ghost1@example.com", "acct_ghost_1") },
+                "codex_extra_2": { "kind": "codex", "email": "ghost2@example.com", "account_id": "acct_ghost_2", "access_token": make_jwt("ghost2@example.com", "acct_ghost_2") },
+                "codex_extra_3": { "kind": "codex", "email": "ghost3@example.com", "account_id": "acct_ghost_3", "access_token": make_jwt("ghost3@example.com", "acct_ghost_3") }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 3. ~/.config/gcloud/application_default_credentials.json (MUST BE IGNORED!)
+        let gcloud_dir = tmp.join(".config").join("gcloud");
+        std::fs::create_dir_all(&gcloud_dir).unwrap();
+        std::fs::write(
+            gcloud_dir.join("application_default_credentials.json"),
+            r#"{"client_id":"cid","client_secret":"csec","refresh_token":"rt","type":"authorized_user","quota_project_id":"demo-proj"}"#,
+        )
+        .unwrap();
+
+        // Without extra isolated slots: strictly 1 ChatGPT account (matching OpenBot!)
+        let single_items = discover_openbot_native_local_accounts_in_home(&tmp, None, None);
+        assert_eq!(
+            single_items.len(),
+            1,
+            "expected strictly 1 canonical Codex account (ignoring ~/.config/magpie & ~/.config/gcloud), got: {:?}",
+            single_items.iter().map(|i| &i.account.id).collect::<Vec<_>>()
+        );
+        assert_eq!(single_items[0].account.kind, SubscriptionKind::CodexChatGpt);
+        assert_eq!(
+            single_items[0].account.account_id.as_deref(),
+            Some("acct_primary_1")
+        );
+
+        // 4. Add isolated multi-account dir with 1 unique secondary account + 1 duplicate of primary
+        let accounts_root = tmp.join("provider-accounts");
+        let work_dir = accounts_root.join("codex").join("work");
+        let dup_dir = accounts_root.join("codex").join("dup");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&dup_dir).unwrap();
+        let jwt_work = make_jwt("work@example.com", "acct_work_2");
+        std::fs::write(
+            work_dir.join("auth.json"),
+            serde_json::json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "id_token": jwt_work,
+                    "access_token": jwt_work,
+                    "refresh_token": "rt_work_2",
+                    "account_id": "acct_work_2"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dup_dir.join("auth.json"),
+            serde_json::json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "id_token": jwt_primary,
+                    "access_token": jwt_primary,
+                    "refresh_token": "rt_primary_1",
+                    "account_id": "acct_primary_1"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let multi_items =
+            discover_openbot_native_local_accounts_in_home(&tmp, None, Some(&accounts_root));
+        assert_eq!(
+            multi_items.len(),
+            2,
+            "isolated multi-account slot should add acct_work_2 while deduplicating acct_primary_1"
+        );
+        assert!(multi_items
+            .iter()
+            .all(|i| i.account.kind == SubscriptionKind::CodexChatGpt));
+        assert!(multi_items
+            .iter()
+            .any(|i| i.account.account_id.as_deref() == Some("acct_primary_1")));
+        assert!(multi_items
+            .iter()
+            .any(|i| i.account.account_id.as_deref() == Some("acct_work_2")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

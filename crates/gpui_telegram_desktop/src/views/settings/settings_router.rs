@@ -1289,6 +1289,7 @@ impl SettingsRouter {
         if let Some(ap) = self.settings_ai_providers.take() {
             ap.update(cx, |sec, _| {
                 sec.draft_api_key.zeroize();
+                sec.builtin_api_key_draft.zeroize();
                 sec.import_raw_draft.zeroize();
                 sec.active_field = AiProviderField::None;
                 sec.pending_event = None;

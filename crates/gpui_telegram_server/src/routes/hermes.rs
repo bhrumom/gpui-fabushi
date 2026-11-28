@@ -6921,11 +6921,13 @@ pub async fn hermes_usage_get(
 
     #[derive(Default)]
     struct ModelAgg {
+        provider_id: String,
         sessions: HashSet<String>,
         turns: u64,
         input_tokens: u64,
         output_tokens: u64,
         cached_tokens: u64,
+        cache_creation_tokens: u64,
         cost_usd: f64,
     }
 
@@ -6935,20 +6937,60 @@ pub async fn hermes_usage_get(
         input_tokens: u64,
         output_tokens: u64,
         cached_tokens: u64,
+        cache_creation_tokens: u64,
         cost_usd: f64,
         turns: u64,
         daily_cost_usd: Vec<f64>,
         daily_tokens: Vec<u64>,
+        daily_cached_tokens: Vec<u64>,
         models: BTreeSet<String>,
+    }
+
+    #[derive(Default)]
+    struct AgentAgg {
+        agent_id: String,
+        agent_name: String,
+        provider_id: String,
+        sessions: HashSet<String>,
+        turns: u64,
+        input_tokens: u64,
+        output_tokens: u64,
+        cached_tokens: u64,
+        cache_creation_tokens: u64,
+        cost_usd: f64,
+    }
+
+    #[derive(Default, Clone)]
+    struct DailyAgg {
+        date: String,
+        uncached_input: u64,
+        cached_input: u64,
+        cache_creation: u64,
+        output: u64,
+        processed_tokens: u64,
+        cost_usd: f64,
+        turns: u64,
     }
 
     let mut prompt_tokens: u64 = 0;
     let mut completion_tokens: u64 = 0;
     let mut cached_tokens: u64 = 0;
+    let mut cache_creation_tokens: u64 = 0;
     let mut estimated_cost_usd: f64 = 0.0;
     let mut event_turns: u64 = 0;
+    let mut distinct_sessions: HashSet<String> = HashSet::new();
+    let mut earliest_event_ms: Option<i64> = None;
+    let mut latest_event_ms: Option<i64> = None;
     let mut by_model_map: BTreeMap<String, ModelAgg> = BTreeMap::new();
     let mut by_provider_map: BTreeMap<String, ProviderAgg> = BTreeMap::new();
+    let mut by_agent_map: BTreeMap<String, AgentAgg> = BTreeMap::new();
+    let mut daily_list: Vec<DailyAgg> = dates
+        .iter()
+        .map(|d| DailyAgg {
+            date: d.clone(),
+            ..DailyAgg::default()
+        })
+        .collect();
 
     for ev in &authorized_events {
         if filter_to_window && ev.occurred_at_ms < window_start_ms {
@@ -6957,6 +6999,8 @@ pub async fn hermes_usage_get(
         let in_tok = ev.input_tokens.max(0) as u64;
         let out_tok = ev.output_tokens.max(0) as u64;
         let cache_tok = ev.cached_tokens.max(0) as u64;
+        let cache_create_tok = ev.cache_creation_tokens.max(0) as u64;
+        let uncached_tok = in_tok.saturating_sub(cache_tok);
         let cost = if ev.cost_usd.is_finite() && ev.cost_usd > 0.0 {
             ev.cost_usd
         } else {
@@ -6967,7 +7011,25 @@ pub async fn hermes_usage_get(
         prompt_tokens = prompt_tokens.saturating_add(in_tok);
         completion_tokens = completion_tokens.saturating_add(out_tok);
         cached_tokens = cached_tokens.saturating_add(cache_tok);
+        cache_creation_tokens = cache_creation_tokens.saturating_add(cache_create_tok);
         estimated_cost_usd += cost;
+        if !ev.session_id.is_empty() {
+            distinct_sessions.insert(ev.session_id.clone());
+        }
+        if ev.occurred_at_ms > 0 {
+            earliest_event_ms = Some(
+                earliest_event_ms
+                    .map(|cur| cur.min(ev.occurred_at_ms))
+                    .unwrap_or(ev.occurred_at_ms),
+            );
+            latest_event_ms = Some(
+                latest_event_ms
+                    .map(|cur| cur.max(ev.occurred_at_ms))
+                    .unwrap_or(ev.occurred_at_ms),
+            );
+        }
+
+        let (prov_id, prov_name) = canonical_billing_provider(&ev.provider_id, &ev.model);
 
         let model_key = if ev.model.trim().is_empty() {
             "unknown".to_string()
@@ -6975,6 +7037,9 @@ pub async fn hermes_usage_get(
             ev.model.trim().to_string()
         };
         let m_agg = by_model_map.entry(model_key.clone()).or_default();
+        if m_agg.provider_id.is_empty() {
+            m_agg.provider_id = prov_id.clone();
+        }
         if !ev.session_id.is_empty() {
             m_agg.sessions.insert(ev.session_id.clone());
         }
@@ -6982,9 +7047,37 @@ pub async fn hermes_usage_get(
         m_agg.input_tokens = m_agg.input_tokens.saturating_add(in_tok);
         m_agg.output_tokens = m_agg.output_tokens.saturating_add(out_tok);
         m_agg.cached_tokens = m_agg.cached_tokens.saturating_add(cache_tok);
+        m_agg.cache_creation_tokens = m_agg.cache_creation_tokens.saturating_add(cache_create_tok);
         m_agg.cost_usd += cost;
 
-        let (prov_id, prov_name) = canonical_billing_provider(&ev.provider_id, &ev.model);
+        let agent_key = if ev.bot_id.trim().is_empty() {
+            "default".to_string()
+        } else {
+            ev.bot_id.trim().to_string()
+        };
+        let a_agg = by_agent_map.entry(agent_key.clone()).or_insert_with(|| {
+            let label = if agent_key == "default" {
+                "Default Assistant".to_string()
+            } else {
+                format!("Bot #{agent_key}")
+            };
+            AgentAgg {
+                agent_id: agent_key.clone(),
+                agent_name: label,
+                provider_id: prov_id.clone(),
+                ..AgentAgg::default()
+            }
+        });
+        if !ev.session_id.is_empty() {
+            a_agg.sessions.insert(ev.session_id.clone());
+        }
+        a_agg.turns = a_agg.turns.saturating_add(1);
+        a_agg.input_tokens = a_agg.input_tokens.saturating_add(in_tok);
+        a_agg.output_tokens = a_agg.output_tokens.saturating_add(out_tok);
+        a_agg.cached_tokens = a_agg.cached_tokens.saturating_add(cache_tok);
+        a_agg.cache_creation_tokens = a_agg.cache_creation_tokens.saturating_add(cache_create_tok);
+        a_agg.cost_usd += cost;
+
         let p_agg = by_provider_map
             .entry(prov_id.clone())
             .or_insert_with(|| ProviderAgg {
@@ -6993,15 +7086,18 @@ pub async fn hermes_usage_get(
                 input_tokens: 0,
                 output_tokens: 0,
                 cached_tokens: 0,
+                cache_creation_tokens: 0,
                 cost_usd: 0.0,
                 turns: 0,
                 daily_cost_usd: vec![0.0; dates.len()],
                 daily_tokens: vec![0; dates.len()],
+                daily_cached_tokens: vec![0; dates.len()],
                 models: BTreeSet::new(),
             });
         p_agg.input_tokens = p_agg.input_tokens.saturating_add(in_tok);
         p_agg.output_tokens = p_agg.output_tokens.saturating_add(out_tok);
         p_agg.cached_tokens = p_agg.cached_tokens.saturating_add(cache_tok);
+        p_agg.cache_creation_tokens = p_agg.cache_creation_tokens.saturating_add(cache_create_tok);
         p_agg.cost_usd += cost;
         p_agg.turns = p_agg.turns.saturating_add(1);
         if !ev.model.trim().is_empty() {
@@ -7012,7 +7108,22 @@ pub async fn hermes_usage_get(
             if let Some(&idx) = date_index.get(&day_key) {
                 p_agg.daily_cost_usd[idx] += cost;
                 p_agg.daily_tokens[idx] = p_agg.daily_tokens[idx]
-                    .saturating_add(in_tok.saturating_add(out_tok));
+                    .saturating_add(in_tok.saturating_add(out_tok).saturating_add(cache_create_tok));
+                p_agg.daily_cached_tokens[idx] =
+                    p_agg.daily_cached_tokens[idx].saturating_add(cache_tok);
+                if let Some(d_agg) = daily_list.get_mut(idx) {
+                    d_agg.uncached_input = d_agg.uncached_input.saturating_add(uncached_tok);
+                    d_agg.cached_input = d_agg.cached_input.saturating_add(cache_tok);
+                    d_agg.cache_creation = d_agg.cache_creation.saturating_add(cache_create_tok);
+                    d_agg.output = d_agg.output.saturating_add(out_tok);
+                    d_agg.processed_tokens = d_agg.processed_tokens.saturating_add(
+                        in_tok
+                            .saturating_add(out_tok)
+                            .saturating_add(cache_create_tok),
+                    );
+                    d_agg.cost_usd += cost;
+                    d_agg.turns = d_agg.turns.saturating_add(1);
+                }
             }
         }
     }
@@ -7022,11 +7133,13 @@ pub async fn hermes_usage_get(
         .map(|(model, agg)| {
             json!({
                 "model": model,
+                "provider_id": agg.provider_id,
                 "session_count": agg.sessions.len() as i64,
                 "message_count": agg.turns as i64,
                 "input_tokens": agg.input_tokens as i64,
                 "output_tokens": agg.output_tokens as i64,
                 "cached_tokens": agg.cached_tokens as i64,
+                "cache_creation_tokens": agg.cache_creation_tokens as i64,
                 "total_cost_usd": agg.cost_usd,
             })
         })
@@ -7050,37 +7163,100 @@ pub async fn hermes_usage_get(
     let by_provider_json: Vec<Value> = by_provider_list
         .into_iter()
         .map(|p| {
-            let total = p.input_tokens.saturating_add(p.output_tokens);
+            let total = p
+                .input_tokens
+                .saturating_add(p.output_tokens)
+                .saturating_add(p.cache_creation_tokens);
             json!({
                 "provider_id": p.provider_id,
                 "display_name": p.display_name,
                 "input_tokens": p.input_tokens,
                 "output_tokens": p.output_tokens,
                 "cached_tokens": p.cached_tokens,
+                "cache_creation_tokens": p.cache_creation_tokens,
                 "total_tokens": total,
                 "cost_usd": p.cost_usd,
                 "turns": p.turns,
                 "daily_cost_usd": p.daily_cost_usd,
                 "daily_tokens": p.daily_tokens,
+                "daily_cached_tokens": p.daily_cached_tokens,
                 "models": p.models.into_iter().collect::<Vec<_>>(),
             })
         })
         .collect();
 
-    let total_tokens = prompt_tokens.saturating_add(completion_tokens);
+    let mut by_agent_list: Vec<AgentAgg> = by_agent_map.into_values().collect();
+    by_agent_list.sort_by(|a, b| {
+        b.cost_usd
+            .partial_cmp(&a.cost_usd)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                (b.input_tokens + b.output_tokens).cmp(&(a.input_tokens + a.output_tokens))
+            })
+    });
+    let by_agent_json: Vec<Value> = by_agent_list
+        .into_iter()
+        .map(|a| {
+            json!({
+                "agent_id": a.agent_id,
+                "agent_name": a.agent_name,
+                "provider_id": a.provider_id,
+                "sessions": a.sessions.len() as u64,
+                "turns": a.turns,
+                "input_tokens": a.input_tokens,
+                "output_tokens": a.output_tokens,
+                "cached_tokens": a.cached_tokens,
+                "cache_creation_tokens": a.cache_creation_tokens,
+                "cost_usd": a.cost_usd,
+            })
+        })
+        .collect();
+
+    let daily_json: Vec<Value> = daily_list
+        .into_iter()
+        .map(|d| {
+            json!({
+                "date": d.date,
+                "uncached_input": d.uncached_input,
+                "cached_input": d.cached_input,
+                "cache_creation": d.cache_creation,
+                "output": d.output,
+                "processed_tokens": d.processed_tokens,
+                "cost_usd": d.cost_usd,
+                "turns": d.turns,
+            })
+        })
+        .collect();
+
+    let total_tokens = prompt_tokens
+        .saturating_add(completion_tokens)
+        .saturating_add(cache_creation_tokens);
     let total_turns = if event_turns > 0 {
         event_turns
     } else {
         authorized_session_messages
     };
+    let sessions_count = distinct_sessions.len() as u64;
+    let user_messages = authorized_session_messages.max(total_turns);
+    let assistant_messages = total_turns;
+    let collection_started_at = earliest_event_ms
+        .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
+        .map(|dt| dt.to_rfc3339());
+    let updated_at = latest_event_ms
+        .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
+        .map(|dt| dt.to_rfc3339());
 
     (
         StatusCode::OK,
         Json(json!({
             "total_turns": total_turns,
+            "sessions_count": sessions_count,
+            "user_messages": user_messages,
+            "assistant_messages": assistant_messages,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "cached_tokens": cached_tokens,
+            "cache_creation_tokens": cache_creation_tokens,
             "total_tokens": total_tokens,
             "estimated_cost_usd": estimated_cost_usd,
             "tool_calls": tool_calls,
@@ -7088,6 +7264,11 @@ pub async fn hermes_usage_get(
             "dates": dates,
             "by_model": by_model_vec,
             "by_provider": by_provider_json,
+            "by_agent": by_agent_json,
+            "daily": daily_json,
+            "by_skill": [],
+            "collection_started_at": collection_started_at,
+            "updated_at": updated_at,
         })),
     )
         .into_response()

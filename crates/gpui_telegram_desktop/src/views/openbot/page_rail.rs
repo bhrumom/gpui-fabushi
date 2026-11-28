@@ -9,21 +9,40 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::rc::Rc;
 
+use chrono::Utc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use openbot_contracts::providers::AgentProviderId;
 
 use crate::components::bloub_avatar::render_app_logo;
+use crate::components::openbot_model_picker::render_provider_icon;
 use crate::theme::openbot_palette::OpenBotPalette;
 use crate::theme::{IconName, tg_icon_rgba};
 
 use super::shell_state::{
     OpenBotPage, PAGE_RAIL_PINNABLE_PAGES, PAGE_RAIL_WIDTH_PX, PageRailHideableItem, PageRailState,
-    UsageRingMetric, UsageRingSpec,
+    UsageRingMetric, UsageRingSpec, UsageTone,
 };
 
 fn pal(palette: &OpenBotPalette, token: &str, fallback: u32) -> Rgba {
     palette.rgba(token).unwrap_or_else(|| rgb(fallback))
+}
+
+fn tone_ring_rgba(tone: UsageTone, dark_scheme: bool) -> Rgba {
+    match tone {
+        UsageTone::Neutral => rgb(if dark_scheme { 0x31CF76 } else { 0x1FA85A }),
+        UsageTone::Warning => rgb(if dark_scheme { 0xFF9412 } else { 0xF08A00 }),
+        UsageTone::Critical => rgb(if dark_scheme { 0xFD2F3B } else { 0xE8222D }),
+    }
+}
+
+fn tone_bar_rgba(tone: UsageTone, palette: &OpenBotPalette) -> Rgba {
+    let dark = palette.scheme.is_dark();
+    match tone {
+        UsageTone::Neutral => pal(palette, "--openbot-text-secondary", if dark { 0xDCDCDC } else { 0x3A3A3C }),
+        UsageTone::Warning => rgb(if dark { 0xFF9412 } else { 0xF08A00 }),
+        UsageTone::Critical => rgb(if dark { 0xFD2F3B } else { 0xE8222D }),
+    }
 }
 
 /// Maps each `OpenBotPage` destination to its embedded desktop SVG icon.
@@ -43,7 +62,7 @@ pub const fn page_rail_icon(page: OpenBotPage) -> IconName {
     }
 }
 
-/// Canonical OpenBot provider accent color used in `UsageRings` and `UsageCard`.
+/// Canonical OpenBot provider accent color used in `UsageChart` and `UsageCard`.
 pub const fn provider_usage_accent_rgb(provider: AgentProviderId, dark_scheme: bool) -> u32 {
     match provider {
         AgentProviderId::Codex => {
@@ -71,7 +90,7 @@ pub const fn provider_usage_accent_rgb(provider: AgentProviderId, dark_scheme: b
     }
 }
 
-/// Compact 1-2 character monogram centered inside a `34×34px` `UsageRings` canvas.
+/// Compact 1-2 character monogram fallback for a provider.
 pub const fn provider_usage_monogram(provider: AgentProviderId) -> &'static str {
     match provider {
         AgentProviderId::Codex => "Cx",
@@ -126,6 +145,33 @@ fn stroke_arc(
     }
 }
 
+fn stroke_pace_tick(
+    window: &mut Window,
+    center: (f32, f32),
+    radius: f32,
+    pace_ratio: f32,
+    tick_len_px: f32,
+    stroke_px: f32,
+    color: Rgba,
+) {
+    let theta = -FRAC_PI_2 + TAU * pace_ratio.clamp(0.0, 1.0);
+    let half = tick_len_px * 0.5;
+    let r_in = (radius - half).max(1.0);
+    let r_out = radius + half;
+    let mut builder = PathBuilder::stroke(px(stroke_px));
+    builder.move_to(point(
+        px(center.0 + r_in * theta.cos()),
+        px(center.1 + r_in * theta.sin()),
+    ));
+    builder.line_to(point(
+        px(center.0 + r_out * theta.cos()),
+        px(center.1 + r_out * theta.sin()),
+    ));
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
 fn stroke_dashed_ring(
     window: &mut Window,
     center: (f32, f32),
@@ -143,7 +189,9 @@ fn stroke_dashed_ring(
     }
 }
 
-/// Paints dual concentric `UsageRings` (`34px`, stroke `2.25px`, spacing `4.5px`) directly onto GPUI `Window`.
+/// Paints OpenBot-exact concentric `UsageRings` (`34px`, stroke `2.25px`, spacing `4.5px`) directly onto GPUI `Window`.
+/// Outer ring = longest window (Weekly remaining %), Inner ring = shortest window (5-hour remaining %),
+/// with green/amber/red tones and radial pace tick marks (`3.75px` × `1.5px`).
 pub fn paint_usage_rings_canvas(
     bounds: Bounds<Pixels>,
     metric: &UsageRingMetric,
@@ -160,15 +208,41 @@ pub fn paint_usage_rings_canvas(
         f32::from(bounds.origin.x) + bw * 0.5,
         f32::from(bounds.origin.y) + bh * 0.5,
     );
-    let outer_r = (side * 0.5 - spec.stroke_px * 0.5 - 1.0).max(4.0);
+    let outer_r = (side * 0.5 - spec.stroke_px * 0.5 - 0.5).max(4.0);
     let inner_r = (outer_r - spec.spacing_px).max(2.0);
+    let dark_scheme = track_rgba.r < 0.5;
+    let tick_rgba = if dark_scheme {
+        rgb(0xFFFFFF)
+    } else {
+        rgb(0x111111)
+    };
 
-    if metric.unavailable {
+    if metric.unavailable && metric.windows.is_empty() {
+        // OpenBot PageRail: single outer dashed `4 6` ring when quota could not be read.
         stroke_dashed_ring(window, center, outer_r, spec.stroke_px, track_rgba);
-        stroke_dashed_ring(window, center, inner_r, spec.stroke_px, track_rgba);
         return;
     }
 
+    let ring_windows = metric.ring_windows_outer_first();
+    if !ring_windows.is_empty() {
+        let now_sec = Utc::now().timestamp();
+        let radii = [outer_r, inner_r];
+        for (idx, win) in ring_windows.iter().enumerate() {
+            let r = radii[idx];
+            stroke_arc(window, center, r, spec.stroke_px, -FRAC_PI_2, TAU, track_rgba);
+            let tone_color = tone_ring_rgba(win.tone(), dark_scheme);
+            let sweep = TAU * win.remaining_ratio();
+            if sweep > 0.005 {
+                stroke_arc(window, center, r, spec.stroke_px, -FRAC_PI_2, sweep, tone_color);
+            }
+            if let Some(pace) = win.pace_remaining_ratio(now_sec) {
+                stroke_pace_tick(window, center, r, pace, 3.75, 1.5, tick_rgba);
+            }
+        }
+        return;
+    }
+
+    // Legacy fallback when only primary/secondary ratios are populated (e.g. unit test fixtures)
     stroke_arc(window, center, outer_r, spec.stroke_px, -FRAC_PI_2, TAU, track_rgba);
     if let Some(primary) = metric.primary_ratio {
         stroke_arc(
@@ -196,7 +270,7 @@ pub fn paint_usage_rings_canvas(
     }
 }
 
-/// Renders a single provider `UsageRings` rail button with dual concentric `canvas` rings + monogram.
+/// Renders a single provider `UsageRings` rail button with concentric `canvas` rings + centered provider vector logo.
 pub fn render_usage_ring_button(
     metric: &UsageRingMetric,
     spec: UsageRingSpec,
@@ -204,17 +278,24 @@ pub fn render_usage_ring_button(
     palette: &OpenBotPalette,
 ) -> Stateful<Div> {
     let dark = palette.scheme.is_dark();
-    let accent_u32 = provider_usage_accent_rgb(metric.provider, dark);
-    let primary_rgba = rgb(accent_u32);
-    let secondary_rgba = Rgba {
-        a: 0.72,
-        ..primary_rgba
-    };
+    let primary_rgba = tone_ring_rgba(
+        UsageTone::from_remaining_percent(metric.primary_ratio.map(|r| r * 100.0)),
+        dark,
+    );
+    let secondary_rgba = tone_ring_rgba(
+        UsageTone::from_remaining_percent(metric.secondary_ratio.map(|r| r * 100.0)),
+        dark,
+    );
     let track_rgba = pal(palette, "--openbot-border-strong", 0x333335);
     let hover_bg = pal(palette, "--openbot-bg-control-hover", 0x242424);
-    let text_sec = pal(palette, "--openbot-text-secondary", 0xDCDCDC);
+    let icon_color = pal(palette, "--openbot-text-primary", if dark { 0xFFFFFF } else { 0x111111 });
     let metric_for_paint = metric.clone();
     let size = spec.size_px;
+    let icon_key = if metric.provider_icon_key.trim().is_empty() {
+        metric.provider.as_str()
+    } else {
+        metric.provider_icon_key.as_str()
+    };
 
     div()
         .id(SharedString::from(format!(
@@ -252,104 +333,292 @@ pub fn render_usage_ring_button(
             .w(px(size))
             .h(px(size)),
         )
-        .child(
-            div()
-                .text_size(px(10.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(text_sec)
-                .child(provider_usage_monogram(metric.provider)),
-        )
+        .child(render_provider_icon(icon_key, 13.0, icon_color, false))
 }
 
-/// Renders the hover `UsageCard` popover (`placement: "right-end"`) for an active usage ring.
-pub fn render_usage_hover_card(metric: &UsageRingMetric, palette: &OpenBotPalette) -> Div {
-    let bg = pal(palette, "--openbot-bg-overlay", 0x1A1A1A);
-    let border = pal(palette, "--openbot-border-grouped", 0x333335);
-    let text_pri = pal(palette, "--openbot-text-primary", 0xFFFFFF);
-    let text_muted = pal(palette, "--openbot-text-muted", 0x979797);
-    let accent = rgb(provider_usage_accent_rgb(
-        metric.provider,
-        palette.scheme.is_dark(),
-    ));
+/// Renders the 1:1 OpenBot hover `UsageCard` popover (`placement: "right-end"`) for one or more
+/// live usage rings (`用量` header, provider logo+name, aligned 4-column rows with pace tick).
+pub fn render_usage_hover_card_localized(
+    metrics: &[UsageRingMetric],
+    is_zh: bool,
+    palette: &OpenBotPalette,
+) -> Div {
+    let dark = palette.scheme.is_dark();
+    let bg = pal(palette, "--openbot-bg-overlay", if dark { 0x1A1A1A } else { 0xFFFFFF });
+    let border = pal(palette, "--openbot-border-grouped", if dark { 0x333335 } else { 0xE2E2E4 });
+    let text_pri = pal(palette, "--openbot-text-primary", if dark { 0xFFFFFF } else { 0x111111 });
+    let text_muted = pal(palette, "--openbot-text-muted", if dark { 0x979797 } else { 0x6E6E73 });
+    let bar_track = pal(palette, "--openbot-border-strong", if dark { 0x333335 } else { 0xE5E5EA });
+    let now_sec = Utc::now().timestamp();
 
-    let primary_pct = metric
-        .primary_ratio
-        .map(|v| format!("{}%", (v * 100.0).round() as u32))
-        .unwrap_or_else(|| "—".to_string());
-    let secondary_pct = metric
-        .secondary_ratio
-        .map(|v| format!("{}%", (v * 100.0).round() as u32))
-        .unwrap_or_else(|| "—".to_string());
-
-    div()
-        .w(px(220.0))
-        .p(px(12.0))
+    let mut card = div()
+        .w(px(292.0))
+        .p(px(14.0))
         .rounded(px(14.0))
         .bg(bg)
         .border_1()
         .border_color(border)
+        .shadow_lg()
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(10.0))
         .child(
             div()
                 .flex()
                 .items_center()
-                .justify_between()
+                .gap(px(6.0))
+                .child(tg_icon_rgba(IconName::Poll, 14.0, text_muted))
                 .child(
                     div()
                         .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(text_pri)
-                        .child(metric.label.clone()),
-                )
-                .child(
-                    div()
-                        .w(px(8.0))
-                        .h(px(8.0))
-                        .rounded_full()
-                        .bg(if metric.unavailable { text_muted } else { accent }),
+                        .child(if is_zh { "用量" } else { "Usage" }),
                 ),
+        );
+
+    for (m_idx, metric) in metrics.iter().enumerate() {
+        if m_idx > 0 {
+            card = card.child(div().h(px(1.0)).w_full().bg(border));
+        }
+        let icon_key = if metric.provider_icon_key.trim().is_empty() {
+            metric.provider.as_str()
+        } else {
+            metric.provider_icon_key.as_str()
+        };
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(render_provider_icon(icon_key, 15.0, text_pri, false))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(text_pri)
+                                    .child(metric.label.clone()),
+                            ),
+                    )
+                    .when_some(metric.account_label.clone(), |el, acct| {
+                        el.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(text_muted)
+                                .truncate()
+                                .child(acct),
+                        )
+                    }),
+            );
+
+        if metric.windows.is_empty() {
+            let empty_msg = if metric.unavailable {
+                if is_zh {
+                    "无法读取用量"
+                } else {
+                    "Could not read usage"
+                }
+                .to_string()
+            } else {
+                metric
+                    .detail_summary
+                    .clone()
+                    .unwrap_or_else(|| {
+                        if is_zh {
+                            "暂无实时限额数据"
+                        } else {
+                            "No live rate limits available"
+                        }
+                        .to_string()
+                    })
+            };
+            section = section.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(text_muted)
+                    .child(empty_msg),
+            );
+        } else {
+            for win in &metric.windows {
+                let win_label = if is_zh {
+                    win.label_zh.clone()
+                } else {
+                    win.label_en.clone()
+                };
+                let rem_pct = win.remaining_percent.clamp(0.0, 100.0).round() as u32;
+                let rem_text = if is_zh {
+                    format!("剩余 {rem_pct}%")
+                } else {
+                    format!("{rem_pct}% left")
+                };
+                let reset_text = win
+                    .format_reset_countdown(now_sec, is_zh)
+                    .unwrap_or_else(|| "—".to_string());
+                let fill_rgba = tone_bar_rgba(win.tone(), palette);
+                let fill_ratio = win.remaining_ratio();
+                let pace_opt = win.pace_remaining_ratio(now_sec);
+
+                section = section.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w(px(40.0))
+                                .flex_shrink_0()
+                                .text_size(px(12.0))
+                                .text_color(text_muted)
+                                .child(win_label),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_w(px(62.0))
+                                .h(px(4.0))
+                                .rounded_full()
+                                .bg(bar_track)
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(fill_ratio))
+                                        .rounded_full()
+                                        .bg(fill_rgba),
+                                )
+                                .when_some(pace_opt, |bar, pace| {
+                                    bar.child(
+                                        div()
+                                            .absolute()
+                                            .top(px(-2.0))
+                                            .left(relative(pace.clamp(0.02, 0.98)))
+                                            .w(px(1.5))
+                                            .h(px(8.0))
+                                            .rounded(px(1.0))
+                                            .bg(text_pri),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w(px(60.0))
+                                .flex_shrink_0()
+                                .text_right()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(text_pri)
+                                .child(rem_text),
+                        )
+                        .child(
+                            div()
+                                .w(px(68.0))
+                                .flex_shrink_0()
+                                .text_right()
+                                .text_size(px(11.5))
+                                .text_color(text_muted)
+                                .child(reset_text),
+                        ),
+                );
+            }
+        }
+        card = card.child(section);
+    }
+
+    card
+}
+
+/// Renders the hover `UsageCard` popover (`placement: "right-end"`) for an active usage ring.
+pub fn render_usage_hover_card(metric: &UsageRingMetric, palette: &OpenBotPalette) -> Div {
+    render_usage_hover_card_localized(std::slice::from_ref(metric), true, palette)
+}
+
+/// Renders OpenBot's lavender 4-point sparkle `CreditsRailChip` (`#d0afed` dark / `#9a6ad6` light)
+/// with overlapping rounded balance pill underneath.
+pub fn render_credits_sparkle_chip(
+    balance_label: &str,
+    active: bool,
+    palette: &OpenBotPalette,
+) -> Div {
+    let dark = palette.scheme.is_dark();
+    let sparkle_rgba = rgb(if dark { 0xD0AFED } else { 0x9A6AD6 });
+    let pill_ink = rgb(if dark { 0x1C1524 } else { 0xFFFFFF });
+    let frame_cutout = pal(palette, "--openbot-bg-frame", if dark { 0x121212 } else { 0xF5F5F7 });
+    let active_bg = pal(palette, "--openbot-bg-control-active", if dark { 0x262628 } else { 0xE8E8ED });
+    let hover_bg = pal(palette, "--openbot-bg-control-hover", if dark { 0x202022 } else { 0xEFEFF4 });
+
+    div()
+        .w(px(36.0))
+        .h(px(36.0))
+        .rounded(px(8.0))
+        .cursor_pointer()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .when(active, |el| el.bg(active_bg))
+        .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
+        .child(
+            canvas(
+                |bounds, _, _| bounds,
+                move |bounds, _, window, _cx| {
+                    let bw = f32::from(bounds.size.width);
+                    let bh = f32::from(bounds.size.height);
+                    let cx_p = f32::from(bounds.origin.x) + bw * 0.5;
+                    let cy_p = f32::from(bounds.origin.y) + bh * 0.5;
+                    let outer = (bw.min(bh) * 0.44).max(4.0);
+                    let inner = outer * 0.30;
+                    // 4-point sparkle diamond star
+                    let pts = [
+                        point(px(cx_p), px(cy_p - outer)),
+                        point(px(cx_p + inner), px(cy_p - inner)),
+                        point(px(cx_p + outer), px(cy_p)),
+                        point(px(cx_p + inner), px(cy_p + inner)),
+                        point(px(cx_p), px(cy_p + outer)),
+                        point(px(cx_p - inner), px(cy_p + inner)),
+                        point(px(cx_p - outer), px(cy_p)),
+                        point(px(cx_p - inner), px(cy_p - inner)),
+                    ];
+                    let mut pb = PathBuilder::fill();
+                    pb.move_to(pts[0]);
+                    for &p in &pts[1..] {
+                        pb.line_to(p);
+                    }
+                    pb.close();
+                    if let Ok(path) = pb.build() {
+                        window.paint_path(path, sparkle_rgba);
+                    }
+                },
+            )
+            .w(px(20.0))
+            .h(px(20.0)),
         )
         .child(
             div()
+                .mt(px(-7.0))
+                .px(px(5.0))
+                .h(px(14.0))
+                .rounded_full()
+                .bg(sparkle_rgba)
+                .border_1()
+                .border_color(frame_cutout)
                 .flex()
                 .items_center()
-                .justify_between()
-                .text_size(px(12.0))
-                .text_color(text_muted)
-                .child(if metric.unavailable {
-                    "Quota unavailable"
-                } else {
-                    "Session / Weekly"
-                })
-                .child(
-                    div()
-                        .text_color(text_pri)
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(if metric.unavailable {
-                            "Dashed".to_string()
-                        } else {
-                            format!("{primary_pct} · {secondary_pct}")
-                        }),
-                ),
+                .justify_center()
+                .text_size(px(9.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(pill_ink)
+                .child(balance_label.to_string()),
         )
-        .when_some(metric.reset_label.clone(), |el, reset| {
-            el.child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(text_muted)
-                    .child(reset),
-            )
-        })
-        .when_some(metric.detail_summary.clone(), |el, detail| {
-            el.child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(text_muted)
-                    .child(detail),
-            )
-        })
 }
 
 /// Renders the `...` `RailMoreMenu` popover with per-row Pin checkboxes for all 7 pinnable pages.

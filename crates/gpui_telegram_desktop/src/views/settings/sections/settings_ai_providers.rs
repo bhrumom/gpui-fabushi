@@ -153,11 +153,20 @@ use crate::views::app_shell::provider_reauth::{
     classify_provider_recovery, UnavailableBadgeTone,
 };
 use crate::views::computer_workbench::render_ime_text_preview;
+use crate::views::settings::sections::openbot_providers_catalog::{
+    builtin_provider_def, canonical_builtin_provider_id, format_protocol_label,
+    format_runtime_size_mb, CustomApiKeyPreset, OpenBotBuiltInProviderDef, CUSTOM_API_KEY_PRESETS,
+    OPENBOT_BUILTIN_PROVIDERS,
+};
 use crate::views::settings::settings_theme_ui::{
     SETTINGS_CARD_BG_DARK, SETTINGS_CARD_BG_LIGHT, SETTINGS_CARD_RADIUS_PX, settings_card,
     settings_container, settings_empty_state, settings_subsection_title, settings_toggle_row,
 };
 use crate::views::stage::openbot_stage_chrome::{openbot_stage_icon, OpenBotStageIcon};
+use openbot_runtime::{
+    LocalProviderPrefsStore, ProviderModelVisibilityStore, ProviderRuntimeProbeState,
+    RuntimeInstallPhase,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AiProvidersTab {
@@ -182,6 +191,8 @@ pub enum AiProviderField {
     #[default]
     None,
     PresetSearch,
+    ProviderModelSearch,
+    BuiltInApiKey,
     ProviderId,
     DisplayName,
     BaseUrl,
@@ -235,6 +246,60 @@ pub enum SettingsAiProvidersEvent {
     PreviewMasking(MagpieMaskingPreviewRequest),
     ImportConfig(MagpieImportRequest),
     CopyText(String),
+
+    // 1:1 OpenBot Managed Runtime, Multi-Account, Model Visibility & Custom Endpoint Discovery Events
+    ProbeProviderRuntimes,
+    DownloadProviderRuntime {
+        provider_id: String,
+    },
+    CancelProviderRuntimeDownload {
+        provider_id: String,
+    },
+    UpdateProviderRuntime {
+        provider_id: String,
+    },
+    UpdateAllProviderRuntimes,
+    RestartProviderRuntime {
+        provider_id: String,
+    },
+    RemoveProviderRuntime {
+        provider_id: String,
+    },
+    AddProviderAccount {
+        provider_id: String,
+    },
+    SaveBuiltInProviderApiKey {
+        provider_id: String,
+        api_key: String,
+    },
+    RemoveBuiltInProviderApiKey {
+        provider_id: String,
+    },
+    SetProviderModelVisible {
+        provider_id: String,
+        model_id: String,
+        visible: bool,
+    },
+    SetAllProviderModelsVisible {
+        provider_id: String,
+        model_ids: Vec<String>,
+        visible: bool,
+    },
+    ResetProviderModelsVisibility {
+        provider_id: String,
+    },
+    SetDefaultBuiltInProvider {
+        provider_id: String,
+    },
+    SetBuiltInProviderEnabled {
+        provider_id: String,
+        enabled: bool,
+    },
+    DiscoverCustomEndpointModels {
+        base_url: String,
+        api_key: String,
+        api_mode: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -273,6 +338,18 @@ pub struct SettingsAiProvidersSections {
     pub reauth_status_message: Option<String>,
     /// Provider/subscription IDs currently executing a force-refresh & re-activate request.
     pub refreshing_provider_ids: std::collections::HashSet<String>,
+
+    // 1:1 OpenBot managed runtime, model visibility & local prefs state
+    pub runtime_probes: BTreeMap<String, ProviderRuntimeProbeState>,
+    pub model_visibility: ProviderModelVisibilityStore,
+    pub provider_prefs: LocalProviderPrefsStore,
+    pub selected_builtin_provider_id: Option<String>,
+    pub custom_providers_page_open: bool,
+    pub provider_model_search: String,
+    pub builtin_api_key_draft: String,
+    pub builtin_api_key_editor_open: bool,
+    pub discovered_custom_models: Vec<String>,
+    pub discovering_custom_models: bool,
 
     // OpenBot Providers list & drill-down UI state
     pub default_provider_dropdown_open: bool,
@@ -336,6 +413,16 @@ impl SettingsAiProvidersSections {
             reauth_provider_id: None,
             reauth_status_message: None,
             refreshing_provider_ids: std::collections::HashSet::new(),
+            runtime_probes: BTreeMap::new(),
+            model_visibility: ProviderModelVisibilityStore::default(),
+            provider_prefs: LocalProviderPrefsStore::default(),
+            selected_builtin_provider_id: None,
+            custom_providers_page_open: false,
+            provider_model_search: String::new(),
+            builtin_api_key_draft: String::new(),
+            builtin_api_key_editor_open: false,
+            discovered_custom_models: Vec::new(),
+            discovering_custom_models: false,
             default_provider_dropdown_open: false,
             selected_subscription_detail_id: None,
             editing_existing_provider_id: None,
@@ -842,6 +929,131 @@ impl SettingsAiProvidersSections {
         }
     }
 
+    /// Synchronizes probed downloadable runtime states across all managed providers.
+    pub fn sync_runtime_probes(&mut self, probes: BTreeMap<String, ProviderRuntimeProbeState>) {
+        self.runtime_probes = probes;
+    }
+
+    /// Updates a single provider's live runtime download/probe state (e.g., streaming progress).
+    pub fn update_runtime_probe(&mut self, probe: ProviderRuntimeProbeState) {
+        self.runtime_probes.insert(probe.provider_id.clone(), probe);
+    }
+
+    /// Synchronizes persisted model visibility preferences.
+    pub fn sync_model_visibility(&mut self, vis: ProviderModelVisibilityStore) {
+        self.model_visibility = vis;
+    }
+
+    /// Synchronizes persisted local OpenBot provider preferences.
+    pub fn sync_provider_prefs(&mut self, prefs: LocalProviderPrefsStore) {
+        self.provider_prefs = prefs;
+    }
+
+    /// Stores live-discovered models returned from `GET {base_url}/models` in the Custom Provider editor.
+    pub fn set_discovered_custom_models(&mut self, models: Vec<String>) {
+        self.discovering_custom_models = false;
+        if self.draft_model.trim().is_empty() {
+            if let Some(first) = models.first() {
+                self.draft_model = first.clone();
+            }
+        }
+        self.discovered_custom_models = models;
+    }
+
+    /// Opens the 1:1 OpenBot detail page (`服务商 > {Name}`) for a built-in provider.
+    pub fn open_builtin_provider_detail(&mut self, provider_id: &str) {
+        let canon = canonical_builtin_provider_id(provider_id).unwrap_or(provider_id);
+        let switched = self.selected_builtin_provider_id.as_deref() != Some(canon);
+        self.tab = AiProvidersTab::Overview;
+        self.default_provider_dropdown_open = false;
+        self.editor_open = false;
+        self.editing_existing_provider_id = None;
+        self.selected_subscription_detail_id = None;
+        self.custom_providers_page_open = false;
+        self.selected_builtin_provider_id = Some(canon.to_string());
+        self.active_field = AiProviderField::None;
+        if switched {
+            self.provider_model_search.clear();
+            self.builtin_api_key_draft.clear();
+            self.builtin_api_key_editor_open = false;
+            self.error_message = None;
+            self.probe_result = None;
+        }
+    }
+
+    /// Opens the 1:1 OpenBot Custom Providers drill-down page (`服务商 > 自定义服务商`).
+    pub fn open_custom_providers_page(&mut self) {
+        self.tab = AiProvidersTab::Overview;
+        self.default_provider_dropdown_open = false;
+        self.selected_builtin_provider_id = None;
+        self.selected_subscription_detail_id = None;
+        self.custom_providers_page_open = true;
+        self.editor_open = false;
+        self.editing_existing_provider_id = None;
+        self.active_field = AiProviderField::None;
+        self.error_message = None;
+        self.probe_result = None;
+        self.discovered_custom_models.clear();
+        self.discovering_custom_models = false;
+    }
+
+    /// Opens the new Custom Provider form inside `自定义服务商` using a quick API-key / local preset.
+    pub fn open_new_custom_provider_with_preset(&mut self, preset: &CustomApiKeyPreset) {
+        self.tab = AiProvidersTab::Overview;
+        self.default_provider_dropdown_open = false;
+        self.selected_builtin_provider_id = None;
+        self.selected_subscription_detail_id = None;
+        self.custom_providers_page_open = true;
+        self.editing_existing_provider_id = None;
+        self.editor_open = true;
+        self.editor_session_gen = self.editor_session_gen.wrapping_add(1);
+        self.selected_preset_id = None;
+        self.selected_region_id = None;
+        self.draft_provider_id = preset.id.to_string();
+        self.draft_name = preset.display_name.to_string();
+        self.draft_api_mode = preset.api_mode.to_string();
+        self.draft_base_url = preset.base_url.to_string();
+        self.draft_api_key.clear();
+        self.draft_model = preset.default_model.to_string();
+        self.draft_no_key = preset.no_key;
+        self.draft_editing_has_key = false;
+        self.discovered_custom_models.clear();
+        self.discovering_custom_models = false;
+        self.error_message = None;
+        self.probe_result = None;
+        self.active_field = if preset.no_key {
+            AiProviderField::Model
+        } else {
+            AiProviderField::ApiKey
+        };
+    }
+
+    /// Submits the inline built-in provider API key form.
+    pub fn submit_builtin_api_key(&mut self) -> bool {
+        let Some(pid) = self.selected_builtin_provider_id.clone() else {
+            return false;
+        };
+        let key = self.builtin_api_key_draft.trim().to_string();
+        if key.is_empty() {
+            self.error_message = Some(
+                tr_str(&self.language_id, "请输入 API 密钥", "Please enter an API key").to_string(),
+            );
+            return false;
+        }
+        self.error_message = None;
+        self.builtin_api_key_draft.clear();
+        self.builtin_api_key_editor_open = false;
+        self.active_field = AiProviderField::None;
+        self.provider_prefs
+            .provider_api_keys
+            .insert(pid.clone(), key.clone());
+        self.pending_event = Some(SettingsAiProvidersEvent::SaveBuiltInProviderApiKey {
+            provider_id: pid,
+            api_key: key,
+        });
+        true
+    }
+
     /// Opens the drill-down detail view for a connected local/server subscription.
     pub fn open_subscription_detail(&mut self, sub_id: &str) {
         let switched_target = self.selected_subscription_detail_id.as_deref() != Some(sub_id);
@@ -849,6 +1061,8 @@ impl SettingsAiProvidersSections {
         self.default_provider_dropdown_open = false;
         self.editor_open = false;
         self.editing_existing_provider_id = None;
+        self.selected_builtin_provider_id = None;
+        self.custom_providers_page_open = false;
         self.selected_subscription_detail_id = Some(sub_id.to_string());
         self.active_field = AiProviderField::None;
         if switched_target {
@@ -862,18 +1076,43 @@ impl SettingsAiProvidersSections {
         self.editor_open = false;
         self.editing_existing_provider_id = None;
         self.selected_subscription_detail_id = None;
+        self.selected_builtin_provider_id = None;
+        self.custom_providers_page_open = false;
+        self.builtin_api_key_editor_open = false;
+        self.builtin_api_key_draft.clear();
+        self.provider_model_search.clear();
+        self.discovered_custom_models.clear();
+        self.discovering_custom_models = false;
         self.default_provider_dropdown_open = false;
         self.active_field = AiProviderField::None;
         self.error_message = None;
     }
 
-    /// Progressive Escape handler for OpenBot Providers: closes dropdown -> exits detail/editor -> clears search.
+    /// Progressive Escape handler for OpenBot Providers: closes dropdown -> exits inline editors ->
+    /// exits detail/custom sub-views -> clears search.
     pub fn handle_escape_key(&mut self) -> bool {
         if self.default_provider_dropdown_open {
             self.default_provider_dropdown_open = false;
             return true;
         }
-        if self.selected_subscription_detail_id.is_some() || self.editor_open {
+        if self.builtin_api_key_editor_open {
+            self.builtin_api_key_editor_open = false;
+            self.builtin_api_key_draft.clear();
+            self.active_field = AiProviderField::None;
+            return true;
+        }
+        if self.custom_providers_page_open && self.editor_open {
+            self.editor_open = false;
+            self.editing_existing_provider_id = None;
+            self.active_field = AiProviderField::None;
+            self.error_message = None;
+            return true;
+        }
+        if self.selected_builtin_provider_id.is_some()
+            || self.custom_providers_page_open
+            || self.selected_subscription_detail_id.is_some()
+            || self.editor_open
+        {
             self.close_detail_view();
             return true;
         }
@@ -1101,6 +1340,8 @@ impl SettingsAiProvidersSections {
         match self.active_field {
             AiProviderField::None => "",
             AiProviderField::PresetSearch => &self.preset_search,
+            AiProviderField::ProviderModelSearch => &self.provider_model_search,
+            AiProviderField::BuiltInApiKey => &self.builtin_api_key_draft,
             AiProviderField::ProviderId => &self.draft_provider_id,
             AiProviderField::DisplayName => &self.draft_name,
             AiProviderField::BaseUrl => &self.draft_base_url,
@@ -1122,6 +1363,8 @@ impl SettingsAiProvidersSections {
         match self.active_field {
             AiProviderField::None => None,
             AiProviderField::PresetSearch => Some(&mut self.preset_search),
+            AiProviderField::ProviderModelSearch => Some(&mut self.provider_model_search),
+            AiProviderField::BuiltInApiKey => Some(&mut self.builtin_api_key_draft),
             AiProviderField::ProviderId => Some(&mut self.draft_provider_id),
             AiProviderField::DisplayName => Some(&mut self.draft_name),
             AiProviderField::BaseUrl => Some(&mut self.draft_base_url),
@@ -1195,6 +1438,14 @@ impl SettingsAiProvidersSections {
                 AiProviderField::Model,
                 AiProviderField::ApiKey,
             ]
+        } else if self.tab == AiProvidersTab::Overview
+            && self.selected_builtin_provider_id.is_some()
+        {
+            if self.builtin_api_key_editor_open {
+                &[AiProviderField::BuiltInApiKey, AiProviderField::ProviderModelSearch]
+            } else {
+                &[AiProviderField::ProviderModelSearch]
+            }
         } else if self.tab == AiProvidersTab::Routing {
             &[
                 AiProviderField::GroupId,
@@ -1254,6 +1505,9 @@ impl SettingsAiProvidersSections {
             }
             "enter" => {
                 match self.active_field {
+                    AiProviderField::BuiltInApiKey => {
+                        self.submit_builtin_api_key();
+                    }
                     AiProviderField::ProviderId
                     | AiProviderField::DisplayName
                     | AiProviderField::BaseUrl
@@ -2517,19 +2771,279 @@ impl SettingsAiProvidersSections {
             .into_any_element()
     }
 
+    fn render_openbot_switch(
+        id: impl Into<ElementId>,
+        checked: bool,
+        pal: TdesktopThemePalette,
+        on_toggle: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let ob = pal.openbot_palette();
+        let track_off = if ob.scheme.is_dark() {
+            rgb(0x3A3A3D)
+        } else {
+            rgb(0xD4D4D8)
+        };
+        let track_bg = if checked { rgb(0x007CF7) } else { track_off };
+        div()
+            .id(id)
+            .cursor_pointer()
+            .w(px(36.0))
+            .h(px(20.0))
+            .px(px(2.0))
+            .rounded_full()
+            .bg(track_bg)
+            .flex()
+            .items_center()
+            .when(checked, |el| el.justify_end())
+            .when(!checked, |el| el.justify_start())
+            .flex_shrink_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    on_toggle(this, cx);
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .rounded_full()
+                    .bg(rgb(0xFFFFFF)),
+            )
+    }
+
+    /// Returns all verified usable subscription accounts mapped to a canonical OpenBot built-in provider ID.
+    pub(crate) fn builtin_accounts_for(&self, builtin_id: &str) -> Vec<SubscriptionAccountDto> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for sub in self.effective_subscriptions() {
+            if !sub.is_selectable() {
+                continue;
+            }
+            let mapped = canonical_builtin_provider_id(&sub.kind)
+                .or_else(|| canonical_builtin_provider_id(&sub.id));
+            if mapped == Some(builtin_id) && seen.insert(sub.id.clone()) {
+                out.push(sub);
+            }
+        }
+        out
+    }
+
+    /// Returns all user-configured API-key / local custom endpoint providers shown under `自定义服务商`.
+    pub(crate) fn custom_endpoint_providers(&self) -> Vec<MagpieProviderDto> {
+        let Some(ref st) = self.state else {
+            return Vec::new();
+        };
+        st.providers
+            .iter()
+            .filter(|p| !p.is_subscription && p.provider_id != "local_hermes")
+            .cloned()
+            .collect()
+    }
+
+    /// Returns the merged deduplicated model catalog for a built-in OpenBot provider.
+    pub(crate) fn builtin_models_for(&self, def: &OpenBotBuiltInProviderDef) -> Vec<String> {
+        let mut models = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for acct in self.builtin_accounts_for(def.id) {
+            for m in acct.models {
+                let t = m.trim();
+                if !t.is_empty() && seen.insert(t.to_ascii_lowercase()) {
+                    models.push(t.to_string());
+                }
+            }
+        }
+        if let Some(ref st) = self.state {
+            for p in &st.providers {
+                if canonical_builtin_provider_id(&p.provider_id) == Some(def.id) {
+                    if !p.default_model.trim().is_empty()
+                        && seen.insert(p.default_model.trim().to_ascii_lowercase())
+                    {
+                        models.push(p.default_model.trim().to_string());
+                    }
+                    for m in &p.models {
+                        let t = m.trim();
+                        if !t.is_empty() && seen.insert(t.to_ascii_lowercase()) {
+                            models.push(t.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        for &m in def.default_models {
+            if !m.is_empty() && seen.insert(m.to_ascii_lowercase()) {
+                models.push(m.to_string());
+            }
+        }
+        models
+    }
+
+    /// Returns `true` if a built-in provider currently has an active local connection or API key.
+    pub(crate) fn is_builtin_connected(&self, def: &OpenBotBuiltInProviderDef) -> bool {
+        if !self.provider_prefs.is_enabled(def.id) {
+            return false;
+        }
+        if !self.builtin_accounts_for(def.id).is_empty() {
+            return true;
+        }
+        if self.provider_prefs.has_api_key(def.id) {
+            return true;
+        }
+        if def.id == "hermes" && self.draft_allow_local_fallback {
+            return true;
+        }
+        false
+    }
+
+    fn builtin_runtime_probe(&self, def: &OpenBotBuiltInProviderDef) -> ProviderRuntimeProbeState {
+        if let Some(p) = self.runtime_probes.get(def.id) {
+            return p.clone();
+        }
+        ProviderRuntimeProbeState {
+            provider_id: def.id.to_string(),
+            requires_download: def.requires_download,
+            phase: if def.requires_download {
+                RuntimeInstallPhase::NotInstalled
+            } else {
+                RuntimeInstallPhase::Ready
+            },
+            installed_version: None,
+            locked_version: None,
+            available_version: None,
+            has_update: false,
+            executable_path: None,
+            is_managed_copy: false,
+            managed_size_bytes: 0,
+            download_bytes: 0,
+            progress_percent: 0,
+            downloaded_bytes: 0,
+            error: None,
+        }
+    }
+
+    fn builtin_row_summary(&self, def: &OpenBotBuiltInProviderDef, lang: &str) -> String {
+        let is_zh = lang.starts_with("zh");
+        if !self.provider_prefs.is_enabled(def.id) {
+            return tr_str(lang, "已关闭", "Off").to_string();
+        }
+        let probe = self.builtin_runtime_probe(def);
+        match probe.phase {
+            RuntimeInstallPhase::Downloading => {
+                return if is_zh {
+                    format!("下载中 {}%", probe.progress_percent)
+                } else {
+                    format!("Downloading {}%", probe.progress_percent)
+                };
+            }
+            RuntimeInstallPhase::Verifying | RuntimeInstallPhase::Installing => {
+                return tr_str(lang, "正在安装…", "Installing…").to_string();
+            }
+            RuntimeInstallPhase::Failed => {
+                return tr_str(lang, "下载失败", "Download failed").to_string();
+            }
+            _ => {}
+        }
+        let accounts = self.builtin_accounts_for(def.id);
+        if accounts.len() > 1 {
+            return if is_zh {
+                format!("{} 个账号", accounts.len())
+            } else {
+                format!("{} accounts", accounts.len())
+            };
+        }
+        if let Some(first) = accounts.first() {
+            if let Some(email) = first
+                .account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.contains('@'))
+            {
+                return email.to_string();
+            }
+            if let Some(plan) = first.plan.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return plan.to_string();
+            }
+            return tr_str(lang, "已连接", "Connected").to_string();
+        }
+        if self.provider_prefs.has_api_key(def.id) {
+            return tr_str(lang, "API 密钥", "API key").to_string();
+        }
+        if def.requires_download && !probe.is_ready() {
+            return tr_str(lang, "未下载", "Not downloaded").to_string();
+        }
+        if def.id == "hermes" && self.draft_allow_local_fallback {
+            return tr_str(lang, "本地回退已开启", "Local fallback enabled").to_string();
+        }
+        tr_str(lang, "未连接", "Not connected").to_string()
+    }
+
+    fn effective_default_choice_id(&self) -> Option<String> {
+        let custom_endpoints = self.custom_endpoint_providers();
+        if let Some(ref st) = self.state {
+            let active = st.active_provider.trim();
+            if !active.is_empty() && active != "local_hermes" && !st.needs_provider_selection {
+                if let Some(canon) = canonical_builtin_provider_id(active) {
+                    if builtin_provider_def(canon).is_some_and(|d| self.is_builtin_connected(d)) {
+                        return Some(canon.to_string());
+                    }
+                }
+                if custom_endpoints.iter().any(|p| p.provider_id == active) {
+                    return Some("custom".to_string());
+                }
+            }
+        }
+        let pref = self.provider_prefs.default_provider.trim();
+        if pref == "custom" && !custom_endpoints.is_empty() {
+            return Some("custom".to_string());
+        }
+        if let Some(def) = builtin_provider_def(pref) {
+            if self.is_builtin_connected(def) {
+                return Some(def.id.to_string());
+            }
+        }
+        for def in OPENBOT_BUILTIN_PROVIDERS {
+            if self.is_builtin_connected(def) {
+                return Some(def.id.to_string());
+            }
+        }
+        if !custom_endpoints.is_empty() {
+            return Some("custom".to_string());
+        }
+        None
+    }
+
     fn render_overview_tab(
         &self,
         pal: TdesktopThemePalette,
         lang: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.custom_providers_page_open {
+            return self.render_openbot_custom_providers_page(pal, lang, cx);
+        }
+        if let Some(ref builtin_id) = self.selected_builtin_provider_id {
+            return self.render_openbot_builtin_provider_detail(builtin_id, pal, lang, cx);
+        }
         if self.editor_open {
             return self.render_provider_editor(pal, lang, cx);
         }
         if let Some(ref detail_sub_id) = self.selected_subscription_detail_id {
             return self.render_subscription_detail(detail_sub_id, pal, lang, cx);
         }
+        self.render_openbot_providers_list(pal, lang, cx)
+    }
 
+    /// Screen 1 — 1:1 OpenBot `服务商` (`Providers`) main list:
+    /// `默认服务商` card + `已连接` (grouped 1 row per provider + `自定义服务商`) + `其他服务商`.
+    fn render_openbot_providers_list(
+        &self,
+        pal: TdesktopThemePalette,
+        lang: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let ob = pal.openbot_palette();
         let card_bg = Self::openbot_card_bg(pal);
         let bg_control = ob.bg_control();
@@ -2545,117 +3059,81 @@ impl SettingsAiProvidersSections {
         let amber_bg = TdesktopThemePalette::rgba_with_alpha(0xD97706, 0.16);
         let amber_border = TdesktopThemePalette::rgba_with_alpha(0xF59E0B, 0.34);
         let amber_fg = rgb(if ob.scheme.is_dark() { 0xF5A524 } else { 0xB45309 });
-        let green_bg = TdesktopThemePalette::rgba_with_alpha(pal.success, 0.14);
-        let green_border = TdesktopThemePalette::rgba_with_alpha(pal.success, 0.32);
         let danger_bg = TdesktopThemePalette::rgba_with_alpha(pal.danger, 0.14);
         let danger_border = TdesktopThemePalette::rgba_with_alpha(pal.danger, 0.34);
+        let blue_bg = TdesktopThemePalette::rgba_with_alpha(0x007CF7, 0.14);
+        let blue_border = TdesktopThemePalette::rgba_with_alpha(0x007CF7, 0.36);
 
-        let st_opt = self.state.as_ref();
-        let connected = self.connected_provider_entries(lang);
-        let active_default = connected
-            .iter()
-            .find(|e| e.usable && e.is_active)
-            .or_else(|| connected.iter().find(|e| e.usable))
-            .cloned();
-        let presets = st_opt.map(|s| s.presets.clone()).unwrap_or_default();
         let q = self.preset_search.trim().to_ascii_lowercase();
+        let custom_endpoints = self.custom_endpoint_providers();
+        let has_any_runtime_update = OPENBOT_BUILTIN_PROVIDERS.iter().any(|def| {
+            self.provider_prefs.is_enabled(def.id)
+                && self.runtime_probes.get(def.id).is_some_and(|p| p.has_update)
+        });
 
-        // Filter connected rows by search query
-        let filtered_connected: Vec<ConnectedProviderEntry> = connected
-            .iter()
-            .filter(|entry| {
-                q.is_empty()
-                    || entry.id.to_ascii_lowercase().contains(&q)
-                    || entry.icon_key.to_ascii_lowercase().contains(&q)
-                    || entry.display_name.to_ascii_lowercase().contains(&q)
-                    || entry.subtitle.to_ascii_lowercase().contains(&q)
-                    || entry
-                        .active_model
-                        .as_deref()
-                        .is_some_and(|m| m.to_ascii_lowercase().contains(&q))
-            })
-            .cloned()
-            .collect();
-
-        // Track connected canonical icon keys & IDs so `其他服务商` stays clean & deduplicated
-        let connected_icon_keys: std::collections::HashSet<&str> = connected
-            .iter()
-            .map(|e| e.icon_key.as_str())
-            .collect();
-        let connected_ids: std::collections::HashSet<String> = connected
-            .iter()
-            .map(|e| e.id.to_ascii_lowercase())
-            .collect();
-
-        // OpenBot core providers shown at top of `其他服务商` when not yet connected
-        const OPENBOT_CORE_OTHERS: [(&str, &str, Option<&str>, &str, &str); 8] = [
-            ("grok", "Grok", Some("xai"), "未下载", "Not downloaded"),
-            ("gemini", "Gemini", Some("google"), "未下载", "Not downloaded"),
-            ("cursor", "Cursor", None, "未下载", "Not downloaded"),
-            ("cline", "Cline", None, "未下载", "Not downloaded"),
-            ("pi", "Pi", None, "未下载", "Not downloaded"),
-            ("codex", "ChatGPT", Some("openai"), "未连接", "Not connected"),
-            ("claude", "Claude", Some("anthropic"), "未连接", "Not connected"),
-            ("opencode", "OpenCode", None, "未下载", "Not downloaded"),
-        ];
-
-        let mut covered_preset_ids: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        let mut core_other_rows: Vec<(String, String, String, String, Option<String>)> = Vec::new();
-        if self.category == AiPresetCategory::All {
-            for (icon_key, name, preset_hint, sub_zh, sub_en) in OPENBOT_CORE_OTHERS {
-                if connected_icon_keys.contains(icon_key) {
-                    if let Some(pid) = preset_hint {
-                        covered_preset_ids.insert(pid.to_string());
-                    }
-                    continue;
-                }
-                let matches_q = q.is_empty()
-                    || icon_key.contains(&q)
-                    || name.to_ascii_lowercase().contains(&q)
-                    || preset_hint.is_some_and(|p| p.contains(&q));
-                if !matches_q {
-                    continue;
-                }
-                if let Some(pid) = preset_hint {
-                    covered_preset_ids.insert(pid.to_string());
-                }
-                core_other_rows.push((
-                    icon_key.to_string(),
-                    icon_key.to_string(),
-                    name.to_string(),
-                    tr_str(lang, sub_zh, sub_en).to_string(),
-                    preset_hint.map(str::to_string),
-                ));
+        let mut connected_builtins: Vec<&OpenBotBuiltInProviderDef> = Vec::new();
+        let mut other_builtins: Vec<&OpenBotBuiltInProviderDef> = Vec::new();
+        for def in OPENBOT_BUILTIN_PROVIDERS {
+            let summary = self.builtin_row_summary(def, lang);
+            let accounts = self.builtin_accounts_for(def.id);
+            let matches_q = q.is_empty()
+                || def.id.contains(&q)
+                || def.display_name.to_ascii_lowercase().contains(&q)
+                || def.cli_name.to_ascii_lowercase().contains(&q)
+                || summary.to_ascii_lowercase().contains(&q)
+                || accounts.iter().any(|a| {
+                    a.label.to_ascii_lowercase().contains(&q)
+                        || a.account_id
+                            .as_deref()
+                            .is_some_and(|e| e.to_ascii_lowercase().contains(&q))
+                });
+            if !matches_q {
+                continue;
+            }
+            if self.is_builtin_connected(def) {
+                connected_builtins.push(def);
+            } else {
+                other_builtins.push(def);
             }
         }
 
-        let filtered_presets: Vec<MagpiePresetDto> = presets
-            .into_iter()
-            .filter(|p| {
-                if covered_preset_ids.contains(&p.id) || connected_ids.contains(&p.id.to_ascii_lowercase()) {
-                    return false;
-                }
-                let cat_ok = match self.category {
-                    AiPresetCategory::All => true,
-                    AiPresetCategory::Vendor => p.kind == "vendor",
-                    AiPresetCategory::Relay => p.kind == "relay",
-                    AiPresetCategory::Local => p.kind == "local",
-                    AiPresetCategory::Custom => p.kind == "remote" || p.kind == "custom",
-                };
-                if !cat_ok {
-                    return false;
-                }
-                if q.is_empty() {
-                    return true;
-                }
-                p.id.to_ascii_lowercase().contains(&q)
-                    || p.name.to_ascii_lowercase().contains(&q)
-                    || p.default_model.to_ascii_lowercase().contains(&q)
-            })
-            .collect();
+        let custom_label = tr_str(lang, "自定义服务商", "Custom provider");
+        let custom_matches_q = q.is_empty()
+            || custom_label.to_ascii_lowercase().contains(&q)
+            || "custom api key openai anthropic ollama".contains(&q)
+            || custom_endpoints.iter().any(|e| {
+                e.name.to_ascii_lowercase().contains(&q)
+                    || e.provider_id.to_ascii_lowercase().contains(&q)
+                    || e.default_model.to_ascii_lowercase().contains(&q)
+            });
+        let custom_in_connected = custom_matches_q && !custom_endpoints.is_empty();
+        let custom_in_other = custom_matches_q && custom_endpoints.is_empty();
 
         // 1. Default Provider Card (`默认服务商`)
+        let default_choice_id = self.effective_default_choice_id();
+        let mut default_choices: Vec<(String, &'static str, String)> = Vec::new();
+        for def in OPENBOT_BUILTIN_PROVIDERS {
+            if self.is_builtin_connected(def) {
+                default_choices.push((
+                    def.id.to_string(),
+                    def.icon_key,
+                    def.display_name.to_string(),
+                ));
+            }
+        }
+        if !custom_endpoints.is_empty() {
+            default_choices.push((
+                "custom".to_string(),
+                "generic",
+                custom_label.to_string(),
+            ));
+        }
+        let (def_icon, def_name) = default_choice_id
+            .as_deref()
+            .and_then(|cid| default_choices.iter().find(|(id, _, _)| id == cid))
+            .map(|(_, icon, name)| (*icon, name.clone()))
+            .unwrap_or(("generic", tr_str(lang, "未选择", "None").to_string()));
+
         let default_dropdown_list = self.default_provider_dropdown_open.then(|| {
             let mut list = div()
                 .id("openbot-default-provider-menu")
@@ -2666,7 +3144,7 @@ impl SettingsAiProvidersSections {
                 .flex()
                 .flex_col()
                 .gap(px(2.0));
-            if connected.is_empty() {
+            if default_choices.is_empty() {
                 list = list.child(
                     div()
                         .px(px(8.0))
@@ -2675,180 +3153,66 @@ impl SettingsAiProvidersSections {
                         .text_color(text_muted)
                         .child(tr_str(
                             lang,
-                            "尚未连接服务商，请先在下方连接订阅或配置 API Key。",
+                            "暂无已连接的服务商，请先在下方连接服务商或添加自定义 API 密钥。",
                             "No connected providers yet. Connect one below first.",
                         )),
                 );
             } else {
-                for (idx, entry) in connected.iter().enumerate() {
-                    let id_click = entry.id.clone();
-                    let id_fix = entry.id.clone();
-                    let kind_fix = entry.kind.clone();
-                    let is_sub_click = entry.is_subscription;
-                    let is_act = entry.usable && entry.is_active;
-                    let is_usable = entry.usable;
-                    let recovery = classify_provider_recovery(
-                        &entry.id,
-                        Some(&entry.kind),
-                        entry.is_subscription,
-                        entry.unavailable_code.as_deref(),
-                        entry.unavailable_reason.as_deref(),
-                    );
-                    let badge_txt = tr_str(lang, recovery.badge_zh, recovery.badge_en);
-                    let fix_cta = tr_str(lang, recovery.primary_cta_zh, recovery.primary_cta_en);
-                    let supports_relogin = recovery.supports_browser_relogin;
-                    let prefer_editor = recovery.prefer_open_editor;
-                    let tone_bg = match recovery.tone {
-                        UnavailableBadgeTone::Network => amber_bg,
-                        _ => danger_bg,
-                    };
-                    let tone_border = match recovery.tone {
-                        UnavailableBadgeTone::Network => amber_border,
-                        _ => danger_border,
-                    };
-                    let tone_fg = match recovery.tone {
-                        UnavailableBadgeTone::Network => amber_fg,
-                        _ => rgb(pal.danger),
-                    };
-                    let base_row = div()
-                        .id(SharedString::from(format!("default-prov-opt-{idx}")))
-                        .h(px(38.0))
-                        .px(px(10.0))
-                        .rounded(px(8.0))
-                        .when(is_act, |el| el.bg(bg_active))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0));
-                    let row = if is_usable {
-                        base_row
+                for (idx, (cid, icon_key, name)) in default_choices.iter().enumerate() {
+                    let is_act = default_choice_id.as_deref() == Some(cid.as_str());
+                    let cid_click = cid.clone();
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(format!("default-prov-opt-{idx}")))
                             .cursor_pointer()
+                            .h(px(36.0))
+                            .px(px(10.0))
+                            .rounded(px(8.0))
+                            .when(is_act, |el| el.bg(bg_active))
                             .hover(move |s| if is_act { s } else { s.bg(hover_bg) })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
                                     this.default_provider_dropdown_open = false;
-                                    if is_sub_click {
-                                        this.activate_subscription_action(&id_click);
-                                    } else {
-                                        this.pending_event =
-                                            Some(SettingsAiProvidersEvent::SaveProvider(
-                                                MagpieSaveProviderRequest {
-                                                    provider_id: Some(id_click.clone()),
-                                                    enabled: Some(true),
-                                                    activate: true,
-                                                    ..Default::default()
-                                                },
-                                            ));
-                                    }
+                                    this.provider_prefs.default_provider = cid_click.clone();
+                                    this.pending_event = Some(
+                                        SettingsAiProvidersEvent::SetDefaultBuiltInProvider {
+                                            provider_id: cid_click.clone(),
+                                        },
+                                    );
                                     cx.notify();
                                 }),
                             )
-                    } else {
-                        base_row.cursor_not_allowed()
-                    };
-                    list = list.child(
-                        row.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .min_w(px(0.0))
-                                .when(!is_usable, |el| el.opacity(0.55))
-                                .child(render_provider_icon(&entry.icon_key, 16.0, text_pri, true))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if is_usable { text_pri } else { text_muted })
-                                        .child(entry.display_name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(text_muted)
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .child(entry.subtitle.clone()),
-                                ),
-                        )
-                        .when(is_act, |row| {
-                            row.child(openbot_stage_icon(
-                                OpenBotStageIcon::Check,
-                                13.0,
-                                text_pri,
-                            ))
-                        })
-                        .when(!is_usable, |row| {
-                            row.child(
+                            .child(
                                 div()
-                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(8.0))
+                                    .child(render_provider_icon(icon_key, 15.0, text_pri, true))
                                     .child(
                                         div()
-                                            .px(px(6.0))
-                                            .py(px(1.5))
-                                            .rounded(px(5.0))
-                                            .bg(tone_bg)
-                                            .border_1()
-                                            .border_color(tone_border)
-                                            .text_size(px(10.5))
-                                            .text_color(tone_fg)
-                                            .child(badge_txt),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "default-prov-fix-{idx}"
-                                            )))
-                                            .cursor_pointer()
-                                            .px(px(7.0))
-                                            .py(px(2.0))
-                                            .rounded(px(5.0))
-                                            .bg(bg_control)
-                                            .border_1()
-                                            .border_color(border_strong)
-                                            .hover(move |s| s.bg(bg_control_hover))
-                                            .text_size(px(10.5))
+                                            .text_size(px(13.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(text_pri)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.default_provider_dropdown_open = false;
-                                                    if supports_relogin {
-                                                        this.trigger_reauthenticate_provider(
-                                                            &id_fix,
-                                                            Some(&kind_fix),
-                                                        );
-                                                    } else if prefer_editor {
-                                                        this.open_provider_for_recovery(&id_fix);
-                                                    } else {
-                                                        this.trigger_refresh_and_activate(
-                                                            &id_fix, None,
-                                                        );
-                                                    }
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(fix_cta),
+                                            .child(name.clone()),
                                     ),
                             )
-                        }),
+                            .when(is_act, |row| {
+                                row.child(openbot_stage_icon(
+                                    OpenBotStageIcon::Check,
+                                    13.0,
+                                    text_pri,
+                                ))
+                            }),
                     );
                 }
             }
             list
         });
-
-        let (def_icon, def_name) = match &active_default {
-            Some(entry) => (entry.icon_key.as_str(), entry.display_name.clone()),
-            None => ("generic", tr_str(lang, "未选择", "None").to_string()),
-        };
 
         let default_provider_card = div()
             .id("openbot-default-provider-card")
@@ -2895,7 +3259,7 @@ impl SettingsAiProvidersSections {
                         div()
                             .id("openbot-default-provider-select")
                             .cursor_pointer()
-                            .min_w(px(176.0))
+                            .min_w(px(168.0))
                             .h(px(34.0))
                             .px(px(11.0))
                             .rounded(px(8.0))
@@ -2938,7 +3302,68 @@ impl SettingsAiProvidersSections {
             )
             .when_some(default_dropdown_list, |card, menu| card.child(menu));
 
-        // 2. Connected Section (`已连接`) with `全部更新` + `🔍 搜索服务商`
+        // Live browser sign-in banner when active
+        let accent_bg = TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.14);
+        let accent_border = TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.34);
+        let active_reauth_banner: Option<AnyElement> =
+            self.reauth_provider_id.as_ref().map(|_| {
+                let status_txt = self.reauth_status_message.clone().unwrap_or_else(|| {
+                    tr_str(
+                        lang,
+                        "已在浏览器中打开登录页，完成授权后将自动连接…",
+                        "Browser sign-in opened — will connect automatically once authorized…",
+                    )
+                    .to_string()
+                });
+                div()
+                    .id("openbot-providers-reauth-live-banner")
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(11.0))
+                    .rounded(px(10.0))
+                    .bg(accent_bg)
+                    .border_1()
+                    .border_color(accent_border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.5))
+                            .text_color(text_pri)
+                            .child(status_txt),
+                    )
+                    .child(
+                        div()
+                            .id("openbot-reauth-cancel-btn")
+                            .cursor_pointer()
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(bg_control)
+                            .border_1()
+                            .border_color(border_strong)
+                            .hover(move |s| s.bg(bg_control_hover))
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.0))
+                            .text_color(text_pri)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.trigger_cancel_reauthenticate();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tr_str(lang, "取消", "Cancel")),
+                    )
+                    .into_any_element()
+            });
+
+        // 2. Connected Section Header (`已连接` + `全部更新` + `🔍 搜索服务商`)
         let search_focused = self.active_field == AiProviderField::PresetSearch;
         let search_preedit = if search_focused {
             self.ime_controller
@@ -2967,12 +3392,41 @@ impl SettingsAiProvidersSections {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
+                    .when(has_any_runtime_update, |row| {
+                        row.child(
+                            div()
+                                .id("openbot-update-all-runtimes-btn")
+                                .cursor_pointer()
+                                .h(px(30.0))
+                                .px(px(11.0))
+                                .rounded(px(8.0))
+                                .bg(bg_control)
+                                .border_1()
+                                .border_color(border_strong)
+                                .hover(move |s| s.bg(bg_control_hover))
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(text_pri)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.pending_event = Some(
+                                            SettingsAiProvidersEvent::UpdateAllProviderRuntimes,
+                                        );
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(tr_str(lang, "全部更新", "Update all")),
+                        )
+                    })
                     .child(
                         div()
                             .id("magpie-scan-subs-btn")
                             .cursor_pointer()
                             .h(px(30.0))
-                            .px(px(11.0))
+                            .px(px(10.0))
                             .rounded(px(8.0))
                             .bg(bg_control)
                             .border_1()
@@ -2980,9 +3434,9 @@ impl SettingsAiProvidersSections {
                             .hover(move |s| s.bg(bg_control_hover))
                             .flex()
                             .items_center()
-                            .text_size(px(12.5))
+                            .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(text_pri)
+                            .text_color(text_sec)
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -2993,9 +3447,9 @@ impl SettingsAiProvidersSections {
                                 }),
                             )
                             .child(if self.loading {
-                                tr_str(lang, "同步中...", "Syncing...")
+                                tr_str(lang, "刷新中…", "Syncing…")
                             } else {
-                                tr_str(lang, "全部更新", "Update all")
+                                tr_str(lang, "刷新", "Refresh")
                             }),
                     )
                     .child(
@@ -3043,184 +3497,112 @@ impl SettingsAiProvidersSections {
                     ),
             );
 
-        let unavailable_entries: Vec<ConnectedProviderEntry> = connected
-            .iter()
-            .filter(|e| !e.usable)
-            .cloned()
-            .collect();
-        let cta_bg = ob.surface_light();
-        let cta_fg = ob.text_on_light();
-        let accent_bg = TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.14);
-        let accent_border = TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.34);
-
-        let active_reauth_banner: Option<AnyElement> =
-            self.reauth_provider_id.as_ref().map(|reauth_pid| {
-                let target_pid = reauth_pid.clone();
-                let status_txt = self.reauth_status_message.clone().unwrap_or_else(|| {
-                    tr_str(
-                        lang,
-                        "已在浏览器中打开登录页，完成授权后将自动刷新并激活服务商…",
-                        "Browser sign-in opened — will automatically refresh and activate once authorized…",
-                    )
-                    .to_string()
-                });
-                div()
-                    .id("openbot-providers-reauth-live-banner")
-                    .w_full()
-                    .px(px(14.0))
-                    .py(px(12.0))
-                    .rounded(px(10.0))
-                    .bg(accent_bg)
-                    .border_1()
-                    .border_color(accent_border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(text_pri)
-                                    .child(tr_str(
-                                        lang,
-                                        "正在等待浏览器完成授权…",
-                                        "Waiting for browser authentication…",
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(text_sec)
-                                    .child(status_txt),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id("openbot-reauth-done-refresh-btn")
-                                    .cursor_pointer()
-                                    .h(px(28.0))
-                                    .px(px(10.0))
-                                    .rounded(px(7.0))
-                                    .bg(cta_bg)
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(cta_fg)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.trigger_refresh_and_activate(&target_pid, None);
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(tr_str(lang, "已完成，立即刷新", "Done, Refresh")),
-                            )
-                            .child(
-                                div()
-                                    .id("openbot-reauth-cancel-btn")
-                                    .cursor_pointer()
-                                    .h(px(28.0))
-                                    .px(px(9.0))
-                                    .rounded(px(7.0))
-                                    .bg(bg_control)
-                                    .border_1()
-                                    .border_color(border_strong)
-                                    .hover(move |s| s.bg(bg_control_hover))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(11.5))
-                                    .text_color(text_sec)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.trigger_cancel_reauthenticate();
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(tr_str(lang, "取消", "Cancel")),
-                            ),
-                    )
-                    .into_any_element()
-            });
-
-        let unavailable_alert_banner: Option<AnyElement> =
-            if active_reauth_banner.is_none() && !unavailable_entries.is_empty() {
-                let first = unavailable_entries[0].clone();
-                let count = unavailable_entries.len();
-                let first_recovery = classify_provider_recovery(
-                    &first.id,
-                    Some(&first.kind),
-                    first.is_subscription,
-                    first.unavailable_code.as_deref(),
-                    first.unavailable_reason.as_deref(),
-                );
-                let title = if count == 1 {
-                    let b = tr_str(lang, first_recovery.badge_zh, first_recovery.badge_en);
-                    if lang.starts_with("zh") {
-                        format!("{} {}", first.display_name, b)
-                    } else {
-                        format!("{} {}", first.display_name, b)
-                    }
-                } else if lang.starts_with("zh") {
-                    format!("{count} 个服务商已过期或不可用")
-                } else {
-                    format!("{count} providers expired or unavailable")
-                };
-                let detail = if count == 1 {
-                    first.subtitle.clone()
-                } else {
-                    let names: Vec<String> = unavailable_entries
-                        .iter()
-                        .take(3)
-                        .map(|e| e.display_name.clone())
-                        .collect();
-                    if lang.starts_with("zh") {
-                        format!("{} · 重新登录或刷新检测后可立即重新激活使用", names.join("、"))
-                    } else {
-                        format!("{} · Re-login or refresh to re-activate", names.join(", "))
-                    }
-                };
-                let first_id_cta = first.id.clone();
-                let first_kind_cta = first.kind.clone();
-                let first_id_refresh = first.id.clone();
-                let first_supports_relogin = first_recovery.supports_browser_relogin;
-                let first_prefer_editor = first_recovery.prefer_open_editor;
-                let single_cta_lbl = tr_str(
-                    lang,
-                    first_recovery.primary_cta_zh,
-                    first_recovery.primary_cta_en,
-                );
+        // Helper closure to build a grouped OpenBot nav row for a built-in provider
+        let build_builtin_row = |def: &OpenBotBuiltInProviderDef,
+                                 idx: usize,
+                                 cx: &mut Context<Self>| {
+            let pid_click = def.id.to_string();
+            let summary = self.builtin_row_summary(def, lang);
+            let probe = self.builtin_runtime_probe(def);
+            let is_off = !self.provider_prefs.is_enabled(def.id);
+            let status_badge: Option<AnyElement> = if is_off {
+                None
+            } else if matches!(
+                probe.phase,
+                RuntimeInstallPhase::Downloading
+                    | RuntimeInstallPhase::Verifying
+                    | RuntimeInstallPhase::Installing
+            ) {
                 Some(
                     div()
-                        .id("openbot-providers-expired-banner")
-                        .w_full()
-                        .px(px(14.0))
-                        .py(px(11.0))
-                        .rounded(px(10.0))
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .bg(blue_bg)
+                        .border_1()
+                        .border_color(blue_border)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0x007CF7))
+                        .child(if probe.phase == RuntimeInstallPhase::Downloading {
+                            format!("{}%", probe.progress_percent)
+                        } else {
+                            tr_str(lang, "安装中", "Installing").to_string()
+                        })
+                        .into_any_element(),
+                )
+            } else if probe.phase == RuntimeInstallPhase::Failed {
+                Some(
+                    div()
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
                         .bg(danger_bg)
                         .border_1()
                         .border_color(danger_border)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(pal.danger))
+                        .child(tr_str(lang, "下载失败", "Setup failed"))
+                        .into_any_element(),
+                )
+            } else if probe.has_update {
+                Some(
+                    div()
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .bg(amber_bg)
+                        .border_1()
+                        .border_color(amber_border)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(amber_fg)
+                        .child(tr_str(lang, "有可用更新", "Update available"))
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
+
+            div()
+                .id(SharedString::from(format!("openbot-builtin-row-{}", def.id)))
+                .cursor_pointer()
+                .w_full()
+                .min_h(px(56.0))
+                .px(px(16.0))
+                .py(px(10.0))
+                .when(idx > 0, |el| el.border_t_1().border_color(border_hairline))
+                .hover(move |s| s.bg(hover_bg))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_builtin_provider_detail(&pid_click);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .flex()
                         .items_center()
-                        .justify_between()
                         .gap(px(12.0))
+                        .child(
+                            div()
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(is_off, |el| el.opacity(0.45))
+                                .child(render_provider_icon(def.icon_key, 20.0, text_pri, true)),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -3230,130 +3612,129 @@ impl SettingsAiProvidersSections {
                                 .gap(px(2.0))
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(pal.danger))
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(text_sec)
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if is_off { text_muted } else { text_pri })
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
-                                        .child(detail),
+                                        .child(def.display_name),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(text_muted)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(summary),
                                 ),
-                        )
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .when_some(status_badge, |row, b| row.child(b))
+                        .child(openbot_stage_icon(
+                            OpenBotStageIcon::ChevronRight,
+                            14.0,
+                            text_muted,
+                        )),
+                )
+        };
+
+        let build_custom_nav_row = |idx: usize, cx: &mut Context<Self>| {
+            let names: Vec<String> = custom_endpoints
+                .iter()
+                .map(|p| {
+                    if p.name.trim().is_empty() {
+                        p.provider_id.clone()
+                    } else {
+                        p.name.trim().to_string()
+                    }
+                })
+                .collect();
+            let summary = if names.is_empty() {
+                tr_str(
+                    lang,
+                    "通过 API 密钥或本地端点连接 OpenAI / Anthropic / Gemini / Ollama 等",
+                    "Connect OpenAI / Anthropic / Gemini API keys or local Ollama endpoints",
+                )
+                .to_string()
+            } else {
+                names.join("、")
+            };
+            div()
+                .id("openbot-custom-providers-nav-row")
+                .cursor_pointer()
+                .w_full()
+                .min_h(px(56.0))
+                .px(px(16.0))
+                .py(px(10.0))
+                .when(idx > 0, |el| el.border_t_1().border_color(border_hairline))
+                .hover(move |s| s.bg(hover_bg))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.open_custom_providers_page();
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
                         .child(
                             div()
+                                .w(px(28.0))
+                                .h(px(28.0))
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
-                                .when(count == 1, |row| {
-                                    let pid = first_id_cta.clone();
-                                    let kind = first_kind_cta.clone();
-                                    let pid_ref = first_id_refresh.clone();
-                                    row.child(
-                                        div()
-                                            .id("openbot-expired-banner-primary-cta")
-                                            .cursor_pointer()
-                                            .h(px(28.0))
-                                            .px(px(10.0))
-                                            .rounded(px(7.0))
-                                            .bg(cta_bg)
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(cta_fg)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    if first_supports_relogin {
-                                                        this.trigger_reauthenticate_provider(
-                                                            &pid,
-                                                            Some(&kind),
-                                                        );
-                                                    } else if first_prefer_editor {
-                                                        this.open_provider_for_recovery(&pid);
-                                                    } else {
-                                                        this.trigger_refresh_and_activate(
-                                                            &pid, None,
-                                                        );
-                                                    }
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(single_cta_lbl),
-                                    )
-                                    .when(first_supports_relogin || first_prefer_editor, |r| {
-                                        r.child(
-                                            div()
-                                                .id("openbot-expired-banner-refresh-cta")
-                                                .cursor_pointer()
-                                                .h(px(28.0))
-                                                .px(px(9.0))
-                                                .rounded(px(7.0))
-                                                .bg(bg_control)
-                                                .border_1()
-                                                .border_color(border_strong)
-                                                .hover(move |s| s.bg(bg_control_hover))
-                                                .flex()
-                                                .items_center()
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(text_pri)
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.trigger_refresh_and_activate(
-                                                            &pid_ref, None,
-                                                        );
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child(tr_str(lang, "刷新激活", "Refresh")),
-                                        )
-                                    })
-                                })
-                                .when(count > 1, |row| {
-                                    row.child(
-                                        div()
-                                            .id("openbot-expired-banner-rescan-all")
-                                            .cursor_pointer()
-                                            .h(px(28.0))
-                                            .px(px(10.0))
-                                            .rounded(px(7.0))
-                                            .bg(cta_bg)
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(cta_fg)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.loading = true;
-                                                    this.pending_event = Some(
-                                                        SettingsAiProvidersEvent::ScanSubscriptions,
-                                                    );
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(tr_str(lang, "全部刷新检测", "Refresh All")),
-                                    )
-                                }),
+                                .justify_center()
+                                .child(render_provider_icon("generic", 19.0, text_sec, false)),
                         )
-                        .into_any_element(),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(text_pri)
+                                        .child(custom_label),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(text_muted)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(summary),
+                                ),
+                        ),
                 )
-            } else {
-                None
-            };
+                .child(openbot_stage_icon(
+                    OpenBotStageIcon::ChevronRight,
+                    14.0,
+                    text_muted,
+                ))
+        };
 
         let mut connected_card = div()
             .w_full()
@@ -3365,7 +3746,16 @@ impl SettingsAiProvidersSections {
             .flex()
             .flex_col();
 
-        if filtered_connected.is_empty() {
+        let mut conn_idx = 0usize;
+        for def in &connected_builtins {
+            connected_card = connected_card.child(build_builtin_row(def, conn_idx, cx));
+            conn_idx += 1;
+        }
+        if custom_in_connected {
+            connected_card = connected_card.child(build_custom_nav_row(conn_idx, cx));
+            conn_idx += 1;
+        }
+        if conn_idx == 0 {
             connected_card = connected_card.child(
                 div()
                     .px(px(16.0))
@@ -3375,444 +3765,16 @@ impl SettingsAiProvidersSections {
                     .child(if q.is_empty() {
                         tr_str(
                             lang,
-                            "未检测到已连接的服务商。点击「全部更新」扫描本机凭证，或从下方「其他服务商」添加。",
-                            "No connected providers yet. Click Update all to scan local credentials, or add one below.",
+                            "暂无已连接的服务商，请从下方选择服务商下载或连接。",
+                            "No connected providers yet. Choose one below to download or connect.",
                         )
                     } else {
-                        tr_str(lang, "已连接列表中无匹配服务商", "No matching connected providers")
+                        tr_str(lang, "已连接中无匹配的服务商", "No matching connected providers")
                     }),
             );
-        } else {
-            let saved_providers = st_opt.map(|s| s.providers.clone()).unwrap_or_default();
-            for (idx, entry) in filtered_connected.into_iter().enumerate() {
-                let id_for_click = entry.id.clone();
-                let id_for_primary = entry.id.clone();
-                let kind_for_primary = entry.kind.clone();
-                let id_for_refresh = entry.id.clone();
-                let is_sub = entry.is_subscription;
-                let is_usable = entry.usable;
-                let is_reauthing_row =
-                    self.reauth_provider_id.as_deref() == Some(entry.id.as_str());
-                let is_refreshing_row = self.refreshing_provider_ids.contains(&entry.id);
-                let prov_dto_opt = if !is_sub {
-                    saved_providers
-                        .iter()
-                        .find(|p| p.provider_id == entry.id)
-                        .cloned()
-                } else {
-                    None
-                };
-                let prov_dto_for_edit = prov_dto_opt.clone();
-                let recovery = classify_provider_recovery(
-                    &entry.id,
-                    Some(&entry.kind),
-                    is_sub,
-                    entry.unavailable_code.as_deref(),
-                    entry.unavailable_reason.as_deref(),
-                );
-                let row_tone_bg = match recovery.tone {
-                    UnavailableBadgeTone::Network => amber_bg,
-                    _ => danger_bg,
-                };
-                let row_tone_border = match recovery.tone {
-                    UnavailableBadgeTone::Network => amber_border,
-                    _ => danger_border,
-                };
-                let row_tone_fg = match recovery.tone {
-                    UnavailableBadgeTone::Network => amber_fg,
-                    _ => rgb(pal.danger),
-                };
-
-                let badge_el: Option<AnyElement> = if !is_usable {
-                    let badge_txt = tr_str(lang, recovery.badge_zh, recovery.badge_en);
-                    let cta_txt = tr_str(lang, recovery.primary_cta_zh, recovery.primary_cta_en);
-                    let supports_relogin = recovery.supports_browser_relogin;
-                    let prefer_editor = recovery.prefer_open_editor;
-                    let show_secondary_refresh =
-                        !is_reauthing_row && (supports_relogin || prefer_editor);
-                    Some(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(6.0))
-                                    .bg(row_tone_bg)
-                                    .border_1()
-                                    .border_color(row_tone_border)
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(row_tone_fg)
-                                    .child(badge_txt),
-                            )
-                            .when(is_reauthing_row, |r| {
-                                r.child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "magpie-row-cancel-reauth-{}",
-                                            entry.id
-                                        )))
-                                        .cursor_pointer()
-                                        .h(px(26.0))
-                                        .px(px(8.0))
-                                        .rounded(px(6.0))
-                                        .bg(bg_control)
-                                        .border_1()
-                                        .border_color(border_strong)
-                                        .hover(move |s| s.bg(bg_control_hover))
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(text_pri)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.trigger_cancel_reauthenticate();
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(tr_str(lang, "登录中 · 取消", "Signing in · Cancel")),
-                                )
-                            })
-                            .when(!is_reauthing_row, |r| {
-                                let pid = id_for_primary.clone();
-                                let kind = kind_for_primary.clone();
-                                let dto_edit = prov_dto_for_edit.clone();
-                                r.child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "magpie-row-recover-btn-{}",
-                                            entry.id
-                                        )))
-                                        .cursor_pointer()
-                                        .h(px(26.0))
-                                        .px(px(9.0))
-                                        .rounded(px(6.0))
-                                        .bg(cta_bg)
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(cta_fg)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                if supports_relogin {
-                                                    this.trigger_reauthenticate_provider(
-                                                        &pid,
-                                                        Some(&kind),
-                                                    );
-                                                } else if prefer_editor {
-                                                    if let Some(ref dto) = dto_edit {
-                                                        this.open_provider_editor(dto);
-                                                        if !dto.no_key_required {
-                                                            this.active_field =
-                                                                AiProviderField::ApiKey;
-                                                        }
-                                                    } else {
-                                                        this.open_provider_for_recovery(&pid);
-                                                    }
-                                                } else {
-                                                    this.trigger_refresh_and_activate(&pid, None);
-                                                }
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(if is_refreshing_row && !supports_relogin && !prefer_editor {
-                                            tr_str(lang, "刷新中…", "Refreshing…")
-                                        } else {
-                                            cta_txt
-                                        }),
-                                )
-                            })
-                            .when(show_secondary_refresh, |r| {
-                                let pid = id_for_refresh.clone();
-                                r.child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "magpie-row-refresh-btn-{}",
-                                            entry.id
-                                        )))
-                                        .cursor_pointer()
-                                        .h(px(26.0))
-                                        .px(px(8.0))
-                                        .rounded(px(6.0))
-                                        .bg(bg_control)
-                                        .border_1()
-                                        .border_color(border_strong)
-                                        .hover(move |s| s.bg(bg_control_hover))
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(text_sec)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.trigger_refresh_and_activate(&pid, None);
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(if is_refreshing_row {
-                                            tr_str(lang, "刷新中…", "Refreshing…")
-                                        } else {
-                                            tr_str(lang, "刷新", "Refresh")
-                                        }),
-                                )
-                            })
-                            .into_any_element(),
-                    )
-                } else if entry.is_active {
-                    let badge_txt = entry
-                        .active_model
-                        .as_deref()
-                        .map(format_model_display_label)
-                        .unwrap_or_else(|| tr_str(lang, "当前默认", "Default").to_string());
-                    Some(
-                        div()
-                            .px(px(8.0))
-                            .py(px(2.5))
-                            .rounded(px(6.0))
-                            .bg(green_bg)
-                            .border_1()
-                            .border_color(green_border)
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ob.success())
-                            .child(badge_txt)
-                            .into_any_element(),
-                    )
-                } else if is_sub && entry.model_count == 0 {
-                    Some(
-                        div()
-                            .px(px(8.0))
-                            .py(px(2.5))
-                            .rounded(px(6.0))
-                            .bg(amber_bg)
-                            .border_1()
-                            .border_color(amber_border)
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(amber_fg)
-                            .child(tr_str(lang, "可获取模型", "Fetch models"))
-                            .into_any_element(),
-                    )
-                } else if entry.model_count > 0 {
-                    Some(
-                        div()
-                            .px(px(8.0))
-                            .py(px(2.5))
-                            .rounded(px(6.0))
-                            .bg(amber_bg)
-                            .border_1()
-                            .border_color(amber_border)
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(amber_fg)
-                            .child(if lang.starts_with("zh") {
-                                format!("{} 个模型", entry.model_count)
-                            } else {
-                                format!("{} models", entry.model_count)
-                            })
-                            .into_any_element(),
-                    )
-                } else {
-                    None
-                };
-
-                connected_card = connected_card.child(
-                    div()
-                        .id(SharedString::from(format!("magpie-sub-card-{}", entry.id)))
-                        .cursor_pointer()
-                        .w_full()
-                        .min_h(px(58.0))
-                        .px(px(16.0))
-                        .py(px(11.0))
-                        .when(idx > 0, |el| el.border_t_1().border_color(border_hairline))
-                        .hover(move |s| s.bg(hover_bg))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                if is_sub {
-                                    this.open_subscription_detail(&id_for_click);
-                                } else if let Some(ref dto) = prov_dto_opt {
-                                    this.open_provider_editor(dto);
-                                }
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(12.0))
-                                .child(
-                                    div()
-                                        .w(px(28.0))
-                                        .h(px(28.0))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .when(!is_usable, |el| el.opacity(0.45))
-                                        .child(render_provider_icon(
-                                            &entry.icon_key,
-                                            20.0,
-                                            text_pri,
-                                            true,
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(14.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(if is_usable {
-                                                    text_pri
-                                                } else {
-                                                    text_sec
-                                                })
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .child(entry.display_name),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .text_color(if is_usable {
-                                                    text_muted
-                                                } else {
-                                                    row_tone_fg
-                                                })
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .child(entry.subtitle),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.0))
-                                .when_some(badge_el, |row, b| row.child(b))
-                                .child(openbot_stage_icon(
-                                    OpenBotStageIcon::ChevronRight,
-                                    14.0,
-                                    text_muted,
-                                )),
-                        ),
-                );
-            }
         }
 
         // 3. Other Providers Section (`其他服务商`)
-        let categories = [
-            (AiPresetCategory::All, tr_str(lang, "全部", "All")),
-            (AiPresetCategory::Vendor, tr_str(lang, "官方", "Vendors")),
-            (AiPresetCategory::Relay, tr_str(lang, "中转", "Relays")),
-            (AiPresetCategory::Local, tr_str(lang, "本地", "Local")),
-            (AiPresetCategory::Custom, tr_str(lang, "自定义", "Custom")),
-        ];
-
-        let others_header = div()
-            .w_full()
-            .pt(px(6.0))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(text_sec)
-                    .child(tr_str(lang, "其他服务商", "Other providers")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .children(categories.into_iter().enumerate().map(|(cidx, (cat, lbl))| {
-                        let active = self.category == cat;
-                        div()
-                            .id(SharedString::from(format!("magpie-cat-filter-btn-{cidx}")))
-                            .cursor_pointer()
-                            .h(px(24.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
-                            .when(active, |el| el.bg(bg_active))
-                            .hover(move |s| if active { s } else { s.bg(hover_bg) })
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.5))
-                            .font_weight(if active {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if active { text_pri } else { text_muted })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.category = cat;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(lbl)
-                    }))
-                    .child(
-                        div()
-                            .id("magpie-add-custom-btn")
-                            .cursor_pointer()
-                            .ml(px(4.0))
-                            .h(px(26.0))
-                            .px(px(9.0))
-                            .rounded(px(7.0))
-                            .bg(bg_control)
-                            .border_1()
-                            .border_color(border_strong)
-                            .hover(move |s| s.bg(bg_control_hover))
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(text_pri)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.open_preset_editor("custom-openai");
-                                    cx.notify();
-                                }),
-                            )
-                            .child(tr_str(lang, "+ 自定义", "+ Custom")),
-                    ),
-            );
-
         let mut others_card = div()
             .w_full()
             .rounded(px(SETTINGS_CARD_RADIUS_PX))
@@ -3823,185 +3785,14 @@ impl SettingsAiProvidersSections {
             .flex()
             .flex_col();
 
-        let mut other_row_idx = 0usize;
-        for (prov_key, icon_key, name, subtitle, preset_hint) in core_other_rows {
-            let idx = other_row_idx;
-            other_row_idx += 1;
-            let key_click = prov_key.clone();
-            let name_click = name.clone();
-            let hint_click = preset_hint.clone();
-            others_card = others_card.child(
-                div()
-                    .id(SharedString::from(format!("openbot-other-prov-{}", prov_key)))
-                    .cursor_pointer()
-                    .w_full()
-                    .min_h(px(56.0))
-                    .px(px(16.0))
-                    .py(px(10.0))
-                    .when(idx > 0, |el| el.border_t_1().border_color(border_hairline))
-                    .hover(move |s| s.bg(hover_bg))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.open_other_provider_editor(
-                                &key_click,
-                                &name_click,
-                                hint_click.as_deref(),
-                            );
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(render_provider_icon(&icon_key, 20.0, text_pri, true)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(14.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(text_pri)
-                                            .child(name),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .text_color(text_muted)
-                                            .child(subtitle),
-                                    ),
-                            ),
-                    )
-                    .child(openbot_stage_icon(
-                        OpenBotStageIcon::ChevronRight,
-                        14.0,
-                        text_muted,
-                    )),
-            );
+        let mut other_idx = 0usize;
+        for def in &other_builtins {
+            others_card = others_card.child(build_builtin_row(def, other_idx, cx));
+            other_idx += 1;
         }
-
-        for p in filtered_presets {
-            let idx = other_row_idx;
-            other_row_idx += 1;
-            let pid = p.id.clone();
-            let icon_key = canonical_provider_icon_key(&p.id);
-            let title = p.short_name.unwrap_or(p.name);
-            let subtitle = if p.no_key {
-                if p.default_model.trim().is_empty() {
-                    tr_str(lang, "免 Key · 本地", "No Key · Local").to_string()
-                } else {
-                    format!("{} · {}", tr_str(lang, "免 Key", "No Key"), p.default_model)
-                }
-            } else if p.default_model.trim().is_empty() {
-                tr_str(lang, "未配置 · API Key", "Not configured · API Key").to_string()
-            } else {
-                format!("API Key · {}", p.default_model)
-            };
-            others_card = others_card.child(
-                div()
-                    .id(SharedString::from(format!("magpie-preset-card-{}", p.id)))
-                    .cursor_pointer()
-                    .w_full()
-                    .min_h(px(56.0))
-                    .px(px(16.0))
-                    .py(px(10.0))
-                    .when(idx > 0, |el| el.border_t_1().border_color(border_hairline))
-                    .hover(move |s| s.bg(hover_bg))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.open_preset_editor(&pid);
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(render_provider_icon(icon_key, 20.0, text_pri, true)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(14.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(text_pri)
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(title),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .text_color(text_muted)
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(subtitle),
-                                    ),
-                            ),
-                    )
-                    .child(openbot_stage_icon(
-                        OpenBotStageIcon::ChevronRight,
-                        14.0,
-                        text_muted,
-                    )),
-            );
-        }
-
-        if other_row_idx == 0 {
-            others_card = others_card.child(
-                div()
-                    .px(px(16.0))
-                    .py(px(16.0))
-                    .text_size(px(13.0))
-                    .text_color(text_muted)
-                    .child(tr_str(lang, "没有匹配的其他服务商", "No matching providers")),
-            );
+        if custom_in_other {
+            others_card = others_card.child(build_custom_nav_row(other_idx, cx));
+            other_idx += 1;
         }
 
         div()
@@ -4010,30 +3801,2359 @@ impl SettingsAiProvidersSections {
             .gap(px(12.0))
             .child(default_provider_card)
             .when_some(active_reauth_banner, |col, b| col.child(b))
-            .when_some(unavailable_alert_banner, |col, b| col.child(b))
             .child(connected_toolbar)
             .child(connected_card)
-            .child(others_header)
-            .child(others_card)
-            .child(settings_card(pal).child(settings_toggle_row(
-                IconName::BotRobot,
-                tr_str(
-                    lang,
-                    "无服务商时允许本地回退 (fabushi-local)",
-                    "Allow local fallback when unconfigured",
-                ),
-                None,
-                self.draft_allow_local_fallback,
-                pal,
-                |this| {
-                    this.draft_allow_local_fallback = !this.draft_allow_local_fallback;
-                    this.pending_event = Some(SettingsAiProvidersEvent::ToggleAllowLocalFallback(
-                        this.draft_allow_local_fallback,
-                    ));
-                },
-                cx,
-            )))
+            .when(other_idx > 0, |col| {
+                col.child(
+                    div()
+                        .w_full()
+                        .pt(px(6.0))
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(text_sec)
+                        .child(tr_str(lang, "其他服务商", "Other providers")),
+                )
+                .child(others_card)
+            })
             .into_any_element()
+    }
+
+    /// Screen 2 — 1:1 OpenBot Built-in Provider Detail (`服务商 > ChatGPT`, `服务商 > Grok`, etc.).
+    fn render_openbot_builtin_provider_detail(
+        &self,
+        builtin_id: &str,
+        pal: TdesktopThemePalette,
+        lang: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(def) = builtin_provider_def(builtin_id) else {
+            return self.render_openbot_providers_list(pal, lang, cx);
+        };
+        let is_zh = lang.starts_with("zh");
+        let ob = pal.openbot_palette();
+        let card_bg = Self::openbot_card_bg(pal);
+        let bg_control = ob.bg_control();
+        let bg_control_hover = ob.bg_control_hover();
+        let hover_bg = ob.hover();
+        let border_hairline = ob.border_hairline();
+        let border_strong = ob.border_strong_hairline();
+        let frame_border = ob.frame_card_border();
+        let text_pri = ob.text_primary();
+        let text_sec = ob.text_secondary();
+        let text_muted = ob.text_muted();
+        let openbot_blue = rgb(0x007CF7);
+        let openbot_blue_hover = rgb(0x168BFF);
+        let danger_bg = TdesktopThemePalette::rgba_with_alpha(pal.danger, 0.12);
+        let danger_border = TdesktopThemePalette::rgba_with_alpha(pal.danger, 0.36);
+
+        let probe = self.builtin_runtime_probe(def);
+        let accounts = self.builtin_accounts_for(def.id);
+        let is_enabled = self.provider_prefs.is_enabled(def.id);
+        let has_api_key = self.provider_prefs.has_api_key(def.id);
+        let is_connected = self.is_builtin_connected(def);
+        let runtime_missing = def.requires_download && !probe.is_ready() && !is_connected;
+        let is_default = self.effective_default_choice_id().as_deref() == Some(def.id);
+        let is_reauthing = self
+            .reauth_provider_id
+            .as_deref()
+            .is_some_and(|r| canonical_builtin_provider_id(r) == Some(def.id));
+        let is_downloading = matches!(
+            probe.phase,
+            RuntimeInstallPhase::Downloading
+                | RuntimeInstallPhase::Verifying
+                | RuntimeInstallPhase::Installing
+        );
+
+        let (dot_color, status_text): (Rgba, String) = if !is_enabled {
+            (text_muted, tr_str(lang, "已关闭", "Off").to_string())
+        } else if is_downloading {
+            let lbl = if probe.phase == RuntimeInstallPhase::Downloading {
+                if is_zh {
+                    format!("下载中 {}%", probe.progress_percent)
+                } else {
+                    format!("Downloading {}%", probe.progress_percent)
+                }
+            } else {
+                tr_str(lang, "正在安装", "Installing").to_string()
+            };
+            (openbot_blue, lbl)
+        } else if probe.phase == RuntimeInstallPhase::Failed {
+            (
+                rgb(pal.danger),
+                tr_str(lang, "下载失败", "Download failed").to_string(),
+            )
+        } else if is_reauthing {
+            (openbot_blue, tr_str(lang, "连接中", "Connecting").to_string())
+        } else if is_connected {
+            (ob.success(), tr_str(lang, "已连接", "Connected").to_string())
+        } else if runtime_missing {
+            (text_muted, tr_str(lang, "未下载", "Not downloaded").to_string())
+        } else {
+            (text_muted, tr_str(lang, "未连接", "Not connected").to_string())
+        };
+
+        let header_sub = if is_default {
+            tr_str(lang, "新助手的默认选项", "Default for new agents").to_string()
+        } else if let Some(ref ver) = probe.installed_version {
+            format!("{} · v{}", def.cli_name, ver)
+        } else {
+            tr_str(lang, def.description_zh, def.description_en).to_string()
+        };
+
+        // Detail Header (matches OpenBot `DetailHeader`)
+        let detail_header = div()
+            .w_full()
+            .py(px(6.0))
+            .flex()
+            .items_center()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .w(px(44.0))
+                    .h(px(44.0))
+                    .rounded(px(11.0))
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(frame_border)
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(render_provider_icon(def.icon_key, 24.0, text_pri, true)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(18.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(text_pri)
+                                    .child(def.display_name),
+                            )
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(bg_control)
+                                    .border_1()
+                                    .border_color(border_hairline)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(text_sec)
+                                            .child(status_text),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(text_muted)
+                            .child(header_sub),
+                    ),
+            );
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(detail_header);
+
+        // 1. Sign-in / Download Card OR Accounts Card
+        if is_enabled {
+            if runtime_missing {
+                let pid_dl = def.id.to_string();
+                let pid_cancel = def.id.to_string();
+                let size_txt = format_runtime_size_mb(probe.download_bytes);
+                let dl_desc = if let Some(ref err) = probe.error {
+                    err.clone()
+                } else if is_downloading {
+                    if probe.phase == RuntimeInstallPhase::Downloading {
+                        if is_zh {
+                            format!("正在下载 {}… {}%", def.cli_name, probe.progress_percent)
+                        } else {
+                            format!("Downloading {}… {}%", def.cli_name, probe.progress_percent)
+                        }
+                    } else {
+                        tr_str(lang, "正在校验 SHA-256 并安装运行时…", "Verifying SHA-256 & installing…")
+                            .to_string()
+                    }
+                } else if !size_txt.is_empty() {
+                    if is_zh {
+                        format!("需要下载 {} 运行时（约 {}）才能连接使用。", def.cli_name, size_txt)
+                    } else {
+                        format!("Download {} runtime (~{}) to connect.", def.cli_name, size_txt)
+                    }
+                } else if is_zh {
+                    format!("需要下载 {} 运行时才能连接使用。", def.cli_name)
+                } else {
+                    format!("Download {} runtime to connect.", def.cli_name)
+                };
+
+                let mut sign_in_card = div()
+                    .w_full()
+                    .px(px(16.0))
+                    .py(px(14.0))
+                    .rounded(px(SETTINGS_CARD_RADIUS_PX))
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(frame_border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(text_pri)
+                                            .child(if is_downloading {
+                                                tr_str(lang, "正在下载运行时", "Downloading runtime")
+                                            } else if probe.phase == RuntimeInstallPhase::Failed {
+                                                tr_str(lang, "下载失败", "Download failed")
+                                            } else {
+                                                tr_str(lang, "未下载", "Not downloaded")
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(if probe.error.is_some() {
+                                                rgb(pal.danger)
+                                            } else {
+                                                text_muted
+                                            })
+                                            .child(dl_desc),
+                                    ),
+                            )
+                            .child(if is_downloading {
+                                div()
+                                    .id("openbot-runtime-cancel-dl-btn")
+                                    .cursor_pointer()
+                                    .h(px(32.0))
+                                    .px(px(14.0))
+                                    .rounded(px(8.0))
+                                    .bg(bg_control)
+                                    .border_1()
+                                    .border_color(border_strong)
+                                    .hover(move |s| s.bg(bg_control_hover))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(text_pri)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.pending_event = Some(
+                                                SettingsAiProvidersEvent::CancelProviderRuntimeDownload {
+                                                    provider_id: pid_cancel.clone(),
+                                                },
+                                            );
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "取消", "Cancel"))
+                            } else {
+                                div()
+                                    .id("openbot-runtime-download-btn")
+                                    .cursor_pointer()
+                                    .h(px(32.0))
+                                    .px(px(14.0))
+                                    .rounded(px(8.0))
+                                    .bg(openbot_blue)
+                                    .hover(move |s| s.bg(openbot_blue_hover))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.pending_event = Some(
+                                                SettingsAiProvidersEvent::DownloadProviderRuntime {
+                                                    provider_id: pid_dl.clone(),
+                                                },
+                                            );
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if probe.phase == RuntimeInstallPhase::Failed {
+                                        tr_str(lang, "重试", "Retry")
+                                    } else {
+                                        tr_str(lang, "下载", "Download")
+                                    })
+                            }),
+                    );
+
+                if is_downloading {
+                    let frac = (probe.progress_percent as f32 / 100.0).clamp(0.04, 1.0);
+                    sign_in_card = sign_in_card.child(
+                        div()
+                            .w_full()
+                            .h(px(4.0))
+                            .rounded_full()
+                            .bg(bg_control)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(frac))
+                                    .rounded_full()
+                                    .bg(openbot_blue),
+                            ),
+                    );
+                }
+
+                col = col
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(text_sec)
+                            .child(tr_str(lang, "登录", "Sign in")),
+                    )
+                    .child(sign_in_card);
+            } else if !accounts.is_empty() {
+                // Connected Accounts Card (`账号` — N / 20 + `+ 添加账号`)
+                let count = accounts.len();
+                let pid_add = def.id.to_string();
+                let mut accts_card = div()
+                    .w_full()
+                    .rounded(px(SETTINGS_CARD_RADIUS_PX))
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(frame_border)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col();
+
+                for (idx, acct) in accounts.iter().enumerate() {
+                    let acct_id_act = acct.id.clone();
+                    let acct_id_ref = acct.id.clone();
+                    let acct_id_reauth = acct.id.clone();
+                    let acct_kind = acct.kind.clone();
+                    let title = acct
+                        .account_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&acct.label)
+                        .to_string();
+                    let sub_lbl = acct
+                        .plan
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| tr_str(lang, "本机有效凭证", "Active on this device").to_string());
+                    let is_act = acct.active;
+                    let is_ref = self.refreshing_provider_ids.contains(&acct.id);
+
+                    accts_card = accts_card.child(
+                        div()
+                            .id(SharedString::from(format!("openbot-acct-row-{idx}")))
+                            .w_full()
+                            .min_h(px(54.0))
+                            .px(px(16.0))
+                            .py(px(10.0))
+                            .when(idx > 0, |el| el.border_t_1().border_color(border_hairline))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(text_pri)
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .child(title),
+                                            )
+                                            .when(is_act, |r| {
+                                                r.child(
+                                                    div()
+                                                        .px(px(6.0))
+                                                        .py(px(1.5))
+                                                        .rounded(px(5.0))
+                                                        .bg(TdesktopThemePalette::rgba_with_alpha(
+                                                            pal.success, 0.14,
+                                                        ))
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(ob.success())
+                                                        .child(tr_str(lang, "当前", "Active")),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(text_muted)
+                                            .child(sub_lbl),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .when(!is_act, |row| {
+                                        row.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "openbot-acct-activate-{idx}"
+                                                )))
+                                                .cursor_pointer()
+                                                .h(px(28.0))
+                                                .px(px(10.0))
+                                                .rounded(px(7.0))
+                                                .bg(openbot_blue)
+                                                .hover(move |s| s.bg(openbot_blue_hover))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(0xFFFFFF))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.activate_subscription_action(
+                                                            &acct_id_act,
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(tr_str(lang, "设为当前", "Use")),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "openbot-acct-refresh-{idx}"
+                                            )))
+                                            .cursor_pointer()
+                                            .h(px(28.0))
+                                            .px(px(9.0))
+                                            .rounded(px(7.0))
+                                            .bg(bg_control)
+                                            .border_1()
+                                            .border_color(border_strong)
+                                            .hover(move |s| s.bg(bg_control_hover))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.5))
+                                            .text_color(text_sec)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.trigger_refresh_and_activate(
+                                                        &acct_id_ref,
+                                                        None,
+                                                    );
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(if is_ref {
+                                                tr_str(lang, "刷新中…", "Refreshing…")
+                                            } else {
+                                                tr_str(lang, "刷新", "Refresh")
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "openbot-acct-reauth-{idx}"
+                                            )))
+                                            .cursor_pointer()
+                                            .h(px(28.0))
+                                            .px(px(9.0))
+                                            .rounded(px(7.0))
+                                            .bg(bg_control)
+                                            .border_1()
+                                            .border_color(border_strong)
+                                            .hover(move |s| s.bg(bg_control_hover))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.5))
+                                            .text_color(text_sec)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.trigger_reauthenticate_provider(
+                                                        &acct_id_reauth,
+                                                        Some(&acct_kind),
+                                                    );
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(tr_str(lang, "重新登录", "Re-login")),
+                                    ),
+                            ),
+                    );
+                }
+
+                col = col
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(text_sec)
+                                            .child(tr_str(lang, "账号", "Accounts")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(text_muted)
+                                            .child(if is_zh {
+                                                format!("{count} / 20，每个助手使用一个账号。")
+                                            } else {
+                                                format!("{count} / 20. Each agent uses one account.")
+                                            }),
+                                    ),
+                            )
+                            .when(def.supports_oauth_accounts && count < 20, |row| {
+                                row.child(
+                                    div()
+                                        .id("openbot-add-provider-account-btn")
+                                        .cursor_pointer()
+                                        .h(px(30.0))
+                                        .px(px(11.0))
+                                        .rounded(px(8.0))
+                                        .bg(bg_control)
+                                        .border_1()
+                                        .border_color(border_strong)
+                                        .hover(move |s| s.bg(bg_control_hover))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(text_pri)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.pending_event = Some(
+                                                    SettingsAiProvidersEvent::AddProviderAccount {
+                                                        provider_id: pid_add.clone(),
+                                                    },
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "+ 添加账号", "+ Add account")),
+                                )
+                            }),
+                    )
+                    .child(accts_card);
+            } else if def.supports_oauth_accounts {
+                // Runtime ready & not connected yet -> `登录` card with blue `连接` button
+                let pid_conn = def.id.to_string();
+                let kind_hint = def.subscription_kind_hint.map(str::to_string);
+                col = col
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(text_sec)
+                            .child(tr_str(lang, "登录", "Sign in")),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(16.0))
+                            .py(px(14.0))
+                            .rounded(px(SETTINGS_CARD_RADIUS_PX))
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(frame_border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(text_pri)
+                                            .child(if is_reauthing {
+                                                tr_str(lang, "正在连接…", "Connecting…")
+                                            } else {
+                                                tr_str(lang, "未连接", "Not connected")
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(text_muted)
+                                            .child(tr_str(
+                                                lang,
+                                                def.description_zh,
+                                                def.description_en,
+                                            )),
+                                    ),
+                            )
+                            .child(if is_reauthing {
+                                div()
+                                    .id("openbot-builtin-cancel-connect-btn")
+                                    .cursor_pointer()
+                                    .h(px(32.0))
+                                    .px(px(14.0))
+                                    .rounded(px(8.0))
+                                    .bg(bg_control)
+                                    .border_1()
+                                    .border_color(border_strong)
+                                    .hover(move |s| s.bg(bg_control_hover))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(text_pri)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.trigger_cancel_reauthenticate();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "取消", "Cancel"))
+                            } else {
+                                div()
+                                    .id("openbot-builtin-connect-btn")
+                                    .cursor_pointer()
+                                    .h(px(32.0))
+                                    .px(px(14.0))
+                                    .rounded(px(8.0))
+                                    .bg(openbot_blue)
+                                    .hover(move |s| s.bg(openbot_blue_hover))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.trigger_reauthenticate_provider(
+                                                &pid_conn,
+                                                kind_hint.as_deref(),
+                                            );
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "连接", "Connect"))
+                            }),
+                    );
+            }
+        }
+
+        // 2. API Key Section (`API 密钥`) — shown when enabled & runtime ready & provider supports API key
+        if is_enabled && !runtime_missing && def.supports_api_key {
+            let pid_rm = def.id.to_string();
+            let key_console = def.key_console_url;
+            let mut key_card = div()
+                .w_full()
+                .px(px(16.0))
+                .py(px(14.0))
+                .rounded(px(SETTINGS_CARD_RADIUS_PX))
+                .bg(card_bg)
+                .border_1()
+                .border_color(frame_border)
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(text_pri)
+                                        .child(if has_api_key {
+                                            tr_str(lang, "API 密钥已配置", "API key saved")
+                                        } else {
+                                            tr_str(lang, "无密钥", "No key")
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(text_muted)
+                                        .child(tr_str(
+                                            lang,
+                                            "仅保存在本机，不会同步到云端。",
+                                            "Stored locally on this machine only — never synced to cloud.",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .when(has_api_key, |row| {
+                                    row.child(
+                                        div()
+                                            .id("openbot-builtin-rm-key-btn")
+                                            .cursor_pointer()
+                                            .h(px(30.0))
+                                            .px(px(10.0))
+                                            .rounded(px(8.0))
+                                            .bg(bg_control)
+                                            .border_1()
+                                            .border_color(border_strong)
+                                            .hover(move |s| s.bg(bg_control_hover))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(pal.danger))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.provider_prefs
+                                                        .provider_api_keys
+                                                        .remove(&pid_rm);
+                                                    this.pending_event = Some(
+                                                        SettingsAiProvidersEvent::RemoveBuiltInProviderApiKey {
+                                                            provider_id: pid_rm.clone(),
+                                                        },
+                                                    );
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(tr_str(lang, "移除", "Remove")),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("openbot-builtin-edit-key-btn")
+                                        .cursor_pointer()
+                                        .h(px(30.0))
+                                        .px(px(12.0))
+                                        .rounded(px(8.0))
+                                        .bg(bg_control)
+                                        .border_1()
+                                        .border_color(border_strong)
+                                        .hover(move |s| s.bg(bg_control_hover))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(text_pri)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.ensure_ime_controller(cx);
+                                                this.builtin_api_key_editor_open =
+                                                    !this.builtin_api_key_editor_open;
+                                                if this.builtin_api_key_editor_open {
+                                                    this.active_field =
+                                                        AiProviderField::BuiltInApiKey;
+                                                } else {
+                                                    this.builtin_api_key_draft.clear();
+                                                    this.active_field = AiProviderField::None;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(if has_api_key {
+                                            tr_str(lang, "更换密钥", "Replace key")
+                                        } else {
+                                            tr_str(lang, "添加密钥", "Add key")
+                                        }),
+                                ),
+                        ),
+                );
+
+            if self.builtin_api_key_editor_open {
+                key_card = key_card
+                    .child(self.render_input_field(
+                        "openbot-builtin-api-key-input",
+                        AiProviderField::BuiltInApiKey,
+                        "API Key",
+                        &self.builtin_api_key_draft,
+                        "sk-...",
+                        true,
+                        pal,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("openbot-builtin-save-key-btn")
+                                    .cursor_pointer()
+                                    .h(px(30.0))
+                                    .px(px(14.0))
+                                    .rounded(px(8.0))
+                                    .bg(openbot_blue)
+                                    .hover(move |s| s.bg(openbot_blue_hover))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.submit_builtin_api_key();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "保存密钥", "Save key")),
+                            )
+                            .when_some(key_console, |row, url| {
+                                let url_str = url.to_string();
+                                row.child(
+                                    div()
+                                        .id("openbot-builtin-key-console-btn")
+                                        .cursor_pointer()
+                                        .h(px(30.0))
+                                        .px(px(10.0))
+                                        .rounded(px(8.0))
+                                        .bg(bg_control)
+                                        .border_1()
+                                        .border_color(border_strong)
+                                        .hover(move |s| s.bg(bg_control_hover))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.0))
+                                        .text_color(text_sec)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.pending_event = Some(
+                                                    SettingsAiProvidersEvent::OpenExternalUrl(
+                                                        url_str.clone(),
+                                                    ),
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "获取密钥", "Get key")),
+                                )
+                            }),
+                    );
+            }
+
+            col = col
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(text_sec)
+                        .child(tr_str(lang, "API 密钥", "API key")),
+                )
+                .child(key_card);
+        }
+
+        // 3. Runtime Section (`运行时` — Version / Update / Restart)
+        if is_enabled && def.requires_download && probe.is_ready() {
+            let pid_upd = def.id.to_string();
+            let pid_restart = def.id.to_string();
+            let ver_line = match (&probe.installed_version, &probe.available_version, probe.has_update) {
+                (Some(cur), Some(avail), true) => {
+                    if is_zh {
+                        format!("v{cur} · 有 v{avail} 可用")
+                    } else {
+                        format!("v{cur} · v{avail} available")
+                    }
+                }
+                (Some(cur), _, _) => format!("v{cur}"),
+                (None, _, _) => tr_str(lang, "已就绪", "Ready").to_string(),
+            };
+            let runtime_card = div()
+                .w_full()
+                .rounded(px(SETTINGS_CARD_RADIUS_PX))
+                .bg(card_bg)
+                .border_1()
+                .border_color(frame_border)
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .w_full()
+                        .min_h(px(52.0))
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(text_pri)
+                                        .child(tr_str(lang, "版本", "Version")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(text_muted)
+                                        .child(ver_line),
+                                ),
+                        )
+                        .child(if probe.has_update {
+                            div()
+                                .id("openbot-runtime-update-btn")
+                                .cursor_pointer()
+                                .h(px(30.0))
+                                .px(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(openbot_blue)
+                                .hover(move |s| s.bg(openbot_blue_hover))
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xFFFFFF))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.pending_event = Some(
+                                            SettingsAiProvidersEvent::UpdateProviderRuntime {
+                                                provider_id: pid_upd.clone(),
+                                            },
+                                        );
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(tr_str(lang, "更新", "Update"))
+                        } else {
+                            div()
+                                .id("openbot-runtime-check-btn")
+                                .cursor_pointer()
+                                .h(px(30.0))
+                                .px(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(bg_control)
+                                .border_1()
+                                .border_color(border_strong)
+                                .hover(move |s| s.bg(bg_control_hover))
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.0))
+                                .text_color(text_sec)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.pending_event =
+                                            Some(SettingsAiProvidersEvent::ProbeProviderRuntimes);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(tr_str(lang, "检查更新", "Check updates"))
+                        }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_h(px(52.0))
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .border_t_1()
+                        .border_color(border_hairline)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(text_pri)
+                                        .child(tr_str(lang, "重启", "Restart")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(text_muted)
+                                        .child(if is_zh {
+                                            format!("重启 {} 运行时并重新检测连接状态", def.cli_name)
+                                        } else {
+                                            format!("Restart {} runtime and re-probe status", def.cli_name)
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("openbot-runtime-restart-btn")
+                                .cursor_pointer()
+                                .h(px(30.0))
+                                .px(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(bg_control)
+                                .border_1()
+                                .border_color(border_strong)
+                                .hover(move |s| s.bg(bg_control_hover))
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(text_pri)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.pending_event = Some(
+                                            SettingsAiProvidersEvent::RestartProviderRuntime {
+                                                provider_id: pid_restart.clone(),
+                                            },
+                                        );
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(tr_str(lang, "重启", "Restart")),
+                        ),
+                );
+
+            col = col
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(text_sec)
+                        .child(tr_str(lang, "运行时", "Runtime")),
+                )
+                .child(runtime_card);
+        }
+
+        // 4. Models Section (`模型` — search + blue visibility toggle switches matching OpenBot `image_3.png`)
+        let all_models = self.builtin_models_for(def);
+        if is_enabled && !runtime_missing && !all_models.is_empty() {
+            let total_models = all_models.len();
+            let shown_models = all_models
+                .iter()
+                .filter(|m| self.model_visibility.is_model_visible(def.id, m))
+                .count();
+            let all_hidden = shown_models == 0;
+            let mq = self.provider_model_search.trim().to_ascii_lowercase();
+            let filtered_models: Vec<String> = all_models
+                .iter()
+                .filter(|m| {
+                    mq.is_empty()
+                        || m.to_ascii_lowercase().contains(&mq)
+                        || format_model_display_label(m)
+                            .to_ascii_lowercase()
+                            .contains(&mq)
+                })
+                .cloned()
+                .collect();
+
+            let pid_reset = def.id.to_string();
+            let pid_toggle_all = def.id.to_string();
+            let all_models_for_toggle = all_models.clone();
+            let first_acct_for_fetch = accounts.first().map(|a| a.id.clone());
+
+            let model_search_focused = self.active_field == AiProviderField::ProviderModelSearch;
+            let model_search_preedit = if model_search_focused {
+                self.ime_controller
+                    .as_ref()
+                    .and_then(|c| c.read(cx).ime_preedit.clone())
+            } else {
+                None
+            };
+
+            let mut models_card = div()
+                .w_full()
+                .rounded(px(SETTINGS_CARD_RADIUS_PX))
+                .bg(card_bg)
+                .border_1()
+                .border_color(frame_border)
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .border_b_1()
+                        .border_color(border_hairline)
+                        .child(
+                            div()
+                                .id("openbot-provider-model-search-input")
+                                .cursor_text()
+                                .w_full()
+                                .h(px(32.0))
+                                .px(px(10.0))
+                                .rounded(px(8.0))
+                                .bg(bg_control)
+                                .border_1()
+                                .border_color(if model_search_focused {
+                                    text_muted
+                                } else {
+                                    border_hairline
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.ensure_ime_controller(cx);
+                                        this.active_field = AiProviderField::ProviderModelSearch;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(openbot_stage_icon(
+                                    OpenBotStageIcon::Search,
+                                    13.0,
+                                    text_muted,
+                                ))
+                                .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                                    render_ime_text_preview(
+                                        &self.provider_model_search,
+                                        model_search_preedit.as_deref(),
+                                        tr_str(lang, "搜索模型", "Search models"),
+                                        model_search_focused,
+                                        false,
+                                        pal.text_primary,
+                                        pal,
+                                    ),
+                                )),
+                        ),
+                );
+
+            for (idx, mid) in filtered_models.iter().enumerate() {
+                let is_vis = self.model_visibility.is_model_visible(def.id, mid);
+                let display = format_model_display_label(mid);
+                let pid_sw = def.id.to_string();
+                let mid_sw = mid.clone();
+                models_card = models_card.child(
+                    div()
+                        .id(SharedString::from(format!("openbot-model-vis-row-{idx}")))
+                        .w_full()
+                        .min_h(px(48.0))
+                        .px(px(16.0))
+                        .py(px(8.0))
+                        .when(idx > 0, |el| el.border_t_1().border_color(border_hairline))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if is_vis { text_pri } else { text_muted })
+                                                .child(display.clone()),
+                                        )
+                                        .when(idx == 0 && mq.is_empty(), |r| {
+                                            r.child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(ob.bg_control_active())
+                                                    .text_size(px(10.5))
+                                                    .text_color(text_muted)
+                                                    .child(tr_str(lang, "默认", "Default")),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(text_muted)
+                                        .child(mid.clone()),
+                                ),
+                        )
+                        .child(Self::render_openbot_switch(
+                            SharedString::from(format!("openbot-model-sw-{idx}")),
+                            is_vis,
+                            pal,
+                            move |this, _| {
+                                let next = !is_vis;
+                                this.model_visibility
+                                    .set_model_visible(&pid_sw, &mid_sw, next);
+                                this.pending_event = Some(
+                                    SettingsAiProvidersEvent::SetProviderModelVisible {
+                                        provider_id: pid_sw.clone(),
+                                        model_id: mid_sw.clone(),
+                                        visible: next,
+                                    },
+                                );
+                            },
+                            cx,
+                        )),
+                );
+            }
+
+            if filtered_models.is_empty() {
+                models_card = models_card.child(
+                    div()
+                        .px(px(16.0))
+                        .py(px(16.0))
+                        .text_size(px(12.5))
+                        .text_color(text_muted)
+                        .child(tr_str(lang, "没有匹配的模型", "No matching models")),
+                );
+            }
+
+            col = col
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(text_sec)
+                                        .child(tr_str(lang, "模型", "Models")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(text_muted)
+                                        .child(if is_zh {
+                                            format!("{total_models} 个模型中有 {shown_models} 个显示在模型选择器中。")
+                                        } else {
+                                            format!("{shown_models} of {total_models} models shown in the model picker.")
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .when_some(first_acct_for_fetch, |row, sid| {
+                                    row.child(
+                                        div()
+                                            .id("openbot-models-fetch-live-btn")
+                                            .cursor_pointer()
+                                            .h(px(28.0))
+                                            .px(px(10.0))
+                                            .rounded(px(7.0))
+                                            .bg(bg_control)
+                                            .border_1()
+                                            .border_color(border_strong)
+                                            .hover(move |s| s.bg(bg_control_hover))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.5))
+                                            .text_color(text_sec)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.loading = true;
+                                                    this.pending_event = Some(
+                                                        SettingsAiProvidersEvent::FetchSubscriptionModels(
+                                                            sid.clone(),
+                                                        ),
+                                                    );
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(tr_str(lang, "同步模型", "Fetch models")),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("openbot-models-reset-btn")
+                                        .cursor_pointer()
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .rounded(px(7.0))
+                                        .bg(bg_control)
+                                        .border_1()
+                                        .border_color(border_strong)
+                                        .hover(move |s| s.bg(bg_control_hover))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.5))
+                                        .text_color(text_sec)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.model_visibility.reset_provider(&pid_reset);
+                                                this.pending_event = Some(
+                                                    SettingsAiProvidersEvent::ResetProviderModelsVisibility {
+                                                        provider_id: pid_reset.clone(),
+                                                    },
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "重置", "Reset")),
+                                )
+                                .child(
+                                    div()
+                                        .id("openbot-models-toggle-all-btn")
+                                        .cursor_pointer()
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .rounded(px(7.0))
+                                        .bg(bg_control)
+                                        .border_1()
+                                        .border_color(border_strong)
+                                        .hover(move |s| s.bg(bg_control_hover))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.5))
+                                        .text_color(text_sec)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let make_visible = all_hidden;
+                                                if make_visible {
+                                                    this.model_visibility
+                                                        .show_all(&pid_toggle_all);
+                                                } else {
+                                                    this.model_visibility.hide_all(
+                                                        &pid_toggle_all,
+                                                        &all_models_for_toggle,
+                                                    );
+                                                }
+                                                this.pending_event = Some(
+                                                    SettingsAiProvidersEvent::SetAllProviderModelsVisible {
+                                                        provider_id: pid_toggle_all.clone(),
+                                                        model_ids: all_models_for_toggle.clone(),
+                                                        visible: make_visible,
+                                                    },
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(if all_hidden {
+                                            tr_str(lang, "全部显示", "Show all")
+                                        } else {
+                                            tr_str(lang, "全部隐藏", "Hide all")
+                                        }),
+                                ),
+                        ),
+                )
+                .child(models_card);
+        }
+
+        // 5. Usage / Enable Section (`使用` — Set default + Use toggle)
+        let pid_def = def.id.to_string();
+        let pid_en = def.id.to_string();
+        let mut usage_card = div()
+            .w_full()
+            .rounded(px(SETTINGS_CARD_RADIUS_PX))
+            .bg(card_bg)
+            .border_1()
+            .border_color(frame_border)
+            .overflow_hidden()
+            .flex()
+            .flex_col();
+
+        if is_connected {
+            usage_card = usage_card.child(
+                div()
+                    .w_full()
+                    .min_h(px(52.0))
+                    .px(px(16.0))
+                    .py(px(10.0))
+                    .border_b_1()
+                    .border_color(border_hairline)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(text_pri)
+                                    .child(tr_str(lang, "设为默认", "Default provider")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(text_muted)
+                                    .child(if is_zh {
+                                        format!("新助手默认使用 {}。", def.display_name)
+                                    } else {
+                                        format!("New agents use {} by default.", def.display_name)
+                                    }),
+                            ),
+                    )
+                    .child(if is_default {
+                        div()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(7.0))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(pal.success, 0.14))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.success())
+                            .child(tr_str(lang, "当前默认", "Default"))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("openbot-builtin-set-default-btn")
+                            .cursor_pointer()
+                            .h(px(30.0))
+                            .px(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(bg_control)
+                            .border_1()
+                            .border_color(border_strong)
+                            .hover(move |s| s.bg(bg_control_hover))
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(text_pri)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.provider_prefs.default_provider = pid_def.clone();
+                                    this.pending_event = Some(
+                                        SettingsAiProvidersEvent::SetDefaultBuiltInProvider {
+                                            provider_id: pid_def.clone(),
+                                        },
+                                    );
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tr_str(lang, "设为默认", "Set as default"))
+                            .into_any_element()
+                    }),
+            );
+        }
+
+        usage_card = usage_card.child(
+            div()
+                .w_full()
+                .min_h(px(52.0))
+                .px(px(16.0))
+                .py(px(10.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(text_pri)
+                                .child(if is_zh {
+                                    format!("使用 {}", def.display_name)
+                                } else {
+                                    format!("Use {}", def.display_name)
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(text_muted)
+                                .child(tr_str(
+                                    lang,
+                                    "关闭后将从模型选择器中隐藏该服务商。",
+                                    "Turn off to hide this provider from model pickers.",
+                                )),
+                        ),
+                )
+                .child(Self::render_openbot_switch(
+                    "openbot-builtin-enabled-sw",
+                    is_enabled,
+                    pal,
+                    move |this, _| {
+                        let next = !is_enabled;
+                        this.provider_prefs.set_enabled(&pid_en, next);
+                        this.pending_event = Some(
+                            SettingsAiProvidersEvent::SetBuiltInProviderEnabled {
+                                provider_id: pid_en.clone(),
+                                enabled: next,
+                            },
+                        );
+                    },
+                    cx,
+                )),
+        );
+
+        col = col
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(text_sec)
+                    .child(tr_str(lang, "使用", "Use")),
+            )
+            .child(usage_card);
+
+        // 6. Danger Zone (`删除运行时`) — shown whenever our app downloaded a managed copy
+        if probe.is_managed_copy {
+            let pid_rm_rt = def.id.to_string();
+            let size_label = format_runtime_size_mb(probe.managed_size_bytes);
+            col = col.child(
+                div()
+                    .w_full()
+                    .mt(px(4.0))
+                    .px(px(16.0))
+                    .py(px(14.0))
+                    .rounded(px(SETTINGS_CARD_RADIUS_PX))
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(pal.danger))
+                                    .child(tr_str(lang, "删除运行时", "Delete runtime")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(text_sec)
+                                    .child(if !size_label.is_empty() {
+                                        if is_zh {
+                                            format!("移除已下载的 {} 副本（约 {}），释放本地磁盘空间。", def.cli_name, size_label)
+                                        } else {
+                                            format!("Remove downloaded {} runtime (~{}) to free disk space.", def.cli_name, size_label)
+                                        }
+                                    } else if is_zh {
+                                        format!("移除已下载的 {} 本地运行时副本。", def.cli_name)
+                                    } else {
+                                        format!("Remove the downloaded {} runtime copy.", def.cli_name)
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("openbot-runtime-delete-btn")
+                            .cursor_pointer()
+                            .h(px(30.0))
+                            .px(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(bg_control)
+                            .border_1()
+                            .border_color(danger_border)
+                            .hover(move |s| s.bg(hover_bg))
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(pal.danger))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.pending_event = Some(
+                                        SettingsAiProvidersEvent::RemoveProviderRuntime {
+                                            provider_id: pid_rm_rt.clone(),
+                                        },
+                                    );
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tr_str(lang, "删除运行时", "Delete")),
+                    ),
+            );
+        }
+
+        col.into_any_element()
+    }
+
+    /// Screen 3 — 1:1 OpenBot Custom Providers (`服务商 > 自定义服务商`) managing all API-key
+    /// and OpenAI/Anthropic/Gemini-compatible / local Ollama / LM Studio endpoints.
+    fn render_openbot_custom_providers_page(
+        &self,
+        pal: TdesktopThemePalette,
+        lang: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ob = pal.openbot_palette();
+        let card_bg = Self::openbot_card_bg(pal);
+        let bg_control = ob.bg_control();
+        let bg_control_hover = ob.bg_control_hover();
+        let bg_active = ob.bg_control_active();
+        let hover_bg = ob.hover();
+        let border_hairline = ob.border_hairline();
+        let border_strong = ob.border_strong_hairline();
+        let frame_border = ob.frame_card_border();
+        let text_pri = ob.text_primary();
+        let text_sec = ob.text_secondary();
+        let text_muted = ob.text_muted();
+        let openbot_blue = rgb(0x007CF7);
+        let openbot_blue_hover = rgb(0x168BFF);
+
+        let custom_endpoints = self.custom_endpoint_providers();
+
+        let header = div()
+            .w_full()
+            .py(px(4.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .w(px(40.0))
+                            .h(px(40.0))
+                            .rounded(px(10.0))
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(frame_border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(render_provider_icon("generic", 20.0, text_pri, false)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(17.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(text_pri)
+                                    .child(tr_str(lang, "自定义服务商", "Custom provider")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(text_muted)
+                                    .child(tr_str(
+                                        lang,
+                                        "配置 OpenAI / Anthropic / Gemini 兼容 API 密钥与本地 Ollama / LM Studio 端点。",
+                                        "Configure OpenAI / Anthropic / Gemini API-key and local Ollama / LM Studio endpoints.",
+                                    )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("openbot-custom-add-endpoint-btn")
+                    .cursor_pointer()
+                    .h(px(32.0))
+                    .px(px(14.0))
+                    .rounded(px(8.0))
+                    .bg(openbot_blue)
+                    .hover(move |s| s.bg(openbot_blue_hover))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xFFFFFF))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_new_custom_provider_with_preset(&CUSTOM_API_KEY_PRESETS[0]);
+                            cx.notify();
+                        }),
+                    )
+                    .child(tr_str(lang, "+ 添加端点", "+ Add endpoint")),
+            );
+
+        let mut list_card = div()
+            .w_full()
+            .rounded(px(SETTINGS_CARD_RADIUS_PX))
+            .bg(card_bg)
+            .border_1()
+            .border_color(frame_border)
+            .overflow_hidden()
+            .flex()
+            .flex_col();
+
+        if custom_endpoints.is_empty() {
+            list_card = list_card.child(
+                div()
+                    .px(px(16.0))
+                    .py(px(18.0))
+                    .text_size(px(13.0))
+                    .text_color(text_muted)
+                    .child(tr_str(
+                        lang,
+                        "尚未配置任何 API 密钥或自定义端点。点击右上角「+ 添加端点」开始配置。",
+                        "No API-key or custom endpoints configured yet. Click + Add endpoint above.",
+                    )),
+            );
+        } else {
+            for (idx, prov) in custom_endpoints.iter().enumerate() {
+                let prov_edit = prov.clone();
+                let pid_probe = prov.provider_id.clone();
+                let mdl_probe = opt_non_empty(&prov.default_model);
+                let pid_del = prov.provider_id.clone();
+                let icon_key = canonical_provider_icon_key(
+                    prov.preset_id.as_deref().unwrap_or(&prov.provider_id),
+                );
+                let title = if prov.name.trim().is_empty() {
+                    prov.provider_id.clone()
+                } else {
+                    prov.name.trim().to_string()
+                };
+                let key_part = if prov.no_key_required {
+                    tr_str(lang, "免 Key", "No key").to_string()
+                } else {
+                    prov.masked_key
+                        .clone()
+                        .unwrap_or_else(|| tr_str(lang, "已保存密钥", "Key saved").to_string())
+                };
+                let url_part = prov
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("-");
+                let sub_line = format!(
+                    "{} · {} · {}",
+                    format_protocol_label(&prov.api_mode, lang),
+                    if prov.default_model.trim().is_empty() {
+                        url_part
+                    } else {
+                        prov.default_model.trim()
+                    },
+                    key_part
+                );
+
+                list_card = list_card.child(
+                    div()
+                        .id(SharedString::from(format!("openbot-custom-row-{idx}")))
+                        .w_full()
+                        .min_h(px(58.0))
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .when(idx > 0, |el| el.border_t_1().border_color(border_hairline))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(render_provider_icon(icon_key, 20.0, text_pri, true))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(14.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(text_pri)
+                                                        .child(title),
+                                                )
+                                                .when(prov.is_active, |r| {
+                                                    r.child(
+                                                        div()
+                                                            .px(px(6.0))
+                                                            .py(px(1.5))
+                                                            .rounded(px(5.0))
+                                                            .bg(TdesktopThemePalette::rgba_with_alpha(
+                                                                pal.success, 0.14,
+                                                            ))
+                                                            .text_size(px(10.5))
+                                                            .text_color(ob.success())
+                                                            .child(tr_str(lang, "当前", "Active")),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(text_muted)
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .child(sub_line),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("openbot-custom-edit-{idx}")))
+                                        .cursor_pointer()
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .rounded(px(7.0))
+                                        .bg(bg_control)
+                                        .border_1()
+                                        .border_color(border_strong)
+                                        .hover(move |s| s.bg(bg_control_hover))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.5))
+                                        .text_color(text_pri)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.open_provider_editor(&prov_edit);
+                                                this.custom_providers_page_open = true;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "编辑", "Edit")),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("openbot-custom-probe-{idx}")))
+                                        .cursor_pointer()
+                                        .h(px(28.0))
+                                        .px(px(9.0))
+                                        .rounded(px(7.0))
+                                        .bg(bg_control)
+                                        .border_1()
+                                        .border_color(border_strong)
+                                        .hover(move |s| s.bg(bg_control_hover))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.5))
+                                        .text_color(text_sec)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.pending_event = Some(
+                                                    SettingsAiProvidersEvent::ProbeProvider {
+                                                        provider_id: pid_probe.clone(),
+                                                        model: mdl_probe.clone(),
+                                                    },
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "测试", "Test")),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("openbot-custom-del-{idx}")))
+                                        .cursor_pointer()
+                                        .h(px(28.0))
+                                        .px(px(9.0))
+                                        .rounded(px(7.0))
+                                        .bg(bg_control)
+                                        .border_1()
+                                        .border_color(border_strong)
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(pal.danger))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.pending_event = Some(
+                                                    SettingsAiProvidersEvent::DeleteProvider(
+                                                        pid_del.clone(),
+                                                    ),
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "删除", "Delete")),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(header)
+            .child(list_card);
+
+        // Inline Custom Endpoint Editor Card (with quick API-key presets + unlocked protocol + live /models fetch)
+        if self.editor_open {
+            let protocols = [
+                "chat_completions",
+                "codex_responses",
+                "anthropic_messages",
+                "gemini_generate_content",
+            ];
+            let editor_card = div()
+                .w_full()
+                .p(px(16.0))
+                .rounded(px(SETTINGS_CARD_RADIUS_PX))
+                .bg(card_bg)
+                .border_1()
+                .border_color(frame_border)
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(14.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_pri)
+                                .child(if self.editing_existing_provider_id.is_some() {
+                                    tr_str(lang, "编辑自定义服务商", "Edit custom endpoint")
+                                } else {
+                                    tr_str(lang, "添加自定义服务商 (API Key / 本地)", "Add custom endpoint (API Key / Local)")
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("openbot-custom-editor-close-btn")
+                                .cursor_pointer()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .hover(move |s| s.bg(hover_bg))
+                                .text_size(px(12.0))
+                                .text_color(text_muted)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.editor_open = false;
+                                        this.editing_existing_provider_id = None;
+                                        this.active_field = AiProviderField::None;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(tr_str(lang, "收起", "Close")),
+                        ),
+                )
+                // Quick API-Key / Local Presets strip
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(text_muted)
+                                .child(tr_str(lang, "快速模板", "Quick presets")),
+                        )
+                        .child(div().flex().flex_wrap().gap(px(6.0)).children(
+                            CUSTOM_API_KEY_PRESETS.iter().enumerate().map(|(pidx, preset)| {
+                                let active = self.draft_provider_id == preset.id;
+                                let p_copy = *preset;
+                                div()
+                                    .id(SharedString::from(format!("openbot-custom-preset-{pidx}")))
+                                    .cursor_pointer()
+                                    .px(px(9.0))
+                                    .py(px(4.5))
+                                    .rounded(px(7.0))
+                                    .bg(if active { openbot_blue } else { bg_control })
+                                    .border_1()
+                                    .border_color(if active { openbot_blue } else { border_strong })
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if active { rgb(0xFFFFFF) } else { text_sec })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.open_new_custom_provider_with_preset(&p_copy);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(tr_str(lang, preset.label_zh, preset.label_en))
+                            }),
+                        )),
+                )
+                // Unlocked Protocol Selector
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(text_muted)
+                                .child(tr_str(lang, "接口协议", "API Protocol")),
+                        )
+                        .child(div().flex().flex_wrap().gap(px(6.0)).children(
+                            protocols.into_iter().enumerate().map(|(idx, proto)| {
+                                let active = self.draft_api_mode == proto;
+                                let p_str = proto.to_string();
+                                div()
+                                    .id(SharedString::from(format!("openbot-custom-proto-{idx}")))
+                                    .cursor_pointer()
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .bg(if active { bg_active } else { bg_control })
+                                    .border_1()
+                                    .border_color(if active { openbot_blue } else { border_strong })
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if active { text_pri } else { text_sec })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.draft_api_mode = p_str.clone();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(format_protocol_label(proto, lang))
+                            }),
+                        )),
+                )
+                .child(self.render_input_field(
+                    "magpie-field-provider-id",
+                    AiProviderField::ProviderId,
+                    tr_str(lang, "端点 ID", "Endpoint ID"),
+                    &self.draft_provider_id,
+                    "deepseek / openai-api / ollama",
+                    false,
+                    pal,
+                    cx,
+                ))
+                .child(self.render_input_field(
+                    "magpie-field-display-name",
+                    AiProviderField::DisplayName,
+                    tr_str(lang, "名称", "Display Name"),
+                    &self.draft_name,
+                    "OpenAI API",
+                    false,
+                    pal,
+                    cx,
+                ))
+                .child(self.render_input_field(
+                    "magpie-field-base-url",
+                    AiProviderField::BaseUrl,
+                    "Base URL",
+                    &self.draft_base_url,
+                    "https://api.openai.com/v1",
+                    false,
+                    pal,
+                    cx,
+                ))
+                // Keyless toggle row
+                .child(
+                    div()
+                        .w_full()
+                        .py(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(text_sec)
+                                .child(tr_str(
+                                    lang,
+                                    "无需 API 密钥（本地 Ollama / LM Studio）",
+                                    "No API key required (local Ollama / LM Studio)",
+                                )),
+                        )
+                        .child(Self::render_openbot_switch(
+                            "openbot-custom-no-key-sw",
+                            self.draft_no_key,
+                            pal,
+                            |this, _| {
+                                this.draft_no_key = !this.draft_no_key;
+                            },
+                            cx,
+                        )),
+                )
+                .when(!self.draft_no_key, |el| {
+                    let ph = if self.draft_editing_has_key {
+                        tr_str(lang, "已保存密钥 · 留空保持不变", "Key saved · leave blank to keep")
+                    } else {
+                        "sk-..."
+                    };
+                    el.child(self.render_input_field(
+                        "magpie-field-api-key",
+                        AiProviderField::ApiKey,
+                        "API Key",
+                        &self.draft_api_key,
+                        ph,
+                        true,
+                        pal,
+                        cx,
+                    ))
+                })
+                // Model input + live Discover Models (`/models`) button
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_end()
+                                .gap(px(8.0))
+                                .child(div().flex_1().child(self.render_input_field(
+                                    "magpie-field-model",
+                                    AiProviderField::Model,
+                                    tr_str(lang, "默认模型", "Default Model"),
+                                    &self.draft_model,
+                                    "gpt-5 / deepseek-chat",
+                                    false,
+                                    pal,
+                                    cx,
+                                )))
+                                .child(
+                                    div()
+                                        .id("openbot-custom-fetch-models-btn")
+                                        .cursor_pointer()
+                                        .h(px(36.0))
+                                        .px(px(12.0))
+                                        .rounded(px(8.0))
+                                        .bg(bg_control)
+                                        .border_1()
+                                        .border_color(border_strong)
+                                        .hover(move |s| s.bg(bg_control_hover))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(text_pri)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                if this.draft_base_url.trim().is_empty() {
+                                                    this.error_message = Some(
+                                                        tr_str(
+                                                            &this.language_id,
+                                                            "请先填写 Base URL 再获取模型列表",
+                                                            "Enter Base URL first to discover models",
+                                                        )
+                                                        .to_string(),
+                                                    );
+                                                } else {
+                                                    this.discovering_custom_models = true;
+                                                    this.error_message = None;
+                                                    this.pending_event = Some(
+                                                        SettingsAiProvidersEvent::DiscoverCustomEndpointModels {
+                                                            base_url: this.draft_base_url.trim().to_string(),
+                                                            api_key: this.draft_api_key.trim().to_string(),
+                                                            api_mode: this.draft_api_mode.clone(),
+                                                        },
+                                                    );
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(if self.discovering_custom_models {
+                                            tr_str(lang, "获取中…", "Fetching…")
+                                        } else {
+                                            tr_str(lang, "获取模型", "Fetch models")
+                                        }),
+                                ),
+                        )
+                        .when(!self.discovered_custom_models.is_empty(), |box_el| {
+                            box_el.child(div().flex().flex_wrap().gap(px(5.0)).children(
+                                self.discovered_custom_models
+                                    .iter()
+                                    .take(24)
+                                    .enumerate()
+                                    .map(|(midx, mdl)| {
+                                        let act = self.draft_model == *mdl;
+                                        let m_val = mdl.clone();
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "openbot-custom-disc-model-{midx}"
+                                            )))
+                                            .cursor_pointer()
+                                            .px(px(8.0))
+                                            .py(px(3.5))
+                                            .rounded(px(6.0))
+                                            .bg(if act { bg_active } else { bg_control })
+                                            .border_1()
+                                            .border_color(if act {
+                                                openbot_blue
+                                            } else {
+                                                border_strong
+                                            })
+                                            .text_size(px(11.0))
+                                            .text_color(if act { text_pri } else { text_sec })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.draft_model = m_val.clone();
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(mdl.clone())
+                                    }),
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .pt(px(4.0))
+                        .child(
+                            div()
+                                .id("magpie-save-provider-btn")
+                                .cursor_pointer()
+                                .h(px(34.0))
+                                .px(px(16.0))
+                                .rounded(px(8.0))
+                                .bg(openbot_blue)
+                                .hover(move |s| s.bg(openbot_blue_hover))
+                                .flex()
+                                .items_center()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xFFFFFF))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.submit_provider_form();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(tr_str(lang, "保存并启用", "Save & Activate")),
+                        ),
+                );
+            col = col.child(editor_card);
+        }
+
+        col.into_any_element()
     }
 
     fn render_provider_editor(
@@ -5178,133 +7298,84 @@ impl Render for SettingsAiProvidersSections {
 
         let text_pri = ob.text_primary();
         let text_muted = ob.text_muted();
-        let bg_control = ob.bg_control();
-        let bg_surface = ob.bg_surface();
-        let border_hairline = ob.border_hairline();
-        let border_strong = ob.border_strong_hairline();
         let hover_bg = ob.hover();
 
-        let sub_tabs = [
-            (
-                0usize,
-                AiProvidersTab::Overview,
-                tr_str(&lang, "服务商", "Providers"),
-            ),
-            (
-                1usize,
-                AiProvidersTab::Routing,
-                tr_str(&lang, "路由组", "Routing"),
-            ),
-            (
-                2usize,
-                AiProvidersTab::PrivacyImport,
-                tr_str(&lang, "脱敏与导入", "Privacy & Import"),
-            ),
-        ];
         let has_banners = self.error_message.is_some()
             || self.status_message.is_some()
             || self.probe_result.is_some();
 
-        settings_container(pal)
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .pb(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(24.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(text_pri)
-                            .child(tr_str(&lang, "服务商", "Providers")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .p(px(2.0))
-                                    .rounded(px(9.0))
-                                    .bg(bg_control)
-                                    .border_1()
-                                    .border_color(border_hairline)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .children(sub_tabs.into_iter().map(|(idx, t, label)| {
-                                        let active = self.tab == t;
-                                        div()
-                                            .id(SharedString::from(format!("magpie-subtab-{}", idx)))
-                                            .cursor_pointer()
-                                            .h(px(26.0))
-                                            .px(px(10.0))
-                                            .rounded(px(7.0))
-                                            .when(active, |el| {
-                                                el.bg(bg_surface)
-                                                    .border_1()
-                                                    .border_color(border_strong)
-                                            })
-                                            .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(12.0))
-                                            .font_weight(if active {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(if active { text_pri } else { text_muted })
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.tab = t;
-                                                    this.close_detail_view();
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(label.to_string())
-                                    })),
-                            )
-                            .when(self.tab != AiProvidersTab::Overview, |row| {
-                                row.child(
-                                    div()
-                                        .id("magpie-refresh-state-btn")
-                                        .cursor_pointer()
-                                        .h(px(30.0))
-                                        .px(px(10.0))
-                                        .rounded(px(8.0))
-                                        .bg(bg_control)
-                                        .border_1()
-                                        .border_color(border_strong)
-                                        .hover(move |s| s.bg(hover_bg))
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(12.0))
-                                        .text_color(text_pri)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.loading = true;
-                                                this.pending_event =
-                                                    Some(SettingsAiProvidersEvent::RefreshState);
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(if self.loading {
-                                            tr_str(&lang, "同步中...", "Syncing...")
-                                        } else {
-                                            tr_str(&lang, "刷新", "Refresh")
-                                        }),
-                                )
-                            }),
-                    ),
+        let detail_title: Option<String> = if self.tab != AiProvidersTab::Overview {
+            None
+        } else if self.custom_providers_page_open {
+            Some(tr_str(&lang, "自定义服务商", "Custom provider").to_string())
+        } else if let Some(ref bid) = self.selected_builtin_provider_id {
+            Some(
+                builtin_provider_def(bid)
+                    .map(|d| d.display_name.to_string())
+                    .unwrap_or_else(|| bid.clone()),
             )
+        } else {
+            None
+        };
+
+        let header = if let Some(sub_title) = detail_title {
+            div()
+                .w_full()
+                .pb(px(2.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("openbot-providers-breadcrumb-root")
+                        .cursor_pointer()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .ml(px(-6.0))
+                        .rounded(px(6.0))
+                        .hover(move |s| s.bg(hover_bg))
+                        .text_size(px(22.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(text_muted)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.close_detail_view();
+                                cx.notify();
+                            }),
+                        )
+                        .child(tr_str(&lang, "服务商", "Providers")),
+                )
+                .child(openbot_stage_icon(
+                    OpenBotStageIcon::ChevronRight,
+                    16.0,
+                    text_muted,
+                ))
+                .child(
+                    div()
+                        .text_size(px(22.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(text_pri)
+                        .child(sub_title),
+                )
+        } else {
+            div()
+                .w_full()
+                .pb(px(2.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(24.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(text_pri)
+                        .child(tr_str(&lang, "服务商", "Providers")),
+                )
+        };
+
+        settings_container(pal)
+            .child(header)
             .when(has_banners, |col| {
                 col.child(self.render_status_banners(pal, &lang, cx))
             })
@@ -5954,5 +8025,88 @@ mod tests {
         assert!(view.status_message.is_none());
         assert!(view.error_message.is_none());
         assert!(view.probe_result.is_none());
+    }
+
+    #[std::prelude::v1::test]
+    fn openbot_providers_catalog_grouping_runtimes_visibility_and_custom_presets() {
+        use crate::views::settings::sections::openbot_providers_catalog::{
+            canonical_builtin_provider_id, CUSTOM_API_KEY_PRESETS, OPENBOT_BUILTIN_PROVIDERS,
+        };
+
+        assert_eq!(OPENBOT_BUILTIN_PROVIDERS.len(), 17);
+        assert_eq!(OPENBOT_BUILTIN_PROVIDERS[0].id, "codex");
+        assert_eq!(OPENBOT_BUILTIN_PROVIDERS[0].display_name, "ChatGPT");
+        assert_eq!(OPENBOT_BUILTIN_PROVIDERS[1].id, "claude");
+        assert_eq!(OPENBOT_BUILTIN_PROVIDERS[2].id, "grok");
+        assert_eq!(OPENBOT_BUILTIN_PROVIDERS[3].id, "opencode");
+        assert_eq!(OPENBOT_BUILTIN_PROVIDERS[4].id, "antigravity");
+
+        assert_eq!(canonical_builtin_provider_id("codex_chatgpt"), Some("codex"));
+        assert_eq!(canonical_builtin_provider_id("codex:alice@example.com"), Some("codex"));
+        assert_eq!(canonical_builtin_provider_id("claude_code"), Some("claude"));
+        assert_eq!(canonical_builtin_provider_id("gemini_code_assist"), Some("antigravity"));
+        assert_eq!(canonical_builtin_provider_id("custom-endpoint"), None);
+
+        // Custom API-key presets include OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, Ollama, LM Studio
+        for expected in ["openai-api", "anthropic-api", "gemini-api", "deepseek", "openrouter", "ollama", "lmstudio"] {
+            assert!(
+                CUSTOM_API_KEY_PRESETS.iter().any(|p| p.id == expected),
+                "missing custom API-key preset {expected}"
+            );
+        }
+
+        let pal = TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x5288C1, 14, 12);
+        let mut view = SettingsAiProvidersSections::new_live(pal, "zh-CN");
+        view.sync_local_subscriptions(vec![
+            SubscriptionAccountDto {
+                id: "codex:acct_1".to_string(),
+                kind: "codex_chatgpt".to_string(),
+                label: "ChatGPT (alice@example.com)".to_string(),
+                account_id: Some("alice@example.com".to_string()),
+                active: true,
+                usable: true,
+                models: vec!["gpt-5.4".to_string(), "gpt-4o".to_string()],
+                ..Default::default()
+            },
+            SubscriptionAccountDto {
+                id: "codex:acct_2".to_string(),
+                kind: "codex_chatgpt".to_string(),
+                label: "ChatGPT (bob@example.com)".to_string(),
+                account_id: Some("bob@example.com".to_string()),
+                active: false,
+                usable: true,
+                models: vec!["gpt-5.4".to_string()],
+                ..Default::default()
+            },
+        ]);
+
+        // Drill into built-in provider detail -> custom providers -> close
+        view.open_builtin_provider_detail("codex");
+        assert_eq!(view.selected_builtin_provider_id.as_deref(), Some("codex"));
+        assert!(!view.custom_providers_page_open);
+
+        view.close_detail_view();
+        assert!(view.selected_builtin_provider_id.is_none());
+
+        view.open_custom_providers_page();
+        assert!(view.custom_providers_page_open);
+        assert!(view.selected_builtin_provider_id.is_none());
+
+        view.close_detail_view();
+        assert!(!view.custom_providers_page_open);
+
+        // Model visibility & local prefs round-trip into Settings view
+        let mut vis = openbot_runtime::ProviderModelVisibilityStore::default();
+        vis.set_model_visible("codex", "gpt-4o", false);
+        view.sync_model_visibility(vis);
+        assert!(!view.model_visibility.is_model_visible("codex", "gpt-4o"));
+        assert!(view.model_visibility.is_model_visible("codex", "gpt-5.4"));
+
+        let mut prefs = openbot_runtime::LocalProviderPrefsStore::default();
+        prefs.default_provider = "claude".to_string();
+        prefs.disabled_providers.insert("grok".to_string());
+        view.sync_provider_prefs(prefs);
+        assert_eq!(view.provider_prefs.default_provider, "claude");
+        assert!(!view.provider_prefs.is_enabled("grok"));
     }
 }

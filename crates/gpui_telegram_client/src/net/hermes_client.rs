@@ -29,6 +29,8 @@ pub struct HermesProviderUsageDto {
     #[serde(default)]
     pub cached_tokens: u64,
     #[serde(default)]
+    pub cache_creation_tokens: u64,
+    #[serde(default)]
     pub total_tokens: u64,
     #[serde(default)]
     pub cost_usd: f64,
@@ -39,7 +41,67 @@ pub struct HermesProviderUsageDto {
     #[serde(default)]
     pub daily_tokens: Vec<u64>,
     #[serde(default)]
+    pub daily_cached_tokens: Vec<u64>,
+    #[serde(default)]
     pub models: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HermesAgentUsageDto {
+    #[serde(default)]
+    pub agent_id: String,
+    #[serde(default)]
+    pub agent_name: String,
+    #[serde(default)]
+    pub provider_id: String,
+    #[serde(default)]
+    pub sessions: u64,
+    #[serde(default)]
+    pub turns: u64,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HermesDailyUsageDto {
+    #[serde(default)]
+    pub date: String,
+    #[serde(default)]
+    pub uncached_input: u64,
+    #[serde(default)]
+    pub cached_input: u64,
+    #[serde(default)]
+    pub cache_creation: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub processed_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub turns: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HermesSkillUsageDto {
+    #[serde(default)]
+    pub skill: String,
+    #[serde(default)]
+    pub loads: u64,
+    #[serde(default)]
+    pub tokens: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub agents: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -47,11 +109,19 @@ pub struct HermesUsageSummaryDto {
     #[serde(default)]
     pub total_turns: u64,
     #[serde(default)]
+    pub sessions_count: u64,
+    #[serde(default)]
+    pub user_messages: u64,
+    #[serde(default)]
+    pub assistant_messages: u64,
+    #[serde(default)]
     pub prompt_tokens: u64,
     #[serde(default)]
     pub completion_tokens: u64,
     #[serde(default)]
     pub cached_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
     #[serde(default)]
     pub total_tokens: u64,
     #[serde(default)]
@@ -66,6 +136,16 @@ pub struct HermesUsageSummaryDto {
     pub by_model: Vec<Value>,
     #[serde(default)]
     pub by_provider: Vec<HermesProviderUsageDto>,
+    #[serde(default)]
+    pub by_agent: Vec<HermesAgentUsageDto>,
+    #[serde(default)]
+    pub daily: Vec<HermesDailyUsageDto>,
+    #[serde(default)]
+    pub by_skill: Vec<HermesSkillUsageDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -262,7 +262,7 @@ fn populate_rail_scenarios_and_sidebar_chrome(root: &mut Map<String, Value>, sc:
     }));
 
     let mut rail_short = AppleAppSidebar::new(dark, "zh-CN");
-    rail_short.set_usage_ring_metrics((0..5).map(|i| UsageRingMetric { provider: AgentProviderId::Codex, label: format!("P{i}"), primary_ratio: Some(0.4), secondary_ratio: None, unavailable: false, reset_label: None, detail_summary: None }).collect());
+    rail_short.set_usage_ring_metrics((0..5).map(|i| UsageRingMetric { provider: AgentProviderId::Codex, label: format!("P{i}"), primary_ratio: Some(0.4), secondary_ratio: None, unavailable: false, reset_label: None, detail_summary: None, windows: Vec::new(), provider_icon_key: "codex".to_string(), account_label: None }).collect());
     let rl_s = rail_short.compute_layout(360.0);
     insert_scenario(sc, "f04_short_360px_rings", "page_rail", json!({
         "bottom_items": {"min_free_px": rl_s.bottom_items.min_free_px as i32, "usage_ring_slots": rl_s.bottom_items.usage_ring_slots, "collapsed_more_rings_count": rl_s.bottom_items.collapsed_more_rings_count}

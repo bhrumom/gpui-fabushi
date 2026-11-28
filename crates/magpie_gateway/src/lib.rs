@@ -61,7 +61,8 @@ pub use routing::{
     MAX_RATE_REST_MS, OVERLOAD_REST_MS,
 };
 pub use subscriptions::{
-    decode_jwt_payload, default_models_for_subscription_kind, discover_subscriptions_in_home,
+    decode_jwt_payload, default_models_for_subscription_kind,
+    discover_openbot_native_local_accounts_in_home, discover_subscriptions_in_home,
     discover_syncable_subscriptions_in_home, extract_jwt_exp_ms,
     is_cross_device_syncable_subscription, is_local_proxy_model_alias, is_loopback_server_url,
     is_sensitive_header_name, parse_gcloud_config_default, parse_magpie_logins,

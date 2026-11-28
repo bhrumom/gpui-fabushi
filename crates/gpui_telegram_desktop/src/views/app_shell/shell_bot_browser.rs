@@ -54,10 +54,8 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::i18n::tr_str;
 use crate::views::app_shell::local_subscription_bridge::{
-    build_ai_oauth_vault_bundle, discovered_subscriptions_fingerprint,
-    has_usable_local_fabushi_provider_for_user,
-    hydrate_ai_oauth_vault_bundle_into_fabushi_for_user,
-    hydrate_local_subscriptions_into_fabushi_for_user,
+    discover_local_subscriptions_for_server, discovered_subscriptions_fingerprint,
+    has_usable_local_fabushi_provider_for_user, hydrate_local_subscriptions_into_fabushi_for_user,
 };
 use crate::views::app_shell::shell_actions::{peer_avatar_color, resolve_active_target_chat_id};
 use crate::views::app_shell::shell_settings_sync::format_ms_human;
@@ -1168,14 +1166,8 @@ async fn finalize_unlocked_vault_runtime(
                 );
             }
         }
-        let user_router = host
-            .as_ref()
-            .map(|h| h.core_engine().providers_for_user(&uid_str));
-        let ai_bundle = if !local_subs.is_empty() || user_router.is_some() {
-            build_ai_oauth_vault_bundle(&local_subs, user_router.as_ref()).ok()
-        } else {
-            None
-        };
+        // Cloud AI credential sync is disabled: keep browser cookies & passwords synced,
+        // never upload local AI OAuth/CLI credentials to cloud vault.
         let mut known_rev = pull_report.latest_revision;
         if let Ok(push_r) = push_all_local_vault_items_pinned(
             &fence.client,
@@ -1185,7 +1177,7 @@ async fn finalize_unlocked_vault_runtime(
             user_id,
             &vault,
             &profiles_root,
-            ai_bundle.as_ref(),
+            None,
             &mut known_rev,
         )
         .await
@@ -2241,13 +2233,6 @@ impl AppShell {
         self.attach_bot_browser_orchestrator(bundle.orchestrator, cx);
         if let Some(host) = bundle.host {
             let uid_str = self.session_sync.user_id.map(|u| u.to_string());
-            if let Some(ref oauth_bundle) = bundle.pull_report.ai_oauth_bundle {
-                let _ = hydrate_ai_oauth_vault_bundle_into_fabushi_for_user(
-                    &host,
-                    oauth_bundle,
-                    uid_str.as_deref(),
-                );
-            }
             let merged_subs = if !self.magpie_local.discovered_items.is_empty() {
                 self.magpie_local.discovered_items.clone()
             } else {
@@ -3176,8 +3161,6 @@ impl AppShell {
                     host.core_engine().persist_user_providers_state(&uid_str);
                     host.sync_all_providers();
                 }
-                let user_router = host.core_engine().providers_for_user(&uid_str);
-                let ai_bundle = build_ai_oauth_vault_bundle(&subs, Some(&user_router))?;
                 Ok((
                     Arc::new(unlocked_key),
                     envelope,
@@ -3186,7 +3169,6 @@ impl AppShell {
                     orch,
                     host,
                     subs,
-                    ai_bundle,
                     user_browser_dir.join("profiles"),
                     keychain_saved,
                     metas,
@@ -3204,7 +3186,6 @@ impl AppShell {
                 orch,
                 host,
                 subs,
-                ai_bundle,
                 profiles_root,
                 keychain_saved,
                 credential_metas,
@@ -3262,7 +3243,7 @@ impl AppShell {
                             user_id,
                             &vault,
                             &profiles_root,
-                            Some(&ai_bundle),
+                            None,
                             &mut known_rev,
                         )
                         .await
@@ -3540,21 +3521,13 @@ impl AppShell {
                     Ok((report, credential_metas, pending_approvals)) => {
                         let uid_str = user_id.to_string();
                         let mut oauth_hydrated = 0usize;
-                        if let Some(ref bundle) = report.ai_oauth_bundle {
-                            oauth_hydrated = hydrate_ai_oauth_vault_bundle_into_fabushi_for_user(
-                                &host,
-                                bundle,
-                                Some(&uid_str),
-                            )
-                            .unwrap_or(0);
-                        }
                         if !local_subs.is_empty() {
                             let local_cnt = hydrate_local_subscriptions_into_fabushi_for_user(
                                 &host,
                                 &local_subs,
                                 Some(&uid_str),
                             );
-                            oauth_hydrated = oauth_hydrated.max(local_cnt);
+                            oauth_hydrated = local_cnt;
                             shell.bot_browser.hydrated_subscriptions_fingerprint =
                                 Some(discovered_subscriptions_fingerprint(&local_subs));
                         }
@@ -3580,12 +3553,12 @@ impl AppShell {
 
                         let msg = if lang.starts_with("zh") {
                             format!(
-                                "加密保险库已解锁并同步：导入 {} 条密码、{} 个浏览器 Cookie 会话、{} 个 AI 订阅",
+                                "加密保险库已解锁并同步：导入 {} 条密码、{} 个浏览器 Cookie 会话（本机 {} 个 AI 凭据）",
                                 report.passwords_applied, report.cookies_applied, oauth_hydrated
                             )
                         } else {
                             format!(
-                                "Encrypted vault unlocked & synced: {} password(s), {} cookie profile(s), {} AI subscription(s)",
+                                "Encrypted vault unlocked & synced: {} password(s), {} cookie profile(s) ({} local AI account(s))",
                                 report.passwords_applied, report.cookies_applied, oauth_hydrated
                             )
                         };
@@ -3641,13 +3614,9 @@ impl AppShell {
         let boot_gen = self.bot_browser.vault_bootstrap_generation;
         let since_rev = self.bot_browser.vault_sync_revision;
         let profiles_root = user_bot_browser_dir(&self.preferences_dir, user_id).join("profiles");
-        let cached_subs = self.magpie_local.discovered_items.clone();
-        let local_fabushi = self.bot_browser.local_fabushi.clone();
         let runtime = self.client.runtime().clone();
 
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            let subs = cached_subs;
-
             if !fence.preflight_ui(&weak, app).await {
                 return;
             }
@@ -3656,8 +3625,6 @@ impl AppShell {
                     let fence = fence.clone();
                     let unlocked_key = Arc::clone(&unlocked_key);
                     let orch = Arc::clone(&orch);
-                    let local_fabushi = local_fabushi.clone();
-                    let subs = subs.clone();
                     async move {
                         let pull_report = pull_and_apply_user_vault_items_pinned(
                             &fence.client,
@@ -3670,24 +3637,7 @@ impl AppShell {
                             since_rev,
                         )
                         .await?;
-                        let uid_str = user_id.to_string();
-                        if let (Some(host), Some(bundle)) =
-                            (&local_fabushi, &pull_report.ai_oauth_bundle)
-                        {
-                            let _ = hydrate_ai_oauth_vault_bundle_into_fabushi_for_user(
-                                host,
-                                bundle,
-                                Some(&uid_str),
-                            );
-                        }
-                        let user_router = local_fabushi
-                            .as_ref()
-                            .map(|h| h.core_engine().providers_for_user(&uid_str));
-                        let ai_bundle = if !subs.is_empty() || user_router.is_some() {
-                            Some(build_ai_oauth_vault_bundle(&subs, user_router.as_ref())?)
-                        } else {
-                            None
-                        };
+                        // Cloud AI credential sync is disabled: sync passwords & browser cookies only.
                         let mut rev = pull_report.latest_revision;
                         let push_report = push_all_local_vault_items_pinned(
                             &fence.client,
@@ -3697,7 +3647,7 @@ impl AppShell {
                             user_id,
                             orch.vault(),
                             &profiles_root,
-                            ai_bundle.as_ref(),
+                            None,
                             &mut rev,
                         )
                         .await?;
@@ -3765,30 +3715,31 @@ impl AppShell {
         .detach();
     }
 
-    /// Hydrates discovered local AI subscriptions into `local_fabushi` and pushes `AiOauthVaultBundle`
-    /// if the user's E2EE vault is unlocked.
+    /// Hydrates discovered local AI subscriptions into `local_fabushi` strictly on this device.
+    /// (Cloud vault upload of AI OAuth credentials has been intentionally removed.)
     pub fn sync_discovered_subscriptions_to_local_fabushi_and_vault(
         &mut self,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) {
         if !self.is_authenticated {
             return;
         }
-        let items = self.magpie_local.discovered_items.clone();
+        let items: Vec<_> = self
+            .magpie_local
+            .discovered_items
+            .iter()
+            .filter(|i| self.magpie_local.is_local_item_usable(&i.account.id))
+            .cloned()
+            .collect();
         if items.is_empty() {
             return;
         }
-        if self.bot_browser.local_fabushi.is_none() && self.bot_browser.unlocked_vault_key.is_none()
-        {
+        let Some(ref host) = self.bot_browser.local_fabushi else {
             return;
-        }
+        };
         let uid_str = self.session_sync.user_id.map(|u| u.to_string());
         let fp = discovered_subscriptions_fingerprint(&items);
-        let already_usable = self
-            .bot_browser
-            .local_fabushi
-            .as_ref()
-            .is_none_or(|h| has_usable_local_fabushi_provider_for_user(h, uid_str.as_deref()));
+        let already_usable = has_usable_local_fabushi_provider_for_user(host, uid_str.as_deref());
         if already_usable
             && self
                 .bot_browser
@@ -3799,77 +3750,12 @@ impl AppShell {
             return;
         }
         self.bot_browser.hydrated_subscriptions_fingerprint = Some(fp);
-
-        if let Some(ref host) = self.bot_browser.local_fabushi {
-            hydrate_local_subscriptions_into_fabushi_for_user(host, &items, uid_str.as_deref());
-            crate::views::app_shell::local_subscription_bridge::apply_local_subscription_health_to_fabushi_for_user(
-                host,
-                &self.magpie_local.discovered_health,
-                uid_str.as_deref(),
-            );
-        }
-
-        let (Some(unlocked_key), Some(user_id)) = (
-            self.bot_browser.unlocked_vault_key.clone(),
-            self.session_sync.user_id,
-        ) else {
-            return;
-        };
-
-        let router_snap = self
-            .bot_browser
-            .local_fabushi
-            .as_ref()
-            .map(|h| h.core_engine().providers_for_user(&user_id.to_string()));
-        let Ok(bundle) = build_ai_oauth_vault_bundle(&items, router_snap.as_ref()) else {
-            return;
-        };
-        let Ok(bytes) = bundle.to_json_bytes() else {
-            return;
-        };
-
-        let Some(fence) = self.capture_client_fence() else {
-            return;
-        };
-        let boot_gen = self.bot_browser.vault_bootstrap_generation;
-        let mut known_rev = self.bot_browser.vault_sync_revision;
-        let runtime = self.client.runtime().clone();
-
-        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            if !fence.preflight_ui(&weak, app).await {
-                return;
-            }
-            let fence_task = fence.clone();
-            let res = runtime
-                .spawn(async move {
-                    seal_and_put_vault_item_pinned(
-                        &fence_task.client,
-                        &fence_task.token,
-                        fence_task.client_epoch,
-                        &unlocked_key,
-                        user_id,
-                        UserVaultCategory::AiOauth,
-                        AI_OAUTH_VAULT_ITEM_KEY,
-                        &bytes,
-                        &mut known_rev,
-                    )
-                    .await
-                })
-                .await
-                .ok()
-                .and_then(|r| r.ok());
-            if let Some(new_rev) = res {
-                let _ = weak.update(app, |shell, _| {
-                    if fence.is_valid(shell)
-                        && shell.bot_browser.vault_bootstrap_generation == boot_gen
-                    {
-                        shell.bot_browser.vault_sync_revision =
-                            shell.bot_browser.vault_sync_revision.max(new_rev);
-                    }
-                });
-            }
-        })
-        .detach();
+        hydrate_local_subscriptions_into_fabushi_for_user(host, &items, uid_str.as_deref());
+        crate::views::app_shell::local_subscription_bridge::apply_local_subscription_health_to_fabushi_for_user(
+            host,
+            &self.magpie_local.discovered_health,
+            uid_str.as_deref(),
+        );
     }
 
     /// Auto-pushes a newly saved password record (`cred_id`) to `/api/v1/user-vault/items/password/<cred_id>`

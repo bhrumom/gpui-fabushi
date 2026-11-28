@@ -635,7 +635,11 @@ pub fn estimate_token_cost_usd(
     }
 
     // (input_per_1m, cached_input_per_1m, cache_write_per_1m, output_per_1m)
-    let rates: Option<(f64, f64, f64, f64)> = if m.contains("claude-opus-4-5")
+    let rates: Option<(f64, f64, f64, f64)> = if m.contains("claude-fable-5") {
+        Some((10.0, 0.25, 20.0, 50.0))
+    } else if m.contains("claude-opus-5-5") || m.contains("claude-opus-5.5") {
+        Some((4.0, 0.20, 8.0, 20.0))
+    } else if m.contains("claude-opus-4-5")
         || m.contains("claude-opus-4.5")
         || m.contains("claude-opus-4-6")
         || m.contains("claude-opus-4.6")
@@ -646,14 +650,36 @@ pub fn estimate_token_cost_usd(
         Some((5.0, 0.50, 6.25, 25.0))
     } else if m.contains("claude-opus") || m.contains("claude-4-opus") {
         Some((15.0, 1.50, 18.75, 75.0))
+    } else if m.contains("claude-sonnet-5") {
+        Some((2.0, 0.10, 4.0, 10.0))
     } else if m.contains("claude-sonnet") || m.contains("claude-3-7-sonnet") || m.contains("claude-3-5-sonnet") {
         Some((3.0, 0.30, 3.75, 15.0))
+    } else if m.contains("claude-haiku-5") {
+        Some((0.10, 0.01, 0.20, 0.50))
     } else if m.contains("claude-haiku-4-5") || m.contains("claude-haiku-4.5") {
         Some((1.0, 0.10, 1.25, 5.0))
     } else if m.contains("claude-3-5-haiku") {
         Some((0.80, 0.08, 1.00, 4.0))
     } else if m.contains("claude-haiku") {
         Some((0.25, 0.03, 0.30, 1.25))
+    } else if m.contains("gpt-6-astra") {
+        Some((10.0, 1.0, 12.5, 50.0))
+    } else if m.contains("gpt-6.2-astra") {
+        Some((8.0, 0.40, 10.0, 40.0))
+    } else if m.contains("gpt-6.2-sol") || m.contains("gpt-6.1-sol") || m.contains("gpt-6-sol") {
+        Some((2.0, 0.10, 2.50, 10.0))
+    } else if m.contains("gpt-6.1-terra") {
+        Some((1.0, 0.05, 1.25, 5.0))
+    } else if m.contains("gpt-6-luna") {
+        Some((0.10, 0.01, 0.125, 0.50))
+    } else if m.contains("gpt-5.6-sol") {
+        Some((4.0, 0.40, 5.0, 20.0))
+    } else if m.contains("gpt-5.6-terra") {
+        Some((2.0, 0.20, 2.50, 12.0))
+    } else if m.contains("gpt-5.6-luna") {
+        Some((0.20, 0.02, 0.25, 1.20))
+    } else if m.contains("gpt-5.5") {
+        Some((5.0, 0.50, 5.0, 30.0))
     } else if m.contains("gpt-5-nano") {
         Some((0.05, 0.005, 0.0, 0.40))
     } else if m.contains("gpt-5-mini") {
@@ -682,15 +708,27 @@ pub fn estimate_token_cost_usd(
         Some((1.10, 0.55, 0.0, 4.40))
     } else if m.starts_with("o1") {
         Some((15.0, 7.50, 0.0, 60.0))
+    } else if m.contains("grok-build") {
+        Some((1.0, 0.20, 0.0, 2.0))
+    } else if m.contains("grok-4.6") || m.contains("grok-4.7") {
+        Some((2.0, 0.50, 0.0, 6.0))
     } else if m.contains("grok-3-mini") || m.contains("grok-4-fast") || m.contains("grok-code-fast") {
         Some((0.30, 0.075, 0.0, 0.50))
     } else if m.contains("grok") {
         Some((3.00, 0.75, 0.0, 15.0))
+    } else if m.contains("gemini-4-neon") {
+        Some((3.0, 0.15, 0.0, 15.0))
+    } else if m.contains("gemini-4-argon") {
+        Some((2.0, 0.10, 0.0, 10.0))
+    } else if m.contains("gemini-4-hydrogen") {
+        Some((1.50, 0.075, 0.0, 7.50))
+    } else if m.contains("gemini-3.8-flash") {
+        Some((0.75, 0.075, 0.0, 3.75))
     } else if m.contains("gemini-2.5-pro") || m.contains("gemini-3-pro") || m.contains("gemini-3.1-pro") || m.contains("gemini-1.5-pro") {
         Some((1.25, 0.3125, 0.0, 10.0))
     } else if m.contains("gemini-2.5-flash-lite") || m.contains("gemini-2.0-flash-lite") {
         Some((0.10, 0.025, 0.0, 0.40))
-    } else if m.contains("gemini-2.5-flash") || m.contains("gemini-3-flash") || m.contains("gemini-3.8-flash") {
+    } else if m.contains("gemini-2.5-flash") || m.contains("gemini-3-flash") {
         Some((0.30, 0.075, 0.0, 2.50))
     } else if m.contains("gemini") && m.contains("flash") {
         Some((0.10, 0.025, 0.0, 0.40))
@@ -2633,11 +2671,19 @@ impl ProviderRouter {
             };
         }
 
-        // 2. Codex / ChatGPT OAuth: verify JWT freshness or refresh token
-        if cfg.api_mode == ApiMode::CodexResponses
+        // 2. Codex / ChatGPT OAuth: verify JWT freshness or refresh token.
+        // Static OpenAI API keys on `CodexResponses` (non-subscription, non-JWT) fall through to
+        // step 3 so bogus keys are caught by real HTTP `/models` verification.
+        let is_codex_oauth_provider = cfg.is_subscription
             || sub_opt
                 .as_ref()
                 .is_some_and(|s| s.kind == SubscriptionKind::CodexChatGpt)
+            || cfg.base_url.to_ascii_lowercase().contains("chatgpt.com");
+        if is_codex_oauth_provider
+            && (cfg.api_mode == ApiMode::CodexResponses
+                || sub_opt
+                    .as_ref()
+                    .is_some_and(|s| s.kind == SubscriptionKind::CodexChatGpt))
         {
             let existing_tok = cfg
                 .credentials
@@ -2654,7 +2700,7 @@ impl ProviderRouter {
                         .map(str::to_string)
                 });
             let jwt_fresh = existing_tok.as_deref().is_some_and(|t| {
-                extract_jwt_exp_ms(t).is_none_or(|exp| exp > now_ms + 60_000)
+                extract_jwt_exp_ms(t).is_some_and(|exp| exp > now_ms + 60_000)
             });
             if jwt_fresh {
                 if let Some(h) = cached_health.filter(|h| !h.usable && !force) {

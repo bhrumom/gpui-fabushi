@@ -1,5 +1,60 @@
 [
   {
+    "version": "2.0.14",
+    "date": "2026-11-28",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.14",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面对齐 OpenBot「用量」页面。展示真实本机 CPU/内存/磁盘资源监控、助手筛选、费用与非缓存 Token 切换、7/30/90 天与 1 年堆叠柱状图、8 项合计指标，以及按模型/助手/日期/技能分类的明细列表。",
+            "左侧边栏接入真实上游配额双圆环（外环每周剩余、内环 5 小时剩余）与配速刻度，支持 ChatGPT/Codex、Claude、Kimi 与 OpenCode Go，悬停展示 4 列配额明细与重置倒计时。",
+            "全面对齐 OpenBot「服务商」与「自定义服务商」设计。内置 17 个服务商按品牌单行归组，支持 13 款 CLI 运行时一键下载/更新/删除、模型可见性开关，所有 API Key 与本地 Ollama/LM Studio 端点统一归入「自定义服务商」并支持实时拉取 /models。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "永久移除云端同步 AI 凭证逻辑。本地仅严格读取本机规范原生登录文件与独立多账号槽位，不再抓取第三方 ~/.config/magpie 或 ~/.config/gcloud 凭证。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复同一 ChatGPT 账号重复显示为多个账号的问题，并彻底过滤失效或不可用的凭证，确保左侧圆环与用量页零假数据。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "1:1 OpenBot Usage page with real host CPU/Memory/Disk monitoring, agent filter, Cost vs. non-cached Token toggle, 7d/30d/90d/1y stacked bar chart, 8-tile Totals KPIs, and Models/Agents/Dates/Skills breakdown tables.",
+            "Live left-sidebar dual quota rings (outer Weekly remaining, inner 5-hour remaining) with pace tick markers and 4-column reset countdown popover for ChatGPT/Codex, Claude, Kimi, and OpenCode Go.",
+            "Redesigned 1:1 OpenBot Providers and Custom Providers pages: 17 built-in providers grouped one row per vendor, downloadable CLI runtimes with progress/SHA-256 verification/removal, per-model visibility switches, and Custom Provider API-key / Ollama / LM Studio presets with live /models discovery."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Permanently removed cloud AI credential sync. Desktop strictly reads canonical local native auth files and isolated multi-account slots without scraping third-party ~/.config/magpie or ~/.config/gcloud credentials."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed duplicate ChatGPT accounts appearing when only one local account exists, filtered out broken/unusable credentials, and eliminated all placeholder data from Usage and sidebar rings."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.0.13",
     "date": "2026-11-28",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.13",

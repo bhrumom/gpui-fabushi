@@ -254,19 +254,140 @@ impl Default for UsageRingSpec {
     }
 }
 
+/// OpenBot-aligned remaining-quota visual severity (`plan-limits.ts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UsageTone {
+    /// >= 30% remaining (green on ring, neutral secondary on popover bar).
+    Neutral,
+    /// 10%..29% remaining (amber warning).
+    Warning,
+    /// < 10% remaining (red critical).
+    Critical,
+}
+
+impl UsageTone {
+    pub fn from_remaining_percent(remaining_pct: Option<f32>) -> Self {
+        match remaining_pct {
+            Some(rem) if rem < 10.0 => Self::Critical,
+            Some(rem) if rem < 30.0 => Self::Warning,
+            _ => Self::Neutral,
+        }
+    }
+}
+
+/// A single live rate-limit window (e.g., 5-hour or Weekly) matching OpenBot's `UsageWindow`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageRingWindow {
+    pub label_zh: String,
+    pub label_en: String,
+    /// Used percentage in `0.0..=100.0` returned by provider endpoint.
+    pub used_percent: f32,
+    /// Remaining percentage in `0.0..=100.0` (`max(0, round(100 - used_percent))`).
+    pub remaining_percent: f32,
+    /// Window duration in minutes (`300` for 5-hour, `10080` for weekly).
+    pub duration_mins: Option<u32>,
+    /// Unix epoch seconds when this rate-limit window resets.
+    pub resets_at_unix_sec: Option<i64>,
+}
+
+impl UsageRingWindow {
+    pub fn new(
+        label_zh: impl Into<String>,
+        label_en: impl Into<String>,
+        used_percent: f32,
+        duration_mins: Option<u32>,
+        resets_at_unix_sec: Option<i64>,
+    ) -> Self {
+        let clamped_used = used_percent.clamp(0.0, 100.0);
+        let remaining_percent = (100.0 - clamped_used).clamp(0.0, 100.0).round();
+        Self {
+            label_zh: label_zh.into(),
+            label_en: label_en.into(),
+            used_percent: clamped_used,
+            remaining_percent,
+            duration_mins,
+            resets_at_unix_sec,
+        }
+    }
+
+    pub fn remaining_ratio(&self) -> f32 {
+        (self.remaining_percent / 100.0).clamp(0.0, 1.0)
+    }
+
+    pub fn tone(&self) -> UsageTone {
+        UsageTone::from_remaining_percent(Some(self.remaining_percent))
+    }
+
+    /// Computes OpenBot's radial/bar pace tick position (`0.0..=1.0`, representing the remaining
+    /// fraction of time left in the reset window).
+    pub fn pace_remaining_ratio(&self, now_unix_sec: i64) -> Option<f32> {
+        let dur_mins = self.duration_mins.filter(|&m| m > 0)? as f64;
+        let reset = self.resets_at_unix_sec?;
+        let left_mins = (reset - now_unix_sec) as f64 / 60.0;
+        if left_mins > 0.0 && left_mins <= dur_mins * 1.05 {
+            Some((left_mins / dur_mins).clamp(0.0, 1.0) as f32)
+        } else {
+            None
+        }
+    }
+
+    pub fn format_reset_countdown(&self, now_unix_sec: i64, is_zh: bool) -> Option<String> {
+        let reset = self.resets_at_unix_sec?;
+        format_usage_reset_in(reset, now_unix_sec, is_zh)
+    }
+}
+
+/// Formats remaining time until `resets_at_unix_sec` matching OpenBot (`5 小时 0 分`, `5 天 15 小时`).
+pub fn format_usage_reset_in(resets_at_unix_sec: i64, now_unix_sec: i64, is_zh: bool) -> Option<String> {
+    let diff = resets_at_unix_sec - now_unix_sec;
+    if diff <= 0 {
+        return None;
+    }
+    let total_mins = ((diff as f64) / 60.0).ceil().max(1.0) as i64;
+    let days = total_mins / (24 * 60);
+    let rem_hours = (total_mins % (24 * 60)) / 60;
+    let rem_mins = total_mins % 60;
+    if days >= 1 {
+        if is_zh {
+            Some(format!("{days} 天 {rem_hours} 小时"))
+        } else {
+            Some(format!("{days}d {rem_hours}h"))
+        }
+    } else if rem_hours >= 1 {
+        if is_zh {
+            Some(format!("{rem_hours} 小时 {rem_mins} 分"))
+        } else {
+            Some(format!("{rem_hours}h {rem_mins}m"))
+        }
+    } else if is_zh {
+        Some(format!("{rem_mins} 分钟"))
+    } else {
+        Some(format!("{rem_mins}m"))
+    }
+}
+
 /// Live quota sample rendered inside a `PageRail` `UsageRings` button and hover `UsageCard`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageRingMetric {
     pub provider: AgentProviderId,
     pub label: String,
-    /// Outer arc utilization fraction in `0.0..=1.0` (e.g. 5-hour session quota).
+    /// Outer arc remaining fraction in `0.0..=1.0` (e.g. weekly remaining quota).
     pub primary_ratio: Option<f32>,
-    /// Inner arc utilization fraction in `0.0..=1.0` (e.g. weekly quota).
+    /// Inner arc remaining fraction in `0.0..=1.0` (e.g. 5-hour remaining quota).
     pub secondary_ratio: Option<f32>,
-    /// When `true`, renders dashed `4 6` fallback rings.
+    /// When `true`, renders single outer dashed `4 6` ring when `windows` is empty.
     pub unavailable: bool,
     pub reset_label: Option<String>,
     pub detail_summary: Option<String>,
+    /// Ordered shortest-window-first (`[5h, weekly]`) live quota windows from provider endpoint.
+    #[serde(default)]
+    pub windows: Vec<UsageRingWindow>,
+    /// Canonical provider logo key passed to `render_provider_icon` (e.g. `"codex"`, `"claude"`).
+    #[serde(default)]
+    pub provider_icon_key: String,
+    /// Optional account email / plan label for multi-account differentiation.
+    #[serde(default)]
+    pub account_label: Option<String>,
 }
 
 impl UsageRingMetric {
@@ -284,7 +405,47 @@ impl UsageRingMetric {
             unavailable,
             reset_label: None,
             detail_summary: None,
+            windows: Vec::new(),
+            provider_icon_key: provider.as_str().to_string(),
+            account_label: None,
         }
+    }
+
+    /// Builds a live `UsageRingMetric` from shortest-first `windows` (e.g. `[5-hour, Weekly]`).
+    /// Outer ring = longest window (Weekly), inner ring = shortest window (5-hour), matching OpenBot.
+    pub fn from_live_windows(
+        provider: AgentProviderId,
+        label: impl Into<String>,
+        icon_key: impl Into<String>,
+        account_label: Option<String>,
+        mut windows: Vec<UsageRingWindow>,
+        read_failed: bool,
+    ) -> Self {
+        windows.sort_by_key(|w| w.duration_mins.unwrap_or(u32::MAX));
+        // Ring order is reversed (longest/weekly outer, shortest/5-hour inner).
+        let outer = windows.last().map(|w| w.remaining_ratio());
+        let inner = if windows.len() >= 2 {
+            windows.first().map(|w| w.remaining_ratio())
+        } else {
+            None
+        };
+        Self {
+            provider,
+            label: label.into(),
+            primary_ratio: outer,
+            secondary_ratio: inner,
+            unavailable: read_failed && windows.is_empty(),
+            reset_label: None,
+            detail_summary: None,
+            windows,
+            provider_icon_key: icon_key.into(),
+            account_label,
+        }
+    }
+
+    /// Returns up to 2 ring layers in OpenBot order: `[outer (longest/weekly), inner (shortest/5h)]`.
+    pub fn ring_windows_outer_first(&self) -> Vec<&UsageRingWindow> {
+        self.windows.iter().rev().take(2).collect()
     }
 }
 

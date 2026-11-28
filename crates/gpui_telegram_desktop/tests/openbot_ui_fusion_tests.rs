@@ -1281,8 +1281,9 @@ fn usage_and_credits_has_zero_fake_data_and_hydrates_from_live_sources() {
 
     let pal = TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x3390ec, 14, 12);
     let sidebar = AppleAppSidebar::new(pal, "en");
-    assert_eq!(sidebar.usage_ring_metric.primary_ratio, Some(0.0));
+    assert_eq!(sidebar.usage_ring_metric.primary_ratio, None);
     assert_eq!(sidebar.usage_ring_metric.secondary_ratio, None);
+    assert!(sidebar.usage_ring_metrics.is_empty());
 
     // 2. Hydrating from real local OpenBot SQLite AgentUsageStore populates exact real usage.
     let tmp = TempDir::new().expect("tempdir");
@@ -1357,7 +1358,9 @@ fn usage_and_credits_has_zero_fake_data_and_hydrates_from_live_sources() {
             daily_cost_usd: daily_cost,
             daily_tokens,
             models: vec!["gpt-4o".into()],
+            ..Default::default()
         }],
+        ..Default::default()
     };
     let ob_analytics = bridge.read_host_usage_analytics(7).expect("read analytics");
     ws.usage_credits

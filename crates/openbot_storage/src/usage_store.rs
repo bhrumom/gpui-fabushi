@@ -454,6 +454,86 @@ fn lookup_exact_price(key: &str) -> Option<ModelPrice> {
             long: None,
             change: None,
         }),
+        // Production 2025/2026 API models
+        "codex:gpt-5.4" | "codex:gpt-5.3-codex" | "codex:gpt-5.2" | "codex:gpt-5-pro" => {
+            Some(openai_price(None, 2.5, 0.25, 2.5, 15.0, 5.0, 0.5, 5.0, 22.5))
+        }
+        "codex:gpt-5.1" | "codex:gpt-5" => {
+            Some(openai_price(None, 1.25, 0.125, 1.25, 10.0, 2.5, 0.25, 2.5, 15.0))
+        }
+        "codex:gpt-5-mini" => Some(openai_price(None, 0.25, 0.025, 0.25, 2.0, 0.5, 0.05, 0.5, 3.0)),
+        "codex:gpt-5-nano" => Some(openai_price(None, 0.05, 0.005, 0.05, 0.4, 0.1, 0.01, 0.1, 0.6)),
+        "codex:gpt-4.1" => Some(openai_price(None, 2.0, 0.5, 2.0, 8.0, 4.0, 1.0, 4.0, 12.0)),
+        "codex:gpt-4.1-mini" => Some(openai_price(None, 0.4, 0.1, 0.4, 1.6, 0.8, 0.2, 0.8, 2.4)),
+        "codex:gpt-4o" => Some(openai_price(None, 2.5, 1.25, 2.5, 10.0, 5.0, 2.5, 5.0, 15.0)),
+        "codex:gpt-4o-mini" => Some(openai_price(None, 0.15, 0.075, 0.15, 0.6, 0.3, 0.15, 0.3, 0.9)),
+        "codex:codex-mini-latest" => Some(openai_price(None, 1.5, 0.375, 1.5, 6.0, 3.0, 0.75, 3.0, 9.0)),
+        "codex:o3" => Some(openai_price(None, 2.0, 0.5, 2.0, 8.0, 4.0, 1.0, 4.0, 12.0)),
+        "codex:o3-mini" | "codex:o4-mini" => Some(openai_price(None, 1.1, 0.275, 1.1, 4.4, 2.2, 0.55, 2.2, 6.6)),
+        "claude:claude-opus-4-5" => Some(claude_price(5.0, 0.5, 25.0)),
+        "claude:claude-sonnet-4-5" | "claude:claude-sonnet-4-20250514" | "claude:claude-3-7-sonnet-20250219" | "claude:claude-3-5-sonnet-20241022" => {
+            Some(claude_price(3.0, 0.3, 15.0))
+        }
+        "claude:claude-3-5-haiku-20241022" => Some(claude_price(0.8, 0.08, 4.0)),
+        "grok:grok-4.7" => Some(ModelPrice {
+            source: SRC_GROK,
+            verified: None,
+            short: Rates { input: 2.0, cached: 0.5, cache_write: None, output: 6.0 },
+            long: Some(LongRates {
+                from: GROK_LONG,
+                rates: Rates { input: 4.0, cached: 1.0, cache_write: None, output: 12.0 },
+            }),
+            change: None,
+        }),
+        "grok:grok-4" | "grok:grok-3" => Some(ModelPrice {
+            source: SRC_GROK,
+            verified: None,
+            short: Rates { input: 3.0, cached: 0.75, cache_write: None, output: 15.0 },
+            long: None,
+            change: None,
+        }),
+        "grok:grok-3-mini" => Some(ModelPrice {
+            source: SRC_GROK,
+            verified: None,
+            short: Rates { input: 0.3, cached: 0.075, cache_write: None, output: 0.5 },
+            long: None,
+            change: None,
+        }),
+        "antigravity:gemini-2.5-pro" | "gemini:gemini-2.5-pro" => Some(ModelPrice {
+            source: SRC_GEMINI,
+            verified: None,
+            short: Rates { input: 1.25, cached: 0.3125, cache_write: None, output: 10.0 },
+            long: None,
+            change: None,
+        }),
+        "antigravity:gemini-2.5-flash" | "gemini:gemini-2.5-flash" => Some(ModelPrice {
+            source: SRC_GEMINI,
+            verified: None,
+            short: Rates { input: 0.3, cached: 0.075, cache_write: None, output: 2.5 },
+            long: None,
+            change: None,
+        }),
+        "antigravity:gemini-2.5-flash-lite" | "gemini:gemini-2.5-flash-lite" => Some(ModelPrice {
+            source: SRC_GEMINI,
+            verified: None,
+            short: Rates { input: 0.1, cached: 0.025, cache_write: None, output: 0.4 },
+            long: None,
+            change: None,
+        }),
+        "deepseek:deepseek-chat" | "deepseek:deepseek-v4-pro" => Some(ModelPrice {
+            source: "https://api-docs.deepseek.com/quick_start/pricing",
+            verified: None,
+            short: Rates { input: 0.27, cached: 0.07, cache_write: None, output: 1.1 },
+            long: None,
+            change: None,
+        }),
+        "deepseek:deepseek-reasoner" => Some(ModelPrice {
+            source: "https://api-docs.deepseek.com/quick_start/pricing",
+            verified: None,
+            short: Rates { input: 0.55, cached: 0.14, cache_write: None, output: 2.19 },
+            long: None,
+            change: None,
+        }),
         _ => None,
     }
 }

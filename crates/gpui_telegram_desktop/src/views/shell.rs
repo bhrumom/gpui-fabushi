@@ -48,8 +48,7 @@ use crate::views::app_shell::{
     ShellThemeTargets,
 };
 use crate::views::apple_sidebar::{
-    AppleSidebarEvent, PINNABLE_SECTIONS, RailHelpAction, default_usage_ring_metric,
-    load_page_rail_pins,
+    AppleSidebarEvent, PINNABLE_SECTIONS, RailHelpAction, load_page_rail_pins,
 };
 use crate::views::chat_sidebar::{
     BotGrokAvatarVisual, DialogDeliveryStatus, DialogItemModel, PendingCreateGroupRequest,
@@ -1226,6 +1225,10 @@ impl AppShell {
             });
         }
         self.openbot_workspace = None;
+        self.apple_sidebar.update(cx, |sb, _| {
+            sb.set_usage_ring_metrics(Vec::new());
+            sb.set_credits_balance_label(None);
+        });
         self.community_workspace = None;
         self.community_pending_share = None;
         self.community_ime_preedit_input_gen = None;
@@ -1848,9 +1851,11 @@ impl AppShell {
         });
         cx.subscribe(
             &created,
-            |this, _, event: &OpenBotWorkspaceEvent, cx| match *event {
+            |this, _, event: &OpenBotWorkspaceEvent, cx| match event {
                 OpenBotWorkspaceEvent::UsageAction(
-                    UsageAndCreditsUiAction::SelectRangeDays(_) | UsageAndCreditsUiAction::Refresh,
+                    UsageAndCreditsUiAction::SelectRangeDays(_)
+                    | UsageAndCreditsUiAction::Refresh
+                    | UsageAndCreditsUiAction::SelectAgentFilter(_),
                 ) => {
                     this.refresh_openbot_usage_and_credits(cx);
                 }
@@ -1860,6 +1865,7 @@ impl AppShell {
                     this.navigate_settings_to(SettingsSectionType::Credits, cx);
                     this.refresh_wallet(cx);
                 }
+                _ => {}
             },
         )
         .detach();
@@ -1867,72 +1873,416 @@ impl AppShell {
         created
     }
 
-    /// Updates `AppleAppSidebar`'s usage ring hover summary from real live AI billing telemetry.
-    pub(crate) fn sync_apple_sidebar_usage_ring_from_live_data(
-        &mut self,
-        total_cost_usd: f64,
-        total_tokens: u64,
-        total_cached_tokens: u64,
-        primary_provider_id: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
-        let lang = self.active_lang_id().to_string();
-        let ctx_ratio = self.bot_fusion.context_usage_ratio;
-        let provider = match primary_provider_id
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "claude" | "anthropic" => openbot_contracts::providers::AgentProviderId::Claude,
-            "grok" | "xai" => openbot_contracts::providers::AgentProviderId::Grok,
-            "deepseek" => openbot_contracts::providers::AgentProviderId::DeepSeek,
-            "openrouter" => openbot_contracts::providers::AgentProviderId::OpenRouter,
-            "kimi" => openbot_contracts::providers::AgentProviderId::Kimi,
-            "mistral" => openbot_contracts::providers::AgentProviderId::Mistral,
-            "gemini" | "google" | "antigravity" => {
-                openbot_contracts::providers::AgentProviderId::Antigravity
-            }
-            _ => openbot_contracts::providers::AgentProviderId::Codex,
+    /// Queries real upstream rate-limit windows (`chatgpt.com/backend-api/wham/usage`,
+    /// `api.anthropic.com/api/oauth/usage`, `api.kimi.com/coding/v1/usages`) for all locally
+    /// connected accounts and updates left-sidebar rings (`AppleAppSidebar`) + `OpenBotWorkspaceShell`.
+    /// Never fabricates placeholder rings or substitutes context/cache ratios.
+    pub fn refresh_live_provider_usage_rings(&mut self, cx: &mut Context<Self>) {
+        if !self.is_authenticated {
+            return;
+        }
+        let items = self.magpie_local.discovered_items.clone();
+        let home = crate::views::app_shell::local_subscription_bridge::resolve_local_home_dir();
+        let runtime = self.client.runtime().clone();
+        let Some(fence) = self.capture_client_fence() else {
+            return;
         };
-        let cache_ratio = if total_tokens > 0 && total_cached_tokens > 0 {
-            Some((total_cached_tokens as f32 / total_tokens as f32).clamp(0.0, 1.0))
-        } else {
-            None
-        };
-        let detail = if total_tokens == 0 && total_cost_usd <= 0.0 {
-            tr_str(&lang, "暂无 AI 用量记录", "No AI usage recorded yet").to_string()
-        } else {
-            format!(
-                "{} · {} tokens",
-                UsageAndCreditsState::format_cost_usd(total_cost_usd),
-                UsageAndCreditsState::format_token_count(total_tokens),
-            )
-        };
-        self.apple_sidebar.update(cx, |sb, scx| {
-            let mut metric = sb.usage_ring_metric.clone();
-            metric.provider = provider;
-            metric.label = tr_str(&lang, "AI 用量", "AI Usage").to_string();
-            metric.primary_ratio = Some(ctx_ratio.unwrap_or(0.0).clamp(0.0, 1.0));
-            metric.secondary_ratio = cache_ratio;
-            metric.unavailable = false;
-            metric.detail_summary = Some(detail);
-            sb.set_usage_ring_metric(metric);
-            scx.notify();
-        });
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let rings = runtime
+                .spawn(async move {
+                    crate::views::app_shell::provider_usage_poller::poll_live_provider_usage_rings(
+                        &items,
+                        home.as_deref(),
+                    )
+                    .await
+                })
+                .await
+                .unwrap_or_default();
+            let _ = weak.update(app, |shell, cx| {
+                if !fence.is_valid(shell) {
+                    return;
+                }
+                shell.apple_sidebar.update(cx, |sb, scx| {
+                    sb.set_usage_ring_metrics(rings.clone());
+                    scx.notify();
+                });
+                if let Some(ref ws) = shell.openbot_workspace {
+                    ws.update(cx, |w, wcx| {
+                        w.usage_rings = rings;
+                        wcx.notify();
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    /// Fetches real server AI billing telemetry (`GET /api/v1/hermes/usage?days=N`), real server
-    /// Stars/TON wallet balance + ledger, and real local `openbot.db` `AgentUsageStore` analytics,
-    /// replacing all placeholder values in `OpenBotWorkspaceShell.usage_credits` and `AppleAppSidebar`.
+    /// Aggregates local in-process `FabushiBotHost` SQLite `usage_events` into a
+    /// `HermesUsageSummaryDto` so local desktop AI turns appear immediately in the Usage page.
+    fn collect_local_fabushi_usage_dto(
+        host: &gpui_telegram_agent::fabushi_bot::FabushiBotHost,
+        range_days: u32,
+        agent_filter: Option<&str>,
+    ) -> Option<gpui_telegram_client::net::HermesUsageSummaryDto> {
+        use std::collections::{BTreeMap, BTreeSet, HashMap};
+        use chrono::{Duration as ChronoDuration, TimeZone, Utc};
+        use gpui_telegram_client::net::{
+            HermesAgentUsageDto, HermesDailyUsageDto, HermesProviderUsageDto, HermesUsageSummaryDto,
+        };
+
+        let clamped = range_days.clamp(1, 365);
+        let since_ms = (Utc::now() - ChronoDuration::days(i64::from(clamped))).timestamp_millis();
+        let events = host
+            .core_engine()
+            .store()
+            .list_usage_events(Some(since_ms), agent_filter)
+            .ok()?;
+        if events.is_empty() {
+            return None;
+        }
+
+        let dates = UsageAndCreditsState::utc_date_window(clamped);
+        let date_index: HashMap<&str, usize> = dates
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.as_str(), i))
+            .collect();
+
+        struct PAcc {
+            input: u64,
+            output: u64,
+            cached: u64,
+            cache_cr: u64,
+            cost: f64,
+            turns: u64,
+            models: BTreeSet<String>,
+            daily_cost: Vec<f64>,
+            daily_tokens: Vec<u64>,
+            daily_cached: Vec<u64>,
+        }
+        struct MAcc {
+            provider: String,
+            input: u64,
+            output: u64,
+            cached: u64,
+            cache_cr: u64,
+            cost: f64,
+            turns: u64,
+        }
+        struct AAcc {
+            name: String,
+            provider_id: String,
+            sessions: BTreeSet<String>,
+            input: u64,
+            output: u64,
+            cached: u64,
+            cache_cr: u64,
+            cost: f64,
+            turns: u64,
+        }
+        struct DAcc {
+            input: u64,
+            output: u64,
+            cached: u64,
+            cache_cr: u64,
+            cost: f64,
+            turns: u64,
+        }
+
+        let mut by_provider: BTreeMap<String, PAcc> = BTreeMap::new();
+        let mut by_model: BTreeMap<(String, String), MAcc> = BTreeMap::new();
+        let mut by_agent: BTreeMap<String, AAcc> = BTreeMap::new();
+        let mut by_day: BTreeMap<String, DAcc> = BTreeMap::new();
+        let mut sessions: BTreeSet<String> = BTreeSet::new();
+
+        let mut prompt_tokens = 0u64;
+        let mut completion_tokens = 0u64;
+        let mut cached_tokens = 0u64;
+        let mut cache_creation_tokens = 0u64;
+        let mut total_cost = 0.0f64;
+        let mut earliest_ms: Option<i64> = None;
+
+        for ev in &events {
+            let in_t = ev.input_tokens.max(0) as u64;
+            let out_t = ev.output_tokens.max(0) as u64;
+            let cache_t = ev.cached_tokens.max(0) as u64;
+            let cache_cr = ev.cache_creation_tokens.max(0) as u64;
+            let cost = if ev.cost_usd.is_finite() && ev.cost_usd > 0.0 {
+                ev.cost_usd
+            } else {
+                gpui_telegram_agent::hermes::providers::estimate_token_cost_usd(
+                    &ev.provider_id,
+                    &ev.model,
+                    gpui_telegram_agent::hermes::providers::ApiMode::ChatCompletions,
+                    &gpui_telegram_agent::hermes::providers::TokenUsage {
+                        input_tokens: in_t,
+                        output_tokens: out_t,
+                        cache_read_tokens: cache_t,
+                        cache_creation_tokens: cache_cr,
+                        total_tokens: in_t.saturating_add(out_t),
+                        estimated_cost_usd: 0.0,
+                    },
+                )
+            };
+            prompt_tokens = prompt_tokens.saturating_add(in_t);
+            completion_tokens = completion_tokens.saturating_add(out_t);
+            cached_tokens = cached_tokens.saturating_add(cache_t);
+            cache_creation_tokens = cache_creation_tokens.saturating_add(cache_cr);
+            total_cost += cost;
+            if !ev.session_id.trim().is_empty() {
+                sessions.insert(ev.session_id.clone());
+            }
+            if earliest_ms.is_none_or(|prev| ev.occurred_at_ms < prev) {
+                earliest_ms = Some(ev.occurred_at_ms);
+            }
+
+            let day_str = Utc
+                .timestamp_millis_opt(ev.occurred_at_ms)
+                .single()
+                .map(|dt| dt.format("%Y-%m-%d").to_string())
+                .unwrap_or_default();
+            let pid = ev.provider_id.trim().to_string();
+            let model = ev.model.trim().to_string();
+
+            let p_ent = by_provider.entry(pid.clone()).or_insert_with(|| PAcc {
+                input: 0,
+                output: 0,
+                cached: 0,
+                cache_cr: 0,
+                cost: 0.0,
+                turns: 0,
+                models: BTreeSet::new(),
+                daily_cost: vec![0.0; dates.len()],
+                daily_tokens: vec![0; dates.len()],
+                daily_cached: vec![0; dates.len()],
+            });
+            p_ent.input = p_ent.input.saturating_add(in_t);
+            p_ent.output = p_ent.output.saturating_add(out_t);
+            p_ent.cached = p_ent.cached.saturating_add(cache_t);
+            p_ent.cache_cr = p_ent.cache_cr.saturating_add(cache_cr);
+            p_ent.cost += cost;
+            p_ent.turns = p_ent.turns.saturating_add(1);
+            if !model.is_empty() {
+                p_ent.models.insert(model.clone());
+            }
+            if let Some(&idx) = date_index.get(day_str.as_str()) {
+                p_ent.daily_cost[idx] += cost;
+                p_ent.daily_tokens[idx] = p_ent.daily_tokens[idx].saturating_add(in_t + out_t);
+                p_ent.daily_cached[idx] = p_ent.daily_cached[idx].saturating_add(cache_t);
+            }
+
+            let m_ent = by_model
+                .entry((pid.clone(), model.clone()))
+                .or_insert_with(|| MAcc {
+                    provider: pid.clone(),
+                    input: 0,
+                    output: 0,
+                    cached: 0,
+                    cache_cr: 0,
+                    cost: 0.0,
+                    turns: 0,
+                });
+            m_ent.input = m_ent.input.saturating_add(in_t);
+            m_ent.output = m_ent.output.saturating_add(out_t);
+            m_ent.cached = m_ent.cached.saturating_add(cache_t);
+            m_ent.cache_cr = m_ent.cache_cr.saturating_add(cache_cr);
+            m_ent.cost += cost;
+            m_ent.turns = m_ent.turns.saturating_add(1);
+
+            let agent_key = if ev.bot_id.trim().is_empty() {
+                "default".to_string()
+            } else {
+                ev.bot_id.trim().to_string()
+            };
+            let a_ent = by_agent.entry(agent_key.clone()).or_insert_with(|| AAcc {
+                name: if agent_key == "default" {
+                    "New agent".to_string()
+                } else {
+                    agent_key.clone()
+                },
+                provider_id: pid.clone(),
+                sessions: BTreeSet::new(),
+                input: 0,
+                output: 0,
+                cached: 0,
+                cache_cr: 0,
+                cost: 0.0,
+                turns: 0,
+            });
+            if a_ent.provider_id.is_empty() && !pid.is_empty() {
+                a_ent.provider_id = pid.clone();
+            }
+            if !ev.session_id.trim().is_empty() {
+                a_ent.sessions.insert(ev.session_id.clone());
+            }
+            a_ent.input = a_ent.input.saturating_add(in_t);
+            a_ent.output = a_ent.output.saturating_add(out_t);
+            a_ent.cached = a_ent.cached.saturating_add(cache_t);
+            a_ent.cache_cr = a_ent.cache_cr.saturating_add(cache_cr);
+            a_ent.cost += cost;
+            a_ent.turns = a_ent.turns.saturating_add(1);
+
+            if !day_str.is_empty() {
+                let d_ent = by_day.entry(day_str).or_insert_with(|| DAcc {
+                    input: 0,
+                    output: 0,
+                    cached: 0,
+                    cache_cr: 0,
+                    cost: 0.0,
+                    turns: 0,
+                });
+                d_ent.input = d_ent.input.saturating_add(in_t);
+                d_ent.output = d_ent.output.saturating_add(out_t);
+                d_ent.cached = d_ent.cached.saturating_add(cache_t);
+                d_ent.cache_cr = d_ent.cache_cr.saturating_add(cache_cr);
+                d_ent.cost += cost;
+                d_ent.turns = d_ent.turns.saturating_add(1);
+            }
+        }
+
+        let providers_dto: Vec<HermesProviderUsageDto> = by_provider
+            .into_iter()
+            .map(|(pid, acc)| HermesProviderUsageDto {
+                display_name: pid.clone(),
+                provider_id: pid,
+                input_tokens: acc.input,
+                output_tokens: acc.output,
+                cached_tokens: acc.cached,
+                cache_creation_tokens: acc.cache_cr,
+                total_tokens: acc.input.saturating_add(acc.output),
+                cost_usd: acc.cost,
+                turns: acc.turns,
+                models: acc.models.into_iter().collect(),
+                daily_cost_usd: acc.daily_cost,
+                daily_tokens: acc.daily_tokens,
+                daily_cached_tokens: acc.daily_cached,
+            })
+            .collect();
+
+        let models_json: Vec<serde_json::Value> = by_model
+            .into_iter()
+            .map(|((_, model), acc)| {
+                serde_json::json!({
+                    "provider_id": acc.provider,
+                    "model": model,
+                    "input_tokens": acc.input,
+                    "output_tokens": acc.output,
+                    "cached_tokens": acc.cached,
+                    "cache_creation_tokens": acc.cache_cr,
+                    "total_cost_usd": acc.cost,
+                    "message_count": acc.turns,
+                })
+            })
+            .collect();
+
+        let agents_dto: Vec<HermesAgentUsageDto> = by_agent
+            .into_iter()
+            .map(|(aid, acc)| HermesAgentUsageDto {
+                agent_id: aid,
+                agent_name: acc.name,
+                provider_id: acc.provider_id,
+                sessions: acc.sessions.len().max(1) as u64,
+                input_tokens: acc.input,
+                output_tokens: acc.output,
+                cached_tokens: acc.cached,
+                cache_creation_tokens: acc.cache_cr,
+                cost_usd: acc.cost,
+                turns: acc.turns,
+            })
+            .collect();
+
+        let daily_dto: Vec<HermesDailyUsageDto> = by_day
+            .into_iter()
+            .map(|(date, acc)| {
+                let uncached_input = acc
+                    .input
+                    .saturating_sub(acc.cached)
+                    .saturating_sub(acc.cache_cr);
+                HermesDailyUsageDto {
+                    date,
+                    uncached_input,
+                    cached_input: acc.cached,
+                    cache_creation: acc.cache_cr,
+                    output: acc.output,
+                    processed_tokens: acc.input.saturating_add(acc.output),
+                    cost_usd: acc.cost,
+                    turns: acc.turns,
+                }
+            })
+            .collect();
+
+        let collection_started_at = earliest_ms
+            .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
+            .map(|dt| dt.format("%Y-%m-%d").to_string());
+
+        Some(HermesUsageSummaryDto {
+            total_turns: events.len() as u64,
+            prompt_tokens,
+            completion_tokens,
+            cached_tokens,
+            total_tokens: prompt_tokens.saturating_add(completion_tokens),
+            estimated_cost_usd: total_cost,
+            tool_calls: 0,
+            by_model: models_json,
+            range_days: clamped,
+            dates,
+            by_provider: providers_dto,
+            sessions_count: sessions.len().max(1) as u64,
+            user_messages: events.len() as u64,
+            assistant_messages: events.len() as u64,
+            cache_creation_tokens,
+            by_agent: agents_dto,
+            daily: daily_dto,
+            by_skill: Vec::new(),
+            collection_started_at,
+            updated_at: Some(Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()),
+        })
+    }
+
+    /// Fetches real server AI billing telemetry (`GET /api/v1/hermes/usage?days=N`), local in-process
+    /// `FabushiBotHost` SQLite `usage_events`, local `openbot.db` `AgentUsageStore` analytics, real
+    /// host OS CPU/Memory/Disk metrics, wallet Stars/TON balance, and live provider quota rings.
     pub fn refresh_openbot_usage_and_credits(&mut self, cx: &mut Context<Self>) {
-        let range_days = self
+        let (range_days, selected_agent) = self
             .openbot_workspace
             .as_ref()
-            .map(|ws| ws.read(cx).usage_credits.selected_range_days.clamp(1, 90))
-            .unwrap_or(7);
+            .map(|ws| {
+                let r = ws.read(cx);
+                (
+                    r.usage_credits.selected_range_days.clamp(1, 365),
+                    r.usage_credits.selected_agent_id.clone(),
+                )
+            })
+            .unwrap_or((30, None));
         let data_dir = self.openbot_data_dir();
+        let pref_dir = self.preferences_dir.clone();
+        let local_fabushi_opt = self.bot_browser.local_fabushi.clone();
+
+        // Also kick off real upstream rate-limit polling for the left-sidebar rings.
+        self.refresh_live_provider_usage_rings(cx);
+
         let Some(fence) = self.capture_client_fence() else {
+            let local_analytics = load_openbot_host_analytics(&data_dir, range_days);
+            let local_fab_dto = local_fabushi_opt
+                .as_ref()
+                .and_then(|h| Self::collect_local_fabushi_usage_dto(h, range_days, selected_agent.as_deref()));
+            let machine = crate::views::openbot::machine_metrics::sample_host_machine_metrics(&pref_dir);
+            let storage = crate::views::openbot::machine_metrics::sample_local_storage_metrics(&pref_dir);
+            if let Some(ws) = self.openbot_workspace.clone() {
+                ws.update(cx, |w, wcx| {
+                    w.usage_credits.apply_machine_metrics(machine);
+                    w.library_panel.resources = machine;
+                    w.library_panel.storage = storage;
+                    w.usage_credits.apply_live_sources_with_local_fabushi(
+                        None,
+                        local_fab_dto.as_ref(),
+                        local_analytics.as_ref(),
+                        range_days,
+                    );
+                    wcx.notify();
+                });
+            }
             return;
         };
 
@@ -1944,14 +2294,18 @@ impl AppShell {
             });
         }
 
+        let runtime = fence.client.runtime().clone();
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             if !fence.preflight_ui(&weak, app).await {
                 return;
             }
+            let selected_bot_uid = selected_agent
+                .as_deref()
+                .and_then(|s| s.trim().parse::<u64>().ok());
             let usage_res = fence
                 .client
                 .hermes
-                .usage_stats_for_range(&fence.token, None, range_days)
+                .usage_stats_for_range(&fence.token, selected_bot_uid, range_days)
                 .await;
             if !fence.preflight_ui(&weak, app).await {
                 return;
@@ -1970,7 +2324,35 @@ impl AppShell {
             } else {
                 return;
             };
-            let local_analytics = load_openbot_host_analytics(&data_dir, range_days);
+            let agent_for_local = selected_agent.clone();
+            let (local_analytics, local_fab_dto, machine, storage) = runtime
+                .spawn_blocking(move || {
+                    let ob = load_openbot_host_analytics(&data_dir, range_days);
+                    let lf = local_fabushi_opt.as_ref().and_then(|h| {
+                        Self::collect_local_fabushi_usage_dto(
+                            h,
+                            range_days,
+                            agent_for_local.as_deref(),
+                        )
+                    });
+                    let m = crate::views::openbot::machine_metrics::sample_host_machine_metrics(
+                        &pref_dir,
+                    );
+                    let st = crate::views::openbot::machine_metrics::sample_local_storage_metrics(
+                        &pref_dir,
+                    );
+                    (ob, lf, m, st)
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    (
+                        None,
+                        None,
+                        crate::views::openbot::secondary_pages::MachineResourcesMetrics::default(),
+                        crate::views::openbot::secondary_pages::StorageUsageMetrics::default(),
+                    )
+                });
+
             let _ = weak.update(app, |shell, cx| {
                 if !fence.is_valid(shell) {
                     return;
@@ -1982,24 +2364,35 @@ impl AppShell {
                         &txs_res,
                         cx,
                     );
+                    let credits_chip = (b.stars_balance > 0).then(|| b.stars_balance.to_string());
+                    shell.apple_sidebar.update(cx, |sb, scx| {
+                        sb.set_credits_balance_label(credits_chip);
+                        scx.notify();
+                    });
                 }
                 let (hermes_opt, err_opt) = match usage_res {
                     Ok(u) => (Some(u), None),
                     Err(e) => (None, Some(e.to_string())),
                 };
                 if let Some(ws) = shell.openbot_workspace.clone() {
-                    let applied = ws.update(cx, |w, wcx| {
-                        let active_range = w.usage_credits.selected_range_days.clamp(1, 90);
-                        // Ignore stale responses if the user switched ranges while in flight.
+                    ws.update(cx, |w, wcx| {
+                        let active_range = w.usage_credits.selected_range_days.clamp(1, 365);
                         if active_range != range_days {
-                            return None;
+                            return;
                         }
-                        w.usage_credits.apply_live_sources(
+                        w.usage_credits.apply_machine_metrics(machine);
+                        w.library_panel.resources = machine;
+                        w.library_panel.storage = storage;
+                        w.usage_credits.apply_live_sources_with_local_fabushi(
                             hermes_opt.as_ref(),
+                            local_fab_dto.as_ref(),
                             local_analytics.as_ref(),
                             range_days,
                         );
-                        if hermes_opt.is_none() && local_analytics.is_none() {
+                        if hermes_opt.is_none()
+                            && local_fab_dto.is_none()
+                            && local_analytics.is_none()
+                        {
                             w.usage_credits.sync_error = err_opt.map(|msg| {
                                 if w.lang_id.starts_with("zh") {
                                     format!("无法加载服务器计费数据: {msg}")
@@ -2008,38 +2401,8 @@ impl AppShell {
                                 }
                             });
                         }
-                        let top = w
-                            .usage_credits
-                            .series
-                            .first()
-                            .map(|s| s.provider_id.clone());
-                        let summary = (
-                            w.usage_credits.total_cost_usd(),
-                            w.usage_credits.total_tokens(),
-                            w.usage_credits.total_cached_tokens(),
-                            top,
-                        );
                         wcx.notify();
-                        Some(summary)
                     });
-                    if let Some((cost, toks, cached, top_prov)) = applied {
-                        shell.sync_apple_sidebar_usage_ring_from_live_data(
-                            cost,
-                            toks,
-                            cached,
-                            top_prov.as_deref(),
-                            cx,
-                        );
-                    }
-                } else if let Some(ref h) = hermes_opt {
-                    let top = h.by_provider.first().map(|p| p.provider_id.as_str());
-                    shell.sync_apple_sidebar_usage_ring_from_live_data(
-                        h.estimated_cost_usd,
-                        h.total_tokens,
-                        h.cached_tokens,
-                        top,
-                        cx,
-                    );
                 }
                 cx.notify();
             });
@@ -3447,7 +3810,6 @@ impl Render for AppShell {
                     r.is_connected,
                 )
             };
-            let ctx_ratio = self.bot_fusion.context_usage_ratio;
             self.apple_sidebar.update(cx, |sb, _| {
                 if sb.account_name != acc_name
                     || sb.account_initials != acc_initials
@@ -3460,12 +3822,6 @@ impl Render for AppShell {
                 }
                 if sb.has_update_notice != has_update_notice {
                     sb.set_update_notice(has_update_notice);
-                }
-                if let Some(ratio) = ctx_ratio {
-                    let mut metric = sb.usage_ring_metric.clone();
-                    metric.primary_ratio = Some(ratio.clamp(0.0, 1.0));
-                    metric.unavailable = false;
-                    sb.set_usage_ring_metrics(vec![metric]);
                 }
                 rail_more_open = sb.more_menu_open;
                 rail_help_open = sb.help_menu_open;

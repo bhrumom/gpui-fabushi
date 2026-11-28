@@ -18,6 +18,7 @@ pub mod channel_editor;
 pub mod channel_view;
 pub mod composer;
 pub mod conversation;
+pub mod machine_metrics;
 pub mod os_surfaces;
 pub mod page_rail;
 pub mod queue_and_voice;
@@ -51,9 +52,10 @@ pub use runtime_bridge::{
     load_openbot_host_analytics, load_telegram_bidirectional_projection, synthetic_telegram_peer_id,
 };
 pub use secondary_pages::{
-    CalendarViewMode, CreditLedgerEntry, CrmPageState, LibraryPanelState, MarketplacePageState,
-    ProviderUsageSeries, RoutineCalendarState, TasksPanelState, UsageAndCreditsState,
-    UsageAndCreditsUiAction,
+    CalendarViewMode, CreditLedgerEntry, CrmPageState, LibraryPanelState, MachineResourcesMetrics,
+    MarketplacePageState, ProviderUsageSeries, RoutineCalendarState, StorageUsageMetrics,
+    TasksPanelState, UsageAgentRow, UsageAndCreditsState, UsageAndCreditsUiAction,
+    UsageBreakdownTab, UsageDailyRow, UsageMetricMode, UsageModelRow, UsageSkillRow,
 };
 pub use settings_and_shortcuts::{
     AppSettingsState, AppSettingsTab, ServerSettingsSection, ServerSettingsState, ShortcutChord,
@@ -61,7 +63,8 @@ pub use settings_and_shortcuts::{
 };
 pub use shell_state::{
     OpenBotPage, OpenBotShellState, PageRailState, ServerPlatform, ServerRailState,
-    SidebarLayoutSnapshot, SidebarPinEntry, SidebarState, UsageRingMetric,
+    SidebarLayoutSnapshot, SidebarPinEntry, SidebarState, UsageRingMetric, UsageRingWindow,
+    UsageTone, format_usage_reset_in,
 };
 pub use side_panel::{SidePanelPaneKind, SidePanelState};
 pub use sidebar::{SidebarAgentItem, SidebarChannelItem};

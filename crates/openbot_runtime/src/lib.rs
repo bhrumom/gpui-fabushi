@@ -27,6 +27,7 @@ pub mod error;
 pub mod host_runtime;
 pub mod platform;
 pub mod providers;
+pub mod runtime_downloads;
 pub mod skill_mcp_service;
 pub mod tool_catalog;
 pub mod tool_router;
@@ -99,6 +100,15 @@ pub use providers::{
     HANDOFF_MAX_CHARS, HANDOFF_START, ProviderCliProbe, ProviderHarnessInfo,
     ProviderProtocolKind, ProviderRuntimeManager, StartTurnRequest, TurnExecutionOutcome,
     all_provider_harnesses, build_handoff_packet, provider_harness_info,
+};
+pub use runtime_downloads::{
+    LocalProviderPrefsStore, MANAGED_RUNTIME_PROVIDER_IDS, ManagedRuntimeSpec,
+    ProviderModelVisibilityStore, ProviderRuntimeProbeState, RuntimeArchiveFormat,
+    RuntimeDownloadProgress, RuntimeDownloadTarget, RuntimeInstallPhase,
+    download_and_install_provider_runtime, download_and_install_with_spec,
+    is_managed_runtime_provider, is_older_version, managed_runtimes_root,
+    probe_all_provider_runtimes, probe_provider_runtime, remove_downloaded_provider_runtime,
+    resolve_managed_runtime_spec,
 };
 pub use skill_mcp_service::{
     ComputerUseDescriptor, InstalledSkillEntry, InstalledSkillsManifest, McpDiscoveredTool,

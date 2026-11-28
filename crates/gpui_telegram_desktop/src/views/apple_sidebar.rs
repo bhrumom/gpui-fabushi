@@ -16,13 +16,16 @@ use openbot_contracts::providers::AgentProviderId;
 use serde::{Deserialize, Serialize};
 
 use crate::components::bloub_avatar::{ServerPlushLogo, render_server_plush_logo};
+use crate::components::openbot_model_picker::render_provider_icon;
 use crate::i18n::tr_str;
 use crate::theme::{
     IconName, OPENBOT_BADGE_NEW_DARK, OPENBOT_BADGE_NEW_LIGHT, OPENBOT_LAYER_TOOLTIP,
     TdesktopThemePalette, tg_icon_rgba,
 };
 use crate::views::content_hub::ContentHubSection;
-use crate::views::openbot::page_rail::{paint_usage_rings_canvas, render_usage_hover_card};
+use crate::views::openbot::page_rail::{
+    paint_usage_rings_canvas, render_credits_sparkle_chip, render_usage_hover_card_localized,
+};
 use crate::views::openbot::shell_state::{
     PageRailHideableItem, UsageRingMetric, UsageRingSpec, write_json_atomic,
 };
@@ -432,12 +435,15 @@ pub enum AppleSidebarEvent {
 pub(crate) fn default_usage_ring_metric() -> UsageRingMetric {
     UsageRingMetric {
         provider: AgentProviderId::Codex,
-        label: "AI Usage".to_string(),
-        primary_ratio: Some(0.0),
+        label: "ChatGPT".to_string(),
+        primary_ratio: None,
         secondary_ratio: None,
-        unavailable: false,
+        unavailable: true,
         reset_label: None,
-        detail_summary: Some("No AI usage recorded yet".to_string()),
+        detail_summary: None,
+        windows: Vec::new(),
+        provider_icon_key: "codex".to_string(),
+        account_label: None,
     }
 }
 
@@ -472,6 +478,9 @@ pub struct AppleAppSidebar {
     pub hovered_tooltip: Option<SharedString>,
     pub hovered_more_row: Option<AppleSidebarSection>,
     pub usage_hover_open: bool,
+    pub hovered_usage_ring_idx: Option<usize>,
+    pub hovered_usage_overflow: bool,
+    pub credits_balance_label: Option<String>,
 }
 
 impl EventEmitter<AppleSidebarEvent> for AppleAppSidebar {}
@@ -509,14 +518,18 @@ impl AppleAppSidebar {
             more_menu_open: false,
             help_menu_open: false,
             has_update_notice: false,
-            usage_ring_metric: default_ring.clone(),
-            usage_ring_metrics: vec![default_ring],
+            usage_ring_metric: default_ring,
+            // Starts empty — only real live provider quota rings appear (never fake 0% placeholders).
+            usage_ring_metrics: Vec::new(),
             hidden_bottom_items: Vec::new(),
             undo_toast_item: None,
             narrow_hidden: false,
             hovered_tooltip: None,
             hovered_more_row: None,
             usage_hover_open: false,
+            hovered_usage_ring_idx: None,
+            hovered_usage_overflow: false,
+            credits_balance_label: None,
         }
     }
 
@@ -596,7 +609,9 @@ impl AppleAppSidebar {
 
     pub fn set_usage_ring_metric(&mut self, metric: UsageRingMetric) {
         self.usage_ring_metric = metric.clone();
-        if self.usage_ring_metrics.is_empty() {
+        if metric.windows.is_empty() && metric.primary_ratio.is_none() && metric.unavailable {
+            self.usage_ring_metrics.clear();
+        } else if self.usage_ring_metrics.is_empty() {
             self.usage_ring_metrics.push(metric);
         } else {
             self.usage_ring_metrics[0] = metric;
@@ -606,8 +621,14 @@ impl AppleAppSidebar {
     pub fn set_usage_ring_metrics(&mut self, metrics: Vec<UsageRingMetric>) {
         if let Some(first) = metrics.first() {
             self.usage_ring_metric = first.clone();
+        } else {
+            self.usage_ring_metric = default_usage_ring_metric();
         }
         self.usage_ring_metrics = metrics;
+    }
+
+    pub fn set_credits_balance_label(&mut self, label: Option<String>) {
+        self.credits_balance_label = label.filter(|s| !s.trim().is_empty());
     }
 
     pub fn toggle_more_menu(&mut self) {
@@ -615,6 +636,8 @@ impl AppleAppSidebar {
         if self.more_menu_open {
             self.help_menu_open = false;
             self.usage_hover_open = false;
+            self.hovered_usage_ring_idx = None;
+            self.hovered_usage_overflow = false;
             self.hovered_tooltip = None;
         }
     }
@@ -1055,25 +1078,22 @@ impl Render for AppleAppSidebar {
         let account_logo =
             ServerPlushLogo::new(account_seed).with_size(layout.bottom_items.account_tile_px);
 
-        let mut live_usage = self.usage_ring_metric.clone();
-        if !self.is_connected {
-            live_usage.unavailable = true;
-        }
-        let ring_metric_paint = live_usage.clone();
+        let is_zh = self.language_id.starts_with("zh");
         let ring_spec = UsageRingSpec::DEFAULT;
         let ring_track = ob.border_strong_hairline();
-        let ring_primary = if self.is_connected {
-            ob.success()
-        } else {
-            ob.text_dim()
-        };
-        let ring_secondary = Rgba {
-            a: 0.72,
-            ..ob.accent_text()
-        };
+        let ring_primary = ob.success();
+        let ring_secondary = ob.success();
         let usage_active = active_dest == Some(AppleSidebarSection::Usage);
-        let show_usage_card =
-            self.usage_hover_open && !self.more_menu_open && !self.help_menu_open;
+        let max_slots = layout.bottom_items.usage_ring_slots;
+        let total_rings = self.usage_ring_metrics.len();
+        let (visible_count, overflow_count) = if total_rings == 0 || max_slots == 0 {
+            (0usize, 0usize)
+        } else if total_rings <= max_slots {
+            (total_rings, 0usize)
+        } else {
+            let direct = max_slots.saturating_sub(1);
+            (direct, total_rings.saturating_sub(direct))
+        };
 
         let mut top_group = div()
             .flex()
@@ -1148,14 +1168,28 @@ impl Render for AppleAppSidebar {
                 }),
         );
 
-        let bottom_group = div()
+        let mut bottom_group = div()
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(RAIL_GROUP_GAP_PX))
-            .child(
+            .gap(px(RAIL_GROUP_GAP_PX));
+
+        // 1:1 OpenBot live provider usage rings (0 rings when no connected provider reports limits)
+        for idx in 0..visible_count {
+            let metric = self.usage_ring_metrics[idx].clone();
+            let ring_metric_paint = metric.clone();
+            let icon_key = if metric.provider_icon_key.trim().is_empty() {
+                metric.provider.as_str().to_string()
+            } else {
+                metric.provider_icon_key.clone()
+            };
+            let show_card = !self.more_menu_open
+                && !self.help_menu_open
+                && self.hovered_usage_ring_idx == Some(idx);
+
+            bottom_group = bottom_group.child(
                 div()
-                    .id("apple-sidebar-usage-ring")
+                    .id(SharedString::from(format!("apple-sidebar-usage-ring-{idx}")))
                     .relative()
                     .cursor_pointer()
                     .w(px(RAIL_BUTTON_SIZE_PX))
@@ -1166,9 +1200,15 @@ impl Render for AppleAppSidebar {
                     .justify_center()
                     .when(usage_active, |el| el.bg(active_bg))
                     .when(!usage_active, |el| el.hover(move |s| s.bg(hover_bg)))
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        if this.usage_hover_open != *hovered {
-                            this.usage_hover_open = *hovered;
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.hovered_usage_ring_idx = Some(idx);
+                            this.hovered_usage_overflow = false;
+                            this.usage_hover_open = true;
+                            cx.notify();
+                        } else if this.hovered_usage_ring_idx == Some(idx) {
+                            this.hovered_usage_ring_idx = None;
+                            this.usage_hover_open = false;
                             cx.notify();
                         }
                     }))
@@ -1176,6 +1216,8 @@ impl Render for AppleAppSidebar {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             this.usage_hover_open = false;
+                            this.hovered_usage_ring_idx = None;
+                            this.hovered_usage_overflow = false;
                             this.select_section(AppleSidebarSection::Usage, cx);
                         }),
                     )
@@ -1194,10 +1236,14 @@ impl Render for AppleAppSidebar {
                                 );
                             },
                         )
+                        .absolute()
+                        .top(px((RAIL_BUTTON_SIZE_PX - ring_spec.size_px) * 0.5))
+                        .left(px((RAIL_BUTTON_SIZE_PX - ring_spec.size_px) * 0.5))
                         .w(px(ring_spec.size_px))
                         .h(px(ring_spec.size_px)),
                     )
-                    .when(show_usage_card, |el| {
+                    .child(render_provider_icon(&icon_key, 13.0, icon_primary, false))
+                    .when(show_card, |el| {
                         el.child(
                             deferred(
                                 div()
@@ -1205,12 +1251,95 @@ impl Render for AppleAppSidebar {
                                     .left(px(RAIL_BUTTON_SIZE_PX + 10.0))
                                     .bottom(px(0.0))
                                     .occlude()
-                                    .child(render_usage_hover_card(&live_usage, &ob)),
+                                    .child(render_usage_hover_card_localized(
+                                        std::slice::from_ref(&metric),
+                                        is_zh,
+                                        &ob,
+                                    )),
                             )
                             .with_priority(55),
                         )
                     }),
-            )
+            );
+        }
+
+        if overflow_count > 0 {
+            let overflow_metrics = self.usage_ring_metrics[visible_count..].to_vec();
+            let show_overflow_card =
+                !self.more_menu_open && !self.help_menu_open && self.hovered_usage_overflow;
+            bottom_group = bottom_group.child(
+                div()
+                    .id("apple-sidebar-usage-ring-overflow")
+                    .relative()
+                    .cursor_pointer()
+                    .w(px(RAIL_BUTTON_SIZE_PX))
+                    .h(px(RAIL_BUTTON_SIZE_PX))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(ring_track)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(icon_primary)
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if this.hovered_usage_overflow != *hovered {
+                            this.hovered_usage_overflow = *hovered;
+                            this.hovered_usage_ring_idx = None;
+                            this.usage_hover_open = *hovered;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.usage_hover_open = false;
+                            this.hovered_usage_overflow = false;
+                            this.select_section(AppleSidebarSection::Usage, cx);
+                        }),
+                    )
+                    .child(format!("+{overflow_count}"))
+                    .when(show_overflow_card, |el| {
+                        el.child(
+                            deferred(
+                                div()
+                                    .absolute()
+                                    .left(px(RAIL_BUTTON_SIZE_PX + 10.0))
+                                    .bottom(px(0.0))
+                                    .occlude()
+                                    .child(render_usage_hover_card_localized(
+                                        &overflow_metrics,
+                                        is_zh,
+                                        &ob,
+                                    )),
+                            )
+                            .with_priority(55),
+                        )
+                    }),
+            );
+        }
+
+        // OpenBot lavender sparkle Credits chip (shown below usage rings when real wallet balance exists)
+        if !self.is_bottom_item_hidden(PageRailHideableItem::Credits) {
+            if let Some(ref credits_lbl) = self.credits_balance_label {
+                let chip_label = credits_lbl.clone();
+                bottom_group = bottom_group.child(
+                    div()
+                        .id("apple-sidebar-credits-chip")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.select_section(AppleSidebarSection::Usage, cx);
+                            }),
+                        )
+                        .child(render_credits_sparkle_chip(&chip_label, usage_active, &ob)),
+                );
+            }
+        }
+
+        let bottom_group = bottom_group
             .when(layout.bottom_items.marketplace_visible, |col| {
                 col.child(
                     div()

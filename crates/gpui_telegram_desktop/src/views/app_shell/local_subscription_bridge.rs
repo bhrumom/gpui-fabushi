@@ -32,7 +32,7 @@ use gpui_telegram_client::net::hermes_client::{
 };
 use gpui_telegram_client::TelegramClient;
 use magpie_gateway::{
-    default_models_for_subscription_kind, discover_syncable_subscriptions_in_home,
+    default_models_for_subscription_kind, discover_openbot_native_local_accounts_in_home,
     extract_jwt_exp_ms, fetch_live_upstream_models, fetch_models_dev_catalog,
     is_cross_device_syncable_subscription, is_loopback_server_url, merge_discovered_models,
     ClientSubscriptionSyncItem, CodexTokenManager, CompactModelsCatalog, SubscriptionKind,
@@ -109,6 +109,14 @@ pub struct ShellMagpieLocalState {
     pub reauth_generation: u64,
     /// Provider/subscription IDs currently executing a force refresh & re-activate check.
     pub refreshing_provider_ids: HashSet<String>,
+    /// Probed managed runtime download/install states for all 13 OpenBot CLI providers.
+    pub runtime_probes: std::collections::BTreeMap<String, openbot_runtime::ProviderRuntimeProbeState>,
+    /// Active runtime download cancel senders keyed by canonical provider ID.
+    pub runtime_download_cancels: HashMap<String, tokio::sync::watch::Sender<bool>>,
+    /// Persisted per-provider model visibility switches (`模型`).
+    pub model_visibility: openbot_runtime::ProviderModelVisibilityStore,
+    /// Persisted local OpenBot provider preferences (default provider, enabled flags, local API keys).
+    pub provider_prefs: openbot_runtime::LocalProviderPrefsStore,
 }
 
 impl ShellMagpieLocalState {
@@ -126,8 +134,20 @@ impl ShellMagpieLocalState {
         }
     }
 
+    pub fn cancel_runtime_download(&mut self, provider_id: &str) -> bool {
+        if let Some(tx) = self.runtime_download_cancels.remove(provider_id) {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn reset_on_logout(&mut self) {
         self.cancel_active_reauth();
+        for (_, tx) in self.runtime_download_cancels.drain() {
+            let _ = tx.send(true);
+        }
         self.discovered_items.clear();
         self.discovered_health.clear();
         self.latest_state = None;
@@ -143,15 +163,18 @@ impl ShellMagpieLocalState {
         self.discovered_health.get(id).is_none_or(|h| h.usable)
     }
 
+    /// Returns verified usable local accounts only — expired, revoked, or broken credentials
+    /// are excluded so users never see unusable accounts in Providers or Model Picker.
     pub fn cached_dtos(&self, active_provider: Option<&str>) -> Vec<SubscriptionAccountDto> {
         self.discovered_items
             .iter()
-            .map(|item| {
-                sync_item_to_account_dto_with_health(
+            .filter_map(|item| {
+                let dto = sync_item_to_account_dto_with_health(
                     item,
                     active_provider,
                     self.discovered_health.get(&item.account.id),
-                )
+                );
+                dto.usable.then_some(dto)
             })
             .collect()
     }
@@ -165,19 +188,45 @@ pub fn resolve_local_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Runs read-only discovery of all local AI subscriptions on the user's desktop machine.
-pub fn discover_local_subscriptions_for_server(server_base_url: &str) -> Vec<ClientSubscriptionSyncItem> {
-    if std::env::var_os("GPUI_OFFLINE_TEST").is_some() {
-        return Vec::new();
+/// Resolves the local isolated OpenBot-style multi-account store directory (`provider-accounts`).
+/// Each additional account added via "+ 添加账号" lives in `<root>/<provider>/<slot>/`.
+pub fn openbot_provider_accounts_dir() -> Option<PathBuf> {
+    if let Some(custom) = std::env::var_os("GPUI_OPENBOT_ACCOUNTS_DIR").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(custom));
     }
-    let Some(home) = resolve_local_home_dir() else {
-        return Vec::new();
-    };
-    let codex_override = std::env::var_os("CODEX_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let target_is_remote = !is_loopback_server_url(server_base_url);
-    discover_syncable_subscriptions_in_home(&home, codex_override.as_deref(), target_is_remote)
+    resolve_local_home_dir().map(|h| {
+        #[cfg(target_os = "macos")]
+        {
+            h.join("Library")
+                .join("Application Support")
+                .join("gpui-telegram")
+                .join("openbot")
+                .join("provider-accounts")
+        }
+        #[cfg(target_os = "windows")]
+        {
+            std::env::var_os("APPDATA")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| h.join("AppData").join("Roaming"))
+                .join("gpui-telegram")
+                .join("openbot")
+                .join("provider-accounts")
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            h.join(".config")
+                .join("gpui_telegram")
+                .join("openbot")
+                .join("provider-accounts")
+        }
+    })
+}
+
+/// Runs read-only discovery of canonical OpenBot-native local AI credentials on this desktop machine
+/// (NO third-party `~/.config/magpie` scraping, NO `~/.config/gcloud` Vertex ADC, NO cloud sync).
+pub fn discover_local_subscriptions_for_server(_server_base_url: &str) -> Vec<ClientSubscriptionSyncItem> {
+    discover_all_local_subscriptions_in_home()
 }
 
 /// Converts a client-discovered `ClientSubscriptionSyncItem` into a UI `SubscriptionAccountDto`.
@@ -859,16 +908,56 @@ async fn sync_local_subscriptions_to_server_inner(
 ) -> Result<LocalSubscriptionSyncOutcome, String> {
     let pinned = pinned_epoch.map(|e| (client.as_ref(), e));
     let target_is_remote = !is_loopback_server_url(base_url);
-    let items: Vec<ClientSubscriptionSyncItem> = if target_is_remote {
-        items
+    let local_health = verify_discovered_subscriptions(&items).await;
+
+    // Cloud credential sync is permanently disabled for remote servers:
+    // Local native OAuth credentials stay strictly on this desktop machine (OpenBot model),
+    // unusable/broken credentials are filtered out, and nothing is uploaded to the cloud.
+    if target_is_remote {
+        let usable_items: Vec<ClientSubscriptionSyncItem> = items
             .into_iter()
-            .filter(is_cross_device_syncable_subscription)
-            .collect()
-    } else {
-        items
-    };
-    let mut local_health = verify_discovered_subscriptions(&items).await;
-    if items.is_empty() && !target_is_remote {
+            .filter(|i| {
+                i.account.active
+                    && local_health
+                        .get(&i.account.id)
+                        .is_none_or(|h| h.usable)
+            })
+            .collect();
+        check_pinned_epoch(pinned, token)?;
+        let state = client.hermes.magpie_state(token).await.ok();
+        let (act_id, act_label, act_model) = if auto_activate {
+            usable_items
+                .first()
+                .map(|first| {
+                    let model = first
+                        .account
+                        .default_model
+                        .clone()
+                        .or_else(|| first.available_models.first().cloned());
+                    (
+                        Some(first.account.id.clone()),
+                        Some(first.account.label.clone()),
+                        model,
+                    )
+                })
+                .unwrap_or((None, None, None))
+        } else {
+            (None, None, None)
+        };
+        return Ok(LocalSubscriptionSyncOutcome {
+            state,
+            local_items: usable_items,
+            local_health,
+            used_legacy_fallback: false,
+            auto_activated_id: act_id,
+            auto_activated_label: act_label,
+            auto_activated_model: act_model,
+            warning: None,
+        });
+    }
+
+    let mut local_health = local_health;
+    if items.is_empty() {
         check_pinned_epoch(pinned, token)?;
         let state = client.hermes.magpie_state(token).await.ok();
         return Ok(LocalSubscriptionSyncOutcome {
@@ -1129,6 +1218,44 @@ async fn activate_subscription_with_local_fallback_inner(
         Some(Duration::from_secs(10)),
         Some(Duration::from_secs(20)),
     );
+
+    // When connected to a remote server, never upload local OAuth credentials to the cloud:
+    // verify the local credential directly and activate it for local in-process execution.
+    if !is_loopback_server_url(base_url) {
+        if let Some(matched) = local_items
+            .iter()
+            .find(|i| i.account.id == sub_id)
+            .cloned()
+            .or_else(|| {
+                discover_all_local_subscriptions_in_home()
+                    .into_iter()
+                    .find(|i| i.account.id == sub_id)
+            })
+        {
+            check_pinned_epoch(pinned, token)?;
+            let health = verify_single_discovered_subscription(&http, &matched).await;
+            if !health.usable {
+                return Err(health
+                    .reason
+                    .unwrap_or_else(|| "本地凭据校验失败，请重新登录".to_string()));
+            }
+            let chosen_model = model
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| matched.account.default_model.clone())
+                .or_else(|| matched.available_models.first().cloned())
+                .unwrap_or_default();
+            let state = client.hermes.magpie_state(token).await.ok();
+            return Ok(SubscriptionActivationOutcome {
+                active_provider_id: matched.account.id,
+                active_model: chosen_model,
+                state,
+                used_legacy_fallback: false,
+            });
+        }
+    }
+
     let act_url = format!(
         "{}/api/v1/hermes/magpie/subscriptions/{}/activate",
         base_url.trim_end_matches('/'),
@@ -1525,8 +1652,9 @@ pub struct ProviderRefreshOutcome {
     pub used_legacy_fallback: bool,
 }
 
-/// Discovers all local subscriptions under `$HOME` regardless of whether the remote cloud server
-/// accepts cross-device sync (used for in-process `FabushiBotHost` refresh after local re-login).
+/// Discovers canonical OpenBot-native local AI credentials under `$HOME` and `<accounts_root>`.
+/// Strictly ignores third-party `~/.config/magpie` multi-login dumps and `~/.config/gcloud` ADC
+/// so only real, verified local CLI/OAuth accounts appear (1:1 with OpenBot).
 pub fn discover_all_local_subscriptions_in_home() -> Vec<ClientSubscriptionSyncItem> {
     if std::env::var_os("GPUI_OFFLINE_TEST").is_some() {
         return Vec::new();
@@ -1537,7 +1665,12 @@ pub fn discover_all_local_subscriptions_in_home() -> Vec<ClientSubscriptionSyncI
     let codex_override = std::env::var_os("CODEX_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    discover_syncable_subscriptions_in_home(&home, codex_override.as_deref(), false)
+    let accounts_dir = openbot_provider_accounts_dir();
+    discover_openbot_native_local_accounts_in_home(
+        &home,
+        codex_override.as_deref(),
+        accounts_dir.as_deref(),
+    )
 }
 
 fn apply_unavailable_override_to_magpie_state(
@@ -1638,47 +1771,37 @@ pub async fn refresh_and_activate_provider_or_subscription_pinned(
 
     if let Some(local_item) = matched_local {
         let resolved_id = local_item.account.id.clone();
-        let is_remote_server = !is_loopback_server_url(base_url);
         if let Some(h) = local_health.get(&resolved_id).filter(|h| !h.usable).cloned() {
-            // If connected to a remote cloud server and the local machine only failed with a
-            // network reachability error (e.g. Mac without proxy reaching oauth2.googleapis.com),
-            // still upload fresh credentials and let the remote server perform authoritative live
-            // verification & activation. Definitive auth failures (invalid_grant/401/expired)
-            // and loopback servers always stay strictly blocked here.
-            let allow_remote_server_verify =
-                is_remote_server && h.error_code.as_deref() == Some("unreachable");
-            if !allow_remote_server_verify {
-                let mut sync_outcome = sync_local_subscriptions_to_server_pinned(
-                    client,
-                    expected_epoch,
-                    base_url,
-                    token,
-                    local_items,
-                    false,
-                )
-                .await?;
-                apply_unavailable_override_to_magpie_state(
-                    &mut sync_outcome.state,
-                    &resolved_id,
-                    h.error_code.as_deref(),
-                    h.reason.as_deref(),
-                );
-                sync_outcome
-                    .local_health
-                    .insert(resolved_id.clone(), h.clone());
-                return Ok(ProviderRefreshOutcome {
-                    provider_id: resolved_id,
-                    usable: false,
-                    activated: false,
-                    active_model: None,
-                    unavailable_code: h.error_code,
-                    unavailable_reason: h.reason,
-                    state: sync_outcome.state,
-                    local_items: sync_outcome.local_items,
-                    local_health: sync_outcome.local_health,
-                    used_legacy_fallback: sync_outcome.used_legacy_fallback,
-                });
-            }
+            let mut sync_outcome = sync_local_subscriptions_to_server_pinned(
+                client,
+                expected_epoch,
+                base_url,
+                token,
+                local_items,
+                false,
+            )
+            .await?;
+            apply_unavailable_override_to_magpie_state(
+                &mut sync_outcome.state,
+                &resolved_id,
+                h.error_code.as_deref(),
+                h.reason.as_deref(),
+            );
+            sync_outcome
+                .local_health
+                .insert(resolved_id.clone(), h.clone());
+            return Ok(ProviderRefreshOutcome {
+                provider_id: resolved_id,
+                usable: false,
+                activated: false,
+                active_model: None,
+                unavailable_code: h.error_code,
+                unavailable_reason: h.reason,
+                state: sync_outcome.state,
+                local_items: sync_outcome.local_items,
+                local_health: sync_outcome.local_health,
+                used_legacy_fallback: sync_outcome.used_legacy_fallback,
+            });
         }
 
         let sync_outcome = sync_local_subscriptions_to_server_pinned(

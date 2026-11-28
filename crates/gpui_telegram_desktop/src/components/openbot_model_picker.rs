@@ -627,6 +627,8 @@ pub struct OpenBotModelPickerState {
     pub catalog_synced: bool,
     pub reauth_provider_id: Option<String>,
     pub refreshing_provider_ids: Vec<String>,
+    pub hidden_models: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    pub disabled_providers: std::collections::BTreeSet<String>,
     pub providers: Vec<OpenBotPickerProvider>,
 }
 
@@ -784,6 +786,24 @@ fn detected_cli_version(
 }
 
 impl OpenBotModelPickerState {
+    /// Synchronizes persisted OpenBot model visibility switches and disabled-provider flags.
+    pub fn sync_visibility_and_prefs(
+        &mut self,
+        vis: &openbot_runtime::ProviderModelVisibilityStore,
+        prefs: &openbot_runtime::LocalProviderPrefsStore,
+    ) {
+        self.hidden_models = vis.hidden_models.clone();
+        self.disabled_providers = prefs.disabled_providers.clone();
+    }
+
+    fn is_model_visible_for_key(&self, key: &str, model_id: &str) -> bool {
+        let k = key.trim().to_ascii_lowercase();
+        let m = model_id.trim();
+        self.hidden_models
+            .get(&k)
+            .is_none_or(|set| !set.contains(m))
+    }
+
     /// Builds the live provider & model catalog from Settings' `MagpieStateDto`, discovered
     /// subscriptions, and local CLI detections.
     pub fn sync_from_magpie(
@@ -794,6 +814,8 @@ impl OpenBotModelPickerState {
         detected_coding: &[DetectedCodingProvider],
         current_selected_model: Option<&str>,
     ) {
+        use crate::views::settings::sections::openbot_providers_catalog::canonical_builtin_provider_id;
+
         self.catalog_synced = true;
         let mut merged_subs: Vec<SubscriptionAccountDto> = if !server_subs.is_empty() {
             server_subs.to_vec()
@@ -863,10 +885,21 @@ impl OpenBotModelPickerState {
             .then_some(state.active_model.trim());
         let mut providers: Vec<OpenBotPickerProvider> = Vec::new();
         let mut seen_ids = HashSet::new();
+        // Track canonical built-in provider index for usable subscription accounts so multiple
+        // accounts of the same provider (e.g. 2 ChatGPT accounts) merge into ONE tab like OpenBot.
+        let mut usable_builtin_index: std::collections::HashMap<&'static str, (usize, usize)> =
+            std::collections::HashMap::new();
 
         for sub in &merged_subs {
             if !seen_ids.insert(sub.id.clone()) {
                 continue;
+            }
+            let canon_builtin = canonical_builtin_provider_id(&sub.kind)
+                .or_else(|| canonical_builtin_provider_id(&sub.id));
+            if let Some(cb) = canon_builtin {
+                if self.disabled_providers.contains(cb) {
+                    continue;
+                }
             }
             let usable = sub.is_selectable();
             let icon_key = canonical_provider_icon_key(&sub.kind).to_string();
@@ -876,6 +909,46 @@ impl OpenBotModelPickerState {
                 && (sub.active
                     || sub.id == active_pid
                     || (sub.kind == "google_vertex" && active_pid == "magpie_provider:google-vertex"));
+            let visible_raw_models: Vec<String> = if let Some(cb) = canon_builtin {
+                sub.models
+                    .iter()
+                    .filter(|m| self.is_model_visible_for_key(cb, m))
+                    .cloned()
+                    .collect()
+            } else {
+                sub.models.clone()
+            };
+
+            // Merge multiple usable accounts under one tab per built-in provider
+            if usable {
+                if let Some(cb) = canon_builtin {
+                    if let Some((existing_idx, acct_count)) = usable_builtin_index.get_mut(cb) {
+                        *acct_count += 1;
+                        let target = &mut providers[*existing_idx];
+                        if is_default_provider {
+                            target.id = sub.id.clone();
+                            target.is_default_provider = true;
+                        }
+                        let mut merged_ids: Vec<String> =
+                            target.models.iter().map(|m| m.id.clone()).collect();
+                        for m in &visible_raw_models {
+                            if !merged_ids.iter().any(|x| x.eq_ignore_ascii_case(m)) {
+                                merged_ids.push(m.clone());
+                            }
+                        }
+                        let def_m = if target.is_default_provider {
+                            active_model_opt.or_else(|| merged_ids.first().map(String::as_str))
+                        } else {
+                            merged_ids.first().map(String::as_str)
+                        };
+                        target.models =
+                            classify_provider_models(&merged_ids, def_m, current_selected_model);
+                        target.subtitle = format!("{} accounts", *acct_count);
+                        continue;
+                    }
+                }
+            }
+
             let cli_subtitle = match icon_key.as_str() {
                 "codex" => detected_cli_version(detected_coding, CodingProviderKind::Codex)
                     .map(|v| format!("{v} (Codex CLI)"))
@@ -899,11 +972,17 @@ impl OpenBotModelPickerState {
                     .unwrap_or_else(|| sub.kind.clone()),
             };
             let default_m = if is_default_provider {
-                active_model_opt.or_else(|| sub.models.first().map(String::as_str))
+                active_model_opt.or_else(|| visible_raw_models.first().map(String::as_str))
             } else {
-                sub.models.first().map(String::as_str)
+                visible_raw_models.first().map(String::as_str)
             };
-            let models = classify_provider_models(&sub.models, default_m, current_selected_model);
+            let models =
+                classify_provider_models(&visible_raw_models, default_m, current_selected_model);
+            if usable {
+                if let Some(cb) = canon_builtin {
+                    usable_builtin_index.insert(cb, (providers.len(), 1));
+                }
+            }
             providers.push(OpenBotPickerProvider {
                 id: sub.id.clone(),
                 kind: sub.kind.clone(),
@@ -928,6 +1007,12 @@ impl OpenBotModelPickerState {
             if !seen_ids.insert(prov.provider_id.clone()) {
                 continue;
             }
+            let canon_key = canonical_builtin_provider_id(&prov.provider_id);
+            if let Some(cb) = canon_key {
+                if self.disabled_providers.contains(cb) {
+                    continue;
+                }
+            }
             let usable = prov.is_selectable();
             let mut raw_models = prov.models.clone();
             if !prov.default_model.trim().is_empty() {
@@ -938,6 +1023,11 @@ impl OpenBotModelPickerState {
                     raw_models.extend(preset.suggested_models.iter().cloned());
                 }
             }
+            let vis_key = canon_key.unwrap_or(prov.provider_id.as_str());
+            let filtered_raw_models: Vec<String> = raw_models
+                .into_iter()
+                .filter(|m| self.is_model_visible_for_key(vis_key, m))
+                .collect();
             let icon_key = canonical_provider_icon_key(
                 prov.preset_id.as_deref().unwrap_or(&prov.provider_id),
             )
@@ -964,7 +1054,8 @@ impl OpenBotModelPickerState {
             } else {
                 (!prov.default_model.trim().is_empty()).then_some(prov.default_model.trim())
             };
-            let models = classify_provider_models(&raw_models, default_m, current_selected_model);
+            let models =
+                classify_provider_models(&filtered_raw_models, default_m, current_selected_model);
             providers.push(OpenBotPickerProvider {
                 id: prov.provider_id.clone(),
                 kind: prov
@@ -2596,5 +2687,72 @@ mod tests {
         assert!(state.is_provider_reauthing("codex:expired@test.com"));
         assert!(state.is_provider_refreshing("codex:expired@test.com"));
         assert!(!state.is_provider_selectable("codex:expired@test.com"));
+    }
+
+    #[std::prelude::v1::test]
+    fn multi_account_grouping_and_model_visibility_and_disabled_provider_filtering() {
+        let mut state = OpenBotModelPickerState::default();
+        let magpie = MagpieStateDto {
+            active_provider: "codex:acct_1".to_string(),
+            active_model: "gpt-5.4".to_string(),
+            needs_provider_selection: false,
+            ..Default::default()
+        };
+        let local_subs = vec![
+            SubscriptionAccountDto {
+                id: "codex:acct_1".to_string(),
+                kind: "codex_chatgpt".to_string(),
+                label: "ChatGPT (alice@example.com)".to_string(),
+                models: vec!["gpt-5.4".to_string(), "gpt-4o".to_string()],
+                active: true,
+                usable: true,
+                ..Default::default()
+            },
+            SubscriptionAccountDto {
+                id: "codex:acct_2".to_string(),
+                kind: "codex_chatgpt".to_string(),
+                label: "ChatGPT (bob@example.com)".to_string(),
+                models: vec!["gpt-5.4".to_string(), "o3".to_string()],
+                active: false,
+                usable: true,
+                ..Default::default()
+            },
+            SubscriptionAccountDto {
+                id: "claude:acct_1".to_string(),
+                kind: "claude_code".to_string(),
+                label: "Claude".to_string(),
+                models: vec!["claude-sonnet-4-6".to_string()],
+                active: false,
+                usable: true,
+                ..Default::default()
+            },
+        ];
+
+        // 1. Two ChatGPT accounts collapse into ONE ChatGPT provider tab with merged models
+        state.sync_from_magpie(&magpie, &[], &local_subs, &[], Some("gpt-5.4"));
+        let chatgpt_tabs: Vec<_> = state
+            .effective_providers()
+            .into_iter()
+            .filter(|p| p.icon_key == "codex")
+            .collect();
+        assert_eq!(chatgpt_tabs.len(), 1, "two ChatGPT accounts must merge into ONE picker tab");
+        assert!(chatgpt_tabs[0].models.iter().any(|m| m.id == "gpt-5.4"));
+        assert!(chatgpt_tabs[0].models.iter().any(|m| m.id == "gpt-4o"));
+        assert!(chatgpt_tabs[0].models.iter().any(|m| m.id == "o3"));
+        assert_eq!(state.effective_providers().len(), 2);
+
+        // 2. Hiding gpt-4o and disabling claude immediately updates the picker
+        let mut vis = openbot_runtime::ProviderModelVisibilityStore::default();
+        vis.set_model_visible("codex", "gpt-4o", false);
+        let mut prefs = openbot_runtime::LocalProviderPrefsStore::default();
+        prefs.disabled_providers.insert("claude".to_string());
+        state.sync_visibility_and_prefs(&vis, &prefs);
+        state.sync_from_magpie(&magpie, &[], &local_subs, &[], Some("gpt-5.4"));
+
+        let eff = state.effective_providers();
+        assert_eq!(eff.len(), 1, "disabled claude provider must be excluded from picker");
+        assert_eq!(eff[0].icon_key, "codex");
+        assert!(!eff[0].models.iter().any(|m| m.id == "gpt-4o"), "hidden gpt-4o must be filtered");
+        assert!(eff[0].models.iter().any(|m| m.id == "gpt-5.4"));
     }
 }

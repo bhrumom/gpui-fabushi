@@ -4424,7 +4424,11 @@ pub fn compute_openbot_bot_settings_layout(
             "classic_drawer"
         },
         hero_avatar_px: if inspector.floating_card_mode {
-            76.0
+            if inspector.floating_card_compact {
+                crate::views::app_shell::shell_bot_fusion::PROFILE_COMPACT_AVATAR_PX
+            } else {
+                crate::views::app_shell::shell_bot_fusion::PROFILE_HERO_AVATAR_PX
+            }
         } else {
             BOT_SETTINGS_HERO_AVATAR_PX
         },
@@ -4490,6 +4494,15 @@ pub fn compute_openbot_bot_settings_layout(
 /// - **Visual aesthetic** modeled on Dot (clean monochrome surfaces, subtle hairline borders,
 ///   refined pill controls, hover-only avatar pencil edit badge that pops up the Bot Avatar & Name
 ///   edit modal, and zero embedded browser card).
+/// Returns the specific localized category name displayed in the hover tooltip above each Bot Profile tab button (`image_4.png`).
+pub fn bot_profile_category_tab_label(tab_idx: u8, lang: &str) -> &'static str {
+    match tab_idx {
+        0 => tr_str(lang, "动态", "Activity"),
+        1 => tr_str(lang, "权限与设置", "Permissions"),
+        _ => tr_str(lang, "身份与记忆", "Identity"),
+    }
+}
+
 pub fn render_openbot_bot_settings_root(
     inspector: &ContextInspector,
     pal: TdesktopThemePalette,
@@ -4504,6 +4517,10 @@ pub fn render_openbot_bot_settings_root(
     let bot_id = model.bot_id;
     let is_owner_fabushi = layout.pencil_edit_visible;
     let snap = &inspector.bot_fusion;
+    let is_floating = inspector.floating_card_mode;
+    let is_compact = is_floating && inspector.floating_card_compact;
+    let scroll_y = (-f32::from(inspector.bot_profile_scroll_handle.offset().y)).max(0.0);
+    let is_scrolled = scroll_y > 10.0;
 
     let clean_username = model.username.trim().trim_start_matches('@').to_string();
     let display_handle = layout.display_handle.clone();
@@ -4516,7 +4533,15 @@ pub fn render_openbot_bot_settings_root(
     };
     let display_title = inspector.bot_draft_title.trim().to_string();
     let display_bio = layout.bio.trim().to_string();
-    let hero_px = layout.hero_avatar_px;
+    let hero_px = if is_compact {
+        if is_scrolled {
+            crate::views::app_shell::shell_bot_fusion::PROFILE_COMPACT_SCROLLED_AVATAR_PX
+        } else {
+            crate::views::app_shell::shell_bot_fusion::PROFILE_COMPACT_AVATAR_PX
+        }
+    } else {
+        layout.hero_avatar_px
+    };
 
     // Dot visual surface palette tuned for crisp dark & light contrast
     let dot_surface: Rgba = if is_dark { rgb(0x252528).into() } else { rgb(0xF4F4F6).into() };
@@ -4672,9 +4697,12 @@ pub fn render_openbot_bot_settings_root(
     let pencil_bg: Rgba = if is_dark { rgb(0x2C2C30).into() } else { rgb(0xFFFFFF).into() };
     let pencil_hover: Rgba = if is_dark { rgb(0x3A3A40).into() } else { rgb(0xF0F0F3).into() };
 
+    let pencil_sz = if is_compact { 16.0 } else { 24.0 };
+    let pencil_icon_sz = if is_compact { 9.0 } else { 11.5 };
     let hero_avatar_slot = div()
         .id("inspector-hero-avatar-wrap")
         .relative()
+        .flex_shrink_0()
         .w(px(hero_px))
         .h(px(hero_px))
         .when(is_owner_fabushi, |el| el.cursor_pointer())
@@ -4703,8 +4731,8 @@ pub fn render_openbot_bot_settings_root(
                     .absolute()
                     .right(px(-2.0))
                     .bottom(px(-2.0))
-                    .w(px(26.0))
-                    .h(px(26.0))
+                    .w(px(pencil_sz))
+                    .h(px(pencil_sz))
                     .rounded_full()
                     .bg(pencil_bg)
                     .border_2()
@@ -4723,7 +4751,7 @@ pub fn render_openbot_bot_settings_root(
                     )
                     .child(openbot_stage_icon(
                         OpenBotStageIcon::Edit,
-                        12.0,
+                        pencil_icon_sz,
                         ob.text_primary(),
                     )),
             )
@@ -4740,8 +4768,9 @@ pub fn render_openbot_bot_settings_root(
         div()
             .id(id)
             .flex_1()
-            .h(px(36.0))
-            .px(px(10.0))
+            .min_w(px(0.0))
+            .h(px(34.0))
+            .px(px(8.0))
             .rounded(px(10.0))
             .bg(bg_norm)
             .border_1()
@@ -4751,7 +4780,7 @@ pub fn render_openbot_bot_settings_root(
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(6.0))
+            .gap(px(5.0))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -4760,9 +4789,10 @@ pub fn render_openbot_bot_settings_root(
                     cx.notify();
                 }),
             )
-            .child(openbot_stage_icon(icon, 14.0, fg))
+            .child(openbot_stage_icon(icon, 13.5, fg))
             .child(
                 div()
+                    .truncate()
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(fg)
@@ -4771,8 +4801,10 @@ pub fn render_openbot_bot_settings_root(
     };
 
     let quick_actions_row = div()
+        .id("bot-profile-quick-actions")
         .w_full()
-        .pt(px(6.0))
+        .min_w(px(0.0))
+        .pt(px(if is_compact { 2.0 } else { 4.0 }))
         .flex()
         .items_center()
         .gap(px(8.0))
@@ -4803,118 +4835,175 @@ pub fn render_openbot_bot_settings_root(
             }),
         ));
 
-    let hero_block = div()
+    let status_and_handle_row = div()
         .w_full()
+        .min_w(px(0.0))
         .flex()
-        .flex_col()
         .items_center()
+        .when(!is_compact, |el| el.justify_center())
         .gap(px(6.0))
-        .child(hero_avatar_slot)
         .child(
             div()
-                .pt(px(4.0))
                 .flex()
-                .flex_col()
                 .items_center()
-                .gap(px(2.0))
+                .flex_shrink_0()
+                .gap(px(5.0))
                 .child(
                     div()
-                        .text_size(px(18.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ob.text_primary())
-                        .text_center()
-                        .child(display_name.clone()),
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .rounded_full()
+                        .bg(status_color),
                 )
-                .when(!display_title.is_empty(), |col| {
-                    col.child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(ob.text_muted())
-                            .text_center()
-                            .child(display_title.clone()),
-                    )
-                }),
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ob.text_secondary())
+                        .child(status_text),
+                ),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .w(px(7.0))
-                                .h(px(7.0))
-                                .rounded_full()
-                                .bg(status_color),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ob.text_secondary())
-                                .child(status_text),
-                        ),
-                )
-                .when(!display_handle.is_empty(), |row| {
-                    let handle_copy = display_handle.clone();
-                    row.child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(ob.text_dim())
-                            .child("·"),
+        .when(!display_handle.is_empty(), |row| {
+            let handle_copy = display_handle.clone();
+            row.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(ob.text_dim())
+                    .flex_shrink_0()
+                    .child("·"),
+            )
+            .child(
+                div()
+                    .id("bot-copy-username")
+                    .cursor_pointer()
+                    .max_w(px(150.0))
+                    .px(px(6.5))
+                    .py(px(1.5))
+                    .rounded_full()
+                    .bg(dot_chip_bg)
+                    .hover(move |s| s.bg(dot_surface_hover))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(ob.text_muted())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(msg) = this.trigger_copy_bot_handle() {
+                                this.show_copied_feedback(msg, cx);
+                            }
+                            cx.notify();
+                        }),
                     )
+                    .child(div().truncate().child(handle_copy))
                     .child(
                         div()
-                            .id("bot-copy-username")
-                            .cursor_pointer()
-                            .px(px(7.0))
-                            .py(px(1.5))
-                            .rounded_full()
-                            .bg(dot_chip_bg)
-                            .hover(move |s| s.bg(dot_surface_hover))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .text_size(px(11.5))
-                            .text_color(ob.text_muted())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(msg) = this.trigger_copy_bot_handle() {
-                                        this.show_copied_feedback(msg, cx);
-                                    }
-                                    cx.notify();
-                                }),
-                            )
-                            .child(handle_copy)
+                            .flex_shrink_0()
                             .child(openbot_stage_icon(
                                 OpenBotStageIcon::Copy,
-                                10.5,
+                                10.0,
                                 ob.text_muted(),
                             )),
-                    )
-                }),
-        )
-        .child(quick_actions_row);
+                    ),
+            )
+        });
 
-    // Muse 3-tab icon pill segmented bar (`image_5.png`, `image_6.png`, `image_7.png`) styled in Dot aesthetic
+    let (hero_block_opt, compact_header_opt) = if is_compact {
+        let compact_hdr = div()
+            .id("bot-profile-compact-header")
+            .w_full()
+            .min_w(px(0.0))
+            .flex_shrink_0()
+            .px(px(12.0))
+            .py(px(if is_scrolled { 8.0 } else { 10.0 }))
+            .when(is_scrolled, |el| el.border_b_1().border_color(dot_border))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(hero_avatar_slot)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(px(if is_scrolled { 14.0 } else { 15.0 }))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ob.text_primary())
+                            .child(display_name.clone()),
+                    )
+                    .when(!is_scrolled, |col| col.child(status_and_handle_row)),
+            )
+            .when(is_floating, |row| row.child(div().w(px(28.0)).flex_shrink_0()));
+        (None, Some(compact_hdr))
+    } else {
+        let hero_blk = div()
+            .id("bot-profile-hero-block")
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(5.0))
+            .child(hero_avatar_slot)
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .pt(px(2.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(1.5))
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(px(17.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ob.text_primary())
+                            .text_center()
+                            .child(display_name.clone()),
+                    )
+                    .when(!display_title.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(ob.text_muted())
+                                .text_center()
+                                .child(display_title.clone()),
+                        )
+                    }),
+            )
+            .child(status_and_handle_row);
+        (Some(hero_blk), None)
+    };
+
+    // Muse 3-tab icon pill segmented bar (`image_4.png`) styled in Dot aesthetic with hover name tooltips
     let active_card_tab = inspector.bot_profile_card_tab.min(2);
+    let hovered_card_tab = inspector.hovered_bot_profile_tab;
+    let tooltip_below = is_compact && scroll_y >= 24.0;
+    let tooltip_bg: Rgba = if is_dark { rgb(0x2C2C30).into() } else { rgb(0x1C1C1E).into() };
+    let tooltip_border: Rgba = Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.12 };
     let muse_tabs: [(u8, OpenBotStageIcon, &str); 3] = [
-        (0, OpenBotStageIcon::ListTasks, tr_str(lang, "行动", "Activity")),
-        (1, OpenBotStageIcon::ShieldCheck, tr_str(lang, "权限", "Rules")),
-        (2, OpenBotStageIcon::Fingerprint, tr_str(lang, "身份", "Identity")),
+        (0, OpenBotStageIcon::ListTasks, bot_profile_category_tab_label(0, lang)),
+        (1, OpenBotStageIcon::ShieldCheck, bot_profile_category_tab_label(1, lang)),
+        (2, OpenBotStageIcon::Fingerprint, bot_profile_category_tab_label(2, lang)),
     ];
     let segmented_bar = div()
         .id("bot-profile-segmented-tabs")
         .w_full()
-        .h(px(36.0))
+        .min_w(px(0.0))
+        .h(px(34.0))
         .p(px(3.0))
         .rounded_full()
         .bg(dot_surface)
@@ -4923,8 +5012,9 @@ pub fn render_openbot_bot_settings_root(
         .flex()
         .items_center()
         .gap(px(3.0))
-        .children(muse_tabs.into_iter().map(|(tab_idx, icon, _label)| {
+        .children(muse_tabs.into_iter().map(|(tab_idx, icon, label)| {
             let selected = active_card_tab == tab_idx;
+            let is_hovered = hovered_card_tab == Some(tab_idx);
             let hover_bg = if selected {
                 dot_pill_active
             } else {
@@ -4932,7 +5022,9 @@ pub fn render_openbot_bot_settings_root(
             };
             div()
                 .id(("bot-profile-tab", tab_idx as usize))
+                .relative()
                 .flex_1()
+                .min_w(px(0.0))
                 .h_full()
                 .rounded_full()
                 .cursor_pointer()
@@ -4946,23 +5038,64 @@ pub fn render_openbot_bot_settings_root(
                 .flex()
                 .items_center()
                 .justify_center()
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        if this.hovered_bot_profile_tab != Some(tab_idx) {
+                            this.hovered_bot_profile_tab = Some(tab_idx);
+                            cx.notify();
+                        }
+                    } else if this.hovered_bot_profile_tab == Some(tab_idx) {
+                        this.hovered_bot_profile_tab = None;
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.bot_profile_card_tab = tab_idx;
+                        if this.bot_profile_card_tab != tab_idx {
+                            this.bot_profile_card_tab = tab_idx;
+                            this.bot_profile_scroll_handle.set_offset(point(px(0.0), px(0.0)));
+                        }
                         cx.notify();
                     }),
                 )
                 .child(openbot_stage_icon(
                     icon,
-                    15.5,
+                    15.0,
                     if selected {
                         ob.text_primary()
                     } else {
                         ob.text_muted()
                     },
                 ))
+                .when(is_hovered, |btn| {
+                    let tip_anchor = div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .when(!tooltip_below, |a| a.bottom(px(36.0)))
+                        .when(tooltip_below, |a| a.top(px(36.0)))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("bot-profile-tab-tooltip-{tab_idx}")))
+                                .px(px(9.0))
+                                .py(px(3.5))
+                                .rounded(px(7.0))
+                                .bg(tooltip_bg)
+                                .border_1()
+                                .border_color(tooltip_border)
+                                .shadow(pal.popover_shadows())
+                                .whitespace_nowrap()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xFFFFFF))
+                                .child(label),
+                        );
+                    btn.child(deferred(tip_anchor).with_priority(75))
+                })
         }));
 
     // Helper: Dot-styled clean row inside a Muse-categorized section
@@ -4978,15 +5111,16 @@ pub fn render_openbot_bot_settings_root(
         div()
             .id(id)
             .w_full()
-            .min_h(px(42.0))
-            .px(px(10.0))
-            .py(px(7.0))
+            .min_w(px(0.0))
+            .min_h(px(40.0))
+            .px(px(9.0))
+            .py(px(6.5))
             .rounded(px(10.0))
             .cursor_pointer()
             .hover(move |s| s.bg(dot_surface_hover))
             .flex()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(9.0))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -4997,15 +5131,15 @@ pub fn render_openbot_bot_settings_root(
             )
             .child(
                 div()
-                    .w(px(30.0))
-                    .h(px(30.0))
+                    .w(px(28.0))
+                    .h(px(28.0))
                     .rounded_full()
                     .bg(dot_chip_bg)
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(openbot_stage_icon(icon, 14.5, ob.text_secondary())),
+                    .child(openbot_stage_icon(icon, 14.0, ob.text_secondary())),
             )
             .child(
                 div()
@@ -5016,7 +5150,7 @@ pub fn render_openbot_bot_settings_root(
                     .gap(px(1.5))
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ob.text_primary())
                             .truncate()
@@ -5025,7 +5159,7 @@ pub fn render_openbot_bot_settings_root(
                     .when_some(subtitle, |col, sub| {
                         col.child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(11.0))
                                 .text_color(ob.text_muted())
                                 .truncate()
                                 .child(sub),
@@ -5035,18 +5169,24 @@ pub fn render_openbot_bot_settings_root(
             .when_some(trailing_value, |row, val| {
                 row.child(
                     div()
-                        .text_size(px(11.5))
+                        .max_w(px(108.0))
+                        .truncate()
+                        .text_size(px(11.0))
                         .text_color(ob.text_muted())
                         .flex_shrink_0()
                         .child(val),
                 )
             })
             .when(show_chevron, |row| {
-                row.child(openbot_stage_icon(
-                    OpenBotStageIcon::ChevronRight,
-                    13.0,
-                    ob.text_dim(),
-                ))
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .child(openbot_stage_icon(
+                            OpenBotStageIcon::ChevronRight,
+                            12.5,
+                            ob.text_dim(),
+                        )),
+                )
             })
             .into_any_element()
     };
@@ -5566,6 +5706,7 @@ pub fn render_openbot_bot_settings_root(
 
             let mut perm_seg = div()
                 .w_full()
+                .min_w(px(0.0))
                 .p(px(3.0))
                 .rounded(px(10.0))
                 .bg(if is_dark { rgb(0x18181A) } else { rgb(0xE9E9EE) })
@@ -5584,6 +5725,7 @@ pub fn render_openbot_bot_settings_root(
                         .id(SharedString::from(format!("muse-inline-perm-{code}")))
                         .cursor_pointer()
                         .flex_1()
+                        .min_w(px(0.0))
                         .h(px(30.0))
                         .rounded(px(8.0))
                         .bg(if sel { dot_pill_active } else { Rgba::default() })
@@ -5609,16 +5751,19 @@ pub fn render_openbot_bot_settings_root(
             let auto_scripts = inspector.bot_allow_automation;
             let perm_card = div()
                 .w_full()
-                .p(px(12.0))
+                .min_w(px(0.0))
+                .p(px(11.0))
                 .rounded(px(12.0))
                 .bg(dot_surface)
                 .border_1()
                 .border_color(dot_border)
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(9.0))
                 .child(
                     div()
+                        .w_full()
+                        .min_w(px(0.0))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -5652,6 +5797,8 @@ pub fn render_openbot_bot_settings_root(
                 .child(perm_seg)
                 .child(
                     div()
+                        .w_full()
+                        .min_w(px(0.0))
                         .text_size(px(11.5))
                         .line_height(px(16.0))
                         .text_color(ob.text_muted())
@@ -5682,6 +5829,7 @@ pub fn render_openbot_bot_settings_root(
                         .id("muse-perm-cua-toggle")
                         .cursor_pointer()
                         .w_full()
+                        .min_w(px(0.0))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -5732,6 +5880,7 @@ pub fn render_openbot_bot_settings_root(
                         .id("muse-perm-scripts-toggle")
                         .cursor_pointer()
                         .w_full()
+                        .min_w(px(0.0))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -5805,6 +5954,7 @@ pub fn render_openbot_bot_settings_root(
 
             let rules_card = div()
                 .w_full()
+                .min_w(px(0.0))
                 .p(px(4.0))
                 .rounded(px(12.0))
                 .bg(dot_surface)
@@ -5872,6 +6022,7 @@ pub fn render_openbot_bot_settings_root(
 
             div()
                 .w_full()
+                .min_w(px(0.0))
                 .flex()
                 .flex_col()
                 .gap(px(12.0))
@@ -6013,17 +6164,19 @@ pub fn render_openbot_bot_settings_root(
 
             let feature_cards_row = div()
                 .w_full()
+                .min_w(px(0.0))
                 .flex()
                 .items_start()
-                .gap(px(10.0))
+                .gap(px(9.0))
                 .child(
                     div()
                         .id("openbot-bot-instructions-row")
                         .cursor_pointer()
                         .flex_1()
-                        .h(px(120.0))
-                        .p(px(12.0))
-                        .rounded(px(16.0))
+                        .min_w(px(0.0))
+                        .h(px(108.0))
+                        .p(px(11.0))
+                        .rounded(px(15.0))
                         .bg(persona_grad)
                         .border_1()
                         .border_color(card_white_border)
@@ -6041,18 +6194,22 @@ pub fn render_openbot_bot_settings_root(
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w(px(0.0))
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
                                 .child(
                                     div()
-                                        .text_size(px(14.5))
+                                        .truncate()
+                                        .text_size(px(14.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(0xFFFFFF))
                                         .child(tr_str(lang, "人设与指令", "Persona")),
                                 )
                                 .child(
                                     div()
+                                        .truncate()
                                         .text_size(px(11.0))
                                         .text_color(card_white_soft)
                                         .child("AGENTS.md"),
@@ -6060,19 +6217,22 @@ pub fn render_openbot_bot_settings_root(
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w(px(0.0))
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .truncate()
+                                        .text_size(px(11.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(card_white_soft)
                                         .child(persona_meta),
                                 )
                                 .child(openbot_stage_icon(
                                     OpenBotStageIcon::FileText,
-                                    14.0,
+                                    13.5,
                                     card_white_soft,
                                 )),
                         ),
@@ -6082,9 +6242,10 @@ pub fn render_openbot_bot_settings_root(
                         .id("openbot-bot-memories-row")
                         .cursor_pointer()
                         .flex_1()
-                        .h(px(120.0))
-                        .p(px(12.0))
-                        .rounded(px(16.0))
+                        .min_w(px(0.0))
+                        .h(px(108.0))
+                        .p(px(11.0))
+                        .rounded(px(15.0))
                         .bg(memory_grad)
                         .border_1()
                         .border_color(card_white_border)
@@ -6102,18 +6263,22 @@ pub fn render_openbot_bot_settings_root(
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w(px(0.0))
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
                                 .child(
                                     div()
-                                        .text_size(px(14.5))
+                                        .truncate()
+                                        .text_size(px(14.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(0xFFFFFF))
                                         .child(tr_str(lang, "记忆", "Memories")),
                                 )
                                 .child(
                                     div()
+                                        .truncate()
                                         .text_size(px(11.0))
                                         .text_color(card_white_soft)
                                         .child(mem_sub),
@@ -6121,6 +6286,8 @@ pub fn render_openbot_bot_settings_root(
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w(px(0.0))
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -6136,7 +6303,7 @@ pub fn render_openbot_bot_settings_root(
                                 )
                                 .child(openbot_stage_icon(
                                     OpenBotStageIcon::Brain,
-                                    14.0,
+                                    13.5,
                                     card_white_soft,
                                 )),
                         ),
@@ -6145,6 +6312,7 @@ pub fn render_openbot_bot_settings_root(
             // Remaining OpenBot "Knows" rows: Skills, Data Tables, Files & Shared Media
             let knows_card = div()
                 .w_full()
+                .min_w(px(0.0))
                 .p(px(4.0))
                 .rounded(px(12.0))
                 .bg(dot_surface)
@@ -6197,9 +6365,10 @@ pub fn render_openbot_bot_settings_root(
 
             div()
                 .w_full()
+                .min_w(px(0.0))
                 .flex()
                 .flex_col()
-                .gap(px(12.0))
+                .gap(px(10.0))
                 .child(identity_header)
                 .child(feature_cards_row)
                 .child(knows_card)
@@ -6217,33 +6386,142 @@ pub fn render_openbot_bot_settings_root(
             .to_string()
         })
     });
+    let busy_banner_el = busy_banner.map(|msg| {
+        div()
+            .id("openbot-bot-busy-banner")
+            .w_full()
+            .min_w(px(0.0))
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(10.0))
+            .bg(dot_surface)
+            .border_1()
+            .border_color(ob.warning())
+            .text_size(px(11.5))
+            .text_color(ob.warning())
+            .child(msg)
+    });
+    let copied_banner_el = copied_feedback_banner(inspector, pal);
 
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(14.0))
-        .when_some(copied_feedback_banner(inspector, pal), |col, b| col.child(b))
-        .when_some(busy_banner, |col, msg| {
-            col.child(
+    let pad_x = if is_floating { 14.0 } else { 15.0 };
+    let top_pad = if is_floating {
+        crate::views::app_shell::shell_bot_fusion::PROFILE_HERO_AVATAR_TOP_OFFSET_IN_CARD
+    } else {
+        16.0
+    };
+
+    if is_compact {
+        // Compact card mode (when window/card height shrinks below 520px):
+        // Shrunk avatar header stays pinned at top; quick actions, category tabs, and all content below scroll together.
+        div()
+            .id("bot-profile-card-layout")
+            .w_full()
+            .min_w(px(0.0))
+            .h_full()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .when_some(compact_header_opt, |col, hdr| col.child(hdr))
+            .child(
                 div()
-                    .id("openbot-bot-busy-banner")
+                    .id("inspector-tab-scroll")
                     .w_full()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(10.0))
-                    .bg(dot_surface)
-                    .border_1()
-                    .border_color(ob.warning())
-                    .text_size(px(12.0))
-                    .text_color(ob.warning())
-                    .child(msg),
+                    .min_w(px(0.0))
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .track_scroll(&inspector.bot_profile_scroll_handle)
+                    .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                        cx.notify();
+                    }))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("bot-profile-scroll-inner")
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex_shrink_0()
+                            .px(px(12.0))
+                            .pt(px(4.0))
+                            .pb(px(16.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .when_some(copied_banner_el, |c, b| c.child(b))
+                            .when_some(busy_banner_el, |c, b| c.child(b))
+                            .child(quick_actions_row)
+                            .child(segmented_bar)
+                            .child(tab_content),
+                    ),
             )
-        })
-        .child(hero_block)
-        .child(segmented_bar)
-        .child(tab_content)
-        .into_any_element()
+            .into_any_element()
+    } else {
+        // Normal card mode (Dot `image_2.png` proportion: 304 x max 612px):
+        // Avatar, identity, quick actions, and category buttons stay FIXED at top; only content below scrolls.
+        div()
+            .id("bot-profile-card-layout")
+            .w_full()
+            .min_w(px(0.0))
+            .h_full()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("bot-profile-fixed-header")
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_shrink_0()
+                    .px(px(pad_x))
+                    .pt(px(top_pad))
+                    .pb(px(10.0))
+                    .when(is_scrolled, |el| el.border_b_1().border_color(dot_border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .when_some(copied_banner_el, |c, b| c.child(b))
+                    .when_some(busy_banner_el, |c, b| c.child(b))
+                    .when_some(hero_block_opt, |c, h| c.child(h))
+                    .child(quick_actions_row)
+                    .child(segmented_bar),
+            )
+            .child(
+                div()
+                    .id("inspector-tab-scroll")
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .track_scroll(&inspector.bot_profile_scroll_handle)
+                    .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                        cx.notify();
+                    }))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("bot-profile-scroll-inner")
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex_shrink_0()
+                            .px(px(pad_x))
+                            .pt(px(6.0))
+                            .pb(px(18.0))
+                            .flex()
+                            .flex_col()
+                            .child(tab_content),
+                    ),
+            )
+            .into_any_element()
+    }
 }
 
 /// Renders all drill-down subpages inside the embedded OpenBot `AgentSettingsPanel` (`UI-F16`).

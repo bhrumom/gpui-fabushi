@@ -107,7 +107,16 @@ impl Render for ChatSidebar {
         let is_apple = palette.is_apple_style();
         let is_openbot = is_apple && self.has_leading_app_sidebar;
         let ob = palette.openbot_palette();
-        let sidebar_width_px = self.rendered_sidebar_width();
+        let effective_compact = self.is_collapsed || (is_openbot && self.adaptive_compact_override);
+        let sidebar_width_px = if is_openbot {
+            if let Some(ov) = self.adaptive_width_override.filter(|w| w.is_finite() && *w > 0.0) {
+                ov
+            } else {
+                self.rendered_sidebar_width()
+            }
+        } else {
+            self.rendered_sidebar_width()
+        };
 
         if is_openbot && self.is_sidebar_closed {
             return div().w(px(0.0)).h_full().overflow_hidden().into_any_element();
@@ -119,10 +128,12 @@ impl Render for ChatSidebar {
             self.standalone_active_destination,
             total_dialog_unread,
         );
-        if self.is_collapsed {
+        if effective_compact {
             let rail_dialogs = self.collapsed_rail_dialogs();
             if is_openbot {
                 let resize_hover = ob.border_strong_hairline();
+                let resize_active = ob.accent();
+                let is_resizing_now = self.is_resizing;
                 let compact_el = render_openbot_compact_sidebar(
                     &rail_dialogs,
                     self.is_loading_dialogs,
@@ -162,11 +173,15 @@ impl Render for ChatSidebar {
                             .absolute()
                             .top_0()
                             .right_0()
-                            .w(px(4.0))
+                            .w(px(6.0))
                             .h_full()
                             .cursor_col_resize()
+                            .flex()
+                            .items_center()
+                            .justify_end()
                             .hover(move |s| s.bg(resize_hover))
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                cx.stop_propagation();
                                 if ev.click_count >= 2 {
                                     this.reset_openbot_width();
                                     this.is_resizing = false;
@@ -174,10 +189,13 @@ impl Render for ChatSidebar {
                                 } else {
                                     this.is_resizing = true;
                                     this.resize_drag_start_x = Some(f32::from(ev.position.x));
-                                    this.resize_start_width = this.rendered_sidebar_width();
+                                    this.resize_start_width = sidebar_width_px;
                                 }
                                 cx.notify();
-                            })),
+                            }))
+                            .when(is_resizing_now, |h| {
+                                h.child(div().w(px(2.0)).h_full().bg(resize_active))
+                            }),
                     )
                     .into_any_element();
             }
@@ -1056,11 +1074,15 @@ impl Render for ChatSidebar {
                     .absolute()
                     .top_0()
                     .right_0()
-                    .w(px(4.0))
+                    .w(px(6.0))
                     .h_full()
                     .cursor_col_resize()
+                    .flex()
+                    .items_center()
+                    .justify_end()
                     .hover(move |s| s.bg(resize_hover))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
                         if ev.click_count >= 2 {
                             if is_openbot {
                                 this.reset_openbot_width();
@@ -1072,14 +1094,13 @@ impl Render for ChatSidebar {
                         } else {
                             this.is_resizing = true;
                             this.resize_drag_start_x = Some(f32::from(ev.position.x));
-                            this.resize_start_width = if is_openbot {
-                                this.rendered_sidebar_width()
-                            } else {
-                                this.width
-                            };
+                            this.resize_start_width = scaled_sidebar_width;
                         }
                         cx.notify();
-                    })),
+                    }))
+                    .when(self.is_resizing, |h| {
+                        h.child(div().w(px(2.0)).h_full().bg(ob.accent()))
+                    }),
             )
             .when_some(top_bar, |el, bar| el.child(bar))
             .child(search_bar)

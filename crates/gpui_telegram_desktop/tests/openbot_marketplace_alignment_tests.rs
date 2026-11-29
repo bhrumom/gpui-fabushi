@@ -508,4 +508,95 @@ fn test_openbot_connector_wizard_modal_states_and_github_repo_parsing() {
     }
 }
 
+#[test]
+fn test_github_web_oauth_modal_config_and_fresh_server_repo_precedence() {
+    use gpui_telegram_desktop::views::content_hub::{ConnectorOAuthPhase, ConnectorWizardModal};
+    use gpui_telegram_proto::marketplace::{
+        MarketplaceConnectionDto, MarketplaceOAuthConfigResponse,
+    };
+    use openbot_runtime::platform::marketplace::ConnectedAppRecord;
+
+    let mut ui = MarketplaceHubState::new();
+    assert!(!ui.github_oauth_enabled());
+
+    ui.oauth_config = Some(MarketplaceOAuthConfigResponse {
+        github_client_id: "Iv23liL2h8S0YhSRlDgh".to_string(),
+        github_app_slug: "fabushi-ai".to_string(),
+        github_oauth_enabled: true,
+        slack_oauth_enabled: false,
+        discord_oauth_enabled: false,
+        telegram_bot_username: None,
+        mcp_client_metadata_url: None,
+        public_base_url: "https://connect.ombhrum.com".to_string(),
+    });
+    assert!(ui.github_oauth_enabled());
+
+    // Open one-click GitHubOAuth modal and verify clean close/reset.
+    ui.wizard_modal = Some(ConnectorWizardModal::GitHubOAuth {
+        phase: ConnectorOAuthPhase::WaitingBrowser,
+        authorize_url: Some("https://github.com/login/oauth/authorize?client_id=Iv23".to_string()),
+        login: None,
+        repo_count: 0,
+        error: None,
+        show_pat_fallback: false,
+    });
+    assert!(ui.wizard_modal.is_some());
+    ui.close_wizard_modal();
+    assert!(ui.wizard_modal.is_none());
+
+    // Stale local record has only org repo; fresher server probe has personal + org repos -> server must win!
+    let mut local_meta = BTreeMap::new();
+    local_meta.insert("github_login".to_string(), "@old_local".to_string());
+    local_meta.insert(
+        "github_repos_json".to_string(),
+        r#"[{"fullName":"bhrumom/gpui-telegram","private":false}]"#.to_string(),
+    );
+    ui.connected_apps.push(ConnectedAppRecord {
+        app_id: "connector:github".to_string(),
+        kind: "connector".to_string(),
+        name: "GitHub".to_string(),
+        status: "connected".to_string(),
+        account_label: Some("@old_local".to_string()),
+        endpoint: Some("https://api.githubcopilot.com/mcp/".to_string()),
+        mcp_server_id: Some("openbot-github".to_string()),
+        metadata: local_meta,
+        discovered_tools: Vec::new(),
+        last_error: None,
+        verified_at: Some("2026-11-29T00:00:00Z".to_string()),
+        connected_at: "2026-11-29T00:00:00Z".to_string(),
+    });
+
+    let mut server_meta = BTreeMap::new();
+    server_meta.insert("github_login".to_string(), "@bhrum".to_string());
+    server_meta.insert(
+        "github_repos_json".to_string(),
+        r#"[{"fullName":"bhrum/personal-app","private":true},{"fullName":"bhrumom/gpui-telegram","private":false}]"#.to_string(),
+    );
+    ui.server_connections.insert(
+        "connector:github".to_string(),
+        MarketplaceConnectionDto {
+            app_id: "connector:github".to_string(),
+            kind: "connector".to_string(),
+            name: "GitHub".to_string(),
+            status: "connected".to_string(),
+            account_label: Some("@bhrum".to_string()),
+            endpoint: Some("https://api.githubcopilot.com/mcp/".to_string()),
+            transport: "http".to_string(),
+            mcp_server_id: Some("openbot-github".to_string()),
+            discovered_tools: Vec::new(),
+            last_error: None,
+            metadata: server_meta,
+            connected_at_ms: 1_900_000_000_000,
+            verified_at_ms: Some(1_900_000_000_000),
+        },
+    );
+
+    assert_eq!(ui.github_login_for_connected().as_deref(), Some("bhrum"));
+    assert_eq!(ui.connection_account_label("connector:github"), Some("@bhrum"));
+    let repos = ui.github_repos_for_connected();
+    assert_eq!(repos.len(), 2);
+    assert_eq!(repos[0].full_name, "bhrum/personal-app");
+    assert_eq!(repos[1].full_name, "bhrumom/gpui-telegram");
+}
+
 

@@ -271,9 +271,9 @@ fn url_hosts(value: &str) -> Vec<u8> {
     let bytes = value.as_bytes();
     let mut i = 0;
     while i + 7 <= bytes.len() {
-        let scheme_len = if value[i..].len() >= 8 && value[i..i + 8].eq_ignore_ascii_case("https://") {
+        let scheme_len = if i + 8 <= bytes.len() && bytes[i..i + 8].eq_ignore_ascii_case(b"https://") {
             8
-        } else if value[i..].len() >= 7 && value[i..i + 7].eq_ignore_ascii_case("http://") {
+        } else if bytes[i..i + 7].eq_ignore_ascii_case(b"http://") {
             7
         } else {
             i += 1;

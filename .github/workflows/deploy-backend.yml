@@ -28,6 +28,9 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/deploy-backend.yml"
+  pull_request:
+    paths:
+      - ".github/workflows/deploy-backend.yml"
   workflow_dispatch:
     inputs:
       preflight_only:
@@ -58,9 +61,32 @@ env:
   CI: "true"
 
 jobs:
+  validate-deploy-workflow:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Parse workflow and check embedded Bash syntax
+        run: |
+          ruby -ryaml -ropen3 <<'RUBY'
+          workflow = YAML.safe_load_file(".github/workflows/deploy-backend.yml", aliases: false)
+          steps = workflow.fetch("jobs").fetch("build-and-deploy-backend").fetch("steps")
+          steps.each do |step|
+            script = step["run"]
+            next unless script
+            _, err, result = Open3.capture3("bash", "-n", stdin_data: script)
+            abort("#{step.fetch('name')}: #{err}") unless result.success?
+          end
+          puts "Deployment Bash syntax passed"
+          RUBY
+
   build-and-deploy-backend:
     name: Build & Deploy gpui_telegram_server (Ubuntu 22.04 -> Cloud VM)
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.GPUI_BACKEND_AUTODEPLOY == 'true')
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.GPUI_BACKEND_AUTODEPLOY == 'true')
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4

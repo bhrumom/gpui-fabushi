@@ -839,7 +839,7 @@ mod tests {
         ]
     }
 
-    #[test]
+    #[std::prelude::v1::test]
     fn partial_selection_single_run_cjk_and_ascii_forward_and_backward() {
         let runs = sample_runs();
         let url_start = runs[1].text.find("https://").unwrap();
@@ -886,7 +886,7 @@ mod tests {
         assert_eq!(backward.selected_text(), forward.selected_text());
     }
 
-    #[test]
+    #[std::prelude::v1::test]
     fn partial_selection_across_multiple_blocks_joins_separators() {
         let runs = sample_runs();
         let start_in_0 = "操作".len();
@@ -922,7 +922,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[std::prelude::v1::test]
     fn word_range_at_handles_cjk_ascii_and_boundaries() {
         let text = "已全程使用 (Obscura) 完成!";
         let ob_pos = text.find("Obscura").unwrap() + 2;
@@ -937,7 +937,7 @@ mod tests {
         assert_eq!(&text[r], "已全程使用");
     }
 
-    #[test]
+    #[std::prelude::v1::test]
     fn merge_selection_highlight_splits_overlapping_styles_cleanly() {
         let text = "Hello bold world!";
         let mut bold = HighlightStyle::default();

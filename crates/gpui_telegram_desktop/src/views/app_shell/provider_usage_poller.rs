@@ -81,11 +81,8 @@ fn parse_iso_or_unix_timestamp(val: &Value) -> Option<i64> {
     None
 }
 
-/// Parses ChatGPT/Codex `GET /backend-api/wham/usage` JSON payload into OpenBot windows.
-pub fn parse_codex_wham_usage_json(body: &Value) -> Vec<UsageRingWindow> {
+fn parse_codex_rate_limit_object(rl: &Value) -> Vec<UsageRingWindow> {
     let mut windows = Vec::new();
-    let rl = body.get("rate_limit").unwrap_or(body);
-
     for (idx, key) in ["primary_window", "secondary_window"].iter().enumerate() {
         let Some(win) = rl.get(*key).and_then(|v| v.as_object()) else {
             continue;
@@ -118,6 +115,25 @@ pub fn parse_codex_wham_usage_json(body: &Value) -> Vec<UsageRingWindow> {
             });
         let (zh, en) = window_labels_for_duration(dur_mins, idx);
         windows.push(UsageRingWindow::new(zh, en, used_pct, dur_mins, resets_at));
+    }
+    windows
+}
+
+/// Parses ChatGPT/Codex `GET /backend-api/wham/usage` JSON payload into OpenBot windows.
+pub fn parse_codex_wham_usage_json(body: &Value) -> Vec<UsageRingWindow> {
+    let rl = body.get("rate_limit").unwrap_or(body);
+    let mut windows = parse_codex_rate_limit_object(rl);
+    if windows.is_empty() {
+        if let Some(additional) = body.get("additional_rate_limits").and_then(|v| v.as_array()) {
+            for item in additional {
+                let candidate_rl = item.get("rate_limit").unwrap_or(item);
+                let parsed = parse_codex_rate_limit_object(candidate_rl);
+                if !parsed.is_empty() {
+                    windows = parsed;
+                    break;
+                }
+            }
+        }
     }
 
     windows.sort_by_key(|w| w.duration_mins.unwrap_or(u32::MAX));
@@ -263,19 +279,54 @@ pub fn parse_opencode_go_usage_json(body: &Value) -> Vec<UsageRingWindow> {
     windows
 }
 
+fn read_fresher_codex_token_from_disk(source_path: &str, cached_exp_ms: Option<i64>, now_ms: i64) -> Option<String> {
+    if !source_path.ends_with("auth.json") {
+        return None;
+    }
+    let raw = std::fs::read_to_string(source_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let disk_tok = val
+        .get("tokens")
+        .and_then(|t| t.get("access_token"))
+        .or_else(|| val.get("access_token"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let disk_exp = extract_jwt_exp_ms(disk_tok);
+    let disk_fresh = disk_exp
+        .is_none_or(|exp| exp > now_ms.saturating_add(DEFAULT_TOKEN_REFRESH_LEAD_TIME_MS));
+    if !disk_fresh {
+        return None;
+    }
+    match (disk_exp, cached_exp_ms) {
+        (Some(d), Some(c)) if d > c => Some(disk_tok.to_string()),
+        (Some(_), None) => Some(disk_tok.to_string()),
+        (None, Some(c)) if c <= now_ms.saturating_add(DEFAULT_TOKEN_REFRESH_LEAD_TIME_MS) => {
+            Some(disk_tok.to_string())
+        }
+        _ => None,
+    }
+}
+
 async fn resolve_codex_bearer(
     http: &reqwest::Client,
     item: &ClientSubscriptionSyncItem,
 ) -> Option<String> {
     let now_ms = Utc::now().timestamp_millis();
-    if let Some(tok) = item
+    let cached_tok = item
         .access_token
         .as_deref()
         .or(item.account.access_token.as_deref())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    let cached_exp = cached_tok.and_then(extract_jwt_exp_ms);
+    if let Some(disk_tok) =
+        read_fresher_codex_token_from_disk(&item.account.source_path, cached_exp, now_ms)
     {
-        let fresh = extract_jwt_exp_ms(tok)
+        return Some(disk_tok);
+    }
+    if let Some(tok) = cached_tok {
+        let fresh = cached_exp
             .is_none_or(|exp| exp > now_ms.saturating_add(DEFAULT_TOKEN_REFRESH_LEAD_TIME_MS));
         if fresh {
             return Some(tok.to_string());
@@ -307,11 +358,7 @@ async fn resolve_codex_bearer(
             }
         }
     }
-    item.access_token
-        .clone()
-        .or_else(|| item.account.access_token.clone())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    cached_tok.map(ToString::to_string)
 }
 
 async fn fetch_codex_live_usage(
@@ -476,12 +523,50 @@ async fn fetch_kimi_live_usage_from_home(
     }
 }
 
+/// Groups multiple polled accounts of the same provider family into ONE sidebar ring metric,
+/// selecting the active/preferred (or highest-remaining readable) account as the ring face and
+/// placing remaining accounts into `sibling_accounts` for the hover `UsageCard` (1:1 OpenBot).
+pub fn group_provider_ring_metrics(
+    entries: Vec<(String, UsageRingMetric)>,
+    active_provider_id: Option<&str>,
+) -> Option<UsageRingMetric> {
+    if entries.is_empty() {
+        return None;
+    }
+    let active_trimmed = active_provider_id.map(str::trim).filter(|s| !s.is_empty());
+    let primary_idx = active_trimmed
+        .and_then(|ap| entries.iter().position(|(id, _)| id == ap))
+        .or_else(|| {
+            entries
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, m))| !m.windows.is_empty())
+                .max_by(|(_, (_, a)), (_, (_, b))| {
+                    let ra = a.primary_ratio.unwrap_or(-1.0);
+                    let rb = b.primary_ratio.unwrap_or(-1.0);
+                    ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i)
+        })
+        .unwrap_or(0);
+
+    let mut primary = entries[primary_idx].1.clone();
+    primary.sibling_accounts = entries
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| *i != primary_idx)
+        .map(|(_, (_, m))| m)
+        .collect();
+    Some(primary)
+}
+
 /// Polls real live rate-limit quotas for all connected local providers that support usage reporting.
-/// Returns at most ONE ring per provider family (using the primary connected account), strictly
-/// matching OpenBot's `PageRail` sidebar rings (no fake or placeholder rings!).
+/// Returns at most ONE ring per provider family (with multi-account details attached as
+/// `sibling_accounts`), strictly matching OpenBot's `PageRail` sidebar rings (no fake or placeholder rings!).
 pub async fn poll_live_provider_usage_rings(
     local_items: &[ClientSubscriptionSyncItem],
     home_dir: Option<&Path>,
+    active_provider_id: Option<&str>,
 ) -> Vec<UsageRingMetric> {
     if cfg!(test) || std::env::var_os("GPUI_OFFLINE_TEST").is_some() {
         return Vec::new();
@@ -490,22 +575,31 @@ pub async fn poll_live_provider_usage_rings(
     let http = build_proxy_aware_http_client(Some(Duration::from_secs(6)), Some(Duration::from_secs(10)));
     let mut rings: Vec<UsageRingMetric> = Vec::new();
 
-    // 1. ChatGPT / Codex (first connected active account)
-    if let Some(codex_item) = local_items
+    // 1. ChatGPT / Codex (poll ALL connected active accounts, grouped into 1 provider ring)
+    let mut codex_entries: Vec<(String, UsageRingMetric)> = Vec::new();
+    for codex_item in local_items
         .iter()
-        .find(|i| i.account.kind == SubscriptionKind::CodexChatGpt && i.account.active)
+        .filter(|i| i.account.kind == SubscriptionKind::CodexChatGpt && i.account.active)
     {
-        rings.push(fetch_codex_live_usage(&http, codex_item, CODEX_WHAM_USAGE_URL).await);
+        let metric = fetch_codex_live_usage(&http, codex_item, CODEX_WHAM_USAGE_URL).await;
+        codex_entries.push((codex_item.account.id.clone(), metric));
+    }
+    if let Some(grouped) = group_provider_ring_metrics(codex_entries, active_provider_id) {
+        rings.push(grouped);
     }
 
-    // 2. Claude (first connected active OAuth subscription account)
-    if let Some(claude_item) = local_items
+    // 2. Claude (poll ALL connected active OAuth subscription accounts, grouped into 1 provider ring)
+    let mut claude_entries: Vec<(String, UsageRingMetric)> = Vec::new();
+    for claude_item in local_items
         .iter()
-        .find(|i| i.account.kind == SubscriptionKind::ClaudeCode && i.account.active)
+        .filter(|i| i.account.kind == SubscriptionKind::ClaudeCode && i.account.active)
     {
         if let Some(metric) = fetch_claude_live_usage(&http, claude_item, CLAUDE_OAUTH_USAGE_URL).await {
-            rings.push(metric);
+            claude_entries.push((claude_item.account.id.clone(), metric));
         }
+    }
+    if let Some(grouped) = group_provider_ring_metrics(claude_entries, active_provider_id) {
+        rings.push(grouped);
     }
 
     // 3. Kimi (when `~/.kimi/credentials/kimi-code.json` exists)
@@ -613,5 +707,65 @@ mod tests {
         let w = UsageRingWindow::new("每周", "Weekly", 1.0, Some(10_080), Some(now + 5 * 86400));
         let pace = w.pace_remaining_ratio(now).expect("pace");
         assert!((pace - (5.0 / 7.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn groups_multi_account_rings_and_parses_additional_rate_limits() {
+        let now = Utc::now().timestamp();
+        let fallback_payload = serde_json::json!({
+            "rate_limit": {},
+            "additional_rate_limits": [
+                {
+                    "rate_limit": {
+                        "primary_window": {
+                            "used_percent": 25.0,
+                            "limit_window_seconds": 18000,
+                            "reset_at": now + 3600
+                        },
+                        "secondary_window": {
+                            "used_percent": 10.0,
+                            "limit_window_seconds": 604800,
+                            "reset_at": now + 86400
+                        }
+                    }
+                }
+            ]
+        });
+        let w_fallback = parse_codex_wham_usage_json(&fallback_payload);
+        assert_eq!(w_fallback.len(), 2);
+        assert_eq!(w_fallback[0].remaining_percent, 75.0);
+        assert_eq!(w_fallback[1].remaining_percent, 90.0);
+
+        let acct_a = UsageRingMetric::from_live_windows(
+            AgentProviderId::Codex,
+            "ChatGPT",
+            "codex",
+            Some("a@gmail.com".to_string()),
+            vec![UsageRingWindow::new("5 小时", "5-hour", 0.0, Some(300), None)],
+            false,
+        );
+        let acct_b = UsageRingMetric::from_live_windows(
+            AgentProviderId::Codex,
+            "ChatGPT",
+            "codex",
+            Some("b@gmail.com".to_string()),
+            w_fallback,
+            false,
+        );
+        let grouped = group_provider_ring_metrics(
+            vec![
+                ("codex:a@gmail.com".to_string(), acct_a),
+                ("codex_acct:slot2".to_string(), acct_b),
+            ],
+            Some("codex_acct:slot2"),
+        )
+        .expect("grouped metric");
+        assert_eq!(grouped.account_label.as_deref(), Some("b@gmail.com"));
+        assert_eq!(grouped.sibling_accounts.len(), 1);
+        assert_eq!(
+            grouped.sibling_accounts[0].account_label.as_deref(),
+            Some("a@gmail.com")
+        );
+        assert_eq!(grouped.flattened_accounts().len(), 2);
     }
 }

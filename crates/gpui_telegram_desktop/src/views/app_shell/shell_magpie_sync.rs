@@ -15,10 +15,11 @@ use crate::i18n::tr_str;
 use crate::views::app_shell::local_subscription_bridge::{
     activate_subscription_with_local_fallback_pinned, allocate_isolated_account_slot,
     apply_local_subscription_health_to_fabushi_for_user,
-    discover_all_local_subscriptions_in_home, discover_local_subscriptions_for_server,
-    enrich_items_with_live_catalog, fetch_live_models_catalog_pinned,
-    fetch_models_for_subscription_live_pinned, hydrate_local_subscriptions_into_fabushi_for_user,
-    isolated_slot_dir_for_account_id, refresh_and_activate_provider_or_subscription_pinned,
+    apply_preferred_provider_to_fabushi_for_user, discover_all_local_subscriptions_in_home,
+    discover_local_subscriptions_for_server, enrich_items_with_live_catalog,
+    fetch_live_models_catalog_pinned, fetch_models_for_subscription_live_pinned,
+    hydrate_local_subscriptions_into_fabushi_for_user, isolated_slot_dir_for_account_id,
+    refresh_and_activate_provider_or_subscription_pinned,
     refresh_legacy_provider_token_once_pinned, remove_isolated_account_slot,
     resolve_local_home_dir, sync_local_subscriptions_to_server_pinned,
     verify_discovered_subscriptions, ActiveProviderReauth, LocalSubscriptionHealth,
@@ -337,6 +338,38 @@ impl AppShell {
                 host,
                 &self.magpie_local.discovered_health,
                 uid_str.as_deref(),
+            );
+        }
+    }
+
+    pub(crate) fn sync_local_fabushi_provider_preferences(&self) {
+        if let Some(ref host) = self.bot_browser.local_fabushi {
+            let uid_str = self.session_sync.user_id.map(|u| u.to_string());
+            let pref_pid = self
+                .magpie_local
+                .active_local_provider_id
+                .as_deref()
+                .or(self.magpie_local.provider_prefs.active_subscription_id.as_deref())
+                .or_else(|| {
+                    self.magpie_local
+                        .latest_state
+                        .as_ref()
+                        .map(|s| s.active_provider.as_str())
+                        .filter(|p| !p.trim().is_empty() && *p != "local_hermes")
+                });
+            let pref_model = self
+                .magpie_local
+                .active_local_model
+                .as_deref()
+                .or(self.magpie_local.provider_prefs.active_model.as_deref());
+            let default_fam = self.magpie_local.provider_prefs.default_provider.as_str();
+            let _ = apply_preferred_provider_to_fabushi_for_user(
+                host,
+                uid_str.as_deref(),
+                pref_pid,
+                pref_model,
+                (!default_fam.trim().is_empty()).then_some(default_fam),
+                &self.magpie_local.provider_prefs.disabled_providers,
             );
         }
     }
@@ -694,6 +727,7 @@ impl AppShell {
             .magpie_local
             .cached_dtos(Some(state.active_provider.as_str()));
         self.magpie_local.latest_state = Some(state.clone());
+        self.sync_local_fabushi_provider_preferences();
         if let Some(ref s) = subs {
             self.magpie_local.server_subscriptions = s.clone();
         }
@@ -1434,6 +1468,8 @@ impl AppShell {
                             (!activated_model.trim().is_empty()).then(|| activated_model.clone());
                         let data_dir = shell.openbot_data_dir();
                         let _ = shell.magpie_local.provider_prefs.save(&data_dir);
+                        shell.sync_local_fabushi_provider_preferences();
+                        shell.refresh_live_provider_usage_rings(cx);
 
                         let display_name = shell
                             .magpie_local
@@ -1952,6 +1988,7 @@ impl AppShell {
                         }
                         let next_state = shell.magpie_local.latest_state.clone().unwrap_or_default();
                         shell.apply_magpie_state_and_subscriptions_to_views(next_state, None, cx);
+                        shell.refresh_live_provider_usage_rings(cx);
                         let msg = if removed {
                             tr_str(&lang, "已移除该账号", "Removed account").to_string()
                         } else {
@@ -2291,6 +2328,7 @@ impl AppShell {
                                 Some(m.account.id.clone());
                             let data_dir = shell.openbot_data_dir();
                             let _ = shell.magpie_local.provider_prefs.save(&data_dir);
+                            shell.sync_local_fabushi_provider_preferences();
                         }
 
                         let friendly_acct_name = matched_usable
@@ -2626,6 +2664,7 @@ impl AppShell {
                             );
                         } else {
                             shell.sync_local_health_to_fabushi();
+                            shell.sync_local_fabushi_provider_preferences();
                         }
                         if outcome.usable {
                             if outcome.used_legacy_fallback {
@@ -3106,6 +3145,7 @@ impl AppShell {
                     self.magpie_local.provider_prefs.active_model = None;
                 }
                 let _ = self.magpie_local.provider_prefs.save(&data_dir);
+                self.sync_local_fabushi_provider_preferences();
                 self.sync_openbot_provider_stores_to_views(cx);
                 // Also activate matching local subscription or custom provider when present
                 if pid == "custom" {
@@ -3162,6 +3202,7 @@ impl AppShell {
                     .provider_prefs
                     .set_enabled(provider_id, *enabled);
                 let _ = self.magpie_local.provider_prefs.save(&data_dir);
+                self.sync_local_fabushi_provider_preferences();
                 self.sync_openbot_provider_stores_to_views(cx);
             }
             SettingsAiProvidersEvent::DiscoverCustomEndpointModels {
@@ -3240,6 +3281,7 @@ impl AppShell {
                 if let Some(latest) = shell.magpie_local.latest_state.clone() {
                     shell.apply_magpie_state_to_views(latest, cx);
                 } else {
+                    shell.sync_local_fabushi_provider_preferences();
                     shell.sync_openbot_provider_stores_to_views(cx);
                 }
             });

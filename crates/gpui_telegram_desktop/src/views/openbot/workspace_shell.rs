@@ -1604,6 +1604,14 @@ impl OpenBotWorkspaceShell {
                 cx.notify();
                 return;
             }
+            UsageAndCreditsUiAction::HoverMachineMeter(hovered) => {
+                if self.usage_credits.machine_meter_hovered == *hovered {
+                    return;
+                }
+                self.usage_credits.machine_meter_hovered = *hovered;
+                cx.notify();
+                return;
+            }
             UsageAndCreditsUiAction::OpenStorage => {
                 self.usage_credits.open_popover = UsageOpenPopover::None;
                 self.usage_credits.machine_popover_open = false;

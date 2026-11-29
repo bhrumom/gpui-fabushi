@@ -1902,6 +1902,11 @@ impl AppShell {
             return;
         }
         let items = self.magpie_local.discovered_items.clone();
+        let active_pid = self
+            .magpie_local
+            .active_local_provider_id
+            .clone()
+            .or_else(|| self.magpie_local.provider_prefs.active_subscription_id.clone());
         let home = crate::views::app_shell::local_subscription_bridge::resolve_local_home_dir();
         let runtime = self.client.runtime().clone();
         let Some(fence) = self.capture_client_fence() else {
@@ -1913,6 +1918,7 @@ impl AppShell {
                     crate::views::app_shell::provider_usage_poller::poll_live_provider_usage_rings(
                         &items,
                         home.as_deref(),
+                        active_pid.as_deref(),
                     )
                     .await
                 })
@@ -1934,6 +1940,67 @@ impl AppShell {
                 }
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    /// Runs a deduplicated 5-second background polling loop refreshing real host OS CPU, memory,
+    /// and disk utilization while the OpenBot `Usage` page is visible (matching OpenBot `UsageMachine.tsx`).
+    fn start_usage_machine_metrics_poller(&mut self, cx: &mut Context<Self>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static MACHINE_POLL_GEN: AtomicU64 = AtomicU64::new(0);
+        let poll_gen = MACHINE_POLL_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        let pref_dir = self.preferences_dir.clone();
+        let runtime = self.client.runtime().clone();
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            loop {
+                app.background_executor()
+                    .timer(std::time::Duration::from_secs(5))
+                    .await;
+                if MACHINE_POLL_GEN.load(Ordering::SeqCst) != poll_gen {
+                    return;
+                }
+                let still_on_usage = weak
+                    .update(app, |shell, cx| {
+                        shell.active_panel == ActiveWorkspacePanel::OpenBot
+                            && shell.openbot_workspace.as_ref().is_some_and(|ws| {
+                                ws.read(cx).active_page == crate::views::openbot::OpenBotPage::Usage
+                            })
+                    })
+                    .unwrap_or(false);
+                if !still_on_usage {
+                    return;
+                }
+                let dir_clone = pref_dir.clone();
+                let Ok(machine) = runtime
+                    .spawn_blocking(move || {
+                        crate::views::openbot::machine_metrics::sample_host_machine_metrics(
+                            &dir_clone,
+                        )
+                    })
+                    .await
+                else {
+                    return;
+                };
+                if MACHINE_POLL_GEN.load(Ordering::SeqCst) != poll_gen {
+                    return;
+                }
+                let ok = weak
+                    .update(app, |shell, cx| {
+                        if let Some(ref ws) = shell.openbot_workspace {
+                            ws.update(cx, |w, wcx| {
+                                w.usage_credits.apply_machine_metrics(machine);
+                                w.library_panel.resources = machine;
+                                wcx.notify();
+                            });
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    return;
+                }
+            }
         })
         .detach();
     }
@@ -1965,7 +2032,8 @@ impl AppShell {
         };
 
         let clamped = range_days.clamp(1, 365);
-        let since_ms = (Utc::now() - ChronoDuration::days(i64::from(clamped))).timestamp_millis();
+        let since_ms =
+            (Utc::now() - ChronoDuration::days(i64::from(clamped) + 1)).timestamp_millis();
         let filter_trimmed = agent_filter.map(str::trim).filter(|s| !s.is_empty());
 
         let mut bot_name_map: HashMap<String, String> = known_bot_names.clone();
@@ -2145,6 +2213,7 @@ impl AppShell {
             .collect();
 
         struct PAcc {
+            display_name: String,
             input: u64,
             output: u64,
             cached: u64,
@@ -2167,7 +2236,7 @@ impl AppShell {
         }
         struct AAcc {
             name: String,
-            provider_id: String,
+            provider_scores: BTreeMap<String, (f64, u64)>,
             sessions: BTreeSet<String>,
             input: u64,
             output: u64,
@@ -2249,6 +2318,19 @@ impl AppShell {
                 if is_synthetic_local_rule_usage(&ev.provider_id, &ev.model, None) {
                     continue;
                 }
+                let day_str = Local
+                    .timestamp_millis_opt(ev.occurred_at_ms)
+                    .single()
+                    .or_else(|| {
+                        Utc.timestamp_millis_opt(ev.occurred_at_ms)
+                            .single()
+                            .map(|u| u.with_timezone(&Local))
+                    })
+                    .map(|dt| dt.format("%Y-%m-%d").to_string())
+                    .unwrap_or_default();
+                let Some(&day_idx) = date_index.get(day_str.as_str()) else {
+                    continue;
+                };
                 let agent_key = if !ev.bot_id.trim().is_empty() {
                     ev.bot_id.trim().to_string()
                 } else {
@@ -2270,8 +2352,12 @@ impl AppShell {
                     continue;
                 }
 
-                let pid = ev.provider_id.trim().to_string();
+                let raw_pid = ev.provider_id.trim();
                 let model = ev.model.trim().to_string();
+                let (pid, display_name) =
+                    crate::views::openbot::secondary_pages::canonicalize_openbot_provider_with_model(
+                        raw_pid, &model,
+                    );
                 let cost = if ev.cost_usd.is_finite() && ev.cost_usd > 0.0 {
                     ev.cost_usd
                 } else {
@@ -2312,18 +2398,8 @@ impl AppShell {
                     earliest_ms = Some(ev.occurred_at_ms);
                 }
 
-                let day_str = Local
-                    .timestamp_millis_opt(ev.occurred_at_ms)
-                    .single()
-                    .or_else(|| {
-                        Utc.timestamp_millis_opt(ev.occurred_at_ms)
-                            .single()
-                            .map(|u| u.with_timezone(&Local))
-                    })
-                    .map(|dt| dt.format("%Y-%m-%d").to_string())
-                    .unwrap_or_default();
-
                 let p_ent = by_provider.entry(pid.clone()).or_insert_with(|| PAcc {
+                    display_name: display_name.clone(),
                     input: 0,
                     output: 0,
                     cached: 0,
@@ -2344,12 +2420,10 @@ impl AppShell {
                 if !model.is_empty() {
                     p_ent.models.insert(model.clone());
                 }
-                if let Some(&idx) = date_index.get(day_str.as_str()) {
-                    p_ent.daily_cost[idx] += cost;
-                    p_ent.daily_tokens[idx] =
-                        p_ent.daily_tokens[idx].saturating_add(in_t.saturating_add(out_t));
-                    p_ent.daily_cached[idx] = p_ent.daily_cached[idx].saturating_add(cache_t);
-                }
+                p_ent.daily_cost[day_idx] += cost;
+                p_ent.daily_tokens[day_idx] =
+                    p_ent.daily_tokens[day_idx].saturating_add(in_t.saturating_add(out_t));
+                p_ent.daily_cached[day_idx] = p_ent.daily_cached[day_idx].saturating_add(cache_t);
 
                 let m_ent = by_model
                     .entry((pid.clone(), model.clone()))
@@ -2376,7 +2450,7 @@ impl AppShell {
                 );
                 let a_ent = by_agent.entry(agent_key.clone()).or_insert_with(|| AAcc {
                     name: a_name,
-                    provider_id: pid.clone(),
+                    provider_scores: BTreeMap::new(),
                     sessions: BTreeSet::new(),
                     input: 0,
                     output: 0,
@@ -2385,8 +2459,10 @@ impl AppShell {
                     cost: 0.0,
                     turns: 0,
                 });
-                if a_ent.provider_id.is_empty() && !pid.is_empty() {
-                    a_ent.provider_id = pid.clone();
+                if !pid.is_empty() {
+                    let sc = a_ent.provider_scores.entry(pid.clone()).or_insert((0.0, 0));
+                    sc.0 += cost;
+                    sc.1 = sc.1.saturating_add(in_t.saturating_add(out_t));
                 }
                 if !ev.session_id.trim().is_empty() {
                     a_ent.sessions.insert(ev.session_id.clone());
@@ -2398,22 +2474,20 @@ impl AppShell {
                 a_ent.cost += cost;
                 a_ent.turns = a_ent.turns.saturating_add(1);
 
-                if !day_str.is_empty() {
-                    let d_ent = by_day.entry(day_str).or_insert_with(|| DAcc {
-                        input: 0,
-                        output: 0,
-                        cached: 0,
-                        cache_cr: 0,
-                        cost: 0.0,
-                        turns: 0,
-                    });
-                    d_ent.input = d_ent.input.saturating_add(in_t);
-                    d_ent.output = d_ent.output.saturating_add(out_t);
-                    d_ent.cached = d_ent.cached.saturating_add(cache_t);
-                    d_ent.cache_cr = d_ent.cache_cr.saturating_add(cache_cr);
-                    d_ent.cost += cost;
-                    d_ent.turns = d_ent.turns.saturating_add(1);
-                }
+                let d_ent = by_day.entry(day_str).or_insert_with(|| DAcc {
+                    input: 0,
+                    output: 0,
+                    cached: 0,
+                    cache_cr: 0,
+                    cost: 0.0,
+                    turns: 0,
+                });
+                d_ent.input = d_ent.input.saturating_add(in_t);
+                d_ent.output = d_ent.output.saturating_add(out_t);
+                d_ent.cached = d_ent.cached.saturating_add(cache_t);
+                d_ent.cache_cr = d_ent.cache_cr.saturating_add(cache_cr);
+                d_ent.cost += cost;
+                d_ent.turns = d_ent.turns.saturating_add(1);
             }
 
             // Rescue real-provider legacy sessions that predate `usage_events` (excluding local rule-bot!)
@@ -2430,6 +2504,19 @@ impl AppShell {
                 if ts_ms < since_ms {
                     continue;
                 }
+                let day_str = Local
+                    .timestamp_millis_opt(ts_ms)
+                    .single()
+                    .or_else(|| {
+                        Utc.timestamp_millis_opt(ts_ms)
+                            .single()
+                            .map(|u| u.with_timezone(&Local))
+                    })
+                    .map(|dt| dt.format("%Y-%m-%d").to_string())
+                    .unwrap_or_default();
+                let Some(&day_idx) = date_index.get(day_str.as_str()) else {
+                    continue;
+                };
                 if store_event_sessions.contains(&sess.id)
                     || !seen_legacy_sessions.insert(sess.id.clone())
                 {
@@ -2458,21 +2545,11 @@ impl AppShell {
                     }
                 }
                 let model = sess.model.trim().to_string();
-                let pid = if model.to_ascii_lowercase().contains("claude") {
-                    "claude".to_string()
-                } else if model.to_ascii_lowercase().contains("gpt-")
-                    || model.to_ascii_lowercase().contains("codex")
-                {
-                    "codex".to_string()
-                } else if model.to_ascii_lowercase().contains("gemini") {
-                    "antigravity".to_string()
-                } else if model.to_ascii_lowercase().contains("grok") {
-                    "grok".to_string()
-                } else if !sess.api_mode.trim().is_empty() {
-                    sess.api_mode.trim().to_string()
-                } else {
-                    "other".to_string()
-                };
+                let (pid, display_name) =
+                    crate::views::openbot::secondary_pages::canonicalize_openbot_provider_with_model(
+                        sess.api_mode.trim(),
+                        &model,
+                    );
                 if is_synthetic_local_rule_usage(&pid, &model, None) {
                     continue;
                 }
@@ -2504,18 +2581,8 @@ impl AppShell {
                     earliest_ms = Some(ts_ms);
                 }
 
-                let day_str = Local
-                    .timestamp_millis_opt(ts_ms)
-                    .single()
-                    .or_else(|| {
-                        Utc.timestamp_millis_opt(ts_ms)
-                            .single()
-                            .map(|u| u.with_timezone(&Local))
-                    })
-                    .map(|dt| dt.format("%Y-%m-%d").to_string())
-                    .unwrap_or_default();
-
                 let p_ent = by_provider.entry(pid.clone()).or_insert_with(|| PAcc {
+                    display_name: display_name.clone(),
                     input: 0,
                     output: 0,
                     cached: 0,
@@ -2534,11 +2601,9 @@ impl AppShell {
                 if !model.is_empty() {
                     p_ent.models.insert(model.clone());
                 }
-                if let Some(&idx) = date_index.get(day_str.as_str()) {
-                    p_ent.daily_cost[idx] += cost;
-                    p_ent.daily_tokens[idx] =
-                        p_ent.daily_tokens[idx].saturating_add(in_t.saturating_add(out_t));
-                }
+                p_ent.daily_cost[day_idx] += cost;
+                p_ent.daily_tokens[day_idx] =
+                    p_ent.daily_tokens[day_idx].saturating_add(in_t.saturating_add(out_t));
 
                 let m_ent = by_model
                     .entry((pid.clone(), model.clone()))
@@ -2563,7 +2628,7 @@ impl AppShell {
                 );
                 let a_ent = by_agent.entry(agent_key.clone()).or_insert_with(|| AAcc {
                     name: a_name,
-                    provider_id: pid.clone(),
+                    provider_scores: BTreeMap::new(),
                     sessions: BTreeSet::new(),
                     input: 0,
                     output: 0,
@@ -2572,26 +2637,29 @@ impl AppShell {
                     cost: 0.0,
                     turns: 0,
                 });
+                if !pid.is_empty() {
+                    let sc = a_ent.provider_scores.entry(pid.clone()).or_insert((0.0, 0));
+                    sc.0 += cost;
+                    sc.1 = sc.1.saturating_add(in_t.saturating_add(out_t));
+                }
                 a_ent.sessions.insert(sess.id.clone());
                 a_ent.input = a_ent.input.saturating_add(in_t);
                 a_ent.output = a_ent.output.saturating_add(out_t);
                 a_ent.cost += cost;
                 a_ent.turns = a_ent.turns.saturating_add(turns);
 
-                if !day_str.is_empty() {
-                    let d_ent = by_day.entry(day_str).or_insert_with(|| DAcc {
-                        input: 0,
-                        output: 0,
-                        cached: 0,
-                        cache_cr: 0,
-                        cost: 0.0,
-                        turns: 0,
-                    });
-                    d_ent.input = d_ent.input.saturating_add(in_t);
-                    d_ent.output = d_ent.output.saturating_add(out_t);
-                    d_ent.cost += cost;
-                    d_ent.turns = d_ent.turns.saturating_add(turns);
-                }
+                let d_ent = by_day.entry(day_str).or_insert_with(|| DAcc {
+                    input: 0,
+                    output: 0,
+                    cached: 0,
+                    cache_cr: 0,
+                    cost: 0.0,
+                    turns: 0,
+                });
+                d_ent.input = d_ent.input.saturating_add(in_t);
+                d_ent.output = d_ent.output.saturating_add(out_t);
+                d_ent.cost += cost;
+                d_ent.turns = d_ent.turns.saturating_add(turns);
             }
 
             if !store_matched_sessions.is_empty() {
@@ -2626,7 +2694,7 @@ impl AppShell {
         let providers_dto: Vec<HermesProviderUsageDto> = by_provider
             .into_iter()
             .map(|(pid, acc)| HermesProviderUsageDto {
-                display_name: pid.clone(),
+                display_name: acc.display_name,
                 provider_id: pid,
                 input_tokens: acc.input,
                 output_tokens: acc.output,
@@ -2660,17 +2728,29 @@ impl AppShell {
 
         let agents_dto: Vec<HermesAgentUsageDto> = by_agent
             .into_iter()
-            .map(|(aid, acc)| HermesAgentUsageDto {
-                agent_id: aid,
-                agent_name: acc.name,
-                provider_id: acc.provider_id,
-                sessions: acc.sessions.len().max(1) as u64,
-                input_tokens: acc.input,
-                output_tokens: acc.output,
-                cached_tokens: acc.cached,
-                cache_creation_tokens: acc.cache_cr,
-                cost_usd: acc.cost,
-                turns: acc.turns,
+            .map(|(aid, acc)| {
+                let dominant_provider = acc
+                    .provider_scores
+                    .into_iter()
+                    .max_by(|(_, (ca, ta)), (_, (cb, tb))| {
+                        ca.partial_cmp(cb)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| ta.cmp(tb))
+                    })
+                    .map(|(pid, _)| pid)
+                    .unwrap_or_default();
+                HermesAgentUsageDto {
+                    agent_id: aid,
+                    agent_name: acc.name,
+                    provider_id: dominant_provider,
+                    sessions: acc.sessions.len().max(1) as u64,
+                    input_tokens: acc.input,
+                    output_tokens: acc.output,
+                    cached_tokens: acc.cached,
+                    cache_creation_tokens: acc.cache_cr,
+                    cost_usd: acc.cost,
+                    turns: acc.turns,
+                }
             })
             .collect();
 
@@ -2818,8 +2898,10 @@ impl AppShell {
             }
         }
 
-        // Also kick off real upstream rate-limit polling for the left-sidebar rings.
+        // Also kick off real upstream rate-limit polling for the left-sidebar rings
+        // and start/refresh the 5-second live host CPU/RAM/Disk meter poller (1:1 OpenBot UsageMachine).
         self.refresh_live_provider_usage_rings(cx);
+        self.start_usage_machine_metrics_poller(cx);
 
         let Some(fence) = self.capture_client_fence() else {
             let local_analytics = load_openbot_host_analytics_scoped(

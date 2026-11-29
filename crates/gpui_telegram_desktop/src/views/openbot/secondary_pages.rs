@@ -1964,33 +1964,68 @@ fn is_synthetic_local_provider_entry(provider_id: &str, models: &[String], cost_
     false
 }
 
+pub(crate) fn canonicalize_openbot_provider_with_model(raw: &str, model: &str) -> (String, String) {
+    let p = raw.trim().to_ascii_lowercase();
+    if let Some(rest) = p
+        .strip_prefix("magpie_provider:")
+        .or_else(|| p.strip_prefix("magpie:"))
+    {
+        return canonicalize_openbot_provider_with_model(rest, model);
+    }
+    let base = p.split(':').next().unwrap_or(p.as_str()).trim();
+    if base.is_empty()
+        || base == "other"
+        || base == "unknown"
+        || base == "chat_completions"
+        || base == "responses"
+        || base == "openai_compatible"
+    {
+        let inferred = infer_provider_from_model(model);
+        if inferred != "other" {
+            return canonicalize_openbot_provider(inferred);
+        }
+    }
+    canonicalize_openbot_provider(&p)
+}
+
 fn canonicalize_openbot_provider(raw: &str) -> (String, String) {
     let p = raw.trim().to_ascii_lowercase();
-    if let Some(rest) = p.strip_prefix("magpie_provider:") {
+    if let Some(rest) = p
+        .strip_prefix("magpie_provider:")
+        .or_else(|| p.strip_prefix("magpie:"))
+    {
         return canonicalize_openbot_provider(rest);
     }
     let base = p.split(':').next().unwrap_or(p.as_str());
     match base {
         "codex"
+        | "codex_acct"
+        | "codex_chatgpt"
         | "codex_oauth"
         | "codex_responses"
         | "magpie_codex"
         | "openai"
         | "openai_responses"
         | "chatgpt" => ("codex".into(), "ChatGPT".into()),
-        "claude" | "claude_code" | "claude_oauth" | "anthropic" | "anthropic_messages" => {
-            ("claude".into(), "Claude".into())
-        }
-        "grok" | "xai" => ("grok".into(), "Grok".into()),
+        "claude"
+        | "claude_acct"
+        | "claude_code"
+        | "claude_oauth"
+        | "anthropic"
+        | "anthropic_messages" => ("claude".into(), "Claude".into()),
+        "grok" | "grok_acct" | "grok_supergrok" | "xai" => ("grok".into(), "Grok".into()),
         "gemini"
+        | "gemini_acct"
         | "gemini_code_assist"
+        | "gemini_generate_content"
         | "magpie_gemini"
         | "google"
         | "google_vertex"
         | "google-vertex"
-        | "antigravity" => ("antigravity".into(), "Gemini".into()),
+        | "antigravity"
+        | "antigravity_acct" => ("antigravity".into(), "Gemini".into()),
         "opencode" => ("opencode".into(), "OpenCode".into()),
-        "cursor" => ("cursor".into(), "Cursor".into()),
+        "cursor" | "cursor_cli" => ("cursor".into(), "Cursor".into()),
         "cline" => ("cline".into(), "Cline".into()),
         "deepseek" => ("deepseek".into(), "DeepSeek".into()),
         "openrouter" => ("openrouter".into(), "OpenRouter".into()),
@@ -2012,7 +2047,11 @@ fn canonicalize_openbot_provider(raw: &str) -> (String, String) {
         other if other.starts_with("claude_") || other.starts_with("anthropic_") => {
             ("claude".into(), "Claude".into())
         }
-        other if other.starts_with("gemini_") || other.starts_with("google_") => {
+        other
+            if other.starts_with("gemini_")
+                || other.starts_with("google_")
+                || other.starts_with("antigravity_") =>
+        {
             ("antigravity".into(), "Gemini".into())
         }
         other if other.starts_with("grok_") || other.starts_with("xai_") => {
@@ -2207,6 +2246,7 @@ pub enum UsageAndCreditsUiAction {
     TogglePopover(UsageOpenPopover),
     ClosePopovers,
     HoverChartBucket(Option<usize>),
+    HoverMachineMeter(bool),
     OpenStorage,
     ToggleAboutEstimates,
     Refresh,
@@ -2269,6 +2309,8 @@ pub struct UsageAndCreditsState {
     pub open_popover: UsageOpenPopover,
     #[serde(default)]
     pub hovered_chart_bucket: Option<usize>,
+    #[serde(skip)]
+    pub machine_meter_hovered: bool,
     /// Persistent directory of `(agent_id, display_name, provider_id)` so the `All agents` dropdown
     /// stays populated even when filtered to a single assistant.
     #[serde(default)]
@@ -2285,7 +2327,7 @@ impl Default for UsageAndCreditsState {
             pending_hold_credits: 0,
             selected_range_days: 30,
             ledger: Vec::new(),
-            date_labels: Self::utc_date_window(30),
+            date_labels: Self::local_date_window(30),
             wallet_ton_balance: 0.0,
             total_turns: 0,
             is_loading: false,
@@ -2308,6 +2350,7 @@ impl Default for UsageAndCreditsState {
             machine_popover_open: false,
             open_popover: UsageOpenPopover::None,
             hovered_chart_bucket: None,
+            machine_meter_hovered: false,
             available_agents: Vec::new(),
             about_estimates_open: false,
         }
@@ -2725,18 +2768,44 @@ impl UsageAndCreditsState {
                     source_real_turns = source_real_turns.saturating_add(p.turns);
 
                     let first_model = p.models.first().map(String::as_str).unwrap_or("");
-                    let raw_p = if p.provider_id.trim().is_empty() || p.provider_id == "other" {
-                        infer_provider_from_model(first_model)
-                    } else {
-                        p.provider_id.as_str()
-                    };
-                    let (pid, default_name) = canonicalize_openbot_provider(raw_p);
-                    let display_name = if pid == "codex" {
-                        "ChatGPT".to_string()
-                    } else if p.display_name.trim().is_empty() || p.display_name == "OpenAI / Codex" {
+                    let (pid, default_name) =
+                        canonicalize_openbot_provider_with_model(&p.provider_id, first_model);
+                    let raw_disp = p.display_name.trim();
+                    let raw_disp_is_internal = raw_disp.is_empty()
+                        || raw_disp.contains(':')
+                        || raw_disp.contains('@')
+                        || raw_disp == "OpenAI / Codex"
+                        || raw_disp.eq_ignore_ascii_case("google_vertex")
+                        || raw_disp.eq_ignore_ascii_case("google-vertex")
+                        || raw_disp.eq_ignore_ascii_case("codex")
+                        || raw_disp.starts_with("magpie_");
+                    let is_known_canonical = matches!(
+                        pid.as_str(),
+                        "codex"
+                            | "claude"
+                            | "grok"
+                            | "antigravity"
+                            | "opencode"
+                            | "cursor"
+                            | "cline"
+                            | "deepseek"
+                            | "openrouter"
+                            | "qwen"
+                            | "kimi"
+                            | "glm"
+                            | "minimax"
+                            | "mistral"
+                            | "copilot"
+                            | "devin"
+                            | "pi"
+                            | "muse"
+                            | "hermes"
+                            | "local"
+                    );
+                    let display_name = if is_known_canonical || raw_disp_is_internal {
                         default_name
                     } else {
-                        p.display_name.clone()
+                        raw_disp.to_string()
                     };
                     let effective_cost = reestimate_missing_cost_usd(
                         &pid,
@@ -2980,7 +3049,8 @@ impl UsageAndCreditsState {
                 let cost = reestimate_missing_cost_usd(
                     raw_p, model, in_t, out_t, cache_t, cache_cr, raw_cost,
                 );
-                let (pid, display_provider) = canonicalize_openbot_provider(raw_p);
+                let (pid, display_provider) =
+                    canonicalize_openbot_provider_with_model(raw_p, model);
                 let turns = row.get("message_count").and_then(|v| v.as_u64()).unwrap_or(0);
                 let proc_t = in_t.saturating_add(out_t);
                 let ana_t = proc_t.saturating_sub(cache_t);
@@ -3565,6 +3635,7 @@ fn infer_provider_from_model(model: &str) -> &'static str {
 
 #[derive(Clone)]
 struct ChartSegment {
+    provider_id: String,
     display_name: String,
     color_hex: u32,
     value: f64,
@@ -3636,6 +3707,7 @@ fn build_openbot_chart_buckets(
             }
             if val > 0.0 {
                 segments.push(ChartSegment {
+                    provider_id: s.provider_id.clone(),
                     display_name: s.display_name.clone(),
                     color_hex: color,
                     value: val,
@@ -3848,7 +3920,8 @@ fn paint_mini_radial_ring(
 ) {
     let bw = f32::from(bounds.size.width).max(1.0);
     let bh = f32::from(bounds.size.height).max(1.0);
-    let r = (bw.min(bh) * 0.5 - 1.5).max(2.0);
+    let stroke = 2.1_f32;
+    let r = (bw.min(bh) * 0.5 - stroke * 0.5 - 0.5).max(2.5);
     let cx_p = f32::from(bounds.origin.x) + bw * 0.5;
     let cy_p = f32::from(bounds.origin.y) + bh * 0.5;
     let draw_arc = |win: &mut Window, sweep: f32, col: Rgba| {
@@ -3856,7 +3929,7 @@ fn paint_mini_radial_ring(
             return;
         }
         let steps = ((sweep / TAU) * 32.0).ceil().clamp(4.0, 36.0) as usize;
-        let mut pb = PathBuilder::stroke(px(1.75));
+        let mut pb = PathBuilder::stroke(px(stroke));
         for i in 0..=steps {
             let theta = -FRAC_PI_2 + sweep * (i as f32 / steps as f32);
             let pt = point(px(cx_p + r * theta.cos()), px(cy_p + r * theta.sin()));
@@ -3900,42 +3973,43 @@ fn paint_stroke_segments(
     }
 }
 
-/// Crisp Lucide-style CPU chip icon (`16×16` viewBox).
+/// Crisp Lucide-style CPU microchip icon (`16×16` viewBox).
 fn paint_cpu_chip_icon(bounds: Bounds<Pixels>, color: Rgba, window: &mut Window) {
     let ox = f32::from(bounds.origin.x);
     let oy = f32::from(bounds.origin.y);
     let s = f32::from(bounds.size.width).min(f32::from(bounds.size.height)) / 16.0;
-    let sw = (1.35 * s).max(1.1);
-    // Outer square (4..12, 4..12)
+    let sw = (1.3 * s).max(1.1);
+    // Outer IC package square (3.5..12.5)
     paint_stroke_segments(
         ox,
         oy,
         s,
         sw,
-        &[(4.0, 4.0), (12.0, 4.0), (12.0, 12.0), (4.0, 12.0), (4.0, 4.0)],
+        &[(3.5, 3.5), (12.5, 3.5), (12.5, 12.5), (3.5, 12.5), (3.5, 3.5)],
         color,
         window,
     );
-    // Inner core (6.5..9.5)
-    paint_stroke_segments(
-        ox,
-        oy,
-        s,
-        sw,
-        &[(6.5, 6.5), (9.5, 6.5), (9.5, 9.5), (6.5, 9.5), (6.5, 6.5)],
-        color,
-        window,
+    // Solid inner silicon die square (6.2..9.8)
+    window.paint_quad(
+        gpui::fill(
+            Bounds::new(
+                point(px(ox + 6.2 * s), px(oy + 6.2 * s)),
+                size(px(3.6 * s), px(3.6 * s)),
+            ),
+            color,
+        )
+        .corner_radii(px(0.8 * s)),
     );
-    // Pins (top, bottom, left, right)
+    // Crisp cardinal pins (2 per side)
     for pin in [
-        [(6.0, 1.5), (6.0, 4.0)],
-        [(10.0, 1.5), (10.0, 4.0)],
-        [(6.0, 12.0), (6.0, 14.5)],
-        [(10.0, 12.0), (10.0, 14.5)],
-        [(1.5, 6.0), (4.0, 6.0)],
-        [(1.5, 10.0), (4.0, 10.0)],
-        [(12.0, 6.0), (14.5, 6.0)],
-        [(12.0, 10.0), (14.5, 10.0)],
+        [(6.0, 1.4), (6.0, 3.5)],
+        [(10.0, 1.4), (10.0, 3.5)],
+        [(6.0, 12.5), (6.0, 14.6)],
+        [(10.0, 12.5), (10.0, 14.6)],
+        [(1.4, 6.0), (3.5, 6.0)],
+        [(1.4, 10.0), (3.5, 10.0)],
+        [(12.5, 6.0), (14.6, 6.0)],
+        [(12.5, 10.0), (14.6, 10.0)],
     ] {
         paint_stroke_segments(ox, oy, s, sw, &pin, color, window);
     }
@@ -4490,6 +4564,32 @@ pub fn render_usage_and_credits_interactive<V: 'static>(
             .with_priority(52)
         });
 
+        let machine_hover_tip = (!is_open && state.machine_meter_hovered).then(|| {
+            let tip_text = if is_zh {
+                format!("机器使用情况 · CPU {} · 内存 {}", cpu_label, mem_label)
+            } else {
+                format!("Machine usage · CPU {} · Memory {}", cpu_label, mem_label)
+            };
+            deferred(
+                div()
+                    .absolute()
+                    .top(px(36.0))
+                    .right_0()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(bg_popover)
+                    .border_1()
+                    .border_color(border_pop)
+                    .shadow(popover_shadow.clone())
+                    .text_size(px(12.0))
+                    .text_color(text_sec)
+                    .whitespace_nowrap()
+                    .child(tip_text),
+            )
+            .with_priority(51)
+        });
+
         div()
             .relative()
             .child(
@@ -4501,6 +4601,13 @@ pub fn render_usage_and_credits_interactive<V: 'static>(
                     .when(is_open, |el| el.bg(bg_hover))
                     .cursor_pointer()
                     .hover(move |s| s.bg(bg_hover))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        on_action(
+                            this,
+                            UsageAndCreditsUiAction::HoverMachineMeter(*hovered),
+                            cx,
+                        );
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -4514,7 +4621,7 @@ pub fn render_usage_and_credits_interactive<V: 'static>(
                     )
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(11.0))
                     .child(
                         div()
                             .flex()
@@ -4525,8 +4632,8 @@ pub fn render_usage_and_credits_interactive<V: 'static>(
                                     |_, _, _| {},
                                     move |b, _, w, _| paint_cpu_chip_icon(b, text_muted, w),
                                 )
-                                .w(px(13.0))
-                                .h(px(13.0)),
+                                .w(px(15.0))
+                                .h(px(15.0)),
                             )
                             .child(
                                 canvas(
@@ -4541,14 +4648,15 @@ pub fn render_usage_and_credits_interactive<V: 'static>(
                                         );
                                     },
                                 )
-                                .w(px(13.0))
-                                .h(px(13.0)),
+                                .w(px(15.0))
+                                .h(px(15.0)),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(cpu_val_col)
+                                    .whitespace_nowrap()
                                     .child(cpu_label),
                             ),
                     )
@@ -4562,8 +4670,8 @@ pub fn render_usage_and_credits_interactive<V: 'static>(
                                     |_, _, _| {},
                                     move |b, _, w, _| paint_ram_stick_icon(b, text_muted, w),
                                 )
-                                .w(px(13.0))
-                                .h(px(13.0)),
+                                .w(px(15.0))
+                                .h(px(15.0)),
                             )
                             .child(
                                 canvas(
@@ -4578,18 +4686,20 @@ pub fn render_usage_and_credits_interactive<V: 'static>(
                                         );
                                     },
                                 )
-                                .w(px(13.0))
-                                .h(px(13.0)),
+                                .w(px(15.0))
+                                .h(px(15.0)),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(mem_val_col)
+                                    .whitespace_nowrap()
                                     .child(mem_label),
                             ),
                     ),
             )
+            .when_some(machine_hover_tip, |el, tip| el.child(tip))
             .when_some(machine_popover, |el, pop| el.child(pop))
             .into_any_element()
     };
@@ -4717,7 +4827,13 @@ pub fn render_usage_and_credits_interactive<V: 'static>(
                                 .items_center()
                                 .gap(px(7.0))
                                 .child(icon_el)
-                                .child(div().truncate().child(aname.clone())),
+                                .child(
+                                    div()
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(aname.clone()),
+                                ),
                         )
                         .child(
                             div()
@@ -4773,7 +4889,13 @@ pub fn render_usage_and_credits_interactive<V: 'static>(
                     .gap(px(6.0))
                     .text_size(px(12.5))
                     .text_color(text_pri)
-                    .child(div().max_w(px(140.0)).truncate().child(current_label))
+                    .child(
+                        div()
+                            .max_w(px(140.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(current_label),
+                    )
                     .child(
                         canvas(
                             |_, _, _| {},
@@ -5054,19 +5176,19 @@ pub fn render_usage_and_credits_interactive<V: 'static>(
         )
         .into_any_element();
 
-    // 6. Subtle `查看每日数据` button inside chart header
+    // 6. Borderless ghost `查看每日数据` button inside chart header (1:1 OpenBot `<Button variant="ghost" size="xs">`)
     let view_daily_btn = div()
         .id("openbot-usage-view-daily-btn")
         .px(px(10.0))
-        .py(px(4.0))
+        .py(px(5.0))
         .rounded(px(7.0))
-        .bg(bg_control)
-        .border_1()
-        .border_color(border_subtle)
         .cursor_pointer()
-        .hover(move |s| s.bg(bg_hover))
-        .text_size(px(12.0))
-        .text_color(text_sec)
+        .hover(move |s| s.bg(bg_hover).text_color(text_pri))
+        .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(text_muted)
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, _, cx| {
@@ -5078,7 +5200,7 @@ pub fn render_usage_and_credits_interactive<V: 'static>(
                 );
             }),
         )
-        .child(tr_str(lang_id, "查看每日数据", "View daily"))
+        .child(tr_str(lang_id, "查看每日数据", "View daily data"))
         .into_any_element();
 
     // 7. Interactive hover hit-strip for stacked chart buckets
@@ -5110,14 +5232,22 @@ pub fn render_usage_and_credits_interactive<V: 'static>(
         strip.into_any_element()
     });
 
-    // 8. Breakdown segmented pill tabs (`模型 | 助手 | 日期 | 技能`)
+    // 8. Breakdown segmented pill tabs (`模型 | 助手 | 日期 | 技能`, matching OpenBot `sliding-tabs.css`)
     let breakdown_tabs = {
         let active_bg = if dark { rgb(0x323236) } else { rgb(0xFFFFFF) };
-        let track_bg = if dark { rgb(0x222225) } else { rgb(0xEAEAEF) };
+        let track_bg = if dark { rgb(0x202023) } else { rgb(0xEAEAEF) };
+        let active_shadow = vec![BoxShadow {
+            color: hsla(0.0, 0.0, 0.0, if dark { 0.25 } else { 0.08 }),
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(2.0),
+            spread_radius: px(0.0),
+        }];
         let mut seg = div()
             .p(px(3.0))
             .rounded(px(9.0))
             .bg(track_bg)
+            .border_1()
+            .border_color(border_subtle)
             .flex()
             .items_center()
             .gap(px(2.0));
@@ -5128,17 +5258,19 @@ pub fn render_usage_and_credits_interactive<V: 'static>(
             (UsageBreakdownTab::Skills, "技能", "Skills"),
         ] {
             let active = state.breakdown_tab == tab;
+            let sh = active_shadow.clone();
             seg = seg.child(
                 div()
                     .id(SharedString::from(format!("openbot-usage-tab-{en}")))
                     .px(px(12.0))
-                    .py(px(4.0))
+                    .py(px(4.5))
                     .rounded(px(6.5))
                     .cursor_pointer()
-                    .when(active, |el| el.bg(active_bg))
+                    .when(active, |el| el.bg(active_bg).shadow(sh))
                     .text_size(px(12.5))
                     .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                     .text_color(if active { text_pri } else { text_muted })
+                    .whitespace_nowrap()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -5156,7 +5288,7 @@ pub fn render_usage_and_credits_interactive<V: 'static>(
     let about_toggle = div()
         .id("openbot-usage-about-toggle")
         .cursor_pointer()
-        .text_size(px(12.0))
+        .text_size(px(12.5))
         .text_color(text_muted)
         .hover(move |s| s.text_color(text_pri))
         .on_mouse_down(
@@ -5251,14 +5383,15 @@ fn build_openbot_usage_view(
     let is_zh = lang_id.starts_with("zh");
     let dark = palette.scheme.is_dark();
     let bg_canvas = pal_rgba(palette, "--openbot-bg-canvas", if dark { 0x1A1A1A } else { 0xF5F5F6 });
+    let bg_surface = pal_rgba(palette, "--openbot-bg-surface", if dark { 0x222225 } else { 0xEBEBEF });
     let bg_popover = rgb(if dark { 0x222224 } else { 0xFFFFFF });
     let hairline = if dark {
-        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.075 }
+        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }
     } else {
         Rgba { r: 0.08, g: 0.08, b: 0.08, a: 0.09 }
     };
     let grid_line = if dark {
-        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.055 }
+        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.06 }
     } else {
         Rgba { r: 0.08, g: 0.08, b: 0.08, a: 0.075 }
     };
@@ -5280,6 +5413,7 @@ fn build_openbot_usage_view(
     let total_uncached = state.total_uncached_input_tokens();
     let total_cache_cr = state.total_cache_creation_tokens();
     let total_out = state.total_output_tokens();
+    let has_usage = state.has_real_usage();
 
     let hero_value = if use_tokens {
         UsageAndCreditsState::format_compact_tokens(total_ana, is_zh)
@@ -5288,47 +5422,63 @@ fn build_openbot_usage_view(
     };
     let hero_subtitle = if is_zh {
         if use_tokens {
-            format!("{} 个会话 · 不含缓存读取的 token", state.sessions_count)
+            format!("{} 个会话 · 已知 token（不含缓存读取）", state.sessions_count)
         } else {
             format!("{} 个会话 · API 估算 · USD", state.sessions_count)
         }
     } else if use_tokens {
-        format!("{} sessions · Tokens excl. cache reads", state.sessions_count)
+        format!("{} sessions · known tokens (excl. cache reads)", state.sessions_count)
     } else {
         format!("{} sessions · API estimate · USD", state.sessions_count)
     };
 
-    // Left Overview Column (flat on canvas, ~268px wide, NO card border)
+    // Sort providers dynamically by active metric mode (1:1 OpenBot `AgentUsageReport.tsx`)
+    let mut sorted_series: Vec<&ProviderUsageSeries> = state.series.iter().collect();
+    sorted_series.sort_by(|a, b| {
+        if use_tokens {
+            b.analytics_tokens
+                .cmp(&a.analytics_tokens)
+                .then_with(|| b.cost_usd.partial_cmp(&a.cost_usd).unwrap_or(std::cmp::Ordering::Equal))
+        } else {
+            b.cost_usd
+                .partial_cmp(&a.cost_usd)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.analytics_tokens.cmp(&a.analytics_tokens))
+        }
+    });
+
+    // Left Overview Column (flat on canvas, 268px wide, NO overflow collision into chart Y-axis)
     let mut left_col = div()
         .w(px(268.0))
         .flex_shrink_0()
+        .overflow_hidden()
         .flex()
         .flex_col()
-        .gap(px(22.0))
+        .gap(px(28.0))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(6.0))
                 .child(
                     div()
-                        .text_size(px(36.0))
+                        .text_size(px(38.0))
                         .line_height(px(42.0))
-                        .font_weight(FontWeight::BOLD)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(text_pri)
                         .child(hero_value),
                 )
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(13.0))
                         .text_color(text_muted)
                         .child(hero_subtitle),
                 ),
         );
 
-    let mut provider_list = div().flex().flex_col().gap(px(14.0));
+    let mut provider_list = div().flex().flex_col().gap(px(20.0));
     let mut extra_idx = 0usize;
-    for s in &state.series {
+    for s in &sorted_series {
         let dot_hex = openbot_series_color_hex(&s.provider_id, dark, extra_idx);
         if !matches!(s.provider_id.as_str(), "codex" | "claude" | "grok") {
             extra_idx += 1;
@@ -5373,25 +5523,40 @@ fn build_openbot_usage_view(
         };
         provider_list = provider_list.child(
             div()
+                .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
+                .gap(px(5.0))
                 .child(
                     div()
+                        .w_full()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(10.0))
                         .child(
                             div()
+                                .min_w(px(0.0))
+                                .flex_1()
+                                .overflow_hidden()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(rgb(dot_hex)))
-                                .child(render_provider_icon(&s.provider_id, 15.0, text_pri, false))
                                 .child(
                                     div()
-                                        .text_size(px(13.5))
+                                        .w(px(8.0))
+                                        .h(px(8.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(rgb(dot_hex)),
+                                )
+                                .child(render_provider_icon(&s.provider_id, 16.0, text_pri, false))
+                                .child(
+                                    div()
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_size(px(14.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(text_pri)
                                         .child(s.display_name.clone()),
@@ -5399,7 +5564,9 @@ fn build_openbot_usage_view(
                         )
                         .child(
                             div()
-                                .text_size(px(13.5))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_size(px(14.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(text_pri)
                                 .child(right_val),
@@ -5407,28 +5574,15 @@ fn build_openbot_usage_view(
                 )
                 .child(
                     div()
-                        .pl(px(16.0))
-                        .text_size(px(11.5))
+                        .text_size(px(12.5))
                         .text_color(text_muted)
                         .child(sub_line),
                 ),
         );
     }
-    if state.series.is_empty() {
-        provider_list = provider_list.child(
-            div()
-                .text_size(px(12.5))
-                .text_color(text_muted)
-                .child(if state.is_loading {
-                    tr_str(lang_id, "正在读取真实用量记录…", "Loading live usage records…")
-                } else {
-                    tr_str(lang_id, "该时间范围内没有用量记录。", "No usage recorded in this period.")
-                }),
-        );
-    }
     left_col = left_col.child(provider_list);
 
-    // Right Overview Column: Flat Chart Header + Rounded-top Stacked Bar Chart + Hover Tooltip
+    // Right Overview Column: Flat 16px Chart Header + 252px Rounded-top Stacked Bar Chart + Zero-overflow X-axis
     let chart_heading = match (state.selected_range_days, use_tokens, is_zh) {
         (d, false, true) if d >= 180 => "每月费用",
         (d, true, true) if d >= 180 => "每月 token",
@@ -5446,11 +5600,12 @@ fn build_openbot_usage_view(
 
     let (buckets, nice_max) = build_openbot_chart_buckets(state, dark, is_zh);
     let chart_has_data = buckets.iter().any(|b| b.total > 0.0);
+    let plot_h = px(252.0);
 
-    // 4 non-zero Y-axis ticks (100%, 75%, 50%, 25%) + empty baseline matching OpenBot `image_2.png`
+    // 4 non-zero Y-axis ticks (100%, 75%, 50%, 25%) + empty baseline matching OpenBot
     let mut y_axis = div()
         .w(px(62.0))
-        .h(px(192.0))
+        .h(plot_h)
         .flex_shrink_0()
         .flex()
         .flex_col()
@@ -5470,8 +5625,9 @@ fn build_openbot_usage_view(
         y_axis = y_axis.child(
             div()
                 .text_right()
-                .text_size(px(11.0))
+                .text_size(px(11.5))
                 .text_color(text_muted)
+                .whitespace_nowrap()
                 .child(tick_lbl),
         );
     }
@@ -5479,7 +5635,7 @@ fn build_openbot_usage_view(
     let buckets_for_paint = buckets.clone();
     let hovered_idx = state.hovered_chart_bucket.filter(|&idx| idx < buckets.len());
 
-    // Build floating chart tooltip when hovering a bucket
+    // Build floating chart tooltip when hovering a bucket (with provider icons matching OpenBot)
     let chart_tooltip = hovered_idx.and_then(|idx| {
         let bucket = buckets.get(idx)?;
         if !chart_has_data {
@@ -5488,7 +5644,7 @@ fn build_openbot_usage_view(
         let place_left = idx * 2 >= buckets.len();
         let mut tip = div()
             .p(px(10.0))
-            .min_w(px(156.0))
+            .min_w(px(168.0))
             .rounded(px(10.0))
             .bg(bg_popover)
             .border_1()
@@ -5544,15 +5700,18 @@ fn build_openbot_usage_view(
                                     div()
                                         .w(px(7.0))
                                         .h(px(7.0))
+                                        .flex_shrink_0()
                                         .rounded_full()
                                         .bg(rgb(seg.color_hex)),
                                 )
+                                .child(render_provider_icon(&seg.provider_id, 13.0, text_pri, false))
                                 .child(div().text_color(text_sec).child(seg.display_name.clone())),
                         )
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(text_pri)
+                                .whitespace_nowrap()
                                 .child(v_str),
                         ),
                 );
@@ -5577,6 +5736,7 @@ fn build_openbot_usage_view(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(text_pri)
+                                .whitespace_nowrap()
                                 .child(tot_str),
                         ),
                 );
@@ -5593,63 +5753,75 @@ fn build_openbot_usage_view(
         )
     });
 
-    let label_step = if buckets.len() > 20 {
-        6
-    } else if buckets.len() > 10 {
-        3
+    // Zero-overflow X-axis: emit ONLY the ~5–6 visible formatted tick labels distributed with
+    // `justify_between` so 30 daily buckets NEVER stretch `right_col` past the viewport width.
+    let visible_x_labels: Vec<String> = if buckets.len() <= 7 {
+        buckets.iter().map(|b| b.label.clone()).collect()
     } else {
-        1
+        let tick_count = 6usize;
+        let last = buckets.len() - 1;
+        let mut out = Vec::with_capacity(tick_count);
+        for t in 0..tick_count {
+            let idx = (t * last + (tick_count - 1) / 2) / (tick_count - 1);
+            if let Some(b) = buckets.get(idx.min(last)) {
+                out.push(b.label.clone());
+            }
+        }
+        out
     };
     let mut x_axis = div()
         .pl(px(62.0))
         .pt(px(8.0))
         .w_full()
+        .overflow_hidden()
         .flex()
-        .items_center();
-    for (idx, b) in buckets.iter().enumerate() {
-        let is_last = idx + 1 == buckets.len();
-        let near_last = buckets.len() > 6 && idx + 2 >= buckets.len() && !is_last;
-        let show = (idx == 0 || is_last || idx % label_step == 0) && !near_last;
+        .items_center()
+        .justify_between()
+        .gap(px(8.0));
+    for lbl in visible_x_labels {
         x_axis = x_axis.child(
             div()
-                .flex_1()
-                .when(is_last, |el| el.text_right())
-                .text_size(px(11.0))
+                .text_size(px(11.5))
                 .text_color(text_muted)
                 .whitespace_nowrap()
-                .child(if show { b.label.clone() } else { String::new() }),
+                .child(lbl),
         );
     }
 
     let right_col = div()
         .flex_1()
-        .min_w(px(300.0))
+        .min_w(px(0.0))
+        .overflow_hidden()
         .flex()
         .flex_col()
-        .gap(px(12.0))
+        .gap(px(14.0))
         .child(
             div()
+                .w_full()
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(12.0))
                 .child(
                     div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(text_sec)
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(text_pri)
                         .child(chart_heading),
                 )
                 .when_some(view_daily_btn, |el, btn| el.child(btn)),
         )
         .child(
             div()
+                .w_full()
                 .flex()
                 .child(y_axis)
                 .child(
                     div()
                         .relative()
                         .flex_1()
-                        .h(px(192.0))
+                        .min_w(px(0.0))
+                        .h(plot_h)
                         .child(
                             canvas(
                                 |_, _, _| {},
@@ -5690,7 +5862,7 @@ fn build_openbot_usage_view(
         )
         .child(x_axis);
 
-    // Flat 2-column Overview (NO heavy outer card, NO vertical divider — matches OpenBot `image_2.png`)
+    // Flat 2-column Overview (NO heavy outer card, NO vertical divider — matches OpenBot)
     let overview_section = div()
         .w_full()
         .flex()
@@ -5699,7 +5871,8 @@ fn build_openbot_usage_view(
         .child(left_col)
         .child(right_col);
 
-    // Section 2: `合计` (`Totals`) — Flat 5-column × 2-row borderless `<dl>` grid (exact `image_2.png`)
+    // Section 2: `合计` (`Totals`) — Flat 4-column × 2-row borderless `<dl>` grid (matching OpenBot
+    // `repeat(auto-fill, minmax(11rem, 1fr))` with zero CJK `.truncate()` collapse!)
     let kpis: [(&str, &str, String); 8] = [
         (
             "不含缓存读取的 token",
@@ -5752,20 +5925,21 @@ fn build_openbot_usage_view(
                     .min_w(px(0.0))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(4.0))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(13.0))
+                            .line_height(px(18.0))
                             .text_color(text_muted)
-                            .truncate()
                             .child(if is_zh { *zh } else { *en }),
                     )
                     .child(
                         div()
-                            .text_size(px(22.0))
-                            .line_height(px(28.0))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(19.0))
+                            .line_height(px(26.0))
+                            .font_weight(FontWeight::NORMAL)
                             .text_color(text_pri)
+                            .whitespace_nowrap()
                             .child(val.clone()),
                     ),
             );
@@ -5780,18 +5954,18 @@ fn build_openbot_usage_view(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(18.0))
+        .gap(px(20.0))
         .child(
             div()
-                .text_size(px(13.5))
+                .text_size(px(16.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(text_pri)
                 .child(tr_str(lang_id, "合计", "Totals")),
         )
-        .child(build_dl_row(&kpis[0..5], 5))
-        .child(build_dl_row(&kpis[5..8], 5));
+        .child(build_dl_row(&kpis[0..4], 4))
+        .child(build_dl_row(&kpis[4..8], 4));
 
-    // Section 3: `明细` (`Breakdown`) — Flat header + segmented pill tabs + hairline borderless table
+    // Section 3: `明细` (`Breakdown`) — Flat 16px header + SlidingTabs + metric-aware table
     let (breakdown_tabs_el, about_toggle_el) = match breakdown_and_about {
         Some((tabs, about)) => (Some(tabs), Some(about)),
         None => (None, None),
@@ -5807,25 +5981,44 @@ fn build_openbot_usage_view(
                     .border_color(hairline)
                     .flex()
                     .items_center()
-                    .text_size(px(12.0))
+                    .text_size(px(13.0))
                     .text_color(text_muted)
                     .child(div().flex_1().child(tr_str(lang_id, "模型", "Model")))
-                    .child(div().w(px(110.0)).text_right().child(tr_str(lang_id, "费用", "Cost")))
-                    .child(div().w(px(86.0)).text_right().child(tr_str(lang_id, "占比", "Share")))
-                    .child(div().w(px(110.0)).text_right().child("Token")),
+                    .child(div().w(px(116.0)).text_right().child(tr_str(lang_id, "费用", "Cost")))
+                    .child(div().w(px(88.0)).text_right().child(tr_str(lang_id, "占比", "Share")))
+                    .child(div().w(px(116.0)).text_right().child("Token")),
             );
             if state.by_model.is_empty() {
                 breakdown_body = breakdown_body.child(
                     div()
                         .py(px(28.0))
                         .text_center()
-                        .text_size(px(12.5))
+                        .text_size(px(13.0))
                         .text_color(text_muted)
                         .child(tr_str(lang_id, "此期间暂无模型用量记录。", "No model usage in this period.")),
                 );
             } else {
-                for m in &state.by_model {
-                    let share = if total_cost > 0.0 {
+                let mut rows: Vec<&UsageModelRow> = state.by_model.iter().collect();
+                rows.sort_by(|a, b| {
+                    if use_tokens {
+                        b.analytics_tokens
+                            .cmp(&a.analytics_tokens)
+                            .then_with(|| b.cost_usd.partial_cmp(&a.cost_usd).unwrap_or(std::cmp::Ordering::Equal))
+                    } else {
+                        b.cost_usd
+                            .partial_cmp(&a.cost_usd)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| b.analytics_tokens.cmp(&a.analytics_tokens))
+                    }
+                });
+                for m in rows {
+                    let share = if use_tokens {
+                        if total_ana > 0 {
+                            (m.analytics_tokens as f64 / total_ana as f64) * 100.0
+                        } else {
+                            0.0
+                        }
+                    } else if total_cost > 0.0 {
                         (m.cost_usd / total_cost) * 100.0
                     } else if total_ana > 0 {
                         (m.analytics_tokens as f64 / total_ana as f64) * 100.0
@@ -5834,47 +6027,54 @@ fn build_openbot_usage_view(
                     };
                     breakdown_body = breakdown_body.child(
                         div()
-                            .py(px(13.0))
+                            .py(px(12.0))
                             .border_b_1()
                             .border_color(hairline)
                             .flex()
                             .items_center()
-                            .text_size(px(13.0))
+                            .text_size(px(14.0))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .flex()
                                     .items_center()
-                                    .gap(px(9.0))
-                                    .child(render_provider_icon(&m.provider_id, 15.0, text_sec, false))
+                                    .gap(px(10.0))
+                                    .child(render_provider_icon(&m.provider_id, 16.0, text_sec, false))
                                     .child(
                                         div()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
                                             .text_color(text_pri)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .truncate()
                                             .child(m.model.clone()),
                                     ),
                             )
                             .child(
                                 div()
-                                    .w(px(110.0))
+                                    .w(px(116.0))
+                                    .flex_shrink_0()
                                     .text_right()
-                                    .text_color(text_pri)
+                                    .text_color(text_sec)
+                                    .whitespace_nowrap()
                                     .child(UsageAndCreditsState::format_usd_openbot(m.cost_usd, is_zh)),
                             )
                             .child(
                                 div()
-                                    .w(px(86.0))
+                                    .w(px(88.0))
+                                    .flex_shrink_0()
                                     .text_right()
-                                    .text_color(text_muted)
+                                    .text_color(text_sec)
+                                    .whitespace_nowrap()
                                     .child(format!("{:.1}%", share)),
                             )
                             .child(
                                 div()
-                                    .w(px(110.0))
+                                    .w(px(116.0))
+                                    .flex_shrink_0()
                                     .text_right()
-                                    .text_color(text_pri)
+                                    .text_color(text_sec)
+                                    .whitespace_nowrap()
                                     .child(UsageAndCreditsState::format_compact_tokens(
                                         m.analytics_tokens,
                                         is_zh,
@@ -5892,25 +6092,44 @@ fn build_openbot_usage_view(
                     .border_color(hairline)
                     .flex()
                     .items_center()
-                    .text_size(px(12.0))
+                    .text_size(px(13.0))
                     .text_color(text_muted)
                     .child(div().flex_1().child(tr_str(lang_id, "助手", "Agent")))
-                    .child(div().w(px(110.0)).text_right().child(tr_str(lang_id, "费用", "Cost")))
-                    .child(div().w(px(86.0)).text_right().child(tr_str(lang_id, "占比", "Share")))
-                    .child(div().w(px(110.0)).text_right().child("Token")),
+                    .child(div().w(px(116.0)).text_right().child(tr_str(lang_id, "费用", "Cost")))
+                    .child(div().w(px(88.0)).text_right().child(tr_str(lang_id, "占比", "Share")))
+                    .child(div().w(px(116.0)).text_right().child("Token")),
             );
             if state.by_agent.is_empty() {
                 breakdown_body = breakdown_body.child(
                     div()
                         .py(px(28.0))
                         .text_center()
-                        .text_size(px(12.5))
+                        .text_size(px(13.0))
                         .text_color(text_muted)
                         .child(tr_str(lang_id, "此期间暂无助手用量记录。", "No agent usage in this period.")),
                 );
             } else {
-                for a in &state.by_agent {
-                    let share = if total_cost > 0.0 {
+                let mut rows: Vec<&UsageAgentRow> = state.by_agent.iter().collect();
+                rows.sort_by(|a, b| {
+                    if use_tokens {
+                        b.analytics_tokens
+                            .cmp(&a.analytics_tokens)
+                            .then_with(|| b.cost_usd.partial_cmp(&a.cost_usd).unwrap_or(std::cmp::Ordering::Equal))
+                    } else {
+                        b.cost_usd
+                            .partial_cmp(&a.cost_usd)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| b.analytics_tokens.cmp(&a.analytics_tokens))
+                    }
+                });
+                for a in rows {
+                    let share = if use_tokens {
+                        if total_ana > 0 {
+                            (a.analytics_tokens as f64 / total_ana as f64) * 100.0
+                        } else {
+                            0.0
+                        }
+                    } else if total_cost > 0.0 {
                         (a.cost_usd / total_cost) * 100.0
                     } else if total_ana > 0 {
                         (a.analytics_tokens as f64 / total_ana as f64) * 100.0
@@ -5918,53 +6137,60 @@ fn build_openbot_usage_view(
                         0.0
                     };
                     let icon_el: AnyElement = if !a.provider_id.is_empty() {
-                        render_provider_icon(&a.provider_id, 15.0, text_sec, false).into_any_element()
+                        render_provider_icon(&a.provider_id, 16.0, text_sec, false).into_any_element()
                     } else {
-                        tg_icon_rgba(IconName::BotRobot, 15.0, text_muted).into_any_element()
+                        tg_icon_rgba(IconName::BotRobot, 16.0, text_muted).into_any_element()
                     };
                     breakdown_body = breakdown_body.child(
                         div()
-                            .py(px(13.0))
+                            .py(px(12.0))
                             .border_b_1()
                             .border_color(hairline)
                             .flex()
                             .items_center()
-                            .text_size(px(13.0))
+                            .text_size(px(14.0))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .flex()
                                     .items_center()
-                                    .gap(px(9.0))
+                                    .gap(px(10.0))
                                     .child(icon_el)
                                     .child(
                                         div()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
                                             .text_color(text_pri)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .truncate()
                                             .child(a.agent_name.clone()),
                                     ),
                             )
                             .child(
                                 div()
-                                    .w(px(110.0))
+                                    .w(px(116.0))
+                                    .flex_shrink_0()
                                     .text_right()
-                                    .text_color(text_pri)
+                                    .text_color(text_sec)
+                                    .whitespace_nowrap()
                                     .child(UsageAndCreditsState::format_usd_openbot(a.cost_usd, is_zh)),
                             )
                             .child(
                                 div()
-                                    .w(px(86.0))
+                                    .w(px(88.0))
+                                    .flex_shrink_0()
                                     .text_right()
-                                    .text_color(text_muted)
+                                    .text_color(text_sec)
+                                    .whitespace_nowrap()
                                     .child(format!("{:.1}%", share)),
                             )
                             .child(
                                 div()
-                                    .w(px(110.0))
+                                    .w(px(116.0))
+                                    .flex_shrink_0()
                                     .text_right()
-                                    .text_color(text_pri)
+                                    .text_color(text_sec)
+                                    .whitespace_nowrap()
                                     .child(UsageAndCreditsState::format_compact_tokens(
                                         a.analytics_tokens,
                                         is_zh,
@@ -5982,7 +6208,7 @@ fn build_openbot_usage_view(
                     .border_color(hairline)
                     .flex()
                     .items_center()
-                    .text_size(px(12.0))
+                    .text_size(px(13.0))
                     .text_color(text_muted)
                     .child(div().flex_1().child(tr_str(lang_id, "日期", "Date")))
                     .child(div().w(px(140.0)).text_right().child(tr_str(lang_id, "费用 · USD", "Cost · USD")))
@@ -5993,7 +6219,7 @@ fn build_openbot_usage_view(
                     div()
                         .py(px(28.0))
                         .text_center()
-                        .text_size(px(12.5))
+                        .text_size(px(13.0))
                         .text_color(text_muted)
                         .child(tr_str(lang_id, "此期间暂无每日记录。", "No daily records in this period.")),
                 );
@@ -6001,18 +6227,20 @@ fn build_openbot_usage_view(
                 for d in &state.daily_rows {
                     breakdown_body = breakdown_body.child(
                         div()
-                            .py(px(13.0))
+                            .py(px(12.0))
                             .border_b_1()
                             .border_color(hairline)
                             .flex()
                             .items_center()
-                            .text_size(px(13.0))
+                            .text_size(px(14.0))
                             .child(div().flex_1().text_color(text_pri).child(d.date.clone()))
                             .child(
                                 div()
                                     .w(px(140.0))
+                                    .flex_shrink_0()
                                     .text_right()
-                                    .text_color(text_pri)
+                                    .text_color(text_sec)
+                                    .whitespace_nowrap()
                                     .child(UsageAndCreditsState::format_exact_usd_openbot(
                                         d.cost_usd,
                                         is_zh,
@@ -6021,8 +6249,10 @@ fn build_openbot_usage_view(
                             .child(
                                 div()
                                     .w(px(130.0))
+                                    .flex_shrink_0()
                                     .text_right()
-                                    .text_color(text_pri)
+                                    .text_color(text_sec)
+                                    .whitespace_nowrap()
                                     .child(UsageAndCreditsState::format_token_count(
                                         d.analytics_tokens,
                                     )),
@@ -6041,7 +6271,7 @@ fn build_openbot_usage_view(
                     .border_color(hairline)
                     .flex()
                     .items_center()
-                    .text_size(px(12.0))
+                    .text_size(px(13.0))
                     .text_color(text_muted)
                     .child(div().flex_1().child(tr_str(lang_id, "技能", "Skill")))
                     .child(div().w(px(76.0)).text_right().child(tr_str(lang_id, "加载次数", "Loads")))
@@ -6055,13 +6285,32 @@ fn build_openbot_usage_view(
                     div()
                         .py(px(28.0))
                         .text_center()
-                        .text_size(px(12.5))
+                        .text_size(px(13.0))
                         .text_color(text_muted)
                         .child(tr_str(lang_id, "此期间没有加载技能。", "No skills loaded in this period.")),
                 );
             } else {
-                for sk in &state.by_skill {
-                    let share = if total_skill_cost > 0.0 {
+                let mut rows: Vec<&UsageSkillRow> = state.by_skill.iter().collect();
+                rows.sort_by(|a, b| {
+                    if use_tokens {
+                        b.analytics_tokens
+                            .cmp(&a.analytics_tokens)
+                            .then_with(|| b.cost_usd.partial_cmp(&a.cost_usd).unwrap_or(std::cmp::Ordering::Equal))
+                    } else {
+                        b.cost_usd
+                            .partial_cmp(&a.cost_usd)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| b.analytics_tokens.cmp(&a.analytics_tokens))
+                    }
+                });
+                for sk in rows {
+                    let share = if use_tokens {
+                        if total_skill_tok > 0 {
+                            (sk.analytics_tokens as f64 / total_skill_tok as f64) * 100.0
+                        } else {
+                            0.0
+                        }
+                    } else if total_skill_cost > 0.0 {
                         (sk.cost_usd / total_skill_cost) * 100.0
                     } else if total_skill_tok > 0 {
                         (sk.analytics_tokens as f64 / total_skill_tok as f64) * 100.0
@@ -6070,33 +6319,36 @@ fn build_openbot_usage_view(
                     };
                     breakdown_body = breakdown_body.child(
                         div()
-                            .py(px(13.0))
+                            .py(px(12.0))
                             .border_b_1()
                             .border_color(hairline)
                             .flex()
                             .items_center()
-                            .text_size(px(13.0))
+                            .text_size(px(14.0))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w(px(0.0))
-                                    .truncate()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_color(text_pri)
-                                    .font_weight(FontWeight::MEDIUM)
                                     .child(sk.skill_name.clone()),
                             )
                             .child(
                                 div()
                                     .w(px(76.0))
+                                    .flex_shrink_0()
                                     .text_right()
-                                    .text_color(text_pri)
+                                    .text_color(text_sec)
                                     .child(format!("{}", sk.loads)),
                             )
                             .child(
                                 div()
                                     .w(px(96.0))
+                                    .flex_shrink_0()
                                     .text_right()
-                                    .text_color(text_pri)
+                                    .text_color(text_sec)
+                                    .whitespace_nowrap()
                                     .child(UsageAndCreditsState::format_usd_openbot(
                                         sk.cost_usd,
                                         is_zh,
@@ -6105,15 +6357,19 @@ fn build_openbot_usage_view(
                             .child(
                                 div()
                                     .w(px(74.0))
+                                    .flex_shrink_0()
                                     .text_right()
-                                    .text_color(text_muted)
+                                    .text_color(text_sec)
+                                    .whitespace_nowrap()
                                     .child(format!("{:.1}%", share)),
                             )
                             .child(
                                 div()
                                     .w(px(96.0))
+                                    .flex_shrink_0()
                                     .text_right()
-                                    .text_color(text_pri)
+                                    .text_color(text_sec)
+                                    .whitespace_nowrap()
                                     .child(UsageAndCreditsState::format_compact_tokens(
                                         sk.analytics_tokens,
                                         is_zh,
@@ -6122,6 +6378,7 @@ fn build_openbot_usage_view(
                             .child(
                                 div()
                                     .w(px(76.0))
+                                    .flex_shrink_0()
                                     .text_right()
                                     .text_color(text_muted)
                                     .child(format!("{}", sk.agents_count)),
@@ -6144,7 +6401,7 @@ fn build_openbot_usage_view(
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(13.5))
+                        .text_size(px(16.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(text_pri)
                         .child(tr_str(lang_id, "明细", "Breakdown")),
@@ -6159,7 +6416,10 @@ fn build_openbot_usage_view(
             .as_deref()
             .map(|s| s.get(..10).unwrap_or(s))
             .unwrap_or("—");
-        let upd = state.updated_at.as_deref().unwrap_or("—");
+        let upd = state
+            .updated_at
+            .as_deref()
+            .unwrap_or_else(|| if is_zh { "从未" } else { "Never" });
         if is_zh {
             format!("采集开始于 {start} · 更新于 {upd}")
         } else {
@@ -6182,7 +6442,7 @@ fn build_openbot_usage_view(
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(12.5))
                         .text_color(text_muted)
                         .child(footer_meta),
                 )
@@ -6192,26 +6452,27 @@ fn build_openbot_usage_view(
             el.child(
                 div()
                     .pt(px(4.0))
+                    .max_w(px(680.0))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
-                    .text_size(px(12.0))
-                    .line_height(px(19.0))
+                    .gap(px(10.0))
+                    .text_size(px(12.5))
+                    .line_height(px(20.0))
                     .text_color(text_muted)
                     .child(tr_str(
                         lang_id,
-                        "费用根据各模型公开 API 标价（USD）与记录的输入、输出及缓存 token 计算。如果您使用 ChatGPT Plus/Pro、Claude Max 等固定订阅计划，或免费额度，这些估算仅反映等效 API 价值，而非额外账单金额。",
-                        "Costs are estimated from published API list prices (USD) applied to recorded input, output, and cache tokens. If you use a flat-rate subscription plan such as ChatGPT Plus/Pro or Claude Max, these estimates represent equivalent API value rather than extra charges.",
+                        "按 API 等价价格计算的 token 费用（USD），属于估算值，不是订阅扣费。工具和媒体的单独费用未计入。未知价格和缺失的用量会显示为不可用。占比只按已知金额计算，数据不完整时总额可能偏低。",
+                        "Token costs (USD) are estimated at equivalent API list prices and are not subscription charges. Separate tool and media charges are excluded. Unknown prices and missing usage appear as unavailable. Shares are computed from known amounts only, so totals may be lower when data is incomplete.",
                     ))
                     .child(tr_str(
                         lang_id,
-                        "总览、图表与明细中的 token 默认扣除缓存读取，便于观察真实增量上下文消耗；「合计」区域同时展示含缓存读取与不含缓存读取两项口径，以及缓存输入、未缓存输入、缓存写入与输出细分。",
-                        "Overview, chart, and breakdown token figures exclude cached input reads so incremental context consumption stays clear. The Totals section lists both token totals alongside cached input, uncached input, cache write, and output.",
+                        "token 数不含缓存读取。一轮中的每次模型请求都会重新读取已缓存的对话，因此缓存读取量可能是其他 token 的许多倍。合计中将其显示为“缓存输入”。",
+                        "Token counts exclude cache reads. Each model request in a turn re-reads the cached conversation, so cache reads can be many times larger than other tokens. Totals show them as \"Cached input\".",
                     )),
             )
         });
 
-    // Top Header Bar (flat on canvas with 1px hairline bottom border, matching OpenBot `image_2.png`)
+    // Top Header Bar (flat on canvas with 1px hairline bottom border, matching OpenBot)
     let header_bar = div()
         .h(px(52.0))
         .px(px(24.0))
@@ -6241,6 +6502,63 @@ fn build_openbot_usage_view(
                 .when_some(refresh_btn, |el, r| el.child(r)),
         );
 
+    let mut content_col = div()
+        .w_full()
+        .max_w(px(1200.0))
+        .mx_auto()
+        .px(px(40.0))
+        .py(px(30.0))
+        .flex()
+        .flex_col()
+        .gap(px(44.0))
+        .when_some(state.sync_error.clone(), |el, err| {
+            el.child(
+                div()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(danger)
+                    .text_size(px(12.5))
+                    .text_color(danger)
+                    .child(err),
+            )
+        });
+
+    if !has_usage && state.is_loading {
+        content_col = content_col
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .text_color(text_muted)
+                    .child(tr_str(lang_id, "正在加载用量…", "Loading usage…")),
+            )
+            .child(div().w_full().h(px(280.0)).rounded(px(10.0)).bg(bg_surface));
+    } else if !has_usage {
+        content_col = content_col
+            .child(
+                div()
+                    .w_full()
+                    .p(px(16.0))
+                    .rounded(px(10.0))
+                    .bg(bg_surface)
+                    .text_size(px(14.0))
+                    .text_color(text_sec)
+                    .child(tr_str(
+                        lang_id,
+                        "该时间范围内没有用量记录。",
+                        "No usage recorded in this period.",
+                    )),
+            )
+            .child(footer_section);
+    } else {
+        content_col = content_col
+            .child(overview_section)
+            .child(totals_section)
+            .child(breakdown_section)
+            .child(footer_section);
+    }
+
     div()
         .relative()
         .size_full()
@@ -6254,34 +6572,7 @@ fn build_openbot_usage_view(
                 .flex_1()
                 .min_h(px(0.0))
                 .overflow_y_scroll()
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(1140.0))
-                        .mx_auto()
-                        .px(px(36.0))
-                        .py(px(28.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(40.0))
-                        .when_some(state.sync_error.clone(), |el, err| {
-                            el.child(
-                                div()
-                                    .px(px(14.0))
-                                    .py(px(10.0))
-                                    .rounded(px(10.0))
-                                    .border_1()
-                                    .border_color(danger)
-                                    .text_size(px(12.0))
-                                    .text_color(danger)
-                                    .child(err),
-                            )
-                        })
-                        .child(overview_section)
-                        .child(totals_section)
-                        .child(breakdown_section)
-                        .child(footer_section),
-                ),
+                .child(content_col),
         )
         .when_some(dismiss_backdrop, |el, bd| el.child(bd))
 }
@@ -6806,5 +7097,81 @@ mod usage_credits_tests {
         assert!((m.disk_percent().unwrap() - 95.7568).abs() < 0.05);
         assert_eq!(MachineResourcesMetrics::format_disk_bytes_gb(234_700_000_000), "234.7 GB");
         assert_eq!(MachineResourcesMetrics::format_disk_bytes_gb(10_400_000_000), "10.4 GB");
+    }
+
+    #[std::prelude::v1::test]
+    fn canonicalizes_raw_vertex_email_and_prevents_fake_empty_usage() {
+        assert_eq!(
+            canonicalize_openbot_provider_with_model(
+                "google_vertex:bhrum21@gmail.com",
+                "gemini-2.5-flash"
+            ),
+            ("antigravity".to_string(), "Gemini".to_string())
+        );
+        assert_eq!(
+            canonicalize_openbot_provider_with_model(
+                "codex:rickloveharry@gmail.com",
+                "gpt-5.4"
+            ),
+            ("codex".to_string(), "ChatGPT".to_string())
+        );
+        assert_eq!(
+            canonicalize_openbot_provider_with_model("chat_completions", "gpt-5.4"),
+            ("codex".to_string(), "ChatGPT".to_string())
+        );
+
+        let mut state = UsageAndCreditsState::default();
+        assert!(!state.has_real_usage());
+
+        let dates = UsageAndCreditsState::local_date_window(7);
+        let mut daily_cost = vec![0.0; dates.len()];
+        let mut daily_tok = vec![0u64; dates.len()];
+        *daily_cost.last_mut().unwrap() = 0.24;
+        *daily_tok.last_mut().unwrap() = 100_000;
+
+        let dto = HermesUsageSummaryDto {
+            total_turns: 3,
+            prompt_tokens: 90_000,
+            completion_tokens: 10_000,
+            cached_tokens: 0,
+            total_tokens: 100_000,
+            estimated_cost_usd: 0.24,
+            tool_calls: 0,
+            range_days: 7,
+            dates: dates.clone(),
+            sessions_count: 3,
+            user_messages: 3,
+            assistant_messages: 3,
+            cache_creation_tokens: 0,
+            by_provider: vec![HermesProviderUsageDto {
+                provider_id: "google_vertex:bhrum21@gmail.com".to_string(),
+                display_name: "google_vertex:bhrum21@gmail.com".to_string(),
+                input_tokens: 90_000,
+                output_tokens: 10_000,
+                cached_tokens: 0,
+                cache_creation_tokens: 0,
+                total_tokens: 100_000,
+                cost_usd: 0.24,
+                turns: 3,
+                daily_cost_usd: daily_cost,
+                daily_tokens: daily_tok,
+                daily_cached_tokens: vec![0; dates.len()],
+                models: vec!["gemini-2.5-flash".to_string()],
+            }],
+            by_model: Vec::new(),
+            by_agent: Vec::new(),
+            daily: Vec::new(),
+            by_skill: Vec::new(),
+            collection_started_at: None,
+            updated_at: None,
+        };
+
+        state.apply_live_sources_with_local_fabushi(None, Some(&dto), None, 7);
+        assert_eq!(state.series.len(), 1);
+        assert_eq!(state.series[0].provider_id, "antigravity");
+        assert_eq!(
+            state.series[0].display_name, "Gemini",
+            "raw google_vertex:email must be stripped to clean canonical Gemini label"
+        );
     }
 }

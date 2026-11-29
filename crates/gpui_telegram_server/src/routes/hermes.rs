@@ -6669,7 +6669,11 @@ pub struct HermesUsageQuery {
 }
 
 fn canonical_billing_provider(raw_provider: &str, model: &str) -> (String, String) {
-    let p = raw_provider.trim().to_ascii_lowercase();
+    let raw_lower = raw_provider.trim().to_ascii_lowercase();
+    let p = raw_lower
+        .strip_prefix("magpie_provider:")
+        .or_else(|| raw_lower.strip_prefix("magpie:"))
+        .unwrap_or(raw_lower.as_str());
     let m = model.trim().to_ascii_lowercase();
     let tail_model = m.rsplit_once('/').map(|(_, t)| t).unwrap_or(&m);
 
@@ -6704,12 +6708,20 @@ fn canonical_billing_provider(raw_provider: &str, model: &str) -> (String, Strin
     {
         return ("codex".to_string(), "ChatGPT".to_string());
     }
-    if p == "grok" || p == "xai" || p.starts_with("xai") || p.starts_with("grok_") || tail_model.contains("grok") {
+    if p == "grok"
+        || p == "xai"
+        || p.starts_with("xai")
+        || p.starts_with("grok_")
+        || p.starts_with("grok:")
+        || tail_model.contains("grok")
+    {
         return ("grok".to_string(), "Grok".to_string());
     }
     if p.contains("gemini")
         || p.contains("google")
         || p == "antigravity"
+        || p.starts_with("antigravity_")
+        || p.starts_with("antigravity:")
         || tail_model.contains("gemini")
     {
         return ("antigravity".to_string(), "Gemini".to_string());

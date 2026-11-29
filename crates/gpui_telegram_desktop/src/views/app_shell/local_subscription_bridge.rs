@@ -2224,6 +2224,199 @@ pub fn apply_local_subscription_health_to_fabushi_for_user(
     }
 }
 
+fn canonical_family_for_router_provider(provider_id: &str, api_mode: ApiMode) -> Option<&'static str> {
+    let trimmed = provider_id.trim();
+    let stripped = trimmed
+        .strip_prefix("magpie_provider:")
+        .or_else(|| trimmed.strip_prefix("magpie:"))
+        .unwrap_or(trimmed);
+    if let Some(canon) =
+        crate::views::settings::sections::openbot_providers_catalog::canonical_builtin_provider_id(
+            stripped,
+        )
+    {
+        return Some(canon);
+    }
+    match api_mode {
+        ApiMode::CodexResponses => Some("codex"),
+        ApiMode::AnthropicMessages => Some("claude"),
+        ApiMode::GoogleVertex | ApiMode::GeminiGenerateContent => Some("antigravity"),
+        ApiMode::LocalHermes => Some("hermes"),
+        _ => None,
+    }
+}
+
+/// Synchronizes the user's desktop provider preferences (disabled provider families, explicitly
+/// activated subscription/provider + model, and default OpenBot provider family) into the
+/// in-process `FabushiBotHost` so local bot runs always route to the user's selected provider
+/// (e.g. ChatGPT / Codex) instead of getting stuck on a stale or disabled provider (e.g. Google Vertex).
+pub fn apply_preferred_provider_to_fabushi_for_user(
+    host: &FabushiBotHost,
+    user_id: Option<&str>,
+    preferred_provider_id: Option<&str>,
+    preferred_model: Option<&str>,
+    default_provider_family: Option<&str>,
+    disabled_families: &std::collections::BTreeSet<String>,
+) -> bool {
+    let core = host.core_engine();
+    let normalized_uid = user_id.map(str::trim).filter(|s| !s.is_empty());
+    let router = if let Some(uid) = normalized_uid {
+        core.providers_for_user(uid)
+    } else {
+        core.providers().clone()
+    };
+
+    let mut disabled_canon: HashSet<String> = HashSet::new();
+    for raw in disabled_families {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        disabled_canon.insert(lower.clone());
+        let stripped = lower
+            .strip_prefix("magpie_provider:")
+            .or_else(|| lower.strip_prefix("magpie:"))
+            .unwrap_or(lower.as_str());
+        if let Some(c) =
+            crate::views::settings::sections::openbot_providers_catalog::canonical_builtin_provider_id(
+                stripped,
+            )
+        {
+            disabled_canon.insert(c.to_string());
+        }
+    }
+
+    let is_provider_disabled = |pid: &str, mode: ApiMode| -> bool {
+        let lower = pid.trim().to_ascii_lowercase();
+        if disabled_canon.contains(&lower) {
+            return true;
+        }
+        canonical_family_for_router_provider(pid, mode)
+            .is_some_and(|c| disabled_canon.contains(c))
+    };
+
+    let mut changed = false;
+
+    // 1. Apply enabled/disabled toggles across all non-local_hermes providers.
+    for p in router.list_providers() {
+        if p.id == "local_hermes" || p.api_mode == ApiMode::LocalHermes {
+            continue;
+        }
+        let should_disable = is_provider_disabled(&p.id, p.api_mode);
+        if should_disable && p.enabled {
+            if router.set_provider_enabled(&p.id, false) {
+                changed = true;
+            }
+        } else if !should_disable && !p.enabled && p.is_subscription {
+            if router.set_provider_enabled(&p.id, true) {
+                changed = true;
+            }
+        }
+    }
+
+    let (cur_active_id, cur_active_model, cur_active_mode) = router.active_info();
+    let pref_pid = preferred_provider_id.map(str::trim).filter(|s| !s.is_empty());
+    let pref_model = preferred_model.map(str::trim).filter(|s| !s.is_empty());
+
+    // 2. Activate the explicitly selected provider/subscription & model when available and enabled.
+    let mut activated_preferred = false;
+    if let Some(target_pid) = pref_pid {
+        let target_cfg = router
+            .list_providers()
+            .into_iter()
+            .find(|p| p.id == target_pid);
+        let disabled = target_cfg
+            .as_ref()
+            .is_some_and(|p| is_provider_disabled(&p.id, p.api_mode));
+        if !disabled {
+            let needs_switch = cur_active_id != target_pid
+                || pref_model.is_some_and(|m| cur_active_model != m);
+            if needs_switch {
+                if router
+                    .activate_subscription_atomic(target_pid, pref_model)
+                    .is_ok()
+                {
+                    activated_preferred = true;
+                    changed = true;
+                } else if router.set_active(target_pid, pref_model).is_ok() {
+                    activated_preferred = true;
+                    changed = true;
+                }
+            } else if target_cfg.is_some() && router.provider_availability(target_pid).usable {
+                activated_preferred = true;
+            }
+        }
+    }
+
+    // 3. Otherwise align active provider with the user's configured default provider family (e.g. "codex").
+    if !activated_preferred {
+        if let Some(raw_fam) = default_provider_family
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("custom"))
+        {
+            let target_canon =
+                crate::views::settings::sections::openbot_providers_catalog::canonical_builtin_provider_id(
+                    raw_fam,
+                )
+                .unwrap_or(raw_fam);
+            if !disabled_canon.contains(target_canon) {
+                let active_matches_family = cur_active_id != "local_hermes"
+                    && router.provider_availability(&cur_active_id).usable
+                    && canonical_family_for_router_provider(&cur_active_id, cur_active_mode)
+                        == Some(target_canon);
+                if !active_matches_family {
+                    let mut candidates: Vec<_> = router
+                        .list_providers()
+                        .into_iter()
+                        .filter(|p| {
+                            p.id != "local_hermes"
+                                && p.api_mode != ApiMode::LocalHermes
+                                && !is_provider_disabled(&p.id, p.api_mode)
+                                && canonical_family_for_router_provider(&p.id, p.api_mode)
+                                    == Some(target_canon)
+                                && router.provider_availability(&p.id).usable
+                        })
+                        .collect();
+                    candidates.sort_by(|a, b| a.id.cmp(&b.id));
+                    if let Some(cand) = candidates.into_iter().next() {
+                        let model_for_cand = pref_model.filter(|m| {
+                            let ml = m.to_ascii_lowercase();
+                            match target_canon {
+                                "codex" => {
+                                    ml.starts_with("gpt-")
+                                        || ml.starts_with("o1")
+                                        || ml.starts_with("o3")
+                                        || ml.starts_with("o4")
+                                        || ml.contains("codex")
+                                }
+                                "claude" => ml.contains("claude"),
+                                "antigravity" => ml.contains("gemini"),
+                                "grok" => ml.contains("grok"),
+                                _ => true,
+                            }
+                        });
+                        if router
+                            .activate_subscription_atomic(&cand.id, model_for_cand)
+                            .is_ok()
+                            || router.set_active(&cand.id, model_for_cand).is_ok()
+                        {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if changed {
+        if let Some(uid) = normalized_uid {
+            core.persist_user_providers_state(uid);
+        }
+        host.sync_all_providers();
+    }
+    changed
+}
+
 /// Hydrates locally discovered AI OAuth / ADC subscriptions directly into the desktop's
 /// in-process `FabushiBotHost` for `user_id` (or global base router when `user_id` is `None`).
 pub fn hydrate_local_subscriptions_into_fabushi_for_user(
@@ -2567,5 +2760,60 @@ mod tests {
         );
         assert!(!st.providers[0].usable);
         assert!(!st.providers[0].is_active);
+    }
+
+    #[test]
+    fn apply_preferred_provider_switches_from_vertex_to_codex_and_honors_disabled_families() {
+        let host = FabushiBotHost::new_unified_ephemeral("gpt-5.4").expect("fabushi host");
+        let vertex = sample_vertex_item();
+        let codex = sample_codex_item();
+
+        // Hydration defaults to prioritizing Vertex first when both are present
+        let count = hydrate_local_subscriptions_into_fabushi_for_user(
+            &host,
+            &[codex.clone(), vertex.clone()],
+            Some("42"),
+        );
+        assert_eq!(count, 2);
+        assert_eq!(
+            host.core_engine().providers_for_user("42").active_info().0,
+            vertex.account.id
+        );
+
+        // Applying desktop default_provider = "codex" immediately switches active provider to Codex
+        let disabled = std::collections::BTreeSet::new();
+        let changed = apply_preferred_provider_to_fabushi_for_user(
+            &host,
+            Some("42"),
+            None,
+            None,
+            Some("codex"),
+            &disabled,
+        );
+        assert!(changed);
+        assert_eq!(
+            host.core_engine().providers_for_user("42").active_info().0,
+            codex.account.id
+        );
+
+        // Disabling "antigravity" disables Google Vertex in the router
+        let mut disabled_google = std::collections::BTreeSet::new();
+        disabled_google.insert("antigravity".to_string());
+        let changed_dis = apply_preferred_provider_to_fabushi_for_user(
+            &host,
+            Some("42"),
+            Some(&codex.account.id),
+            Some("gpt-5.4"),
+            Some("codex"),
+            &disabled_google,
+        );
+        assert!(changed_dis);
+        let router = host.core_engine().providers_for_user("42");
+        assert_eq!(router.active_info().0, codex.account.id);
+        assert_eq!(router.active_info().1, "gpt-5.4");
+        assert!(
+            !router.provider_availability(&vertex.account.id).usable,
+            "disabled antigravity family must mark google_vertex unusable"
+        );
     }
 }

@@ -2689,6 +2689,8 @@ impl AppShell {
                                         == crate::views::openbot::OpenBotPage::Usage
                                 }) {
                                     shell.refresh_openbot_usage_and_credits(cx);
+                                } else {
+                                    shell.refresh_live_provider_usage_rings(cx);
                                 }
                             });
 

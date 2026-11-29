@@ -388,6 +388,10 @@ pub struct UsageRingMetric {
     /// Optional account email / plan label for multi-account differentiation.
     #[serde(default)]
     pub account_label: Option<String>,
+    /// Additional connected accounts of the same provider family rendered inside the single
+    /// provider ring's hover card (1:1 OpenBot `PageRail` `providerRings` grouping).
+    #[serde(default)]
+    pub sibling_accounts: Vec<UsageRingMetric>,
 }
 
 impl UsageRingMetric {
@@ -408,6 +412,7 @@ impl UsageRingMetric {
             windows: Vec::new(),
             provider_icon_key: provider.as_str().to_string(),
             account_label: None,
+            sibling_accounts: Vec::new(),
         }
     }
 
@@ -440,12 +445,23 @@ impl UsageRingMetric {
             windows,
             provider_icon_key: icon_key.into(),
             account_label,
+            sibling_accounts: Vec::new(),
         }
     }
 
     /// Returns up to 2 ring layers in OpenBot order: `[outer (longest/weekly), inner (shortest/5h)]`.
     pub fn ring_windows_outer_first(&self) -> Vec<&UsageRingWindow> {
         self.windows.iter().rev().take(2).collect()
+    }
+
+    /// Returns this account followed by any sibling accounts of the same provider family.
+    pub fn flattened_accounts(&self) -> Vec<&UsageRingMetric> {
+        let mut out = Vec::with_capacity(1 + self.sibling_accounts.len());
+        out.push(self);
+        for s in &self.sibling_accounts {
+            out.push(s);
+        }
+        out
     }
 }
 

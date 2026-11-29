@@ -1345,6 +1345,7 @@ impl AppShell {
         }
         *self.bot_browser.shared_local_fabushi.write() = Some(Arc::clone(&host));
         self.bot_browser.local_fabushi = Some(host);
+        self.sync_local_fabushi_provider_preferences();
     }
 
     /// Attaches an in-process `FabushiBotHost` and immediately synchronizes it into any
@@ -3752,6 +3753,7 @@ impl AppShell {
                 .as_deref()
                 == Some(fp.as_str())
         {
+            self.sync_local_fabushi_provider_preferences();
             return;
         }
         self.bot_browser.hydrated_subscriptions_fingerprint = Some(fp);
@@ -3761,6 +3763,7 @@ impl AppShell {
             &self.magpie_local.discovered_health,
             uid_str.as_deref(),
         );
+        self.sync_local_fabushi_provider_preferences();
     }
 
     /// Auto-pushes a newly saved password record (`cred_id`) to `/api/v1/user-vault/items/password/<cred_id>`
@@ -4143,6 +4146,8 @@ impl AppShell {
                             ws.read(cx).active_page == crate::views::openbot::OpenBotPage::Usage
                         }) {
                             shell.refresh_openbot_usage_and_credits(cx);
+                        } else {
+                            shell.refresh_live_provider_usage_rings(cx);
                         }
                         cx.spawn(async move |weak_reset: WeakEntity<Self>, app_reset: &mut AsyncApp| {
                             app_reset

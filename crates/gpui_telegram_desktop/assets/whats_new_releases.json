@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.0.28",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.28",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复 AI 服务商路由与用量归因不一致（曾出现已切换 ChatGPT 仍误路由到历史 Google Vertex 账号并计入 Gemini 用量的问题）：`ProviderRouter` 现支持按模型家族优先匹配可用服务商（请求 `gpt-*`/`o1`/`o3`/`o4`/`codex*` 直连可用 ChatGPT/Codex 而不被静默改写为 Gemini），支持禁用服务商家族并即时自动切换活跃服务商；桌面端切换默认服务商、启停内置服务商或重新登录后会立即同步回写到本地推理宿主，且零 token/零费用或失败请求不再写入用量记录。",
+            "彻底清理用量页与侧边栏中的假数据、原始账号 ID 泄露与数据覆盖问题：移除账号切换时左侧栏生成的占位 ChatGPT 圆环；禁止旧版 `openbot.db` 同步覆盖已合并的本地与云端用量数据；服务端与桌面端统一按 OpenBot 规范归一化服务商名称（不再显示 `google_vertex:email` 等内部 ID），本地 SQLite 统计严格对齐图表时间窗口避免合计数与柱状图漂移。",
+            "修复侧边栏多账号实时额度轮询与自动刷新：支持同时轮询全部已连接的 ChatGPT/Codex 与 Claude 账号并在悬停卡片中按服务商分组展示，补充 `additional_rate_limits` 解析与磁盘刷新令牌读取；每次本地对话/群聊回合结束、切换或移除账号以及点击悬停卡片右上角刷新按钮时均会立即刷新侧边栏额度圆环。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "1:1 对齐 OpenBot 用量页面视觉与交互设计：重构顶部主机资源仪（清晰区分本机 CPU/内存 15px 芯片/内存条图标与圆环，新增悬停提示「机器使用情况 · CPU X% · 内存 Y%」与 5 秒后台实时采样），修复 30 天 X 轴横向撑爆导致柱状图与「查看每日数据」被裁切的布局缺陷，消除左侧服务商行与 Y 轴碰撞，「合计」改为 4 列 × 2 行网格并彻底修复中文指标截断乱码，新增按「费用/Token」动态排序与占比计算的「明细」表、OpenBot 原版空态/加载态以及双语「关于这些估算」说明。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed AI provider routing and usage attribution mismatch (where requests could still route to a stale Google Vertex account and bill Gemini even after switching to ChatGPT): `ProviderRouter` now routes model families (`gpt-*`/`o1`/`o3`/`o4`/`codex*`, `claude-*`, `gemini-*`, `grok-*`) directly to usable matching providers instead of rewriting across vendors, supports disabling provider families with automatic active-provider reconciliation, syncs desktop default/enabled provider preferences immediately into the local inference host, and guards against recording zero-token/zero-cost or failed turns.",
+            "Eliminated fake placeholder usage data, raw internal provider IDs, and telemetry overwrite bugs: removed placeholder sidebar ChatGPT rings on account reset, prevented legacy host sync from overwriting merged server + local telemetry, canonicalized all provider labels across server and desktop (never leaking raw `google_vertex:email`), and aligned local SQLite usage queries strictly with the active chart date window.",
+            "Upgraded live sidebar quota polling & multi-account grouping: polls all connected ChatGPT/Codex and Claude accounts with `additional_rate_limits` fallback and fresh disk token loading, groups sibling accounts cleanly in the hover `UsageCard` with an interactive refresh button, and triggers live quota refreshes after local DM/group turns and account changes."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "1:1 OpenBot Usage page UI & UX alignment: refined the top-right host resource meter (`CPU` / `Memory` 15px icons + rings with hover tooltip and 5s live polling so it is unmistakably distinct from AI plan quotas), fixed 30-day X-axis horizontal overflow and provider/Y-axis collisions, rebuilt `Totals` as a 4×2 grid without CJK truncation, added metric-aware sorting & share percentages to `Breakdown` (`Models` / `Agents` / `Dates` / `Skills`), and added OpenBot empty/loading states plus exact bilingual `About these estimates` copy."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.0.27",
     "date": "2026-11-29",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.27",

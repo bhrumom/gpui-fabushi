@@ -1087,6 +1087,9 @@ impl AppShell {
                     }
                 });
             }
+            AppleSidebarEvent::RefreshUsageRings => {
+                self.refresh_live_provider_usage_rings(cx);
+            }
         }
     }
 

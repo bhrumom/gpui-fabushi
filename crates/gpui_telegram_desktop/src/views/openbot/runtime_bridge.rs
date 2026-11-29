@@ -685,11 +685,13 @@ impl OpenBotRuntimeBridge {
             shell.crm_page.payments = live_payments;
         }
 
-        let range_days = shell.usage_credits.selected_range_days.clamp(1, 90);
-        if let Some(analytics) = self.read_host_usage_analytics(range_days) {
-            shell
-                .usage_credits
-                .apply_live_sources(None, Some(&analytics), range_days);
+        let range_days = shell.usage_credits.selected_range_days.clamp(1, 365);
+        if !shell.usage_credits.has_synced {
+            if let Some(analytics) = self.read_host_usage_analytics(range_days) {
+                shell
+                    .usage_credits
+                    .apply_live_sources(None, Some(&analytics), range_days);
+            }
         }
 
         Ok(TelegramBidirectionalProjection::from_agents_and_channels(
@@ -698,9 +700,10 @@ impl OpenBotRuntimeBridge {
         ))
     }
 
-    /// Reads real local SQLite `AgentUsageStore` host analytics for the last `range_days` UTC days.
+    /// Reads real local SQLite `AgentUsageStore` host analytics for the last `range_days` local days.
     pub fn read_host_usage_analytics(&self, range_days: u32) -> Option<HostAnalytics> {
-        let dates = super::secondary_pages::UsageAndCreditsState::utc_date_window(range_days);
+        let clamped = range_days.clamp(1, 365);
+        let dates = super::secondary_pages::UsageAndCreditsState::local_date_window(clamped);
         let start_date = dates.first()?.clone();
         let end_date = dates.last()?.clone();
         self.runtime
@@ -710,7 +713,7 @@ impl OpenBotRuntimeBridge {
                 agent_id: None,
                 start_date,
                 end_date,
-                time_zone: "UTC".to_string(),
+                time_zone: detect_local_iana_timezone(),
             })
             .ok()
     }

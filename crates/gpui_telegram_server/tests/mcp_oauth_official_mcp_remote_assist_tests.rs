@@ -1797,3 +1797,454 @@ async fn remote_assist_codes_validation_rate_limit_and_same_account_webrtc() {
     let _ = PowerActionKind::Lock;
     let _ = ServerDatabase::open_in_memory();
 }
+
+#[tokio::test]
+async fn mcp_oauth_chatgpt_compat_cloudflare_proto_rfc9207_basic_auth_and_2026_protocol() {
+    use base64::Engine as _;
+
+    let h = TestServerHarness::new();
+    let (_uid, _tok) = h.register_user("chatgpt_user", "ChatGptPass123!");
+
+    // 1. X-Fabushi-Forwarded-Proto: https overrides Cloudflare's X-Forwarded-Proto: http
+    for host in ["mcp.ombhrum.com", "connect.ombhrum.com"] {
+        let cf_hdrs = [
+            ("x-forwarded-proto", "http"),
+            ("x-fabushi-forwarded-proto", "https"),
+            ("x-forwarded-host", host),
+        ];
+
+        // Empty-body unauthenticated POST /mcp MUST return 401 + HTTPS WWW-Authenticate (never 400).
+        let (empty_st, empty_hdrs, _) = h
+            .req(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header("x-forwarded-proto", "http")
+                    .header("x-fabushi-forwarded-proto", "https")
+                    .header("x-forwarded-host", host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(empty_st, StatusCode::UNAUTHORIZED);
+        let www = empty_hdrs
+            .get(header::WWW_AUTHENTICATE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            www.contains(&format!(
+                r#"resource_metadata="https://{host}/.well-known/oauth-protected-resource""#
+            )),
+            "expected HTTPS resource_metadata, got {www}"
+        );
+
+        let (prm_st, _, prm) = h
+            .json_req_headers(
+                Method::GET,
+                "/.well-known/oauth-protected-resource",
+                None,
+                &cf_hdrs,
+                None,
+            )
+            .await;
+        assert_eq!(prm_st, StatusCode::OK);
+        assert_eq!(prm["resource"], format!("https://{host}/mcp"));
+        assert_eq!(prm["authorization_servers"][0], format!("https://{host}"));
+
+        // RFC 8414 path-inserted /mcp discovery endpoints also resolve cleanly.
+        for as_path in [
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/oauth-authorization-server/mcp",
+            "/.well-known/openid-configuration",
+            "/.well-known/openid-configuration/mcp",
+        ] {
+            let (as_st, _, meta) = h
+                .json_req_headers(Method::GET, as_path, None, &cf_hdrs, None)
+                .await;
+            assert_eq!(as_st, StatusCode::OK, "path {as_path} failed");
+            assert_eq!(meta["issuer"], format!("https://{host}"));
+            assert_eq!(
+                meta["authorization_endpoint"],
+                format!("https://{host}/oauth/authorize")
+            );
+            assert_eq!(meta["authorization_response_iss_parameter_supported"], true);
+            let methods = meta["token_endpoint_auth_methods_supported"]
+                .as_array()
+                .unwrap();
+            assert!(methods.iter().any(|m| m == "client_secret_basic"));
+        }
+    }
+
+    // 2. DCR with client_secret_basic + RFC 9207 iss on authorize redirect + HTTP Basic token exchange
+    let redirect_uri = "https://chatgpt.com/connector_platform_oauth_redirect";
+    let (reg_st, _, reg_val) = h
+        .json_req(
+            Method::POST,
+            "/oauth/register",
+            None,
+            Some(json!({
+                "client_name": "ChatGPT",
+                "redirect_uris": [redirect_uri],
+                "token_endpoint_auth_method": "client_secret_basic"
+            })),
+        )
+        .await;
+    assert_eq!(reg_st, StatusCode::CREATED, "DCR failed: {reg_val}");
+    let cid = reg_val["client_id"].as_str().unwrap().to_string();
+    let csec = reg_val["client_secret"].as_str().unwrap().to_string();
+    assert_eq!(reg_val["token_endpoint_auth_method"], "client_secret_basic");
+
+    let verifier = "chatgpt_pkce_verifier_0123456789_abcdefghijklmnopqrstuvwxyz";
+    let challenge = pkce_challenge(verifier);
+
+    // Error redirect MUST carry RFC 9207 `iss` matching issuer
+    let (err_st, err_hdrs, _) = h
+        .req(
+            Request::builder()
+                .method(Method::GET)
+                .uri(&format!(
+                    "/oauth/authorize?response_type=code&client_id={cid}&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&resource={}&state=err_st",
+                    urlencoding_component(redirect_uri),
+                    urlencoding_component("https://evil.example/mcp"),
+                ))
+                .header("x-forwarded-proto", "http")
+                .header("x-fabushi-forwarded-proto", "https")
+                .header("x-forwarded-host", "mcp.ombhrum.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(err_st, StatusCode::FOUND);
+    let err_loc = Url::parse(err_hdrs.get(header::LOCATION).unwrap().to_str().unwrap()).unwrap();
+    let err_qp: HashMap<String, String> = err_loc.query_pairs().into_owned().collect();
+    assert_eq!(err_qp.get("error").map(String::as_str), Some("invalid_target"));
+    assert_eq!(
+        err_qp.get("iss").map(String::as_str),
+        Some("https://mcp.ombhrum.com")
+    );
+
+    // Valid HTTPS authorize -> login -> approve -> code redirect carries RFC 9207 `iss`
+    let (auth_st, auth_hdrs, auth_bytes) = h
+        .req(
+            Request::builder()
+                .method(Method::GET)
+                .uri(&format!(
+                    "/oauth/authorize?response_type=code&client_id={cid}&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&scope=devices:read&resource={}&state=ok_st",
+                    urlencoding_component(redirect_uri),
+                    urlencoding_component("https://mcp.ombhrum.com/mcp"),
+                ))
+                .header("x-forwarded-proto", "http")
+                .header("x-fabushi-forwarded-proto", "https")
+                .header("x-forwarded-host", "mcp.ombhrum.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(auth_st, StatusCode::OK);
+    let login_html = String::from_utf8_lossy(&auth_bytes);
+    let cookie = extract_cookie_pair(&auth_hdrs, "fbmcp_oauth_sess").unwrap();
+    let tx_id = extract_hidden_input(&login_html, "tx_id").unwrap();
+    let csrf = extract_hidden_input(&login_html, "csrf_token").unwrap();
+
+    let login_body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("tx_id", &tx_id)
+        .append_pair("csrf_token", &csrf)
+        .append_pair("username", "chatgpt_user")
+        .append_pair("password", "ChatGptPass123!")
+        .finish();
+    let (login_st, _, login_bytes) = h
+        .req(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/oauth/authorize/login")
+                .header("x-fabushi-forwarded-proto", "https")
+                .header("x-forwarded-host", "mcp.ombhrum.com")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(login_body))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(login_st, StatusCode::OK);
+    let consent_html = String::from_utf8_lossy(&login_bytes);
+    let csrf_consent = extract_hidden_input(&consent_html, "csrf_token").unwrap();
+
+    let approve_body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("tx_id", &tx_id)
+        .append_pair("csrf_token", &csrf_consent)
+        .append_pair("decision", "approve")
+        .append_pair("device_scope", "all")
+        .append_pair("scopes", "devices:read")
+        .finish();
+    let (app_st, app_hdrs, _) = h
+        .req(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/oauth/authorize/approve")
+                .header("x-fabushi-forwarded-proto", "https")
+                .header("x-forwarded-host", "mcp.ombhrum.com")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(approve_body))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(app_st, StatusCode::FOUND);
+    let app_loc = Url::parse(app_hdrs.get(header::LOCATION).unwrap().to_str().unwrap()).unwrap();
+    let app_qp: HashMap<String, String> = app_loc.query_pairs().into_owned().collect();
+    assert_eq!(
+        app_qp.get("iss").map(String::as_str),
+        Some("https://mcp.ombhrum.com")
+    );
+    let code = app_qp.get("code").expect("code").clone();
+
+    // Token exchange using HTTP Basic auth (no client_id/client_secret in form body)
+    let basic_val = base64::engine::general_purpose::STANDARD.encode(format!("{cid}:{csec}"));
+    let tok_form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "authorization_code")
+        .append_pair("code", &code)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("code_verifier", verifier)
+        .append_pair("resource", "https://mcp.ombhrum.com/mcp")
+        .finish();
+    let (tok_st, _, tok_raw) = h
+        .req(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/oauth/token")
+                .header("x-forwarded-proto", "http")
+                .header("x-fabushi-forwarded-proto", "https")
+                .header("x-forwarded-host", "mcp.ombhrum.com")
+                .header(header::AUTHORIZATION, format!("Basic {basic_val}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(tok_form))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        tok_st,
+        StatusCode::OK,
+        "Basic token exchange failed: {}",
+        String::from_utf8_lossy(&tok_raw)
+    );
+    let tok_val: Value = serde_json::from_slice(&tok_raw).unwrap();
+    let access_token = tok_val["access_token"].as_str().unwrap().to_string();
+
+    // 3. MCP initialize with 2026-07-28 + arbitrary notifications/ method -> 202 Accepted
+    let (init_st, init_hdrs, init_val) = h
+        .json_req_headers(
+            Method::POST,
+            "/mcp",
+            Some(&access_token),
+            &[
+                ("x-forwarded-proto", "http"),
+                ("x-fabushi-forwarded-proto", "https"),
+                ("x-forwarded-host", "mcp.ombhrum.com"),
+                ("MCP-Protocol-Version", "2026-07-28"),
+            ],
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2026-07-28",
+                    "clientInfo": { "name": "ChatGPT", "version": "2026" }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(init_st, StatusCode::OK, "init failed: {init_val}");
+    assert_eq!(init_val["result"]["protocolVersion"], "2026-07-28");
+    let sid = init_hdrs
+        .get("Mcp-Session-Id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let (notif_st, _, _) = h
+        .json_req_headers(
+            Method::POST,
+            "/mcp",
+            Some(&access_token),
+            &[
+                ("x-fabushi-forwarded-proto", "https"),
+                ("x-forwarded-host", "mcp.ombhrum.com"),
+                ("Mcp-Session-Id", &sid),
+                ("MCP-Protocol-Version", "2026-07-28"),
+            ],
+            Some(json!({ "jsonrpc": "2.0", "method": "notifications/roots/list_changed" })),
+        )
+        .await;
+    assert_eq!(notif_st, StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn mcp_oauth_split_key_v2_login_and_desktop_ui_assets() {
+    let h = TestServerHarness::new();
+
+    // 1. Register a Split-Key V2 user (auth_version == 2), just like Fabushi Desktop does.
+    let salt_b64 = bot_browser::e2ee_sync::generate_split_key_salt_b64();
+    let kdf = bot_browser::e2ee_sync::Argon2KdfParams::fast_for_tests();
+    let bundle = bot_browser::e2ee_sync::derive_split_key("123", &salt_b64, &kdf)
+        .expect("derive split key");
+    let verifier_b64 = bundle.auth_verifier_b64.to_string();
+
+    let (reg_u_st, _, reg_u_val) = h
+        .json_req(
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            Some(json!({
+                "username": "123",
+                "first_name": "123",
+                "auth_version": 2,
+                "auth_salt_b64": salt_b64,
+                "auth_verifier_b64": verifier_b64,
+                "kdf_params": {
+                    "m_cost_kib": kdf.m_cost_kib,
+                    "t_cost": kdf.t_cost,
+                    "p_cost": kdf.p_cost,
+                }
+            })),
+        )
+        .await;
+    assert_eq!(reg_u_st, StatusCode::CREATED, "register v2 user failed: {reg_u_val}");
+
+    // 2. Verify /oauth/assets/oauth-ui.js is served properly
+    let (js_st, js_hdrs, js_bytes) = h
+        .req(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/oauth/assets/oauth-ui.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(js_st, StatusCode::OK);
+    assert!(
+        js_hdrs
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("application/javascript")
+    );
+    let js_text = String::from_utf8_lossy(&js_bytes);
+    assert!(js_text.contains("deriveSplitKeyVerifierB64"));
+    assert!(js_text.contains("renderQrSvg"));
+
+    // 3. Register an OAuth client and open /oauth/authorize
+    let redirect_uri = "https://chatgpt.com/connector_platform_oauth_redirect";
+    let (dcr_st, _, dcr_val) = h
+        .json_req(
+            Method::POST,
+            "/oauth/register",
+            None,
+            Some(json!({
+                "client_name": "ChatGPT",
+                "redirect_uris": [redirect_uri],
+                "token_endpoint_auth_method": "none"
+            })),
+        )
+        .await;
+    assert_eq!(dcr_st, StatusCode::CREATED);
+    let cid = dcr_val["client_id"].as_str().unwrap().to_string();
+    let challenge = pkce_challenge("split_key_v2_oauth_pkce_verifier_0123456789_abcdef");
+
+    let h_ref = &h;
+    let cid_ref = cid.as_str();
+    let challenge_ref = challenge.as_str();
+    let start_tx = || async move {
+        let auth_url = format!(
+            "/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&code_challenge={}&code_challenge_method=S256&scope=devices%3Aread&state=st_v2&resource={}",
+            urlencoding_component(cid_ref),
+            urlencoding_component(redirect_uri),
+            urlencoding_component(challenge_ref),
+            urlencoding_component("http://127.0.0.1:8443/mcp"),
+        );
+        let (st, hdrs, bytes) = h_ref
+            .req(Request::builder().method(Method::GET).uri(&auth_url).body(Body::empty()).unwrap())
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        let html = String::from_utf8_lossy(&bytes).into_owned();
+        assert!(html.contains(r#"data-fabushi-oauth-ui="v2""#));
+        assert!(html.contains(r#"id="fb-oauth-root""#));
+        assert!(html.contains(r#"data-fb-tab="alipay""#));
+        assert!(html.contains(r#"src="/oauth/assets/oauth-ui.js""#));
+        let cookie = extract_cookie_pair(&hdrs, "fbmcp_oauth_sess").expect("cookie");
+        let tx_id = extract_hidden_input(&html, "tx_id").expect("tx_id");
+        let csrf = extract_hidden_input(&html, "csrf_token").expect("csrf_token");
+        (cookie, tx_id, csrf)
+    };
+
+    // 3a. Wrong password rejected with 401
+    let (cookie_bad, tx_bad, csrf_bad) = start_tx().await;
+    let bad_form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("tx_id", &tx_bad)
+        .append_pair("csrf_token", &csrf_bad)
+        .append_pair("username", "123")
+        .append_pair("password", "wrong-password")
+        .finish();
+    let (bad_st, _, _) = h
+        .req(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/oauth/authorize/login")
+                .header(header::COOKIE, &cookie_bad)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(bad_form))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(bad_st, StatusCode::UNAUTHORIZED);
+
+    // 3b. Client-derived Split-Key V2 verifier (zero-knowledge browser path) succeeds with 200 Consent!
+    let (cookie_v2, tx_v2, csrf_v2) = start_tx().await;
+    let v2_form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("tx_id", &tx_v2)
+        .append_pair("csrf_token", &csrf_v2)
+        .append_pair("username", "123")
+        .append_pair("password", &verifier_b64)
+        .append_pair("auth_verifier_b64", &verifier_b64)
+        .finish();
+    let (v2_st, _, v2_bytes) = h
+        .req(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/oauth/authorize/login")
+                .header(header::COOKIE, &cookie_v2)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(v2_form))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(v2_st, StatusCode::OK, "Split-Key V2 verifier OAuth login should succeed");
+    let consent_html = String::from_utf8_lossy(&v2_bytes);
+    assert!(consent_html.contains(r#"data-fabushi-oauth-ui="v2""#));
+    assert!(consent_html.contains(r#"action="/oauth/authorize/approve""#));
+
+    // 3c. Non-JS plaintext password fallback also derives Split-Key V2 server-side and succeeds!
+    let (cookie_raw, tx_raw, csrf_raw) = start_tx().await;
+    let raw_form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("tx_id", &tx_raw)
+        .append_pair("csrf_token", &csrf_raw)
+        .append_pair("username", "123")
+        .append_pair("password", "123")
+        .finish();
+    let (raw_st, _, raw_bytes) = h
+        .req(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/oauth/authorize/login")
+                .header(header::COOKIE, &cookie_raw)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(raw_form))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(raw_st, StatusCode::OK, "Split-Key V2 raw password fallback should succeed");
+    assert!(String::from_utf8_lossy(&raw_bytes).contains(r#"action="/oauth/authorize/approve""#));
+}
+
+

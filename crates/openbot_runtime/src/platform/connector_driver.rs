@@ -1070,6 +1070,7 @@ pub const DEFAULT_GITHUB_DEVICE_CLIENT_ID: &str = "Iv23liL2h8S0YhSRlDgh";
 /// (`https://github.com/apps/fabushi-ai/installations/new`).
 pub const DEFAULT_GITHUB_APP_SLUG: &str = "fabushi-ai";
 
+pub const GITHUB_OAUTH_AUTHORIZE_URL: &str = "https://github.com/login/oauth/authorize";
 pub const GITHUB_DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
 pub const GITHUB_ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
 const GITHUB_DEVICE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
@@ -1157,6 +1158,236 @@ pub fn resolve_github_app_config() -> (String, String) {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_GITHUB_APP_SLUG.to_string());
     (client_id, slug)
+}
+
+/// Resolves the server-side GitHub App OAuth `client_secret` (required by GitHub's Web Application
+/// Flow token exchange endpoint). Never embedded in desktop builds.
+pub fn resolve_github_client_secret() -> Option<String> {
+    for key in [
+        "FABUSHI_GITHUB_CLIENT_SECRET",
+        "OPENBOT_GITHUB_CLIENT_SECRET",
+        "GITHUB_CLIENT_SECRET",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Builds a GitHub App OAuth 2.0 Web Application Flow authorization URL
+/// (`https://github.com/login/oauth/authorize`) with optional PKCE S256 challenge.
+pub fn build_github_oauth_authorize_url(
+    client_id: &str,
+    redirect_uri: &str,
+    state: &str,
+    code_challenge: Option<&str>,
+) -> String {
+    build_github_oauth_authorize_url_at(
+        GITHUB_OAUTH_AUTHORIZE_URL,
+        client_id,
+        redirect_uri,
+        state,
+        code_challenge,
+    )
+}
+
+pub fn build_github_oauth_authorize_url_at(
+    authorize_base: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    state: &str,
+    code_challenge: Option<&str>,
+) -> String {
+    let mut url = url::Url::parse(authorize_base.trim())
+        .unwrap_or_else(|_| url::Url::parse(GITHUB_OAUTH_AUTHORIZE_URL).expect("valid github url"));
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("client_id", client_id.trim());
+        q.append_pair("redirect_uri", redirect_uri.trim());
+        q.append_pair("state", state.trim());
+        if let Some(challenge) = code_challenge.map(str::trim).filter(|s| !s.is_empty()) {
+            q.append_pair("code_challenge", challenge);
+            q.append_pair("code_challenge_method", "S256");
+        }
+    }
+    url.to_string()
+}
+
+fn parse_github_token_response(val: &JsonValue) -> RuntimeResult<GitHubDeviceTokenSet> {
+    if let Some(err_code) = val.get("error").and_then(JsonValue::as_str) {
+        let desc = val
+            .get("error_description")
+            .and_then(JsonValue::as_str)
+            .unwrap_or(err_code);
+        return Err(OpenBotRuntimeError::Unauthorized(format!(
+            "GitHub OAuth error ({err_code}): {desc}"
+        )));
+    }
+    let access_token = val
+        .get("access_token")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            OpenBotRuntimeError::Unauthorized(
+                "GitHub OAuth response missing access_token.".to_string(),
+            )
+        })?
+        .to_string();
+    Ok(GitHubDeviceTokenSet {
+        access_token,
+        refresh_token: val
+            .get("refresh_token")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        expires_in: val.get("expires_in").and_then(JsonValue::as_u64),
+        token_type: val
+            .get("token_type")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string),
+        scope: val
+            .get("scope")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string),
+    })
+}
+
+/// Exchanges a GitHub OAuth 2.0 Web Application Flow authorization `code` for a user access token
+/// (`POST https://github.com/login/oauth/access_token`).
+pub async fn exchange_github_oauth_code(
+    http: &reqwest::Client,
+    client_id: &str,
+    client_secret: &str,
+    code: &str,
+    redirect_uri: &str,
+    code_verifier: Option<&str>,
+) -> RuntimeResult<GitHubDeviceTokenSet> {
+    exchange_github_oauth_code_at(
+        http,
+        GITHUB_ACCESS_TOKEN_URL,
+        client_id,
+        client_secret,
+        code,
+        redirect_uri,
+        code_verifier,
+    )
+    .await
+}
+
+pub async fn exchange_github_oauth_code_at(
+    http: &reqwest::Client,
+    access_token_url: &str,
+    client_id: &str,
+    client_secret: &str,
+    code: &str,
+    redirect_uri: &str,
+    code_verifier: Option<&str>,
+) -> RuntimeResult<GitHubDeviceTokenSet> {
+    let cid = client_id.trim();
+    let csec = client_secret.trim();
+    let c = code.trim();
+    if cid.is_empty() || csec.is_empty() || c.is_empty() {
+        return Err(OpenBotRuntimeError::Validation(
+            "GitHub OAuth token exchange requires client_id, client_secret, and code.".to_string(),
+        ));
+    }
+    let mut form: Vec<(&str, &str)> = vec![
+        ("client_id", cid),
+        ("client_secret", csec),
+        ("code", c),
+    ];
+    let redir = redirect_uri.trim();
+    if !redir.is_empty() {
+        form.push(("redirect_uri", redir));
+    }
+    if let Some(verifier) = code_verifier.map(str::trim).filter(|s| !s.is_empty()) {
+        form.push(("code_verifier", verifier));
+    }
+    let resp = http
+        .post(access_token_url)
+        .header("Accept", "application/json")
+        .header("User-Agent", "Fabushi")
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| {
+            OpenBotRuntimeError::Http(redact_secrets(&format!(
+                "Unable to reach GitHub OAuth token endpoint: {e}"
+            )))
+        })?;
+    let status = resp.status();
+    let val: JsonValue = resp.json().await.map_err(|e| {
+        OpenBotRuntimeError::Http(format!(
+            "Invalid JSON from GitHub OAuth token endpoint (HTTP {}): {e}",
+            status.as_u16()
+        ))
+    })?;
+    parse_github_token_response(&val)
+}
+
+/// Refreshes an expiring GitHub App user access token (`ghu_`) using its `refresh_token` (`ghr_`).
+pub async fn refresh_github_user_token(
+    http: &reqwest::Client,
+    client_id: &str,
+    client_secret: &str,
+    refresh_token: &str,
+) -> RuntimeResult<GitHubDeviceTokenSet> {
+    refresh_github_user_token_at(
+        http,
+        GITHUB_ACCESS_TOKEN_URL,
+        client_id,
+        client_secret,
+        refresh_token,
+    )
+    .await
+}
+
+pub async fn refresh_github_user_token_at(
+    http: &reqwest::Client,
+    access_token_url: &str,
+    client_id: &str,
+    client_secret: &str,
+    refresh_token: &str,
+) -> RuntimeResult<GitHubDeviceTokenSet> {
+    let cid = client_id.trim();
+    let csec = client_secret.trim();
+    let rt = refresh_token.trim();
+    if cid.is_empty() || csec.is_empty() || rt.is_empty() {
+        return Err(OpenBotRuntimeError::Validation(
+            "GitHub token refresh requires client_id, client_secret, and refresh_token.".to_string(),
+        ));
+    }
+    let resp = http
+        .post(access_token_url)
+        .header("Accept", "application/json")
+        .header("User-Agent", "Fabushi")
+        .form(&[
+            ("client_id", cid),
+            ("client_secret", csec),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", rt),
+        ])
+        .send()
+        .await
+        .map_err(|e| {
+            OpenBotRuntimeError::Http(redact_secrets(&format!(
+                "Unable to reach GitHub OAuth refresh endpoint: {e}"
+            )))
+        })?;
+    let status = resp.status();
+    let val: JsonValue = resp.json().await.map_err(|e| {
+        OpenBotRuntimeError::Http(format!(
+            "Invalid JSON from GitHub OAuth refresh endpoint (HTTP {}): {e}",
+            status.as_u16()
+        ))
+    })?;
+    parse_github_token_response(&val)
 }
 
 pub fn github_app_install_url(slug: &str) -> String {
@@ -1394,94 +1625,171 @@ pub async fn fetch_github_repositories(
     fetch_github_repositories_from_base(http, "https://api.github.com", token).await
 }
 
+fn response_has_next_link(headers: &reqwest::header::HeaderMap) -> Option<bool> {
+    let link = headers.get("link")?.to_str().ok()?;
+    Some(
+        link.split(',')
+            .any(|part| part.contains("rel=\"next\"") || part.contains("rel='next'")),
+    )
+}
+
 pub async fn fetch_github_repositories_from_base(
     http: &reqwest::Client,
     api_base: &str,
     token: &str,
 ) -> RuntimeResult<Vec<GitHubRepoSummary>> {
+    const PER_PAGE: usize = 100;
+    const MAX_INSTALLATION_PAGES: usize = 10;
+    const MAX_REPO_PAGES: usize = 20;
+
     let base = api_base.trim_end_matches('/');
     let mut repos: Vec<GitHubRepoSummary> = Vec::new();
+    let mut installation_ids: Vec<u64> = Vec::new();
 
-    // 1. Try GitHub App user installations (exact OpenBot flow for `ghu_` tokens).
-    if let Ok(resp) = http
-        .get(format!("{base}/user/installations?per_page=50"))
-        .bearer_auth(token)
-        .header("User-Agent", "Fabushi")
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(val) = resp.json::<JsonValue>().await {
-                if let Some(installs) = val.get("installations").and_then(JsonValue::as_array) {
-                    for inst in installs {
-                        if let Some(inst_id) = inst.get("id").and_then(JsonValue::as_u64) {
-                            if let Ok(r2) = http
-                                .get(format!(
-                                    "{base}/user/installations/{inst_id}/repositories?per_page=100"
-                                ))
-                                .bearer_auth(token)
-                                .header("User-Agent", "Fabushi")
-                                .header("Accept", "application/vnd.github+json")
-                                .send()
-                                .await
-                            {
-                                if r2.status().is_success() {
-                                    if let Ok(v2) = r2.json::<JsonValue>().await {
-                                        if let Some(arr) =
-                                            v2.get("repositories").and_then(JsonValue::as_array)
-                                        {
-                                            for repo in arr {
-                                                if let Some(name) = repo
-                                                    .get("full_name")
-                                                    .and_then(JsonValue::as_str)
-                                                {
-                                                    let is_priv = repo
-                                                        .get("private")
-                                                        .and_then(JsonValue::as_bool)
-                                                        .unwrap_or(false);
-                                                    repos.push(GitHubRepoSummary {
-                                                        full_name: name.to_string(),
-                                                        private: is_priv,
-                                                    });
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Fallback for PAT / classic OAuth tokens that do not use GitHub App installations.
-    if repos.is_empty() && !token.starts_with("ghu_") {
-        if let Ok(resp) = http
-            .get(format!("{base}/user/repos?per_page=100&sort=updated"))
+    // 1. Paginate GitHub App user installations (personal account + every installed organization).
+    for page in 1..=MAX_INSTALLATION_PAGES {
+        let Ok(resp) = http
+            .get(format!("{base}/user/installations?per_page={PER_PAGE}&page={page}"))
             .bearer_auth(token)
             .header("User-Agent", "Fabushi")
             .header("Accept", "application/vnd.github+json")
             .send()
             .await
-        {
-            if resp.status().is_success() {
-                if let Ok(JsonValue::Array(arr)) = resp.json::<JsonValue>().await {
-                    for repo in arr {
-                        if let Some(name) = repo.get("full_name").and_then(JsonValue::as_str) {
-                            let is_priv = repo
-                                .get("private")
-                                .and_then(JsonValue::as_bool)
-                                .unwrap_or(false);
-                            repos.push(GitHubRepoSummary {
-                                full_name: name.to_string(),
-                                private: is_priv,
-                            });
-                        }
-                    }
+        else {
+            break;
+        };
+        if !resp.status().is_success() {
+            break;
+        }
+        let has_next_header = response_has_next_link(resp.headers());
+        let Ok(val) = resp.json::<JsonValue>().await else {
+            break;
+        };
+        let total_count = val
+            .get("total_count")
+            .and_then(JsonValue::as_u64)
+            .map(|n| n as usize);
+        let Some(installs) = val.get("installations").and_then(JsonValue::as_array) else {
+            break;
+        };
+        let page_len = installs.len();
+        for inst in installs {
+            if let Some(inst_id) = inst.get("id").and_then(JsonValue::as_u64) {
+                if !installation_ids.contains(&inst_id) {
+                    installation_ids.push(inst_id);
                 }
+            }
+        }
+        let should_continue = match has_next_header {
+            Some(next) => next && page_len > 0,
+            None => {
+                page_len >= PER_PAGE
+                    && total_count.map_or(true, |tc| installation_ids.len() < tc)
+            }
+        };
+        if !should_continue {
+            break;
+        }
+    }
+
+    // 2. For every installation, paginate all accessible repositories (`per_page=100`).
+    for inst_id in installation_ids {
+        let mut fetched_for_inst: usize = 0;
+        for page in 1..=MAX_REPO_PAGES {
+            let Ok(r2) = http
+                .get(format!(
+                    "{base}/user/installations/{inst_id}/repositories?per_page={PER_PAGE}&page={page}"
+                ))
+                .bearer_auth(token)
+                .header("User-Agent", "Fabushi")
+                .header("Accept", "application/vnd.github+json")
+                .send()
+                .await
+            else {
+                break;
+            };
+            if !r2.status().is_success() {
+                break;
+            }
+            let has_next_header = response_has_next_link(r2.headers());
+            let Ok(v2) = r2.json::<JsonValue>().await else {
+                break;
+            };
+            let total_count = v2
+                .get("total_count")
+                .and_then(JsonValue::as_u64)
+                .map(|n| n as usize);
+            let Some(arr) = v2.get("repositories").and_then(JsonValue::as_array) else {
+                break;
+            };
+            let page_len = arr.len();
+            fetched_for_inst += page_len;
+            for repo in arr {
+                if let Some(name) = repo.get("full_name").and_then(JsonValue::as_str) {
+                    let is_priv = repo
+                        .get("private")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
+                    repos.push(GitHubRepoSummary {
+                        full_name: name.to_string(),
+                        private: is_priv,
+                    });
+                }
+            }
+            let should_continue = match has_next_header {
+                Some(next) => next && page_len > 0,
+                None => {
+                    page_len >= PER_PAGE
+                        && total_count.map_or(true, |tc| fetched_for_inst < tc)
+                }
+            };
+            if !should_continue {
+                break;
+            }
+        }
+    }
+
+    // 3. Fallback for PAT / classic OAuth tokens that do not use GitHub App installations.
+    if repos.is_empty() && !token.starts_with("ghu_") {
+        for page in 1..=MAX_INSTALLATION_PAGES {
+            let Ok(resp) = http
+                .get(format!(
+                    "{base}/user/repos?per_page={PER_PAGE}&sort=updated&page={page}"
+                ))
+                .bearer_auth(token)
+                .header("User-Agent", "Fabushi")
+                .header("Accept", "application/vnd.github+json")
+                .send()
+                .await
+            else {
+                break;
+            };
+            if !resp.status().is_success() {
+                break;
+            }
+            let has_next_header = response_has_next_link(resp.headers());
+            let Ok(JsonValue::Array(arr)) = resp.json::<JsonValue>().await else {
+                break;
+            };
+            let page_len = arr.len();
+            for repo in arr {
+                if let Some(name) = repo.get("full_name").and_then(JsonValue::as_str) {
+                    let is_priv = repo
+                        .get("private")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
+                    repos.push(GitHubRepoSummary {
+                        full_name: name.to_string(),
+                        private: is_priv,
+                    });
+                }
+            }
+            let should_continue = match has_next_header {
+                Some(next) => next && page_len > 0,
+                None => page_len >= PER_PAGE,
+            };
+            if !should_continue {
+                break;
             }
         }
     }
@@ -1914,6 +2222,161 @@ mod openbot_connector_redirect_tests {
             poll_github_device_token_at(&http, &token_url, "Iv23test", &dc, cancel_rx2).await;
         assert!(cancelled.is_err());
     }
+
+    #[tokio::test]
+    async fn test_github_web_oauth_authorize_exchange_refresh_and_paginated_repos() {
+        let auth_url = build_github_oauth_authorize_url(
+            "Iv23liL2h8S0YhSRlDgh",
+            "https://connect.ombhrum.com/api/v1/marketplace/oauth/github/callback",
+            "attempt-state-42",
+            Some("pkce-challenge-xyz"),
+        );
+        assert!(auth_url.starts_with("https://github.com/login/oauth/authorize?"));
+        assert!(auth_url.contains("client_id=Iv23liL2h8S0YhSRlDgh"));
+        assert!(auth_url.contains("state=attempt-state-42"));
+        assert!(auth_url.contains("code_challenge=pkce-challenge-xyz"));
+        assert!(auth_url.contains("code_challenge_method=S256"));
+        assert!(auth_url.contains("connect.ombhrum.com"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (extra_hdr, body) = if first_line.starts_with("POST /login/oauth/access_token") {
+                        if req.contains("grant_type=refresh_token") && req.contains("refresh_token=ghr_old_1") {
+                            (
+                                "",
+                                r#"{"access_token":"ghu_refreshed_2","refresh_token":"ghr_new_2","expires_in":28800,"token_type":"bearer"}"#,
+                            )
+                        } else if req.contains("code=valid-code-99")
+                            && req.contains("client_secret=gh_sec_123")
+                            && req.contains("code_verifier=pkce-verifier-xyz")
+                        {
+                            (
+                                "",
+                                r#"{"access_token":"ghu_web_token_1","refresh_token":"ghr_old_1","expires_in":28800,"token_type":"bearer"}"#,
+                            )
+                        } else {
+                            (
+                                "",
+                                r#"{"error":"bad_verification_code","error_description":"The code passed is incorrect or expired."}"#,
+                            )
+                        }
+                    } else if first_line.starts_with("GET /user/installations?")
+                        && first_line.contains("&page=1 ")
+                    {
+                        (
+                            "Link: <http://127.0.0.1/user/installations?page=2>; rel=\"next\"\r\n",
+                            r#"{"total_count":2,"installations":[{"id":101,"account":{"login":"bhrumom"}}]}"#,
+                        )
+                    } else if first_line.starts_with("GET /user/installations?")
+                        && first_line.contains("&page=2 ")
+                    {
+                        (
+                            "",
+                            r#"{"total_count":2,"installations":[{"id":202,"account":{"login":"bhrum"}}]}"#,
+                        )
+                    } else if first_line.starts_with("GET /user/installations/101/repositories?")
+                        && first_line.contains("&page=1 ")
+                    {
+                        (
+                            "Link: <http://127.0.0.1/user/installations/101/repositories?page=2>; rel=\"next\"\r\n",
+                            r#"{"total_count":2,"repositories":[{"full_name":"bhrumom/gpui-telegram","private":false}]}"#,
+                        )
+                    } else if first_line.starts_with("GET /user/installations/101/repositories?")
+                        && first_line.contains("&page=2 ")
+                    {
+                        (
+                            "",
+                            r#"{"total_count":2,"repositories":[{"full_name":"bhrumom/fabushi","private":false}]}"#,
+                        )
+                    } else if first_line.starts_with("GET /user/installations/202/repositories?")
+                        && first_line.contains("&page=1 ")
+                    {
+                        (
+                            "",
+                            r#"{"total_count":1,"repositories":[{"full_name":"bhrum/personal-notes","private":true}]}"#,
+                        )
+                    } else {
+                        ("", r#"{"error":"not_found"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let http = reqwest::Client::new();
+        let token_url = format!("http://{addr}/login/oauth/access_token");
+        let exchanged = exchange_github_oauth_code_at(
+            &http,
+            &token_url,
+            "Iv23test",
+            "gh_sec_123",
+            "valid-code-99",
+            "https://connect.ombhrum.com/api/v1/marketplace/oauth/github/callback",
+            Some("pkce-verifier-xyz"),
+        )
+        .await
+        .expect("exchange github oauth code");
+        assert_eq!(exchanged.access_token, "ghu_web_token_1");
+        assert_eq!(exchanged.refresh_token.as_deref(), Some("ghr_old_1"));
+
+        let bad = exchange_github_oauth_code_at(
+            &http,
+            &token_url,
+            "Iv23test",
+            "gh_sec_123",
+            "expired-code",
+            "https://connect.ombhrum.com/api/v1/marketplace/oauth/github/callback",
+            None,
+        )
+        .await;
+        assert!(bad.is_err());
+
+        let refreshed = refresh_github_user_token_at(
+            &http,
+            &token_url,
+            "Iv23test",
+            "gh_sec_123",
+            "ghr_old_1",
+        )
+        .await
+        .expect("refresh github user token");
+        assert_eq!(refreshed.access_token, "ghu_refreshed_2");
+        assert_eq!(refreshed.refresh_token.as_deref(), Some("ghr_new_2"));
+
+        // Verify multi-installation + multi-page pagination collects BOTH personal & org repos!
+        let repos = fetch_github_repositories_from_base(
+            &http,
+            &format!("http://{addr}"),
+            "ghu_web_token_1",
+        )
+        .await
+        .expect("fetch paginated repos");
+        let names: Vec<&str> = repos.iter().map(|r| r.full_name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "bhrum/personal-notes",
+                "bhrumom/fabushi",
+                "bhrumom/gpui-telegram",
+            ]
+        );
+        assert!(repos[0].private);
+        assert!(!repos[1].private);
+    }
 }
-
-

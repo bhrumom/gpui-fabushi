@@ -393,6 +393,7 @@ pub async fn connect_ws_with_proxy(
     ws_url: &str,
     proxy: Option<&ClientProxyConfig>,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, WsConnectError> {
+    crate::ensure_rustls_crypto_provider();
     match proxy {
         None => {
             let (stream, _) = connect_async(ws_url).await?;
@@ -457,6 +458,17 @@ mod tests {
             next_retry_in_secs: 2,
         };
         assert!(!r.is_connected());
+    }
+
+    #[test]
+    fn test_rustls_crypto_provider_initialized_for_wss_tls() {
+        crate::ensure_rustls_crypto_provider();
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_some(),
+            "default rustls CryptoProvider must be installed"
+        );
+        // Must not panic even when both `ring` and `aws-lc-rs` features are compiled in.
+        let _builder = rustls::ClientConfig::builder();
     }
 
     #[tokio::test]

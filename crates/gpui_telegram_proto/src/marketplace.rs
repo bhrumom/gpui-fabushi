@@ -318,6 +318,8 @@ pub struct MarketplaceInstallResponse {
 pub struct MarketplaceOAuthConfigResponse {
     pub github_client_id: String,
     pub github_app_slug: String,
+    #[serde(default)]
+    pub github_oauth_enabled: bool,
     pub slack_oauth_enabled: bool,
     pub discord_oauth_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -327,7 +329,7 @@ pub struct MarketplaceOAuthConfigResponse {
     pub public_base_url: String,
 }
 
-/// Request body for `POST /api/v1/marketplace/oauth/{connector}/start` (Slack, Discord, Telegram).
+/// Request body for `POST /api/v1/marketplace/oauth/{connector}/start` (GitHub, Slack, Discord, Telegram).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartConnectorOAuthRequest {
@@ -336,7 +338,7 @@ pub struct StartConnectorOAuthRequest {
     /// For Telegram deep-link pairing: `"private"` or `"group"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
-    /// Optional user-supplied Slack/Discord OAuth app credentials when server env vars are unset.
+    /// Optional user-supplied GitHub/Slack/Discord OAuth app credentials when server env vars are unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_client_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -371,6 +373,10 @@ pub struct ConnectorOAuthAttemptStatusResponse {
     pub install_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Ephemeral user access token returned strictly to the owning authenticated user when
+    /// completing GitHub Web OAuth so local desktop MCP (`openbot-github`) stays synced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_access_token: Option<String>,
 }
 
 /// Summary of a connected GitHub repository shown in the OpenBot GitHub connector detail panel.

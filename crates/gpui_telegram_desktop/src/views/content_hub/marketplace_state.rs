@@ -421,6 +421,16 @@ pub enum ConnectorOAuthPhase {
 /// Centered OpenBot 1:1 connector wizard dialog rendered over the Marketplace canvas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectorWizardModal {
+    /// One-click browser OAuth 2.0 Web Application Flow (no verification code needed).
+    GitHubOAuth {
+        phase: ConnectorOAuthPhase,
+        authorize_url: Option<String>,
+        login: Option<String>,
+        repo_count: usize,
+        error: Option<String>,
+        show_pat_fallback: bool,
+    },
+    /// Fallback GitHub OAuth 2.0 Device Flow (8-char code) when server Web OAuth is unavailable.
     GitHubDevice {
         phase: GitHubDevicePhase,
         user_code: String,
@@ -638,16 +648,54 @@ impl MarketplaceHubState {
             .unwrap_or_else(|| DEFAULT_GITHUB_APP_SLUG.to_string())
     }
 
+    pub fn github_oauth_enabled(&self) -> bool {
+        self.oauth_config
+            .as_ref()
+            .is_some_and(|c| c.github_oauth_enabled)
+    }
+
+    fn server_connection_is_newer(&self, app_id: &str) -> bool {
+        let Some(sc) = self.server_connections.get(app_id) else {
+            return false;
+        };
+        let Some(rec) = self.connected_record(app_id) else {
+            return true;
+        };
+        let server_ts = sc.verified_at_ms.unwrap_or(sc.connected_at_ms);
+        let local_ts = rec
+            .verified_at
+            .as_deref()
+            .or(Some(rec.connected_at.as_str()))
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.timestamp_millis())
+            .unwrap_or(0);
+        server_ts >= local_ts
+    }
+
     pub fn connector_metadata(&self, app_id: &str) -> BTreeMap<String, String> {
         let mut merged = BTreeMap::new();
-        if let Some(sc) = self.server_connections.get(app_id) {
-            for (k, v) in &sc.metadata {
-                merged.insert(k.clone(), v.clone());
+        let server_newer = self.server_connection_is_newer(app_id);
+        if server_newer {
+            if let Some(rec) = self.connected_record(app_id) {
+                for (k, v) in &rec.metadata {
+                    merged.insert(k.clone(), v.clone());
+                }
             }
-        }
-        if let Some(rec) = self.connected_record(app_id) {
-            for (k, v) in &rec.metadata {
-                merged.insert(k.clone(), v.clone());
+            if let Some(sc) = self.server_connections.get(app_id) {
+                for (k, v) in &sc.metadata {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+        } else {
+            if let Some(sc) = self.server_connections.get(app_id) {
+                for (k, v) in &sc.metadata {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+            if let Some(rec) = self.connected_record(app_id) {
+                for (k, v) in &rec.metadata {
+                    merged.insert(k.clone(), v.clone());
+                }
             }
         }
         merged
@@ -777,6 +825,16 @@ impl MarketplaceHubState {
     }
 
     pub fn connection_account_label(&self, app_id: &str) -> Option<&str> {
+        if self.server_connection_is_newer(app_id) {
+            return self
+                .server_connections
+                .get(app_id)
+                .and_then(|c| c.account_label.as_deref())
+                .or_else(|| {
+                    self.connected_record(app_id)
+                        .and_then(|r| r.account_label.as_deref())
+                });
+        }
         self.connected_record(app_id)
             .and_then(|r| r.account_label.as_deref())
             .or_else(|| {

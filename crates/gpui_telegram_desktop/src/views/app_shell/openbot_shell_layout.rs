@@ -11,12 +11,17 @@ use crate::theme::{TdesktopThemeMode, TdesktopThemePalette};
 use crate::views::app_shell::modal_container::{
     compute_action_menu_layout, compute_toaster_layout, OpenBotToastTone, OpenBotToasterState,
 };
-use crate::views::app_shell::shell_bot_fusion::OpenBotRightSidePanelState;
+use crate::views::app_shell::shell_bot_fusion::{
+    OpenBotRightSidePanelState, SIDE_PANEL_ADAPTIVE_MIN_WIDTH_PX, THREE_COL_STAGE_MIN_WIDTH_PX,
+};
 use crate::views::apple_sidebar::{
     compute_tooltip_layout, AppleAppSidebar, OPENBOT_PAGE_RAIL_WIDTH,
 };
 use crate::views::boxes::modal_theme::{compute_confirm_dialog_layout, ConfirmDialogState};
-use crate::views::chat_sidebar::{ChatSidebar, DialogDeliveryStatus, DialogItemModel};
+use crate::views::chat_sidebar::{
+    ChatSidebar, DialogDeliveryStatus, DialogItemModel, OPENBOT_SIDEBAR_COMPACT_WIDTH,
+    OPENBOT_SIDEBAR_MIN_WIDTH,
+};
 use crate::views::community::shared_widgets::compute_community_hub_layout;
 use crate::views::composer::composer_ui::compute_openbot_composer_strip_layout;
 use crate::views::content_hub::apple_primitives::compute_content_hub_shell_layout;
@@ -444,6 +449,8 @@ pub struct OpenBotShellFrameSnapshot {
     pub workspace_avail_px: f32,
     pub right_drawer: RightDrawerSlotDecision,
     pub content_hub_mounted_inside_inset_card: bool,
+    pub sidebar_auto_compact: bool,
+    pub sidebar_auto_hidden: bool,
 }
 
 pub fn compute_openbot_shell_frame_layout(
@@ -522,6 +529,8 @@ pub fn compute_openbot_shell_frame_layout(
             workspace_avail_px: 0.0,
             right_drawer,
             content_hub_mounted_inside_inset_card: false,
+            sidebar_auto_compact: false,
+            sidebar_auto_hidden: false,
         };
     }
 
@@ -590,7 +599,7 @@ pub fn compute_openbot_shell_frame_layout(
         width: (vw - canvas_x - workspace_margin_px).max(0.0),
         height: (vh - canvas_y - workspace_margin_px).max(0.0),
     };
-    let sidebar_w = if show_chat_sidebar && !input.sidebar_closed {
+    let requested_sidebar_w = if show_chat_sidebar && !input.sidebar_closed {
         let raw = if input.sidebar_width_px.is_finite() && input.sidebar_width_px > 0.0 {
             input.sidebar_width_px
         } else {
@@ -600,6 +609,85 @@ pub fn compute_openbot_shell_frame_layout(
     } else {
         0.0
     };
+    let canvas_w = canvas_card_rect.width;
+    let middle_min = THREE_COL_STAGE_MIN_WIDTH_PX;
+    let right_min = SIDE_PANEL_ADAPTIVE_MIN_WIDTH_PX;
+
+    let mut effective_right_drawer = right_drawer;
+    let (sidebar_w, side_panel_w, sidebar_auto_compact, sidebar_auto_hidden) =
+        if effective_right_drawer.active_right_drawer_count == 0 {
+            if requested_sidebar_w > 0.0 && canvas_w < requested_sidebar_w + middle_min {
+                let avail_sb = (canvas_w - middle_min).max(0.0);
+                if avail_sb >= OPENBOT_SIDEBAR_MIN_WIDTH {
+                    (requested_sidebar_w.min(avail_sb), 0.0, false, false)
+                } else if avail_sb >= OPENBOT_SIDEBAR_COMPACT_WIDTH {
+                    (
+                        OPENBOT_SIDEBAR_COMPACT_WIDTH.min(requested_sidebar_w),
+                        0.0,
+                        true,
+                        false,
+                    )
+                } else {
+                    (0.0, 0.0, false, true)
+                }
+            } else {
+                (requested_sidebar_w, 0.0, false, false)
+            }
+        } else if effective_right_drawer.unified_maximized {
+            let max_sb_in_full = (canvas_w - right_min).max(0.0);
+            if requested_sidebar_w > max_sb_in_full {
+                if max_sb_in_full >= OPENBOT_SIDEBAR_MIN_WIDTH {
+                    let sb = requested_sidebar_w.min(max_sb_in_full);
+                    (sb, (canvas_w - sb).max(0.0), false, false)
+                } else if max_sb_in_full >= OPENBOT_SIDEBAR_COMPACT_WIDTH {
+                    let sb = OPENBOT_SIDEBAR_COMPACT_WIDTH.min(requested_sidebar_w);
+                    (sb, (canvas_w - sb).max(0.0), true, false)
+                } else {
+                    (0.0, canvas_w, false, true)
+                }
+            } else {
+                (
+                    requested_sidebar_w,
+                    (canvas_w - requested_sidebar_w).max(0.0),
+                    false,
+                    false,
+                )
+            }
+        } else {
+            // 3-column (or sidebar-closed 2-column split) adaptive allocation:
+            // Middle column minimum size MUST equal `THREE_COL_STAGE_MIN_WIDTH_PX` (Bot Profile card + insets).
+            let desired_right = effective_right_drawer.slot_width_px.max(right_min);
+            if canvas_w - requested_sidebar_w >= middle_min + desired_right {
+                (requested_sidebar_w, desired_right, false, false)
+            } else if canvas_w - requested_sidebar_w >= middle_min + right_min {
+                let right_w =
+                    (canvas_w - requested_sidebar_w - middle_min).clamp(right_min, desired_right);
+                (requested_sidebar_w, right_w, false, false)
+            } else if requested_sidebar_w > 0.0
+                && canvas_w >= middle_min + right_min + OPENBOT_SIDEBAR_MIN_WIDTH
+            {
+                let sb_w = requested_sidebar_w.min(canvas_w - middle_min - right_min);
+                let right_w = (canvas_w - sb_w - middle_min).clamp(right_min, desired_right);
+                (sb_w, right_w, false, false)
+            } else if requested_sidebar_w > 0.0
+                && canvas_w >= middle_min + right_min + OPENBOT_SIDEBAR_COMPACT_WIDTH
+            {
+                let sb_w = OPENBOT_SIDEBAR_COMPACT_WIDTH.min(requested_sidebar_w);
+                let right_w = (canvas_w - sb_w - middle_min).clamp(right_min, desired_right);
+                (sb_w, right_w, true, false)
+            } else if canvas_w >= middle_min + right_min {
+                let right_w = (canvas_w - middle_min).clamp(right_min, desired_right);
+                (0.0, right_w, false, requested_sidebar_w > 0.0)
+            } else if effective_right_drawer.use_unified_side_panel {
+                // Viewport too narrow to keep Middle (>= 324px) + Right (>= 300px) simultaneously:
+                // automatically promote the right tab panel into Full View instead of crushing chat.
+                effective_right_drawer.unified_maximized = true;
+                (0.0, canvas_w, false, requested_sidebar_w > 0.0)
+            } else {
+                (0.0, 0.0, false, requested_sidebar_w > 0.0)
+            }
+        };
+
     let sidebar_rect = LayoutRect {
         x: canvas_card_rect.x,
         y: canvas_card_rect.y,
@@ -607,19 +695,11 @@ pub fn compute_openbot_shell_frame_layout(
         height: canvas_card_rect.height,
     };
     let workspace_avail_px = (canvas_card_rect.width - sidebar_w).max(0.0);
-    let side_panel_w = if right_drawer.active_right_drawer_count == 0 {
+    let stage_w = if effective_right_drawer.unified_maximized {
         0.0
-    } else if right_drawer.unified_maximized {
-        workspace_avail_px
-    } else if workspace_avail_px > CONVERSATION_PANEL_MIN {
-        right_drawer
-            .slot_width_px
-            .min(workspace_avail_px - CONVERSATION_PANEL_MIN)
-            .max(0.0)
     } else {
-        0.0
+        (workspace_avail_px - side_panel_w).max(0.0)
     };
-    let stage_w = (workspace_avail_px - side_panel_w).max(0.0);
     let stage_column_rect = LayoutRect {
         x: sidebar_rect.right(),
         y: canvas_card_rect.y,
@@ -636,13 +716,14 @@ pub fn compute_openbot_shell_frame_layout(
     } else {
         LayoutRect::ZERO
     };
-    let top_row_tabs_start_px = if input.sidebar_closed {
+    let effective_sidebar_hidden = input.sidebar_closed || sidebar_auto_hidden;
+    let top_row_tabs_start_px = if effective_sidebar_hidden {
         OPENBOT_SHELL_COLLAPSED_TOPBAR_SLOT_PX
     } else {
         0.0
     };
     let header_h = OPENBOT_HEADER_HEIGHT.min(vh);
-    let header_x_shift = if top_chrome_visible && input.sidebar_closed {
+    let header_x_shift = if top_chrome_visible && effective_sidebar_hidden {
         top_row_tabs_start_px
     } else {
         0.0
@@ -712,8 +793,10 @@ pub fn compute_openbot_shell_frame_layout(
         composer_rect,
         side_panel_rect,
         workspace_avail_px,
-        right_drawer,
+        right_drawer: effective_right_drawer,
         content_hub_mounted_inside_inset_card,
+        sidebar_auto_compact,
+        sidebar_auto_hidden,
     }
 }
 

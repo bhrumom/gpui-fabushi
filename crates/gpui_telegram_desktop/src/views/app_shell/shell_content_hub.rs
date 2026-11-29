@@ -1321,6 +1321,9 @@ impl AppShell {
             ContentHubEvent::MarketplaceStartOAuth { slug, override_url } => {
                 self.handle_marketplace_start_oauth(slug.clone(), override_url.clone(), cx);
             }
+            ContentHubEvent::MarketplaceStartGitHubConnect => {
+                self.handle_marketplace_start_github_connect(cx);
+            }
             ContentHubEvent::MarketplaceStartGitHubDeviceFlow => {
                 self.handle_marketplace_start_github_device_flow(cx);
             }

@@ -31,10 +31,13 @@ use gpui_telegram_proto::marketplace::{
     StartConnectorOAuthRequest, StartConnectorOAuthResponse,
 };
 use openbot_runtime::{
-    MCP_OAUTH_PREFERRED_PORT, MCP_OAUTH_REDIRECT_PATH, McpDiscoveredTool,
-    build_discord_oauth_authorize_url, build_slack_oauth_authorize_url, build_telegram_link_url,
-    call_http_mcp_endpoint_jsonrpc, execute_native_connector_tool, native_connector_tools,
-    probe_http_mcp_endpoint, resolve_github_app_config, verify_native_connector,
+    GITHUB_ACCESS_TOKEN_URL, GITHUB_OAUTH_AUTHORIZE_URL, MCP_OAUTH_PREFERRED_PORT,
+    MCP_OAUTH_REDIRECT_PATH, McpDiscoveredTool, build_discord_oauth_authorize_url,
+    build_github_oauth_authorize_url_at, build_slack_oauth_authorize_url, build_telegram_link_url,
+    call_http_mcp_endpoint_jsonrpc, exchange_github_oauth_code_at, execute_native_connector_tool,
+    generate_pkce_s256, native_connector_tools, probe_http_mcp_endpoint,
+    refresh_github_user_token_at, resolve_github_app_config, resolve_github_client_secret,
+    verify_native_connector,
 };
 use openbot_storage::{McpKeyValue, redact_secrets};
 use serde_json::{Value, json};
@@ -533,6 +536,7 @@ pub async fn marketplace_connections_connect(
             env: Vec::new(),
             command: None,
             args: Vec::new(),
+            refresh_token: None,
         };
         let transport = if is_local_vault_cli { "stdio" } else { "http" };
         let dto = match state.db.upsert_marketplace_user_connection(
@@ -740,6 +744,7 @@ pub async fn marketplace_connections_connect(
         } else {
             listing.as_ref().map(|l| l.args.clone()).unwrap_or_default()
         },
+        refresh_token: None,
     };
 
     let account_label = req
@@ -804,7 +809,7 @@ pub async fn marketplace_connection_probe(
     State(state): State<Arc<AppState>>,
     Path(app_id): Path<String>,
 ) -> Response {
-    let Some(hydrated) = (match state
+    let Some(mut hydrated) = (match state
         .db
         .get_marketplace_user_connection_with_secret(auth.user_id, &app_id)
     {
@@ -829,15 +834,47 @@ pub async fn marketplace_connection_probe(
             .get("connector_id")
             .cloned()
             .unwrap_or_else(|| app_id.strip_prefix("connector:").unwrap_or(&app_id).to_string());
-        match verify_native_connector(
+        let mut verify_res = verify_native_connector(
             &client,
             &connector_id,
             hydrated.dto.account_label.as_deref().unwrap_or(""),
             (!hydrated.secret.credential.is_empty()).then_some(hydrated.secret.credential.as_str()),
             &hydrated.dto.metadata,
         )
-        .await
-        {
+        .await;
+        if verify_res.is_err() && connector_id == "github" {
+            if let (Some(refresh_tok), Some(client_secret)) = (
+                hydrated.secret.refresh_token.clone().filter(|s| !s.trim().is_empty()),
+                resolve_github_client_secret(),
+            ) {
+                let (client_id, _) = resolve_github_app_config();
+                let token_url = non_empty_env("GITHUB_OAUTH_TOKEN_URL")
+                    .unwrap_or_else(|| GITHUB_ACCESS_TOKEN_URL.to_string());
+                if let Ok(refreshed) = refresh_github_user_token_at(
+                    &client,
+                    &token_url,
+                    &client_id,
+                    &client_secret,
+                    &refresh_tok,
+                )
+                .await
+                {
+                    hydrated.secret.credential = refreshed.access_token;
+                    if let Some(new_rt) = refreshed.refresh_token {
+                        hydrated.secret.refresh_token = Some(new_rt);
+                    }
+                    verify_res = verify_native_connector(
+                        &client,
+                        &connector_id,
+                        hydrated.dto.account_label.as_deref().unwrap_or(""),
+                        Some(hydrated.secret.credential.as_str()),
+                        &hydrated.dto.metadata,
+                    )
+                    .await;
+                }
+            }
+        }
+        match verify_res {
             Ok(v) => {
                 let tools_proto = to_proto_tools(&v.tools);
                 let dto = match state.db.upsert_marketplace_user_connection(
@@ -1167,12 +1204,15 @@ pub struct PendingConnectorOAuthAttempt {
     pub client_secret: String,
     pub redirect_uri: String,
     pub return_url: Option<String>,
+    pub pkce_verifier: Option<String>,
+    pub app_slug: Option<String>,
     pub pair_code: Option<String>,
     pub bot_username: Option<String>,
     pub status: String,
     pub connection: Option<MarketplaceConnectionDto>,
     pub install_count: Option<u64>,
     pub error: Option<String>,
+    pub local_access_token: Option<String>,
     pub expires_at_ms: i64,
 }
 
@@ -1205,12 +1245,23 @@ impl MarketplaceOAuthBroker {
         connection: MarketplaceConnectionDto,
         install_count: u64,
     ) {
+        self.mark_connected_with_token(attempt_id, connection, install_count, None);
+    }
+
+    pub fn mark_connected_with_token(
+        &self,
+        attempt_id: &str,
+        connection: MarketplaceConnectionDto,
+        install_count: u64,
+        local_access_token: Option<String>,
+    ) {
         if let Ok(mut guard) = self.attempts.write() {
             if let Some(entry) = guard.get_mut(attempt_id) {
                 entry.status = "connected".to_string();
                 entry.connection = Some(connection);
                 entry.install_count = Some(install_count);
                 entry.error = None;
+                entry.local_access_token = local_access_token;
             }
         }
     }
@@ -1357,6 +1408,8 @@ pub async fn marketplace_oauth_config_get(
     State(state): State<Arc<AppState>>,
 ) -> Response {
     let (github_client_id, github_app_slug) = resolve_github_app_config();
+    let github_oauth_enabled =
+        !github_client_id.is_empty() && resolve_github_client_secret().is_some();
     let slack_oauth_enabled =
         non_empty_env("SLACK_CLIENT_ID").is_some() && non_empty_env("SLACK_CLIENT_SECRET").is_some();
     let discord_oauth_enabled = non_empty_env("DISCORD_CLIENT_ID").is_some()
@@ -1382,6 +1435,7 @@ pub async fn marketplace_oauth_config_get(
         Json(MarketplaceOAuthConfigResponse {
             github_client_id,
             github_app_slug,
+            github_oauth_enabled,
             slack_oauth_enabled,
             discord_oauth_enabled,
             telegram_bot_username,
@@ -1393,7 +1447,7 @@ pub async fn marketplace_oauth_config_get(
 }
 
 /// `POST /api/v1/marketplace/oauth/{connector}/start` — initiates a real browser OAuth redirect
-/// (Slack / Discord) or deep-link pairing (Telegram) and returns an `attemptId` for live polling.
+/// (GitHub / Slack / Discord) or deep-link pairing (Telegram) and returns an `attemptId` for live polling.
 pub async fn marketplace_connector_oauth_start(
     auth: AuthBearer,
     headers: HeaderMap,
@@ -1432,6 +1486,83 @@ pub async fn marketplace_connector_oauth_start(
     let expires_in_secs = (OAUTH_ATTEMPT_TTL_MS / 1000) as u64;
 
     match cid.as_str() {
+        "github" => {
+            let (default_client_id, app_slug) = resolve_github_app_config();
+            let custom_pair = match (
+                req.custom_client_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                req.custom_client_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                (Some(id), Some(sec)) => Some((id.to_string(), sec.to_string())),
+                _ => None,
+            };
+            let Some((client_id, client_secret)) = custom_pair.or_else(|| {
+                let sec = resolve_github_client_secret()?;
+                if default_client_id.is_empty() {
+                    return None;
+                }
+                Some((default_client_id, sec))
+            }) else {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "github_oauth_not_configured",
+                    "服务端尚未配置 FABUSHI_GITHUB_CLIENT_SECRET，无法发起一键浏览器授权（可自动降级为 8 位设备验证码模式）。",
+                );
+            };
+            let redirect_uri =
+                format!("{oauth_public_base_url}/api/v1/marketplace/oauth/github/callback");
+            let pkce = match generate_pkce_s256() {
+                Ok(p) => p,
+                Err(e) => {
+                    return err_resp(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "pkce_generation_failed",
+                        &format!("Failed to generate PKCE challenge: {e}"),
+                    );
+                }
+            };
+            let authorize_base = non_empty_env("GITHUB_OAUTH_AUTHORIZE_URL")
+                .unwrap_or_else(|| GITHUB_OAUTH_AUTHORIZE_URL.to_string());
+            let authorize_url = build_github_oauth_authorize_url_at(
+                &authorize_base,
+                &client_id,
+                &redirect_uri,
+                &attempt_id,
+                Some(&pkce.code_challenge),
+            );
+            state
+                .marketplace_oauth_broker
+                .insert(PendingConnectorOAuthAttempt {
+                    attempt_id: attempt_id.clone(),
+                    user_id: auth.user_id,
+                    connector_id: "github".into(),
+                    client_id,
+                    client_secret,
+                    redirect_uri,
+                    return_url,
+                    pkce_verifier: Some(pkce.code_verifier),
+                    app_slug: Some(app_slug),
+                    pair_code: None,
+                    bot_username: None,
+                    status: "pending".into(),
+                    connection: None,
+                    install_count: None,
+                    error: None,
+                    local_access_token: None,
+                    expires_at_ms,
+                });
+            (
+                StatusCode::OK,
+                Json(StartConnectorOAuthResponse {
+                    attempt_id,
+                    connector_id: "github".into(),
+                    authorize_url,
+                    expires_in_secs,
+                    bot_username: None,
+                    pair_code: None,
+                }),
+            )
+                .into_response()
+        }
         "slack" => {
             let custom_pair = match (
                 req.custom_client_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
@@ -1466,12 +1597,15 @@ pub async fn marketplace_connector_oauth_start(
                     client_secret,
                     redirect_uri,
                     return_url,
+                    pkce_verifier: None,
+                    app_slug: None,
                     pair_code: None,
                     bot_username: None,
                     status: "pending".into(),
                     connection: None,
                     install_count: None,
                     error: None,
+                    local_access_token: None,
                     expires_at_ms,
                 });
             (
@@ -1521,12 +1655,15 @@ pub async fn marketplace_connector_oauth_start(
                     client_secret,
                     redirect_uri,
                     return_url,
+                    pkce_verifier: None,
+                    app_slug: None,
                     pair_code: None,
                     bot_username: None,
                     status: "pending".into(),
                     connection: None,
                     install_count: None,
                     error: None,
+                    local_access_token: None,
                     expires_at_ms,
                 });
             (
@@ -1576,12 +1713,15 @@ pub async fn marketplace_connector_oauth_start(
                     client_secret: String::new(),
                     redirect_uri: String::new(),
                     return_url,
+                    pkce_verifier: None,
+                    app_slug: None,
                     pair_code: Some(pair_code.clone()),
                     bot_username: Some(bot_username.clone()),
                     status: "pending".into(),
                     connection: None,
                     install_count: None,
                     error: None,
+                    local_access_token: None,
                     expires_at_ms,
                 });
 
@@ -1677,6 +1817,7 @@ pub async fn marketplace_connector_oauth_start(
                                         env: Vec::new(),
                                         command: None,
                                         args: Vec::new(),
+                                        refresh_token: None,
                                     };
                                     let now_ms = Utc::now().timestamp_millis();
                                     if let Ok(dto) = bg_state.db.upsert_marketplace_user_connection(
@@ -1757,6 +1898,226 @@ pub async fn marketplace_connector_oauth_start(
             &format!("Connector '{other}' does not use server OAuth redirect."),
         ),
     }
+}
+
+/// `GET /api/v1/marketplace/oauth/github/callback` — completes the official GitHub App OAuth 2.0
+/// Web Application Flow code exchange (with PKCE S256), verifies `/user` + paginated installations
+/// & repositories, encrypts tokens at rest (including `refresh_token`), activates live `github_*`
+/// tools in `AppState::mcp_registry`, and gracefully handles post-installation setup redirects.
+pub async fn marketplace_github_oauth_callback(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let state_id = params.get("state").map(String::as_str).unwrap_or("").trim();
+
+    // Handle direct GitHub App installation/repository setup redirects (when user clicks
+    // "Choose repositories" and saves on GitHub with Setup URL or OAuth-during-install enabled).
+    if state_id.is_empty()
+        && (params.contains_key("installation_id") || params.contains_key("setup_action"))
+    {
+        return (
+            StatusCode::OK,
+            render_oauth_result_html(
+                "GitHub 仓库权限已更新",
+                "你可以关闭此页面，返回 Fabushi 点击「刷新」即可同步最新仓库列表。",
+                true,
+            ),
+        )
+            .into_response();
+    }
+
+    let Some(attempt) = state.marketplace_oauth_broker.get(state_id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            render_oauth_result_html(
+                "GitHub 授权已过期",
+                "未找到对应的授权会话，请返回 Fabushi 重新点击连接。",
+                false,
+            ),
+        )
+            .into_response();
+    };
+    if attempt.connector_id != "github" {
+        return (
+            StatusCode::BAD_REQUEST,
+            render_oauth_result_html("授权状态无效", "回调会话类型不匹配。", false),
+        )
+            .into_response();
+    }
+    if let Some(err) = params.get("error").filter(|s| !s.trim().is_empty()) {
+        let desc = params
+            .get("error_description")
+            .cloned()
+            .unwrap_or_else(|| err.clone());
+        state
+            .marketplace_oauth_broker
+            .mark_error(&attempt.attempt_id, desc.clone());
+        return (
+            StatusCode::OK,
+            render_oauth_result_html("GitHub 授权已取消", &desc, false),
+        )
+            .into_response();
+    }
+    let code = params.get("code").map(String::as_str).unwrap_or("").trim();
+    if code.is_empty() {
+        state
+            .marketplace_oauth_broker
+            .mark_error(&attempt.attempt_id, "GitHub 回调缺少授权码 (code)。".into());
+        return (
+            StatusCode::BAD_REQUEST,
+            render_oauth_result_html("GitHub 授权失败", "回调缺少 code 参数。", false),
+        )
+            .into_response();
+    }
+
+    let client = build_http_client();
+    let token_url = non_empty_env("GITHUB_OAUTH_TOKEN_URL")
+        .unwrap_or_else(|| GITHUB_ACCESS_TOKEN_URL.to_string());
+    let token_set = match exchange_github_oauth_code_at(
+        &client,
+        &token_url,
+        &attempt.client_id,
+        &attempt.client_secret,
+        code,
+        &attempt.redirect_uri,
+        attempt.pkce_verifier.as_deref(),
+    )
+    .await
+    {
+        Ok(ts) => ts,
+        Err(e) => {
+            let msg = redact_secrets(&e.to_string());
+            state
+                .marketplace_oauth_broker
+                .mark_error(&attempt.attempt_id, msg.clone());
+            return (
+                StatusCode::OK,
+                render_oauth_result_html("GitHub 连接失败", &msg, false),
+            )
+                .into_response();
+        }
+    };
+
+    let mut meta = BTreeMap::new();
+    meta.insert("connector_id".into(), "github".into());
+    meta.insert("auth_method".into(), "github_oauth_web".into());
+    if let Some(ref slug) = attempt.app_slug {
+        if !slug.trim().is_empty() {
+            meta.insert("github_app_slug".into(), slug.clone());
+        }
+    }
+    if let Some(api_base) = non_empty_env("GITHUB_API_BASE") {
+        meta.insert("api_base_url".into(), api_base);
+    }
+
+    let verified = match verify_native_connector(
+        &client,
+        "github",
+        "",
+        Some(&token_set.access_token),
+        &meta,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = redact_secrets(&e.to_string());
+            state
+                .marketplace_oauth_broker
+                .mark_error(&attempt.attempt_id, msg.clone());
+            return (
+                StatusCode::OK,
+                render_oauth_result_html("GitHub 验证失败", &msg, false),
+            )
+                .into_response();
+        }
+    };
+
+    let tools_proto = to_proto_tools(&verified.tools);
+    let app_id = "connector:github";
+    let server_id = mcp_server_id_for_user_app(attempt.user_id.0, app_id);
+    let secret = StoredConnectorSecret {
+        credential: token_set.access_token.clone(),
+        headers: Vec::new(),
+        env: Vec::new(),
+        command: None,
+        args: Vec::new(),
+        refresh_token: token_set.refresh_token.clone(),
+    };
+    let now_ms = Utc::now().timestamp_millis();
+    let dto = match state.db.upsert_marketplace_user_connection(
+        attempt.user_id,
+        app_id,
+        "connector",
+        "GitHub",
+        &verified.status,
+        Some(&verified.verified_account),
+        Some(&verified.endpoint),
+        "http",
+        Some(&server_id),
+        &secret,
+        &verified.metadata,
+        &tools_proto,
+        None,
+        Some(now_ms),
+    ) {
+        Ok(d) => d,
+        Err(e) => {
+            let msg = format!("保存 GitHub 连接失败: {e}");
+            state
+                .marketplace_oauth_broker
+                .mark_error(&attempt.attempt_id, msg.clone());
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                render_oauth_result_html("保存失败", &msg, false),
+            )
+                .into_response();
+        }
+    };
+    let install_count = state
+        .db
+        .increment_marketplace_app_installs(app_id)
+        .unwrap_or(0);
+    sync_mcp_servers_db_row(&state.db, attempt.user_id.0, &dto, &server_id);
+    register_live_connection_in_mcp_registry(
+        &state.mcp_registry,
+        &HydratedMarketplaceConnection {
+            user_id: attempt.user_id.0,
+            dto: dto.clone(),
+            secret,
+        },
+    );
+    let repo_count = verified
+        .metadata
+        .get("github_repo_count")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    state.marketplace_oauth_broker.mark_connected_with_token(
+        &attempt.attempt_id,
+        dto,
+        install_count,
+        Some(token_set.access_token),
+    );
+
+    if let Some(ref ret) = attempt.return_url {
+        return Redirect::temporary(ret).into_response();
+    }
+    let subtitle = if repo_count > 0 {
+        format!(
+            "账号「{}」已绑定到 Fabushi（当前可访问 {} 个仓库）。你可以关闭此页面并返回应用。",
+            verified.verified_account, repo_count
+        )
+    } else {
+        format!(
+            "账号「{}」已绑定到 Fabushi。你可以关闭此页面返回应用，并点击「选择仓库」勾选仓库。",
+            verified.verified_account
+        )
+    };
+    (
+        StatusCode::OK,
+        render_oauth_result_html("GitHub 已成功连接", &subtitle, true),
+    )
+        .into_response()
 }
 
 /// `GET /api/v1/marketplace/oauth/slack/callback` — completes the official Slack OAuth v2
@@ -1949,6 +2310,7 @@ pub async fn marketplace_slack_oauth_callback(
         env: Vec::new(),
         command: None,
         args: Vec::new(),
+        refresh_token: None,
     };
     let now_ms = Utc::now().timestamp_millis();
     let dto = match state.db.upsert_marketplace_user_connection(
@@ -2184,6 +2546,7 @@ pub async fn marketplace_discord_oauth_callback(
         env: Vec::new(),
         command: None,
         args: Vec::new(),
+        refresh_token: None,
     };
     let now_ms = Utc::now().timestamp_millis();
     let dto = match state.db.upsert_marketplace_user_connection(
@@ -2273,6 +2636,11 @@ pub async fn marketplace_oauth_attempt_status(
     } else {
         attempt.status.clone()
     };
+    let local_access_token = if status == "connected" {
+        attempt.local_access_token
+    } else {
+        None
+    };
     (
         StatusCode::OK,
         Json(ConnectorOAuthAttemptStatusResponse {
@@ -2282,6 +2650,7 @@ pub async fn marketplace_oauth_attempt_status(
             connection: attempt.connection,
             install_count: attempt.install_count,
             error: attempt.error,
+            local_access_token,
         }),
     )
         .into_response()

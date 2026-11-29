@@ -1949,10 +1949,22 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
             get(routes::mcp_oauth::oauth_authorization_server_metadata),
         )
         .route(
+            "/.well-known/oauth-authorization-server/mcp",
+            get(routes::mcp_oauth::oauth_authorization_server_metadata),
+        )
+        .route(
             "/.well-known/openid-configuration",
             get(routes::mcp_oauth::oauth_authorization_server_metadata),
         )
+        .route(
+            "/.well-known/openid-configuration/mcp",
+            get(routes::mcp_oauth::oauth_authorization_server_metadata),
+        )
         .route("/oauth/register", post(routes::mcp_oauth::oauth_register))
+        .route(
+            "/oauth/assets/oauth-ui.js",
+            get(routes::mcp_oauth::oauth_ui_js_asset),
+        )
         .route("/oauth/authorize", get(routes::mcp_oauth::oauth_authorize_get))
         .route(
             "/oauth/authorize/login",
@@ -2142,6 +2154,10 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/marketplace/oauth/{connector}/start",
             post(routes::marketplace::marketplace_connector_oauth_start),
+        )
+        .route(
+            "/api/v1/marketplace/oauth/github/callback",
+            get(routes::marketplace::marketplace_github_oauth_callback),
         )
         .route(
             "/api/v1/marketplace/oauth/slack/callback",

@@ -184,9 +184,8 @@ impl AppShell {
         self.computers.active_sessions = active_sessions.clone();
         let mcp_grants = self.computers.mcp_grants.clone();
         let mcp_url = self.computers.mcp_endpoint_url.clone().or_else(|| {
-            Some(format!(
-                "{}/mcp",
-                self.client.config.server_url.trim_end_matches('/')
+            Some(resolve_official_mcp_endpoint_url(
+                &self.client.config.server_url,
             ))
         });
         let cli_status = self.computers.cli_status.clone();
@@ -2686,3 +2685,90 @@ impl AppShell {
         .detach();
     }
 }
+
+/// Resolves the public Official MCP endpoint URL displayed in Settings > Computers > AI MCP Hub.
+///
+/// Hosted MCP clients (such as ChatGPT and Claude) require a public HTTPS domain rather than a
+/// plaintext IP:port (`http://34.46.77.133:8080/mcp`), so connections targeting the default
+/// Fabushi Cloud VM map to the canonical Cloudflare HTTPS MCP gateway (`https://mcp.ombhrum.com/mcp`).
+pub fn resolve_official_mcp_endpoint_url(server_url: &str) -> String {
+    let trimmed = server_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "https://mcp.ombhrum.com/mcp".to_string();
+    }
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let host_only = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .map(|h| h.trim_start_matches('['))
+            .unwrap_or(authority)
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    let lower_host = host_only.to_ascii_lowercase();
+    if lower_host == "34.46.77.133"
+        || lower_host == "133.77.46.34.bc.googleusercontent.com"
+        || lower_host == "mcp.ombhrum.com"
+    {
+        return "https://mcp.ombhrum.com/mcp".to_string();
+    }
+    if lower_host == "connect.ombhrum.com" {
+        return "https://connect.ombhrum.com/mcp".to_string();
+    }
+    if trimmed.ends_with("/mcp") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/mcp")
+    }
+}
+
+#[cfg(test)]
+mod official_mcp_url_tests {
+    use super::resolve_official_mcp_endpoint_url;
+
+    #[test]
+    fn maps_default_cloud_ip_to_https_mcp_gateway() {
+        assert_eq!(
+            resolve_official_mcp_endpoint_url("http://34.46.77.133:8080"),
+            "https://mcp.ombhrum.com/mcp"
+        );
+        assert_eq!(
+            resolve_official_mcp_endpoint_url("http://34.46.77.133:8080/"),
+            "https://mcp.ombhrum.com/mcp"
+        );
+        assert_eq!(
+            resolve_official_mcp_endpoint_url("http://133.77.46.34.bc.googleusercontent.com:8080"),
+            "https://mcp.ombhrum.com/mcp"
+        );
+        assert_eq!(
+            resolve_official_mcp_endpoint_url("https://mcp.ombhrum.com"),
+            "https://mcp.ombhrum.com/mcp"
+        );
+        assert_eq!(
+            resolve_official_mcp_endpoint_url("https://connect.ombhrum.com"),
+            "https://connect.ombhrum.com/mcp"
+        );
+    }
+
+    #[test]
+    fn preserves_local_and_custom_self_hosted_servers() {
+        assert_eq!(
+            resolve_official_mcp_endpoint_url("http://127.0.0.1:8080"),
+            "http://127.0.0.1:8080/mcp"
+        );
+        assert_eq!(
+            resolve_official_mcp_endpoint_url("https://mcp.company.example"),
+            "https://mcp.company.example/mcp"
+        );
+        assert_eq!(
+            resolve_official_mcp_endpoint_url("https://mcp.company.example/mcp"),
+            "https://mcp.company.example/mcp"
+        );
+    }
+}
+

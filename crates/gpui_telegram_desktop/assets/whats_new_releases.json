@@ -1,5 +1,79 @@
 [
   {
+    "version": "2.0.31",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.31",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "紧急修复桌面端打开显示约 1 秒后直接闪退的问题：修复 `schedule_throttled_window_frame` 在 `Window::draw()` 绘制阶段之外异步调用 `win.request_animation_frame()` 触发 GPUI 断言/空值解包中止的致命缺陷，改为绘制期同步捕获视图 `EntityId` 并在定时器回调中按 `(window, view)` 节流通知重绘，兼顾 0 FPS 失焦节能与多视图独立动画帧率。",
+            "修复配置 `https://` / `wss://` 服务端地址时因 `rustls 0.23` 同时编入 `ring` 与 `aws-lc-rs` 而未初始化进程级默认 `CryptoProvider` 导致的启动闪退问题，在客户端与桌面端启动入口统一安装默认 `ring` 提供器。",
+            "完善官方 MCP / OAuth 网页授权流程，支持 Split-Key V2 账号登录并使 OAuth 网页视觉体验与 Fabushi Desktop 保持一致。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed an immediate ~1s post-launch desktop crash where `schedule_throttled_window_frame` called GPUI's `win.request_animation_frame()` asynchronously outside `Window::draw()`, triggering an unconditional unwrap abort in release builds; it now captures each view's `EntityId` synchronously during paint and notifies per `(window, view)` with generation-fenced throttling while preserving 0-FPS idle/unfocused energy savings.",
+            "Fixed a startup abort when connecting to `https://` / `wss://` servers by explicitly installing the process-level `rustls 0.23` `ring` `CryptoProvider` at desktop and client entry points.",
+            "Added Split-Key V2 login support to the OAuth web flow and aligned the OAuth web UI with Fabushi Desktop."
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "version": "2.0.30",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.30",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "重塑悬浮 Bot 资料页详情卡片尺寸与分层滚动体验：将默认悬浮卡片对齐 Dot 精致比例（`304 × 最大 612px`，自然浮于底部输入框上方）；常规高度下顶部头像、快捷操作与 3 枚分类图标按钮保持固定，仅下方内容独立滚动；当窗口或卡片高度缩小至紧凑阈值（`< 520px`）时，自动切换为紧凑形态——头像缩小并固定于顶栏（滚动时进一步精简为单行小头像顶栏），下方快捷操作、分类按钮与内容统一平滑滚动。",
+            "为 Bot 资料页 3 枚分类图标按钮新增悬停名称气泡（`动态`、`权限与设置`、`身份与记忆`），并在紧凑滚动状态下智能切换气泡上下锚点防止遮挡。",
+            "全面升级三栏自适应拖拽布局：三栏同时存在时，中间对话栏的最小宽度严格锁定为 Bot 资料页卡片完整尺寸（`324px`，含两侧留白），彻底告别窄窗三栏挤压；拖拽中间/右侧分隔线向左超出最小宽度并继续拉动时，会先显示「继续左拉进入全屏视图」提示，拉过阈值后自动平滑进入右侧标签页全屏视图，退出全屏时自动恢复拖拽前分栏宽度；同步优化左侧栏与右侧栏拖拽手柄热区、非破坏性窄窗自适应收窄/图标栏折叠，以及右侧新标签页卡片响应式列数。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复 Bot 资料页切换到「权限与设置」或「身份与记忆」分类时顶部头像区、按钮区与分段切换栏横向塌缩左偏的布局问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "Redesigned the floating Bot Profile detail card sizing and adaptive scrolling: aligned default proportions to `304 × max 612px` floating cleanly above the composer; in normal height, the avatar, quick actions, and 3 category tab buttons remain fixed while only the body below scrolls; when the card shrinks below `520px`, it transforms into compact mode with a pinned shrunk-avatar header (further condensing on scroll) while quick actions, category tabs, and content scroll smoothly together.",
+            "Added hover tooltip name pills (`Activity`, `Permissions`, `Identity`) on the Bot Profile category buttons with scroll-aware placement in compact mode.",
+            "Upgraded 3-column adaptive layout and drag interactions: in 3-column mode, the middle conversation pane minimum width is strictly locked to the Bot Profile card footprint (`324px` incl. insets); continuing to drag the middle/right divider left past that minimum displays a pull-to-fullscreen hint and promotes the right tab panel into Full View (restoring the pre-drag split width on exit); upgraded resize handles, non-destructive narrow-window sidebar auto-compact/auto-hide, and responsive New Tab grid columns."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed the horizontal width-collapse bug where switching Bot Profile tabs to Permissions or Identity caused the hero header, action pills, and segmented tab bar to shrink to min-content width aligned left."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.0.29",
     "date": "2026-11-29",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.29",

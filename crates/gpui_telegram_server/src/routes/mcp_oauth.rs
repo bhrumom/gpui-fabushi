@@ -11,6 +11,7 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Json, Response},
 };
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use chrono::Utc;
 use gpui_telegram_core::types::UserId;
 use gpui_telegram_proto::remote_control_contracts::{
@@ -54,6 +55,7 @@ pub struct PendingOAuthTx {
     pub client_id: String,
     pub client_name: String,
     pub redirect_uri: String,
+    pub issuer: String,
     pub resource: String,
     pub code_challenge: String,
     pub code_challenge_method: String,
@@ -87,23 +89,50 @@ impl McpOAuthRuntimeState {
     }
 }
 
+fn parse_cf_visitor_scheme(headers: &HeaderMap) -> Option<&'static str> {
+    let raw = headers.get("cf-visitor")?.to_str().ok()?;
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    match parsed.get("scheme")?.as_str()? {
+        "https" => Some("https"),
+        "http" => Some("http"),
+        _ => None,
+    }
+}
+
 pub fn resolve_public_base_url(headers: &HeaderMap, state: &AppState) -> String {
+    // Prefer X-Fabushi-Forwarded-Proto because Cloudflare Workers overwrites X-Forwarded-Proto
+    // when fetching a plaintext HTTP origin.
+    let forwarded_proto = headers
+        .get("x-fabushi-forwarded-proto")
+        .or_else(|| headers.get("x-forwarded-proto"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| matches!(*s, "http" | "https"))
+        .or_else(|| parse_cf_visitor_scheme(headers));
+
+    let forwarded_host = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('/') && !s.chars().any(char::is_whitespace));
+
+    if let Some(fh) = forwarded_host {
+        let proto = forwarded_proto.unwrap_or("http");
+        return format!("{proto}://{fh}");
+    }
+
     if let Ok(env_val) = std::env::var("MCP_PUBLIC_BASE_URL") {
         let trimmed = env_val.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
     }
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| matches!(*s, "http" | "https"))
-        .unwrap_or("http");
+
+    let proto = forwarded_proto.unwrap_or("http");
     let host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get(header::HOST))
+        .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split(',').next())
         .map(str::trim)
@@ -266,6 +295,7 @@ async fn resolve_oauth_client(
         }
 
         let client = reqwest::Client::builder()
+            .user_agent("Fabushi-MCP-OAuth/1.0")
             .timeout(std::time::Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -309,6 +339,23 @@ async fn resolve_oauth_client(
         }
         if redirect_uris.is_empty() {
             return Err("CIMD metadata must specify at least one redirect_uri".to_string());
+        }
+        // MCP SEP-3149: support plural token_endpoint_auth_methods_supported (e.g. ChatGPT CIMD)
+        // alongside legacy singular token_endpoint_auth_method.
+        let allows_none = meta
+            .get("token_endpoint_auth_methods_supported")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().any(|m| m.as_str() == Some("none")))
+            .unwrap_or_else(|| {
+                meta.get("token_endpoint_auth_method")
+                    .and_then(|v| v.as_str())
+                    .map(|m| m == "none")
+                    .unwrap_or(true)
+            });
+        if !allows_none {
+            return Err(
+                "CIMD client does not permit token_endpoint_auth_method=none".to_string(),
+            );
         }
         let rec = McpOAuthClientRecord {
             client_id: trimmed.to_string(),
@@ -366,9 +413,10 @@ pub async fn oauth_authorization_server_metadata(
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
-        "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+        "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
         "code_challenge_methods_supported": ["S256"],
         "client_id_metadata_document_supported": true,
+        "authorization_response_iss_parameter_supported": true,
     });
     (
         StatusCode::OK,
@@ -419,11 +467,11 @@ pub async fn oauth_register(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("none");
-    if !matches!(auth_method, "none" | "client_secret_post") {
+    if !matches!(auth_method, "none" | "client_secret_post" | "client_secret_basic") {
         return oauth_json_error(
             StatusCode::BAD_REQUEST,
             "invalid_client_metadata",
-            "token_endpoint_auth_method must be 'none' or 'client_secret_post'",
+            "token_endpoint_auth_method must be 'none', 'client_secret_post', or 'client_secret_basic'",
         );
     }
 
@@ -439,13 +487,14 @@ pub async fn oauth_register(
 
     let now_ms = Utc::now().timestamp_millis();
     let client_id = format!("fbmcp_cli_{}", random_hex(12));
-    let (plain_secret, secret_hash) = if auth_method == "client_secret_post" {
-        let sec = format!("fbmcp_cs_{}", random_b64url(24));
-        let h = sha256_hex(&sec);
-        (Some(sec), Some(h))
-    } else {
-        (None, None)
-    };
+    let (plain_secret, secret_hash) =
+        if matches!(auth_method, "client_secret_post" | "client_secret_basic") {
+            let sec = format!("fbmcp_cs_{}", random_b64url(24));
+            let h = sha256_hex(&sec);
+            (Some(sec), Some(h))
+        } else {
+            (None, None)
+        };
 
     let rec = McpOAuthClientRecord {
         client_id: client_id.clone(),
@@ -542,6 +591,7 @@ fn redirect_with_oauth_error(
     error: &str,
     description: &str,
     state_param: Option<&str>,
+    issuer: &str,
 ) -> Response {
     let Ok(mut url) = Url::parse(redirect_uri) else {
         return oauth_json_error(StatusCode::BAD_REQUEST, error, description);
@@ -552,6 +602,9 @@ fn redirect_with_oauth_error(
         qp.append_pair("error_description", description);
         if let Some(st) = state_param.filter(|s| !s.is_empty()) {
             qp.append_pair("state", st);
+        }
+        if !issuer.is_empty() {
+            qp.append_pair("iss", issuer);
         }
     }
     (
@@ -564,7 +617,12 @@ fn redirect_with_oauth_error(
         .into_response()
 }
 
-fn redirect_with_code(redirect_uri: &str, code: &str, state_param: Option<&str>) -> Response {
+fn redirect_with_code(
+    redirect_uri: &str,
+    code: &str,
+    state_param: Option<&str>,
+    issuer: &str,
+) -> Response {
     let Ok(mut url) = Url::parse(redirect_uri) else {
         return oauth_json_error(StatusCode::BAD_REQUEST, "invalid_redirect_uri", "Bad redirect_uri");
     };
@@ -573,6 +631,9 @@ fn redirect_with_code(redirect_uri: &str, code: &str, state_param: Option<&str>)
         qp.append_pair("code", code);
         if let Some(st) = state_param.filter(|s| !s.is_empty()) {
             qp.append_pair("state", st);
+        }
+        if !issuer.is_empty() {
+            qp.append_pair("iss", issuer);
         }
     }
     (
@@ -621,6 +682,7 @@ pub async fn oauth_authorize_get(
             "unsupported_response_type",
             "Only response_type=code is supported",
             q.state.as_deref(),
+            &base_url,
         );
     }
 
@@ -630,6 +692,7 @@ pub async fn oauth_authorize_get(
             "invalid_request",
             "PKCE with code_challenge_method=S256 is mandatory",
             q.state.as_deref(),
+            &base_url,
         );
     }
 
@@ -641,6 +704,7 @@ pub async fn oauth_authorize_get(
                 "invalid_scope",
                 &reason,
                 q.state.as_deref(),
+                &base_url,
             );
         }
     };
@@ -656,6 +720,7 @@ pub async fn oauth_authorize_get(
                 "invalid_target",
                 &reason,
                 q.state.as_deref(),
+                &base_url,
             );
         }
     };
@@ -689,6 +754,7 @@ pub async fn oauth_authorize_get(
         client_id: client.client_id.clone(),
         client_name: client.client_name.clone(),
         redirect_uri: redirect_uri.to_string(),
+        issuer: base_url.clone(),
         resource,
         code_challenge: q.code_challenge.trim().to_string(),
         code_challenge_method: "S256".to_string(),
@@ -789,22 +855,79 @@ fn verify_tx_cookie_and_csrf(
     Ok(())
 }
 
+const OAUTH_UI_JS_ASSET: &str = include_str!("../../assets/oauth_ui.js");
+
+pub async fn oauth_ui_js_asset() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        OAUTH_UI_JS_ASSET,
+    )
+        .into_response()
+}
+
 fn authenticate_user_for_oauth(
     state: &AppState,
     username: &str,
     password: &str,
+    auth_verifier_b64: Option<&str>,
     cloud_password: Option<&str>,
 ) -> std::result::Result<u64, String> {
     let uname = username.trim();
-    if uname.is_empty() || password.is_empty() {
+    let verifier_opt = auth_verifier_b64
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if uname.is_empty() || (password.is_empty() && verifier_opt.is_none()) {
         return Err("用户名和密码不能为空 / Username and password are required".to_string());
+    }
+    if password.len() > crate::auth::MAX_PASSWORD_BYTES
+        || verifier_opt.is_some_and(|v| v.len() > crate::auth::MAX_PASSWORD_BYTES)
+    {
+        return Err("用户名或密码错误 / Invalid username or password".to_string());
     }
 
     if let Ok(Some(db_user)) = state.db.get_user_split_key_auth_by_identifier(uname) {
-        let verified = db_user
-            .password_hash
-            .as_deref()
-            .is_some_and(|h| verify_password(password, h));
+        let verified = if db_user.auth_version == 2 {
+            match db_user.password_hash.as_deref() {
+                Some(hash) => {
+                    if let Some(verifier) = verifier_opt {
+                        verify_password(verifier, hash)
+                    } else if !password.is_empty() && verify_password(password, hash) {
+                        true
+                    } else if !password.is_empty() {
+                        db_user
+                            .auth_salt_b64
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .and_then(|salt_b64| {
+                                let kdf = bot_browser::e2ee_sync::Argon2KdfParams {
+                                    m_cost_kib: db_user.kdf_params.m_cost_kib,
+                                    t_cost: db_user.kdf_params.t_cost,
+                                    p_cost: db_user.kdf_params.p_cost,
+                                };
+                                bot_browser::e2ee_sync::derive_split_key(password, salt_b64, &kdf)
+                                    .ok()
+                            })
+                            .is_some_and(|bundle| {
+                                verify_password(bundle.auth_verifier_b64.as_str(), hash)
+                            })
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            }
+        } else {
+            db_user
+                .password_hash
+                .as_deref()
+                .is_some_and(|h| !password.is_empty() && verify_password(password, h))
+        };
         if verified {
             if let Ok(tfa) = state.db.get_two_factor_status(db_user.user_id) {
                 if tfa.has_password {
@@ -822,6 +945,10 @@ fn authenticate_user_for_oauth(
             }
             return Ok(db_user.user_id.0);
         }
+        return Err("用户名或密码错误 / Invalid username or password".to_string());
+    }
+
+    if password.is_empty() {
         return Err("用户名或密码错误 / Invalid username or password".to_string());
     }
 
@@ -888,14 +1015,26 @@ pub async fn oauth_authorize_login(
             _ => Err("无效的配对二维码 / Invalid QR pairing token".to_string()),
         }
     } else {
-        let username = first_param(&params, "username").unwrap_or("");
+        let username = first_param(&params, "username").unwrap_or("").to_string();
         let password = params
             .get("password")
             .and_then(|v| v.first())
-            .map(String::as_str)
-            .unwrap_or("");
-        let cloud_pw = first_param(&params, "cloud_password");
-        authenticate_user_for_oauth(&state, username, password, cloud_pw)
+            .cloned()
+            .unwrap_or_default();
+        let auth_verifier_b64 = first_param(&params, "auth_verifier_b64").map(str::to_string);
+        let cloud_pw = first_param(&params, "cloud_password").map(str::to_string);
+        let state_clone = Arc::clone(&state);
+        tokio::task::spawn_blocking(move || {
+            authenticate_user_for_oauth(
+                &state_clone,
+                &username,
+                &password,
+                auth_verifier_b64.as_deref(),
+                cloud_pw.as_deref(),
+            )
+        })
+        .await
+        .unwrap_or_else(|_| Err("内部认证错误 / Internal authentication error".to_string()))
     };
 
     let user_id = match user_id_res {
@@ -1091,6 +1230,7 @@ pub async fn oauth_authorize_approve(
             "access_denied",
             "User denied the authorization request",
             tx.state_param.as_deref(),
+            &tx.issuer,
         );
     }
 
@@ -1172,15 +1312,43 @@ pub async fn oauth_authorize_approve(
             "server_error",
             &format!("Failed to persist authorization code: {e}"),
             tx.state_param.as_deref(),
+            &tx.issuer,
         );
     }
 
-    redirect_with_code(&tx.redirect_uri, &raw_code, tx.state_param.as_deref())
+    redirect_with_code(
+        &tx.redirect_uri,
+        &raw_code,
+        tx.state_param.as_deref(),
+        &tx.issuer,
+    )
 }
 
 // ============================================================================
 // Token Exchange, Refresh Rotation & Revocation (RFC 6749, 7009, 7636, 8707)
 // ============================================================================
+
+fn decode_basic_component(raw: &str) -> String {
+    url::form_urlencoded::parse(format!("v={raw}").as_bytes())
+        .next()
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_else(|| raw.to_string())
+}
+
+fn extract_basic_auth_client(headers: &HeaderMap) -> Option<(String, String)> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let b64 = raw
+        .strip_prefix("Basic ")
+        .or_else(|| raw.strip_prefix("basic "))?
+        .trim();
+    if b64.is_empty() {
+        return None;
+    }
+    let bytes = BASE64_STANDARD.decode(b64).ok()?;
+    let decoded = String::from_utf8(bytes).ok()?;
+    let (id, secret) = decoded.split_once(':')?;
+    Some((decode_basic_component(id), decode_basic_component(secret)))
+}
 
 pub async fn oauth_token(
     headers: HeaderMap,
@@ -1190,10 +1358,14 @@ pub async fn oauth_token(
     let now_ms = Utc::now().timestamp_millis();
     let base_url = resolve_public_base_url(&headers, &state);
     let params = parse_form_or_json_map(&headers, &body);
+    let basic_creds = extract_basic_auth_client(&headers);
 
     let grant_type = first_param(&params, "grant_type").unwrap_or("");
-    let client_id = first_param(&params, "client_id").unwrap_or("");
-    let client_secret = first_param(&params, "client_secret");
+    let client_id = first_param(&params, "client_id")
+        .or_else(|| basic_creds.as_ref().map(|(id, _)| id.as_str()))
+        .unwrap_or("");
+    let client_secret = first_param(&params, "client_secret")
+        .or_else(|| basic_creds.as_ref().map(|(_, sec)| sec.as_str()));
 
     match grant_type {
         "authorization_code" => {
@@ -1210,7 +1382,10 @@ pub async fn oauth_token(
                     return oauth_json_error(StatusCode::UNAUTHORIZED, "invalid_client", &msg);
                 }
             };
-            if client.token_endpoint_auth_method == "client_secret_post" {
+            if matches!(
+                client.token_endpoint_auth_method.as_str(),
+                "client_secret_post" | "client_secret_basic"
+            ) {
                 let expected = client.client_secret_hash.as_deref().unwrap_or("");
                 let provided_hash = client_secret.map(sha256_hex).unwrap_or_default();
                 if expected.is_empty() || !ct_str_eq(&provided_hash, expected) {
@@ -1301,7 +1476,10 @@ pub async fn oauth_token(
             };
             if !client_id.is_empty() {
                 if let Ok(client) = resolve_oauth_client(&state, client_id).await {
-                    if client.token_endpoint_auth_method == "client_secret_post" {
+                    if matches!(
+                        client.token_endpoint_auth_method.as_str(),
+                        "client_secret_post" | "client_secret_basic"
+                    ) {
                         let expected = client.client_secret_hash.as_deref().unwrap_or("");
                         let provided_hash = client_secret.map(sha256_hex).unwrap_or_default();
                         if expected.is_empty() || !ct_str_eq(&provided_hash, expected) {
@@ -1539,25 +1717,211 @@ fn scope_label(scope: &str) -> (&'static str, &'static str) {
     }
 }
 
+const FABUSHI_ROBOT_SVG: &str = r##"<svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v3"/><circle cx="12" cy="2.5" r="1" fill="#FFFFFF" stroke="none"/><rect x="4" y="6.5" width="16" height="12.5" rx="4"/><circle cx="9.2" cy="12.5" r="1.4" fill="#FFFFFF" stroke="none"/><circle cx="14.8" cy="12.5" r="1.4" fill="#FFFFFF" stroke="none"/><path d="M9.5 16h5"/><path d="M2.2 11.5v2.5"/><path d="M21.8 11.5v2.5"/></svg>"##;
+
 const BASE_CSS: &str = r#"
 <style>
-  :root { color-scheme: dark light; --bg:#0d1117; --card:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#1e6bff; --danger:#f85149; --ok:#2ea043; }
-  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--fg); display:flex; min-height:100vh; align-items:center; justify-content:center; padding:20px; }
-  .card { width:100%; max-width:520px; background:var(--card); border:1px solid var(--border); border-radius:14px; padding:26px; box-shadow:0 16px 40px rgba(0,0,0,.35); }
-  .badge { display:inline-block; background:rgba(30,107,255,.16); color:#79b8ff; border:1px solid rgba(30,107,255,.35); padding:4px 10px; border-radius:999px; font-size:12px; font-weight:600; }
-  h1 { font-size:20px; margin:12px 0 6px; }
-  .sub { color:var(--muted); font-size:13px; margin:0 0 18px; line-height:1.5; }
-  .err { background:rgba(248,81,73,.14); border:1px solid var(--danger); color:#ffa198; border-radius:8px; padding:10px 12px; font-size:13px; margin-bottom:14px; }
-  label { display:block; font-size:13px; font-weight:600; margin:10px 0 6px; }
-  input[type=text], input[type=password] { width:100%; box-sizing:border-box; padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:#0d1117; color:var(--fg); font-size:14px; }
-  .btn { width:100%; margin-top:16px; padding:11px 16px; border:none; border-radius:8px; background:var(--accent); color:#fff; font-size:14px; font-weight:600; cursor:pointer; }
+  :root {
+    color-scheme: dark light;
+    --bg: #121212;
+    --card: #1a1a1d;
+    --card-border: rgba(255, 255, 255, 0.10);
+    --card-shadow: 0 20px 56px rgba(0, 0, 0, 0.45);
+    --surface: #222226;
+    --surface-hover: #2c2c30;
+    --pill-active: #2e2e34;
+    --pill-shadow: 0 2px 6px rgba(0, 0, 0, 0.30);
+    --input-bg: #161619;
+    --input-border: rgba(255, 255, 255, 0.12);
+    --fg: #f5f5f5;
+    --muted: #a3a3a8;
+    --accent: #1e6bff;
+    --accent-hover: #1884fc;
+    --alipay: #1677ff;
+    --alipay-hover: #1065e8;
+    --danger: #ff6463;
+    --danger-bg: rgba(255, 100, 99, 0.12);
+    --danger-border: rgba(255, 100, 99, 0.36);
+    --ok: #00ba69;
+    --mono: #6ca6ff;
+  }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+      --bg: #f3f4f6;
+      --card: #ffffff;
+      --card-border: rgba(28, 28, 30, 0.08);
+      --card-shadow: 0 18px 48px rgba(15, 23, 42, 0.10);
+      --surface: #f2f3f5;
+      --surface-hover: #e7e9ee;
+      --pill-active: #ffffff;
+      --pill-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+      --input-bg: #f7f8fa;
+      --input-border: rgba(28, 28, 30, 0.12);
+      --fg: #1c1c1e;
+      --muted: #6e6e73;
+      --accent: #1e6bff;
+      --accent-hover: #155ce0;
+      --danger: #e53935;
+      --danger-bg: rgba(229, 57, 53, 0.09);
+      --danger-border: rgba(229, 57, 53, 0.32);
+      --mono: #1e6bff;
+    }
+  }
+  :root[data-theme="light"] {
+    --bg: #f3f4f6;
+    --card: #ffffff;
+    --card-border: rgba(28, 28, 30, 0.08);
+    --card-shadow: 0 18px 48px rgba(15, 23, 42, 0.10);
+    --surface: #f2f3f5;
+    --surface-hover: #e7e9ee;
+    --pill-active: #ffffff;
+    --pill-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+    --input-bg: #f7f8fa;
+    --input-border: rgba(28, 28, 30, 0.12);
+    --fg: #1c1c1e;
+    --muted: #6e6e73;
+    --accent: #1e6bff;
+    --accent-hover: #155ce0;
+    --danger: #e53935;
+    --danger-bg: rgba(229, 57, 53, 0.09);
+    --danger-border: rgba(229, 57, 53, 0.32);
+    --mono: #1e6bff;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", Roboto, "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--fg);
+    display: flex;
+    min-height: 100vh;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    -webkit-font-smoothing: antialiased;
+  }
+  .fb-card {
+    width: 100%;
+    max-width: 436px;
+    background: var(--card);
+    border: 1px solid var(--card-border);
+    border-radius: 16px;
+    padding: 26px 32px 30px;
+    box-shadow: var(--card-shadow);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  .fb-top { width: 100%; display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }
+  .fb-brand { font-size: 12px; font-weight: 500; color: var(--muted); letter-spacing: 0.01em; }
+  .fb-top-actions { display: flex; align-items: center; gap: 6px; }
+  .fb-pill-btn {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 5px 10px; border-radius: 999px; background: var(--surface);
+    border: 1px solid var(--card-border); color: var(--fg);
+    font-size: 11.5px; font-weight: 500; cursor: pointer; transition: background 0.15s ease;
+  }
+  .fb-pill-btn:hover { background: var(--surface-hover); }
+  .fb-hero {
+    width: 74px; height: 74px; border-radius: 20px; background: var(--accent);
+    box-shadow: 0 8px 20px rgba(30, 107, 255, 0.30);
+    display: flex; align-items: center; justify-content: center; margin: 2px auto 14px;
+  }
+  .fb-hero--sm { width: 52px; height: 52px; border-radius: 14px; margin: 0 auto 12px; }
+  .fb-hero--sm svg { width: 28px; height: 28px; }
+  .fb-title { margin: 0 0 8px; font-size: 19px; font-weight: 650; text-align: center; letter-spacing: -0.01em; }
+  .fb-client-bar {
+    width: 100%; display: flex; align-items: center; justify-content: center; gap: 6px;
+    padding: 7px 12px; border-radius: 10px; background: var(--surface);
+    border: 1px solid var(--card-border); font-size: 12.5px; color: var(--muted); margin-bottom: 14px;
+  }
+  .fb-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex-shrink: 0; }
+  .fb-client-name { color: var(--fg); font-weight: 600; }
+  .fb-tabs {
+    width: 100%; display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px; padding: 3px;
+    border-radius: 10px; background: var(--surface); border: 1px solid var(--card-border); margin-bottom: 14px;
+  }
+  .fb-tab {
+    height: 32px; border: none; border-radius: 8px; background: transparent;
+    color: var(--muted); font-size: 12.5px; font-weight: 500; cursor: pointer;
+    transition: all 0.15s ease; white-space: nowrap;
+  }
+  .fb-tab:hover { color: var(--fg); }
+  .fb-tab.is-active { background: var(--pill-active); color: var(--fg); font-weight: 600; box-shadow: var(--pill-shadow); }
+  .fb-err {
+    width: 100%; display: flex; align-items: flex-start; gap: 8px;
+    padding: 9px 11px; border-radius: 10px; background: var(--danger-bg);
+    border: 1px solid var(--danger-border); color: var(--danger);
+    font-size: 12.5px; line-height: 1.45; margin-bottom: 12px;
+  }
+  .fb-err[hidden] { display: none; }
+  .fb-panel { width: 100%; }
+  .fb-panel[hidden] { display: none; }
+  .fb-field { position: relative; margin-bottom: 10px; }
+  .fb-input {
+    width: 100%; height: 42px; padding: 0 38px 0 14px; border-radius: 10px;
+    border: 1px solid var(--input-border); background: var(--input-bg); color: var(--fg);
+    font-size: 13.5px; outline: none; transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  .fb-input::placeholder { color: var(--muted); }
+  .fb-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(30, 107, 255, 0.18); }
+  .fb-input-icon {
+    position: absolute; right: 11px; top: 50%; transform: translateY(-50%);
+    color: var(--muted); display: inline-flex; align-items: center; justify-content: center;
+    background: none; border: none; padding: 4px; cursor: default;
+  }
+  .fb-input-icon--btn { cursor: pointer; border-radius: 6px; }
+  .fb-input-icon--btn:hover { color: var(--fg); background: var(--surface); }
+  .fb-tfa-link {
+    display: inline-flex; align-items: center; gap: 4px; background: none; border: none;
+    padding: 2px 0; margin: 2px 0 8px; color: var(--muted); font-size: 12px; cursor: pointer;
+  }
+  .fb-tfa-link:hover { color: var(--fg); }
+  .fb-btn {
+    width: 100%; height: 42px; border: none; border-radius: 10px; background: var(--accent);
+    color: #ffffff; font-size: 14px; font-weight: 600; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    text-decoration: none; transition: background 0.15s ease, opacity 0.15s ease; margin-top: 6px;
+  }
+  .fb-btn:hover { background: var(--accent-hover); }
+  .fb-btn:disabled, .fb-btn.is-disabled { opacity: 0.58; cursor: not-allowed; pointer-events: none; }
+  .fb-btn--alipay { background: var(--alipay); }
+  .fb-btn--alipay:hover { background: var(--alipay-hover); }
+  .fb-btn--sec {
+    background: var(--surface); color: var(--fg); border: 1px solid var(--card-border);
+    height: 38px; font-size: 13px; font-weight: 500;
+  }
+  .fb-btn--sec:hover { background: var(--surface-hover); }
+  .fb-qr-wrap { display: flex; flex-direction: column; align-items: center; text-align: center; }
+  .fb-qr-card {
+    width: 204px; height: 204px; border-radius: 14px; background: #ffffff;
+    border: 1px solid rgba(0, 0, 0, 0.08); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.14);
+    display: flex; align-items: center; justify-content: center; padding: 10px;
+    margin: 4px auto 12px; overflow: hidden;
+  }
+  .fb-qr-card svg { width: 184px; height: 184px; display: block; }
+  .qr-placeholder { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
+  .alipay-badge-lg {
+    width: 44px; height: 44px; border-radius: 12px; background: #1677ff; color: #fff;
+    font-size: 22px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;
+  }
+  .fb-qr-hint { font-size: 12.5px; color: var(--muted); line-height: 1.5; margin: 0 0 12px; }
+  .fb-foot { margin-top: 16px; font-size: 11px; color: var(--muted); text-align: center; word-break: break-all; opacity: 0.85; }
+  .card { width:100%; max-width:500px; background:var(--card); border:1px solid var(--card-border); border-radius:16px; padding:26px 30px; box-shadow:var(--card-shadow); }
+  .badge { display:inline-flex; align-items:center; gap:6px; background:rgba(30,107,255,.14); color:#6ca6ff; border:1px solid rgba(30,107,255,.32); padding:4px 10px; border-radius:999px; font-size:12px; font-weight:600; }
+  h1 { font-size:19px; font-weight:650; margin:12px 0 6px; letter-spacing:-0.01em; }
+  .sub { color:var(--muted); font-size:13px; margin:0 0 16px; line-height:1.55; }
+  .err { background:var(--danger-bg); border:1px solid var(--danger-border); color:var(--danger); border-radius:10px; padding:10px 12px; font-size:13px; margin-bottom:14px; }
+  .box { border:1px solid var(--card-border); border-radius:12px; padding:12px 14px; margin-top:12px; background:var(--surface); }
+  .chk { display:flex; align-items:flex-start; gap:10px; padding:8px 0; border-bottom:1px solid var(--card-border); font-size:13px; cursor:pointer; }
+  .chk:last-child { border-bottom:none; padding-bottom:2px; }
+  .chk input { margin-top:2px; accent-color:var(--accent); }
+  .mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11.5px; color:var(--mono); word-break:break-all; }
   .btn-row { display:flex; gap:10px; margin-top:18px; }
-  .btn-sec { flex:1; padding:11px 16px; border:1px solid var(--border); border-radius:8px; background:transparent; color:var(--fg); font-size:14px; font-weight:600; cursor:pointer; }
-  .btn-pri { flex:2; padding:11px 16px; border:none; border-radius:8px; background:var(--accent); color:#fff; font-size:14px; font-weight:600; cursor:pointer; }
-  .box { border:1px solid var(--border); border-radius:10px; padding:12px; margin-top:14px; background:rgba(255,255,255,.02); }
-  .chk { display:flex; align-items:flex-start; gap:10px; padding:7px 0; border-bottom:1px solid rgba(255,255,255,.06); font-size:13px; }
-  .chk:last-child { border-bottom:none; }
-  .mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; color:#79b8ff; word-break:break-all; }
+  .btn-sec { flex:1; height:42px; padding:0 16px; border:1px solid var(--card-border); border-radius:10px; background:var(--surface); color:var(--fg); font-size:14px; font-weight:600; cursor:pointer; }
+  .btn-sec:hover { background:var(--surface-hover); }
+  .btn-pri { flex:2; height:42px; padding:0 16px; border:none; border-radius:10px; background:var(--accent); color:#fff; font-size:14px; font-weight:600; cursor:pointer; }
+  .btn-pri:hover { background:var(--accent-hover); }
 </style>
 "#;
 
@@ -1566,69 +1930,142 @@ fn render_login_html(tx: &PendingOAuthTx, error_msg: Option<&str>) -> String {
     let client_id = html_escape(&tx.client_id);
     let tx_id = html_escape(&tx.tx_id);
     let csrf = html_escape(&tx.csrf_token);
-    let err_block = error_msg
-        .map(|m| format!(r#"<div class="err">{}</div>"#, html_escape(m)))
+    let pair_esc = tx
+        .qr_pair_token
+        .as_deref()
+        .map(html_escape)
         .unwrap_or_default();
+    let has_pair = tx.qr_pair_token.is_some();
+    let err_hidden = if error_msg.is_some() { "" } else { " hidden" };
+    let err_text = error_msg.map(html_escape).unwrap_or_default();
 
-    let qr_block = if let Some(ref pt) = tx.qr_pair_token {
-        let pt_esc = html_escape(pt);
-        let qr_uri = html_escape(&format!("tg://login?token={pt}"));
+    let tabs_html = if has_pair {
+        r#"<div class="fb-tabs" role="tablist">
+        <button type="button" class="fb-tab is-active" role="tab" aria-selected="true" data-fb-tab="password" data-i18n="tabPwd">密码登录</button>
+        <button type="button" class="fb-tab" role="tab" aria-selected="false" data-fb-tab="alipay" data-i18n="tabAlipay">支付宝扫码</button>
+        <button type="button" class="fb-tab" role="tab" aria-selected="false" data-fb-tab="qr" data-i18n="tabQr">客户端扫码</button>
+      </div>"#
+    } else {
+        ""
+    };
+
+    let alipay_and_qr_panels = if has_pair {
         format!(
-            r#"
-            <div class="box">
-              <div style="font-size:13px;font-weight:600;">扫码登录 / QR Pairing Login</div>
-              <div class="sub" style="margin:4px 0 8px;">在已登录的 Fabushi 桌面/手机端确认此配对码：<br/>Confirm this pairing token in an authenticated Fabushi app:</div>
-              <div class="mono">{qr_uri}</div>
-              <form method="post" action="/oauth/authorize/login" style="margin-top:10px;">
-                <input type="hidden" name="tx_id" value="{tx_id}" />
-                <input type="hidden" name="csrf_token" value="{csrf}" />
-                <input type="hidden" name="pair_token" value="{pt_esc}" />
-                <button type="submit" class="btn-sec" style="width:100%;">我已在 Fabushi 确认 / Continue with QR</button>
-              </form>
-            </div>
-            <script>
-            (function(){{
-              const t=setInterval(async()=>{{
-                try{{
-                  const r=await fetch('/oauth/authorize/qr-poll?tx_id={tx_id}&pair_token={pt_esc}');
-                  if(!r.ok)return;
-                  const j=await r.json();
-                  if(j.status==='confirmed'){{ clearInterval(t); window.location.reload(); }}
-                }}catch(_){{}}
-              }}, 2000);
-            }})();
-            </script>
-            "#
+            r##"
+      <div class="fb-panel" data-fb-panel="alipay" hidden>
+        <div class="fb-qr-wrap">
+          <div id="fb-alipay-qr" class="fb-qr-card"><div class="qr-placeholder"><span class="alipay-badge-lg">支</span></div></div>
+          <p id="fb-alipay-status" class="fb-qr-hint" data-i18n="alipayWait">请使用手机支付宝 App 扫码登录</p>
+          <a id="fb-alipay-open" class="fb-btn fb-btn--alipay is-disabled" href="#" target="_blank" rel="noopener noreferrer" data-i18n="alipayOpen">在浏览器打开支付宝授权</a>
+          <button id="fb-alipay-refresh" type="button" class="fb-btn fb-btn--sec" data-i18n="alipayRefresh">刷新二维码</button>
+        </div>
+      </div>
+
+      <div class="fb-panel" data-fb-panel="qr" hidden>
+        <div class="fb-qr-wrap">
+          <div id="fb-app-qr" class="fb-qr-card"><div class="qr-placeholder"><span class="alipay-badge-lg" style="background:#1E6BFF">F</span></div></div>
+          <p id="fb-app-status" class="fb-qr-hint" data-i18n="qrHint">在已登录的 Fabushi 桌面/手机端扫描二维码或确认配对码</p>
+          <form id="fb-qr-form" method="post" action="/oauth/authorize/login" style="width:100%;">
+            <input type="hidden" name="tx_id" value="{tx_id}" />
+            <input type="hidden" name="csrf_token" value="{csrf}" />
+            <input type="hidden" name="pair_token" value="{pair_esc}" />
+            <button type="submit" class="fb-btn" data-i18n="qrConfirmBtn">我已在 Fabushi 确认</button>
+          </form>
+          <button id="fb-app-copy" type="button" class="fb-btn fb-btn--sec" data-i18n="qrCopy">复制配对链接</button>
+        </div>
+      </div>"##
         )
     } else {
         String::new()
     };
 
+    let foot_html = if tx.client_id.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<div class="fb-foot">Client ID: {client_id}</div>"#)
+    };
+
     format!(
         r#"<!DOCTYPE html>
-<html lang="zh-CN">
-<head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Fabushi OAuth 登录 / Sign In</title>{BASE_CSS}</head>
+<html lang="zh-CN" data-fabushi-oauth-ui="v2">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Fabushi 登录 / Sign In</title>
+  {BASE_CSS}
+</head>
 <body>
-  <div class="card">
-    <span class="badge">Fabushi Official MCP · OAuth 2.1</span>
-    <h1>登录以授权 {client_name}</h1>
-    <p class="sub">Sign in to your Fabushi account to authorize <strong>{client_name}</strong> (<span class="mono">{client_id}</span>).</p>
-    {err_block}
-    <form method="post" action="/oauth/authorize/login">
-      <input type="hidden" name="tx_id" value="{tx_id}" />
-      <input type="hidden" name="csrf_token" value="{csrf}" />
-      <label>用户名或邮箱 / Username or Email</label>
-      <input type="text" name="username" required autocomplete="username" />
-      <label>密码 / Password</label>
-      <input type="password" name="password" required autocomplete="current-password" />
-      <label>两步验证密码（如已开启）/ 2FA Password (Optional)</label>
-      <input type="password" name="cloud_password" autocomplete="off" />
-      <button type="submit" class="btn">登录并继续 / Sign In &amp; Continue</button>
-    </form>
-    {qr_block}
-  </div>
-</body></html>"#
+  <main id="fb-oauth-root" class="fb-card" data-tx-id="{tx_id}" data-csrf-token="{csrf}" data-pair-token="{pair_esc}">
+    <div class="fb-top">
+      <span class="fb-brand">Fabushi • Official MCP</span>
+      <div class="fb-top-actions">
+        <button id="fb-theme-btn" type="button" class="fb-pill-btn" aria-label="Toggle theme">
+          <svg id="fb-icon-sun" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg id="fb-icon-moon" style="display:none" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <span id="fb-theme-label">日间</span>
+        </button>
+        <button id="fb-lang-btn" type="button" class="fb-pill-btn">EN</button>
+      </div>
+    </div>
+
+    <div class="fb-hero">{FABUSHI_ROBOT_SVG}</div>
+    <h1 class="fb-title" data-i18n="pwdTitle">登录 Fabushi 账号</h1>
+
+    <div class="fb-client-bar" title="{client_id}">
+      <span class="fb-dot"></span>
+      <span data-i18n="badge">授权给</span>
+      <span class="fb-client-name">{client_name}</span>
+    </div>
+
+    {tabs_html}
+
+    <div id="fb-error-box" class="fb-err" role="alert"{err_hidden}>
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;margin-top:2px" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6M9 9l6 6"/></svg>
+      <span id="fb-error-text">{err_text}</span>
+    </div>
+
+    <div class="fb-panel" data-fb-panel="password">
+      <form id="fb-login-form" method="post" action="/oauth/authorize/login" novalidate>
+        <input type="hidden" name="tx_id" value="{tx_id}" />
+        <input type="hidden" name="csrf_token" value="{csrf}" />
+        <input id="fb-password-hidden" type="hidden" name="password" value="" disabled />
+        <input id="fb-verifier-hidden" type="hidden" name="auth_verifier_b64" value="" disabled />
+
+        <div class="fb-field">
+          <input id="fb-username" class="fb-input" type="text" name="username" required autocomplete="username" placeholder="用户名或邮箱" data-i18n-ph="userPh" />
+          <span class="fb-input-icon" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 20a8 8 0 0 1 16 0"/></svg>
+          </span>
+        </div>
+
+        <div class="fb-field">
+          <input id="fb-password-visible" class="fb-input" type="password" name="password" required autocomplete="current-password" placeholder="密码" data-i18n-ph="pwdPh" />
+          <button id="fb-pwd-eye" class="fb-input-icon fb-input-icon--btn" type="button" aria-label="Show password" aria-pressed="false">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+
+        <button id="fb-tfa-toggle" type="button" class="fb-tfa-link" data-i18n="tfaToggleShow">填写两步验证云密码（如已开启）</button>
+        <div id="fb-tfa-wrap" class="fb-field" hidden>
+          <input class="fb-input" type="password" name="cloud_password" autocomplete="off" placeholder="两步验证云密码" data-i18n-ph="tfaPh" />
+          <span class="fb-input-icon" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+          </span>
+        </div>
+
+        <button id="fb-submit-btn" type="submit" class="fb-btn">
+          <span id="fb-submit-label" data-i18n="submitIdle">登录并继续</span>
+        </button>
+      </form>
+    </div>
+
+    {alipay_and_qr_panels}
+
+    {foot_html}
+  </main>
+  <script defer src="/oauth/assets/oauth-ui.js"></script>
+</body>
+</html>"#
     )
 }
 
@@ -1665,7 +2102,7 @@ fn render_consent_html(
         let s_esc = html_escape(s);
         let (zh, en) = scope_label(s);
         scope_items.push_str(&format!(
-            r#"<label class="chk" style="margin:0;font-weight:400;"><input type="checkbox" name="scopes" value="{s_esc}" checked /><div><div><strong>{s_esc}</strong> · {zh}</div><div style="color:#8b949e;font-size:12px;">{en}</div></div></label>"#
+            r#"<label class="chk" style="margin:0;font-weight:400;"><input type="checkbox" name="scopes" value="{s_esc}" checked /><div><div><strong>{s_esc}</strong> · {zh}</div><div style="color:var(--muted);font-size:12px;">{en}</div></div></label>"#
         ));
     }
 
@@ -1675,19 +2112,20 @@ fn render_consent_html(
         let dname = html_escape(&n.display_name);
         let status_dot = if n.online { "🟢 在线 Online" } else { "⚪ 离线 Offline" };
         device_items.push_str(&format!(
-            r#"<label class="chk" style="margin:0;font-weight:400;"><input type="checkbox" name="allowed_node_ids" value="{nid}" /><div><div>{dname} <span style="font-size:12px;color:#8b949e;">({status_dot})</span></div><div class="mono">{nid}</div></div></label>"#
+            r#"<label class="chk" style="margin:0;font-weight:400;"><input type="checkbox" name="allowed_node_ids" value="{nid}" /><div><div>{dname} <span style="font-size:12px;color:var(--muted);">({status_dot})</span></div><div class="mono">{nid}</div></div></label>"#
         ));
     }
 
     format!(
         r#"<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-fabushi-oauth-ui="v2">
 <head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>授权 AI 客户端 / Authorize MCP Client</title>{BASE_CSS}</head>
 <body>
   <div class="card">
-    <span class="badge">Fabushi Official MCP · 权限确认 / Consent</span>
-    <h1>授权 {client_name} 访问您的账号？</h1>
+    <div class="fb-hero fb-hero--sm">{FABUSHI_ROBOT_SVG}</div>
+    <div style="text-align:center;"><span class="badge">Fabushi Official MCP · 权限确认 / Consent</span></div>
+    <h1 style="text-align:center;">授权 {client_name} 访问您的账号？</h1>
     <p class="sub">当前账号 Current User: <strong>{}</strong><br/>目标资源 Resource: <span class="mono">{resource}</span><br/>回调地址 Redirect: <span class="mono">{redirect_uri}</span></p>
     {err_block}
     <form method="post" action="/oauth/authorize/approve">
@@ -1716,8 +2154,8 @@ fn render_consent_html(
 
 fn html_error_page(status: StatusCode, title: &str, message: &str) -> Response {
     let html = format!(
-        r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"/><title>{}</title>{BASE_CSS}</head>
-<body><div class="card"><span class="badge">Fabushi OAuth Error</span><h1>{}</h1><div class="err">{}</div></div></body></html>"#,
+        r#"<!DOCTYPE html><html lang="zh-CN" data-fabushi-oauth-ui="v2"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>{}</title>{BASE_CSS}</head>
+<body><div class="card"><div class="fb-hero fb-hero--sm">{FABUSHI_ROBOT_SVG}</div><div style="text-align:center;"><span class="badge">Fabushi OAuth Error</span></div><h1 style="text-align:center;">{}</h1><div class="err">{}</div></div></body></html>"#,
         html_escape(title),
         html_escape(title),
         html_escape(message)

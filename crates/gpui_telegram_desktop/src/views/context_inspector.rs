@@ -268,6 +268,11 @@ pub struct ContextInspector {
     // Muse floating assistant profile card & decluttered bot profile tabs
     pub floating_card_mode: bool,
     pub bot_profile_card_tab: u8,
+    pub hovered_bot_profile_tab: Option<u8>,
+    pub bot_profile_scroll_handle: ScrollHandle,
+    pub floating_card_width_px: f32,
+    pub floating_card_height_px: f32,
+    pub floating_card_compact: bool,
     pub bot_identity_editing: bool,
     /// True while pointer hovers over the profile hero avatar so the edit pencil badge appears only on hover.
     pub hero_avatar_hovered: bool,
@@ -382,6 +387,11 @@ impl ContextInspector {
             channel_validation_error: None,
             floating_card_mode: false,
             bot_profile_card_tab: 0,
+            hovered_bot_profile_tab: None,
+            bot_profile_scroll_handle: ScrollHandle::new(),
+            floating_card_width_px: crate::views::app_shell::shell_bot_fusion::PROFILE_CARD_DEFAULT_WIDTH_PX,
+            floating_card_height_px: crate::views::app_shell::shell_bot_fusion::PROFILE_CARD_MAX_HEIGHT_PX,
+            floating_card_compact: false,
             bot_identity_editing: false,
             hero_avatar_hovered: false,
             floating_hero_avatar_hidden: false,
@@ -500,6 +510,8 @@ impl ContextInspector {
         self.collapsed_sections.clear();
         self.avatar_editor_open = false;
         self.bot_profile_card_tab = 0;
+        self.hovered_bot_profile_tab = None;
+        self.bot_profile_scroll_handle.set_offset(point(px(0.0), px(0.0)));
         self.bot_identity_editing = false;
         self.hero_avatar_hovered = false;
         self.floating_hero_avatar_hidden = false;
@@ -1209,6 +1221,8 @@ impl ContextInspector {
         self.bot_identity_editing = false;
         self.avatar_editor_open = false;
         self.hero_avatar_hovered = false;
+        self.hovered_bot_profile_tab = None;
+        self.bot_profile_scroll_handle.set_offset(point(px(0.0), px(0.0)));
         self.floating_hero_avatar_hidden = false;
         self.pending_leave_chat = false;
         self.clear_copied_feedback();
@@ -2269,29 +2283,53 @@ impl Render for ContextInspector {
                     )
                 })
                 .child(
-                    div()
-                        .id("inspector-tab-scroll")
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .px(px(if is_floating { 16.0 } else { 15.0 }))
-                        .pt(px(if is_floating && !in_subpage {
-                            22.0
-                        } else if is_floating {
-                            14.0
-                        } else {
-                            16.0
-                        }))
-                        .pb(px(if is_floating { 22.0 } else { 28.0 }))
-                        .overflow_y_scroll()
-                        .child(body),
+                    if route == ContextInspectorRenderRoute::OpenBotBotSettingsRoot
+                        && subpage == InspectorSubpage::Main
+                    {
+                        div()
+                            .id("inspector-bot-profile-host")
+                            .flex_1()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .h_full()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(body)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("inspector-tab-scroll")
+                            .flex_1()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .px(px(if is_floating { 14.0 } else { 15.0 }))
+                            .pt(px(if is_floating && !in_subpage {
+                                20.0
+                            } else if is_floating {
+                                12.0
+                            } else {
+                                16.0
+                            }))
+                            .pb(px(if is_floating { 18.0 } else { 28.0 }))
+                            .overflow_y_scroll()
+                            .overflow_x_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(body)
+                            .into_any_element()
+                    },
                 )
                 .when(is_floating && !in_subpage, |el| {
+                    let close_top = if self.floating_card_compact { 10.0 } else { 12.0 };
                     el.child(
                         div()
                             .id("floating-profile-close-btn")
                             .cursor_pointer()
                             .absolute()
-                            .top(px(12.0))
+                            .top(px(close_top))
                             .right(px(12.0))
                             .w(px(28.0))
                             .h(px(28.0))

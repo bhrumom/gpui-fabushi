@@ -4798,15 +4798,51 @@ impl Render for AppShell {
             });
         }
         let use_unified_openbot_side_panel = shell_frame.right_drawer.use_unified_side_panel;
-        let workspace_avail_px = shell_frame.workspace_avail_px.max(456.0);
-        let panel_height_px = shell_frame.canvas_card_rect.height.max(480.0);
+        let effective_sidebar_hidden = sidebar_is_closed || shell_frame.sidebar_auto_hidden;
+        let effective_sidebar_compact =
+            (sidebar_is_compact || shell_frame.sidebar_auto_compact) && !effective_sidebar_hidden;
+        let effective_sidebar_w = shell_frame.sidebar_rect.width;
+        {
+            let desired_override = if !effective_sidebar_hidden
+                && show_chat_sidebar
+                && (effective_sidebar_w - sidebar_rendered_w).abs() > 0.5
+            {
+                Some(effective_sidebar_w)
+            } else {
+                None
+            };
+            let sb_r = self.sidebar.read(cx);
+            let need_sb_sync = sb_r.adaptive_compact_override != shell_frame.sidebar_auto_compact
+                || match (sb_r.adaptive_width_override, desired_override) {
+                    (Some(a), Some(b)) => (a - b).abs() > 0.5,
+                    (None, None) => false,
+                    _ => true,
+                };
+            if need_sb_sync {
+                self.sidebar.update(cx, |sb, _| {
+                    sb.adaptive_width_override = desired_override;
+                    sb.adaptive_compact_override = shell_frame.sidebar_auto_compact;
+                });
+            }
+        }
+        let canvas_card_w = shell_frame.canvas_card_rect.width;
+        let workspace_avail_px = if shell_frame.workspace_avail_px > 0.0 {
+            shell_frame.workspace_avail_px
+        } else {
+            800.0
+        };
+        let panel_height_px = shell_frame.canvas_card_rect.height.max(260.0);
         let unified_maximized = shell_frame.right_drawer.unified_maximized;
         let full_view_showing_bot =
             unified_maximized && self.bot_fusion.side_panel.full_view_showing_bot;
         let show_chat_pane = !unified_maximized || full_view_showing_bot;
         let show_side_panel_pane = use_unified_openbot_side_panel && !full_view_showing_bot;
-        let right_panel_slot_w = shell_frame.right_drawer.slot_width_px;
         let active_side_panel_w = shell_frame.side_panel_rect.width;
+        let right_panel_slot_w = if unified_maximized {
+            workspace_avail_px
+        } else {
+            active_side_panel_w
+        };
         let want_compact_stage = unified_maximized
             && !full_view_showing_bot
             && self.bot_fusion.side_panel.full_view_bot_dock_mode
@@ -4857,10 +4893,34 @@ impl Render for AppShell {
         } else {
             self.stage.read(cx).effective_stage_width()
         };
+        let chat_col_h = if shell_frame.stage_column_rect.height > 0.0 {
+            shell_frame.stage_column_rect.height
+        } else {
+            panel_height_px
+        };
         let profile_motion_frame = self
             .bot_fusion
             .profile_card_motion
-            .compute_frame(chat_col_w, std::time::Instant::now());
+            .compute_frame_for_viewport(
+                chat_col_w,
+                chat_col_h,
+                !hide_composer,
+                std::time::Instant::now(),
+            );
+        {
+            let insp_r = self.inspector.read(cx);
+            if (insp_r.floating_card_width_px - profile_motion_frame.card_width_px).abs() > 0.5
+                || (insp_r.floating_card_height_px - profile_motion_frame.card_height_px).abs()
+                    > 0.5
+                || insp_r.floating_card_compact != profile_motion_frame.compact_card
+            {
+                self.inspector.update(cx, |insp, _| {
+                    insp.floating_card_width_px = profile_motion_frame.card_width_px;
+                    insp.floating_card_height_px = profile_motion_frame.card_height_px;
+                    insp.floating_card_compact = profile_motion_frame.compact_card;
+                });
+            }
+        }
         if self.bot_fusion.profile_card_motion.is_animating() {
             window.request_animation_frame();
         }
@@ -4870,6 +4930,8 @@ impl Render for AppShell {
                 self.render_unified_openbot_side_panel(
                     &pal,
                     workspace_avail_px,
+                    active_side_panel_w,
+                    unified_maximized,
                     panel_height_px,
                     cx,
                 )
@@ -4984,7 +5046,7 @@ impl Render for AppShell {
                 )
             })
             .when(show_chat_sidebar, |row| {
-                row.when(!sidebar_is_closed, |r| r.child(self.sidebar.clone()))
+                row.when(!effective_sidebar_hidden, |r| r.child(self.sidebar.clone()))
                     .when(show_chat_pane, |r| {
                         let is_dark_shell = pal.mode.is_dark();
                         let card_surface_bg: Rgba = if is_dark_shell {
@@ -5079,12 +5141,13 @@ impl Render for AppShell {
                                 .when(show_floating_profile_card, |el| {
                                     let edge = profile_motion_frame.edge_inset_px;
                                     let card_w = profile_motion_frame.card_width_px;
+                                    let card_h = profile_motion_frame.card_height_px;
                                     let right_px = edge - profile_motion_frame.card_slide_x;
                                     let profile_card = div()
                                         .id("muse-floating-profile-card")
                                         .absolute()
                                         .top(px(edge))
-                                        .bottom(px(edge))
+                                        .h(px(card_h))
                                         .right(px(right_px))
                                         .w(px(card_w))
                                         .rounded(px(18.0))
@@ -5127,6 +5190,7 @@ impl Render for AppShell {
                                 .when(show_closing_card_ghost, |el| {
                                     let edge = profile_motion_frame.edge_inset_px;
                                     let card_w = profile_motion_frame.card_width_px;
+                                    let card_h = profile_motion_frame.card_height_px;
                                     let right_px = edge - profile_motion_frame.card_slide_x;
                                     el.child(
                                         deferred(
@@ -5134,7 +5198,7 @@ impl Render for AppShell {
                                                 .id("muse-floating-profile-closing-ghost")
                                                 .absolute()
                                                 .top(px(edge))
-                                                .bottom(px(edge))
+                                                .h(px(card_h))
                                                 .right(px(right_px))
                                                 .w(px(card_w))
                                                 .rounded(px(18.0))
@@ -5168,13 +5232,75 @@ impl Render for AppShell {
             }))
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                 let mut changed = false;
+                let mouse_x = f32::from(ev.position.x);
+                if this.sidebar.read(cx).is_resizing {
+                    use crate::views::app_shell::shell_bot_fusion::{
+                        SIDE_PANEL_ADAPTIVE_MIN_WIDTH_PX, THREE_COL_STAGE_MIN_WIDTH_PX,
+                    };
+                    use crate::views::chat_sidebar::{
+                        OPENBOT_SIDEBAR_COMPACT_WIDTH, OPENBOT_SIDEBAR_MAX_WIDTH,
+                    };
+                    let right_open = this.is_unified_side_panel_open();
+                    let right_maxed = this.bot_fusion.side_panel.state.maximized;
+                    let safe_canvas_w = if canvas_card_w.is_finite() && canvas_card_w > 0.0 {
+                        canvas_card_w
+                    } else {
+                        1200.0
+                    };
+                    let max_sb_w = if right_open && !right_maxed {
+                        (safe_canvas_w
+                            - THREE_COL_STAGE_MIN_WIDTH_PX
+                            - SIDE_PANEL_ADAPTIVE_MIN_WIDTH_PX)
+                            .clamp(OPENBOT_SIDEBAR_COMPACT_WIDTH, OPENBOT_SIDEBAR_MAX_WIDTH)
+                    } else if right_open && right_maxed {
+                        (safe_canvas_w - SIDE_PANEL_ADAPTIVE_MIN_WIDTH_PX)
+                            .clamp(OPENBOT_SIDEBAR_COMPACT_WIDTH, OPENBOT_SIDEBAR_MAX_WIDTH)
+                    } else {
+                        (safe_canvas_w - THREE_COL_STAGE_MIN_WIDTH_PX)
+                            .clamp(OPENBOT_SIDEBAR_COMPACT_WIDTH, OPENBOT_SIDEBAR_MAX_WIDTH)
+                    };
+                    let mut new_sb_w_opt = None;
+                    this.sidebar.update(cx, |sb, scx| {
+                        if let Some(start_x) = sb.resize_drag_start_x {
+                            let dx = mouse_x - start_x;
+                            let candidate = (sb.resize_start_width + dx).min(max_sb_w);
+                            if sb.has_leading_app_sidebar && sb.palette.is_apple_style() {
+                                sb.apply_openbot_drag_width(candidate);
+                                new_sb_w_opt = Some(sb.rendered_sidebar_width());
+                            } else {
+                                sb.set_width(candidate);
+                                new_sb_w_opt = Some(sb.width);
+                            }
+                            scx.notify();
+                        }
+                    });
+                    if let Some(new_sb_w) = new_sb_w_opt {
+                        if right_open && !right_maxed {
+                            let rem_for_stage_and_right = (safe_canvas_w - new_sb_w).max(0.0);
+                            if rem_for_stage_and_right - this.bot_fusion.side_panel.state.width_px
+                                < THREE_COL_STAGE_MIN_WIDTH_PX
+                            {
+                                let yielded_right = (rem_for_stage_and_right
+                                    - THREE_COL_STAGE_MIN_WIDTH_PX)
+                                    .max(SIDE_PANEL_ADAPTIVE_MIN_WIDTH_PX);
+                                this.bot_fusion.side_panel.state.width_px = yielded_right;
+                            }
+                        }
+                        changed = true;
+                    }
+                }
                 if this.bot_fusion.side_panel.is_resizing_width {
-                    if let Some(start_x) = this.bot_fusion.side_panel.resize_drag_start_x {
-                        let delta_x = f32::from(ev.position.x) - start_x;
-                        let target_w = this.bot_fusion.side_panel.resize_start_width - delta_x;
-                        this.bot_fusion
-                            .side_panel
-                            .clamp_width_for_workspace(target_w, workspace_avail_px);
+                    if let Some(outcome) = this
+                        .bot_fusion
+                        .side_panel
+                        .apply_width_drag(mouse_x, workspace_avail_px)
+                    {
+                        if outcome
+                            == crate::views::app_shell::shell_bot_fusion::SidePanelWidthDragOutcome::EnteredFullView
+                        {
+                            this.cancel_floating_profile_card_immediately(cx);
+                            this.sync_unified_side_panel_flags(cx);
+                        }
                         changed = true;
                     }
                 }
@@ -5197,13 +5323,27 @@ impl Render for AppShell {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    let mut changed = false;
+                    if this.sidebar.read(cx).is_resizing {
+                        this.sidebar.update(cx, |sb, scx| {
+                            sb.is_resizing = false;
+                            sb.resize_drag_start_x = None;
+                            sb.pending_persist_openbot_width = true;
+                            scx.notify();
+                        });
+                        changed = true;
+                    }
                     if this.bot_fusion.side_panel.is_resizing_width
                         || this.bot_fusion.side_panel.is_resizing_split
                     {
                         this.bot_fusion.side_panel.is_resizing_width = false;
                         this.bot_fusion.side_panel.resize_drag_start_x = None;
+                        this.bot_fusion.side_panel.resize_pull_overshoot_px = 0.0;
                         this.bot_fusion.side_panel.is_resizing_split = false;
                         this.bot_fusion.side_panel.split_drag_start_y = None;
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 }),
@@ -5486,10 +5626,10 @@ impl Render for AppShell {
                                     .pb(px(shell_frame.workspace_margin_px))
                             })
                             .when(shell_frame.top_chrome_visible && !is_browser_full_view, |el| {
-                                let topbar_slot_w = if sidebar_is_closed {
+                                let topbar_slot_w = if effective_sidebar_hidden {
                                     shell_frame.top_row_tabs_start_px
                                 } else {
-                                    sidebar_rendered_w.max(88.0)
+                                    effective_sidebar_w.max(88.0)
                                 };
                                 el.child(
                                     div()
@@ -5509,8 +5649,8 @@ impl Render for AppShell {
                                                     .child(render_openbot_sidebar_topbar(
                                                         sidebar_can_back,
                                                         sidebar_can_forward,
-                                                        sidebar_is_compact && !sidebar_is_closed,
-                                                        sidebar_is_closed,
+                                                        effective_sidebar_compact,
+                                                        effective_sidebar_hidden,
                                                         &pal,
                                                         cx,
                                                         |this, cx| this.navigate_chat_history(-1, cx),
@@ -5603,7 +5743,7 @@ impl Render for AppShell {
                                                 pending_model_badge: st_extra.3.as_deref(),
                                                 reduced_motion: st_extra.4,
                                                 window_glass: st_extra.5,
-                                                sidebar_closed: sidebar_is_closed,
+                                                sidebar_closed: effective_sidebar_hidden,
                                                 topbar_controls_right_edge_px: topbar_slot_w,
                                                 message_ttl_seconds: st_snap.22,
                                             };

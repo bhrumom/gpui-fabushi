@@ -411,6 +411,10 @@ pub struct ChatSidebar {
     pub pending_open_new_group: bool,
     pub pending_open_new_folder: bool,
     pub pending_persist_openbot_width: bool,
+    /// Transient adaptive width override computed by `AppShell` when the window shrinks (never mutates user prefs).
+    pub adaptive_width_override: Option<f32>,
+    /// Transient compact-rail override computed by `AppShell` on tight 3-column windows (never mutates user prefs).
+    pub adaptive_compact_override: bool,
 }
 
 /// Atomic JSON filename for persisted OpenBot `ChatSidebar` width & collapse state.
@@ -537,6 +541,8 @@ impl ChatSidebar {
             pending_open_new_group: false,
             pending_open_new_folder: false,
             pending_persist_openbot_width: false,
+            adaptive_width_override: None,
+            adaptive_compact_override: false,
         }
     }
 

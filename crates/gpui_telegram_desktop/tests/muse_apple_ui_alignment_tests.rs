@@ -17,25 +17,36 @@ use fabushi_remote_engine::terminal::pty_os::SpawnedPty;
 use gpui::{App, AppContext, Application, Entity};
 use gpui_telegram_client::{ClientConfig, TelegramClient};
 use gpui_telegram_desktop::theme::{TdesktopThemeMode, TdesktopThemePalette, TelegramAssetSource};
+use gpui_telegram_desktop::views::app_shell::openbot_shell_layout::{
+    OpenBotShellFrameInput, compute_openbot_shell_frame_layout,
+};
 use gpui_telegram_desktop::views::app_shell::shell_bot_fusion::{
-    FullViewBotDockMode, OpenBotRightSidePanelState, PROFILE_CARD_DEFAULT_WIDTH_PX,
-    PROFILE_CARD_EDGE_INSET_PX, PROFILE_CLOSE_ANIM_MS, PROFILE_HEADER_AVATAR_PX,
+    FullViewBotDockMode, OpenBotRightSidePanelState, PROFILE_CARD_COMPACT_HEIGHT_THRESHOLD_PX,
+    PROFILE_CARD_DEFAULT_WIDTH_PX, PROFILE_CARD_EDGE_INSET_PX, PROFILE_CARD_MAX_HEIGHT_PX,
+    PROFILE_CLOSE_ANIM_MS, PROFILE_COMPACT_AVATAR_PX, PROFILE_HEADER_AVATAR_PX,
     PROFILE_HEADER_AVATAR_TOP_Y, PROFILE_HERO_AVATAR_PX, PROFILE_HERO_AVATAR_TOP_OFFSET_IN_CARD,
     PROFILE_OPEN_ANIM_MS, ProfileAvatarSnapshot, ProfileCardMotionPhase, ProfileCardMotionState,
-    WorkspaceCustomTabKind, resolve_local_interactive_shell, resolve_user_home_dir,
+    SIDE_PANEL_ADAPTIVE_MIN_WIDTH_PX, SIDE_PANEL_FULLSCREEN_PULL_THRESHOLD_PX,
+    SidePanelWidthDragOutcome, THREE_COL_STAGE_MIN_WIDTH_PX, WorkspaceCustomTabKind,
+    compute_profile_card_dimensions, resolve_local_interactive_shell, resolve_user_home_dir,
 };
 use gpui_telegram_desktop::views::canonical_composer::CanonicalComposer;
+use gpui_telegram_desktop::views::chat_sidebar::OPENBOT_SIDEBAR_COMPACT_WIDTH;
 use gpui_telegram_desktop::views::context_inspector::{
     ContextInspector, ContextInspectorRenderRoute,
 };
 use gpui_telegram_desktop::views::conversation_stage::{
     ConversationStage, DeliveryStatus, MessageContent, MessageDirection, MessageItemModel,
 };
-use gpui_telegram_desktop::views::drawer::bot_computer_inspector::compute_openbot_bot_settings_layout;
+use gpui_telegram_desktop::views::drawer::bot_computer_inspector::{
+    bot_profile_category_tab_label, compute_openbot_bot_settings_layout,
+};
 use gpui_telegram_desktop::views::drawer::inspector_tabs::{
     OpenBotInspectorAction, OpenBotSettingsSubpage,
 };
-use gpui_telegram_desktop::views::openbot::side_panel::SidePanelPaneKind;
+use gpui_telegram_desktop::views::openbot::side_panel::{
+    SETTINGS_PANEL_DEFAULT, SidePanelPaneKind,
+};
 use gpui_telegram_desktop::views::remote_terminal_view::RemoteTerminalView;
 use gpui_telegram_desktop::views::shell::AppShell;
 use gpui_telegram_desktop::views::stage::stage_bars::{
@@ -712,6 +723,9 @@ fn dispatch_muse_headless_target(target: &str) -> ! {
                         }
                         "test_v2027_headless_reply_button_composer_flow_and_beside_actions_e2e" => {
                             body_v2027_headless_reply_and_beside_actions_e2e(cx);
+                        }
+                        "test_v2030_headless_bot_profile_tabs_compact_and_drag_fullscreen_e2e" => {
+                            body_v2030_headless_bot_profile_tabs_compact_and_drag_fullscreen_e2e(cx);
                         }
                         other => panic!("unknown muse headless target: {other}"),
                     }
@@ -1587,6 +1601,289 @@ fn body_v2027_headless_reply_and_beside_actions_e2e(cx: &mut App) {
     assert_eq!(attached_reply.message_id, 5001);
     assert_eq!(attached_reply.sender_name, "Muse");
     assert_eq!(attached_reply.snippet, "第一行摘要内容");
+}
+
+#[test]
+fn test_v2030_bot_profile_dot_sizing_compact_transform_and_category_tooltips() {
+    let dark = TdesktopThemePalette::build_openbot(TdesktopThemeMode::Night, 0, 15, 16);
+
+    // 1. Tall desktop viewport (`image_2.png`): 304 x 612px floating card sitting cleanly above composer.
+    let (w_tall, h_tall, compact_tall) = compute_profile_card_dimensions(720.0, 780.0, true);
+    assert_eq!(w_tall, PROFILE_CARD_DEFAULT_WIDTH_PX);
+    assert_eq!(w_tall, 304.0);
+    assert_eq!(h_tall, PROFILE_CARD_MAX_HEIGHT_PX);
+    assert_eq!(h_tall, 612.0);
+    assert!(!compact_tall, "tall card must use normal pinned-hero layout");
+
+    // 2. Shorter window (`image_7.png`, `image_9.png`): card height shrinks cleanly above composer & switches to compact mode.
+    let (w_short, h_short, compact_short) = compute_profile_card_dimensions(420.0, 540.0, true);
+    assert_eq!(w_short, PROFILE_CARD_DEFAULT_WIDTH_PX);
+    assert!(
+        h_short < PROFILE_CARD_COMPACT_HEIGHT_THRESHOLD_PX,
+        "shorter window must reduce card height below compact threshold, got {h_short}"
+    );
+    assert!(
+        h_short <= 540.0 - 86.0,
+        "floating card must preserve bottom composer clearance"
+    );
+    assert!(compact_short, "short card must transform into compact shrunk-avatar scrollable mode");
+
+    // 3. Avatar flight target adapts smoothly between normal hero (72px centered) and compact header (34px left).
+    let mut motion = ProfileCardMotionState::default();
+    let t0 = Instant::now();
+    motion.begin_open(sample_bot_snapshot(888, "Dot"), t0);
+    let t_done = t0 + Duration::from_millis(PROFILE_OPEN_ANIM_MS + 10);
+    assert!(motion.finish_if_due(t_done));
+
+    let f_normal = motion.compute_frame_for_viewport(720.0, 780.0, true, t_done);
+    assert!(!f_normal.compact_card);
+    assert!((f_normal.avatar_size_px - PROFILE_HERO_AVATAR_PX).abs() < 0.01);
+    assert!((f_normal.card_height_px - PROFILE_CARD_MAX_HEIGHT_PX).abs() < 0.01);
+
+    let f_compact = motion.compute_frame_for_viewport(420.0, 520.0, true, t_done);
+    assert!(f_compact.compact_card);
+    assert!(
+        (f_compact.avatar_size_px - PROFILE_COMPACT_AVATAR_PX).abs() < 0.01,
+        "compact card must shrink avatar to PROFILE_COMPACT_AVATAR_PX"
+    );
+    assert!(
+        f_compact.avatar_center_x < f_normal.avatar_center_x,
+        "compact shrunk avatar docks on left side of compact header"
+    );
+
+    // 4. ContextInspector layout snapshot reflects shrunk avatar in compact mode and resets hover tooltip cleanly.
+    let mut insp = ContextInspector::new();
+    insp.is_open = true;
+    insp.floating_card_mode = true;
+    insp.profile.is_bot = true;
+    insp.profile.name = "Dot".to_string();
+    assert_eq!(
+        compute_openbot_bot_settings_layout(&insp, &dark).hero_avatar_px,
+        PROFILE_HERO_AVATAR_PX
+    );
+    insp.floating_card_compact = true;
+    assert_eq!(
+        compute_openbot_bot_settings_layout(&insp, &dark).hero_avatar_px,
+        PROFILE_COMPACT_AVATAR_PX
+    );
+
+    // 5. Category button hover tooltip labels (zh-CN & en) match Muse spec (`image_4.png`).
+    assert_eq!(bot_profile_category_tab_label(0, "zh-CN"), "动态");
+    assert_eq!(bot_profile_category_tab_label(1, "zh-CN"), "权限与设置");
+    assert_eq!(bot_profile_category_tab_label(2, "zh-CN"), "身份与记忆");
+    assert_eq!(bot_profile_category_tab_label(0, "en"), "Activity");
+    assert_eq!(bot_profile_category_tab_label(1, "en"), "Permissions");
+    assert_eq!(bot_profile_category_tab_label(2, "en"), "Identity");
+
+    insp.hovered_bot_profile_tab = Some(1);
+    insp.close();
+    assert_eq!(insp.hovered_bot_profile_tab, None);
+    insp.hovered_bot_profile_tab = Some(2);
+    insp.clear_peer_facts();
+    assert_eq!(insp.hovered_bot_profile_tab, None);
+}
+
+#[test]
+fn test_v2030_three_column_adaptive_layout_and_drag_left_to_fullscreen() {
+    let dark = TdesktopThemePalette::build_openbot(TdesktopThemeMode::Night, 0, 15, 16);
+
+    // Exact 3-col middle column minimum width = Bot Profile card (304px) + 2 * 10px edge insets = 324px (`image_5.png`).
+    assert_eq!(
+        THREE_COL_STAGE_MIN_WIDTH_PX,
+        PROFILE_CARD_DEFAULT_WIDTH_PX + PROFILE_CARD_EDGE_INSET_PX * 2.0
+    );
+    assert_eq!(THREE_COL_STAGE_MIN_WIDTH_PX, 324.0);
+
+    // 1. Across all 3-column window widths (`1440`, `1040`, `960`, `860`, `780`, `700`), middle pane NEVER crushes below 324px (`image_8.png` fixed!).
+    for vw in [1440.0_f32, 1040.0, 960.0, 860.0, 780.0, 700.0] {
+        let mut inp = OpenBotShellFrameInput::desktop_default(vw, 800.0, dark);
+        inp.unified_side_panel_open = true;
+        inp.unified_side_panel_width_px = SETTINGS_PANEL_DEFAULT;
+        let f = compute_openbot_shell_frame_layout(&inp);
+        assert!(!f.right_drawer.unified_maximized, "vw={vw} should remain in split view");
+        assert!(
+            f.stage_column_rect.width >= THREE_COL_STAGE_MIN_WIDTH_PX - 0.01,
+            "vw={vw}: middle stage width {} must be >= Bot Profile card minimum {}",
+            f.stage_column_rect.width,
+            THREE_COL_STAGE_MIN_WIDTH_PX
+        );
+        assert!(
+            f.side_panel_rect.width >= SIDE_PANEL_ADAPTIVE_MIN_WIDTH_PX - 0.01,
+            "vw={vw}: right side panel width {} must stay >= {}",
+            f.side_panel_rect.width,
+            SIDE_PANEL_ADAPTIVE_MIN_WIDTH_PX
+        );
+    }
+
+    // 2. At `780px` (`image_8.png` width), sidebar automatically compacts to 88px rail instead of crushing chat.
+    let mut inp_780 = OpenBotShellFrameInput::desktop_default(780.0, 800.0, dark);
+    inp_780.unified_side_panel_open = true;
+    inp_780.unified_side_panel_width_px = SETTINGS_PANEL_DEFAULT;
+    let f_780 = compute_openbot_shell_frame_layout(&inp_780);
+    assert!(f_780.sidebar_auto_compact);
+    assert_eq!(f_780.sidebar_rect.width, OPENBOT_SIDEBAR_COMPACT_WIDTH);
+    assert!(f_780.stage_column_rect.width >= THREE_COL_STAGE_MIN_WIDTH_PX);
+
+    // 3. At `600px` (too narrow for middle 324 + right 300), right tab panel auto-promotes into Full View.
+    let mut inp_600 = OpenBotShellFrameInput::desktop_default(600.0, 800.0, dark);
+    inp_600.unified_side_panel_open = true;
+    inp_600.unified_side_panel_width_px = SETTINGS_PANEL_DEFAULT;
+    let f_600 = compute_openbot_shell_frame_layout(&inp_600);
+    assert!(f_600.right_drawer.unified_maximized);
+    assert!(f_600.sidebar_auto_hidden);
+    assert_eq!(f_600.side_panel_rect.width, 600.0);
+
+    // 4. Interactive leftward drag past middle column minimum enters Full View (`image_5.png` -> `image_6.png`)
+    //    and exiting Full View restores the pre-drag split width cleanly.
+    let mut sp = OpenBotRightSidePanelState::default();
+    sp.open_new_tab_page();
+    let ws_avail = 960.0_f32;
+    let split_max = ws_avail - THREE_COL_STAGE_MIN_WIDTH_PX; // 636px
+    sp.is_resizing_width = true;
+    sp.resize_drag_start_x = Some(600.0);
+    sp.resize_start_width = 400.0;
+
+    // Drag left 180px -> right panel grows from 400 -> 580px (middle = 380px >= 324px)
+    let r1 = sp.apply_width_drag(420.0, ws_avail);
+    assert_eq!(
+        r1,
+        Some(SidePanelWidthDragOutcome::Resized {
+            width_px: 580.0,
+            pull_overshoot_px: 0.0,
+        })
+    );
+    assert!(!sp.state.maximized);
+
+    // Drag left past middle min by 30px (< 64px threshold) -> clamps right panel at 636px (middle = exact 324px!) and reports overshoot
+    let x_at_max = 600.0 - (split_max - 400.0);
+    let r2 = sp.apply_width_drag(x_at_max - 30.0, ws_avail);
+    assert_eq!(
+        r2,
+        Some(SidePanelWidthDragOutcome::Resized {
+            width_px: split_max,
+            pull_overshoot_px: 30.0,
+        })
+    );
+    assert!(!sp.state.maximized);
+    assert_eq!(sp.resize_pull_overshoot_px, 30.0);
+
+    // Continue dragging left past the 64px pull threshold -> promotes to Full View!
+    let r3 = sp.apply_width_drag(
+        x_at_max - SIDE_PANEL_FULLSCREEN_PULL_THRESHOLD_PX - 2.0,
+        ws_avail,
+    );
+    assert_eq!(r3, Some(SidePanelWidthDragOutcome::EnteredFullView));
+    assert!(sp.state.maximized);
+    assert!(!sp.is_resizing_width);
+    assert_eq!(sp.resize_pull_overshoot_px, 0.0);
+    assert_eq!(sp.pre_fullscreen_width_px, Some(400.0));
+
+    // Exiting Full View restores the pre-drag split width (400px) cleanly!
+    sp.exit_full_view();
+    assert!(!sp.state.maximized);
+    assert!(sp.state.open);
+    assert_eq!(sp.state.width_px, 400.0);
+}
+
+#[test]
+fn test_v2030_headless_bot_profile_tabs_compact_and_drag_fullscreen_e2e() {
+    run_muse_headless_subprocess(
+        "test_v2030_headless_bot_profile_tabs_compact_and_drag_fullscreen_e2e",
+    );
+}
+
+fn body_v2030_headless_bot_profile_tabs_compact_and_drag_fullscreen_e2e(cx: &mut App) {
+    let mut cfg = ClientConfig::default();
+    cfg.server_url = "http://127.0.0.1:9".to_string();
+    let client = Arc::new(TelegramClient::new(cfg));
+    let _rt = client.runtime().enter();
+
+    let shell: Entity<AppShell> = cx.new(|cx| {
+        let mut s = AppShell::new_with_client(client.clone(), cx);
+        s.is_authenticated = true;
+        s
+    });
+
+    let stage_ent = shell.read(cx).stage.clone();
+    let insp_ent = shell.read(cx).inspector.clone();
+
+    let bot_dto = FabushiBotSummaryDto {
+        bot_user_id: 9028,
+        owner_user_id: 42,
+        agent_id: "fabushi-11".to_string(),
+        username: "bot_11_bot".to_string(),
+        display_name: "11".to_string(),
+        title: "Fabushi Agent".to_string(),
+        description: "Assistant with routines, rules, and memory".to_string(),
+        avatar_shape: "squircle".to_string(),
+        avatar_color: "#7C3AED".to_string(),
+        preferred_model: "gpt-6.2-sol-healthcare".to_string(),
+        companion_chat_id: Some(928),
+        ..Default::default()
+    };
+
+    shell.update(cx, |s, scx| {
+        s.miniapps.fabushi_bots.push(bot_dto.clone());
+        s.sidebar.update(scx, |sb, sbcx| {
+            sb.append_plush_bot_dialog(928, "11", "fabushi-11", "squircle", "#7C3AED");
+            sb.active_chat_id = Some(928);
+            sbcx.notify();
+        });
+        s.stage.update(scx, |st, stcx| {
+            st.set_chat(928, "11", "online", "11", 0x7C3AED);
+            st.is_bot_chat = true;
+            st.set_active_fabushi_bot(Some(bot_dto.clone()));
+            stcx.notify();
+        });
+        s.inspector.update(scx, |insp, icx| {
+            insp.profile.is_bot = true;
+            insp.profile.is_viewer_owner = true;
+            insp.profile.bot_id = 9028;
+            insp.profile.name = "11".to_string();
+            insp.profile.username = "@bot_11_bot".to_string();
+            insp.set_active_fabushi_bot(Some(bot_dto.clone()));
+            icx.notify();
+        });
+    });
+
+    // 1. Open Bot Profile card and right side panel simultaneously (3-column coexistence)
+    stage_ent.update(cx, |st, scx| {
+        st.handle_topbar_action(TopBarUiAction::ToggleProfilePopover, scx);
+    });
+    assert!(insp_ent.read(cx).is_open && insp_ent.read(cx).floating_card_mode);
+
+    // 2. Switch across all 3 categories + hover tooltips + compact mode toggle cleanly
+    insp_ent.update(cx, |insp, icx| {
+        for tab in [0_u8, 1, 2, 0] {
+            insp.hovered_bot_profile_tab = Some(tab);
+            insp.bot_profile_card_tab = tab;
+            insp.bot_profile_scroll_handle
+                .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
+            icx.notify();
+        }
+        insp.floating_card_compact = true;
+        insp.floating_card_height_px = 440.0;
+        icx.notify();
+        assert_eq!(insp.hovered_bot_profile_tab, Some(0));
+    });
+
+    // 3. Open right tab panel and drag left past middle minimum -> enters Full View & closes floating profile card cleanly
+    shell.update(cx, |s, scx| {
+        s.bot_fusion.side_panel.open_new_tab_page();
+        s.bot_fusion.side_panel.is_resizing_width = true;
+        s.bot_fusion.side_panel.resize_drag_start_x = Some(700.0);
+        s.bot_fusion.side_panel.resize_start_width = 360.0;
+        let ws = 900.0_f32;
+        let split_max = ws - THREE_COL_STAGE_MIN_WIDTH_PX;
+        let pull_x = 700.0 - (split_max - 360.0) - SIDE_PANEL_FULLSCREEN_PULL_THRESHOLD_PX - 10.0;
+        let outcome = s.bot_fusion.side_panel.apply_width_drag(pull_x, ws);
+        assert_eq!(outcome, Some(SidePanelWidthDragOutcome::EnteredFullView));
+        s.cancel_floating_profile_card_immediately(scx);
+        s.sync_unified_side_panel_flags(scx);
+        assert!(s.bot_fusion.side_panel.state.maximized);
+    });
+    assert!(!insp_ent.read(cx).is_open);
+    assert!(!stage_ent.read(cx).profile_popover_open);
 }
 
 

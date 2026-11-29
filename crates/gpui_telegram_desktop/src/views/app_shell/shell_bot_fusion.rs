@@ -163,6 +163,10 @@ pub struct OpenBotRightSidePanelState {
     pub is_resizing_width: bool,
     pub resize_drag_start_x: Option<f32>,
     pub resize_start_width: f32,
+    /// Pixels pulled further left after the middle conversation column hit its Bot-Profile minimum width.
+    pub resize_pull_overshoot_px: f32,
+    /// Saved split width captured before drag-entering Full View so exiting restores a balanced 3-col split.
+    pub pre_fullscreen_width_px: Option<f32>,
     pub is_resizing_split: bool,
     pub split_drag_start_y: Option<f32>,
     pub split_start_share: f64,
@@ -204,6 +208,8 @@ impl Default for OpenBotRightSidePanelState {
             is_resizing_width: false,
             resize_drag_start_x: None,
             resize_start_width: SETTINGS_PANEL_DEFAULT,
+            resize_pull_overshoot_px: 0.0,
+            pre_fullscreen_width_px: None,
             is_resizing_split: false,
             split_drag_start_y: None,
             split_start_share: 0.45,
@@ -242,6 +248,8 @@ impl OpenBotRightSidePanelState {
         self.split_bottom_pane = None;
         self.is_resizing_width = false;
         self.resize_drag_start_x = None;
+        self.resize_pull_overshoot_px = 0.0;
+        self.pre_fullscreen_width_px = None;
         self.is_resizing_split = false;
         self.split_drag_start_y = None;
         self.add_menu_open = false;
@@ -387,6 +395,12 @@ impl OpenBotRightSidePanelState {
         self.full_view_showing_bot = false;
         self.full_view_bot_dock_mode = FullViewBotDockMode::ComposerBar;
         self.full_view_btn_hovered = false;
+        self.resize_pull_overshoot_px = 0.0;
+        if let Some(prev_w) = self.pre_fullscreen_width_px.take() {
+            if prev_w.is_finite() {
+                self.state.width_px = prev_w.clamp(SIDE_PANEL_ADAPTIVE_MIN_WIDTH_PX, SETTINGS_PANEL_MAX);
+            }
+        }
     }
 
     pub fn set_full_view_bot_dock_mode(&mut self, mode: FullViewBotDockMode) {
@@ -561,14 +575,24 @@ impl OpenBotRightSidePanelState {
         true
     }
 
-    pub fn clamp_width_for_workspace(&mut self, requested_px: f32, workspace_avail_px: f32) -> f32 {
-        let upper = if workspace_avail_px.is_finite() && workspace_avail_px > 0.0 {
-            let max_by_vp =
-                (workspace_avail_px - CONVERSATION_PANEL_MIN).max(SETTINGS_PANEL_DEFAULT);
-            SETTINGS_PANEL_MAX.min(max_by_vp)
-        } else {
+    /// Resolves `(min_right_w, max_right_w)` in split view while preserving at least
+    /// `THREE_COL_STAGE_MIN_WIDTH_PX` (the Bot Profile card width + edge insets) for the middle pane.
+    pub fn split_width_bounds(&self, workspace_avail_px: f32) -> (f32, f32) {
+        if !workspace_avail_px.is_finite() || workspace_avail_px <= 0.0 {
+            return (SETTINGS_PANEL_DEFAULT, SETTINGS_PANEL_DEFAULT);
+        }
+        let min_w = if workspace_avail_px >= THREE_COL_STAGE_MIN_WIDTH_PX + SETTINGS_PANEL_DEFAULT {
             SETTINGS_PANEL_DEFAULT
+        } else {
+            SIDE_PANEL_ADAPTIVE_MIN_WIDTH_PX
         };
+        let max_by_vp = (workspace_avail_px - THREE_COL_STAGE_MIN_WIDTH_PX).max(min_w);
+        let upper = SETTINGS_PANEL_MAX.min(max_by_vp);
+        (min_w, upper)
+    }
+
+    pub fn clamp_width_for_workspace(&mut self, requested_px: f32, workspace_avail_px: f32) -> f32 {
+        let (min_w, upper) = self.split_width_bounds(workspace_avail_px);
         let candidate = if requested_px.is_finite() {
             requested_px
         } else if self.state.width_px.is_finite() {
@@ -576,8 +600,60 @@ impl OpenBotRightSidePanelState {
         } else {
             SETTINGS_PANEL_DEFAULT
         };
-        self.state.width_px = candidate.clamp(SETTINGS_PANEL_DEFAULT, upper);
+        self.state.width_px = candidate.clamp(min_w, upper);
         self.state.width_px
+    }
+
+    /// Processes a horizontal pointer drag on the middle/right divider.
+    /// Keeps the middle conversation column at least `THREE_COL_STAGE_MIN_WIDTH_PX` (the Bot Profile
+    /// card size); if the user continues pulling left by at least `SIDE_PANEL_FULLSCREEN_PULL_THRESHOLD_PX`,
+    /// automatically promotes the right tab panel into Full View (`image_5.png` -> `image_6.png`).
+    pub fn apply_width_drag(
+        &mut self,
+        current_mouse_x: f32,
+        workspace_avail_px: f32,
+    ) -> Option<SidePanelWidthDragOutcome> {
+        if !self.is_resizing_width || !current_mouse_x.is_finite() {
+            return None;
+        }
+        let start_x = self.resize_drag_start_x?;
+        let delta_x = current_mouse_x - start_x;
+        let requested_w = self.resize_start_width - delta_x;
+        let (min_w, split_max) = self.split_width_bounds(workspace_avail_px);
+        let stage_overshoot = THREE_COL_STAGE_MIN_WIDTH_PX - (workspace_avail_px - requested_w);
+        if workspace_avail_px.is_finite()
+            && workspace_avail_px > 0.0
+            && requested_w > split_max
+            && stage_overshoot > 0.0
+        {
+            let overshoot = stage_overshoot;
+            if overshoot >= SIDE_PANEL_FULLSCREEN_PULL_THRESHOLD_PX {
+                let restore_w = if self.resize_start_width.is_finite() {
+                    self.resize_start_width.clamp(min_w, split_max)
+                } else {
+                    SETTINGS_PANEL_DEFAULT.clamp(min_w, split_max)
+                };
+                self.pre_fullscreen_width_px = Some(restore_w);
+                self.state.width_px = restore_w;
+                self.enter_full_view();
+                self.is_resizing_width = false;
+                self.resize_drag_start_x = None;
+                self.resize_pull_overshoot_px = 0.0;
+                return Some(SidePanelWidthDragOutcome::EnteredFullView);
+            }
+            self.state.width_px = split_max;
+            self.resize_pull_overshoot_px = overshoot;
+            return Some(SidePanelWidthDragOutcome::Resized {
+                width_px: split_max,
+                pull_overshoot_px: overshoot,
+            });
+        }
+        self.resize_pull_overshoot_px = 0.0;
+        let clamped = self.clamp_width_for_workspace(requested_w, workspace_avail_px);
+        Some(SidePanelWidthDragOutcome::Resized {
+            width_px: clamped,
+            pull_overshoot_px: 0.0,
+        })
     }
 
     pub fn compute_header_layout(
@@ -592,7 +668,7 @@ impl OpenBotRightSidePanelState {
         } else if self.state.width_px.is_finite() {
             self.state
                 .width_px
-                .clamp(SETTINGS_PANEL_DEFAULT, SETTINGS_PANEL_MAX)
+                .clamp(SIDE_PANEL_ADAPTIVE_MIN_WIDTH_PX, SETTINGS_PANEL_MAX)
         } else {
             SETTINGS_PANEL_DEFAULT
         };
@@ -636,8 +712,7 @@ impl OpenBotRightSidePanelState {
         } else {
             1000.0
         };
-        let max_by_vp = (safe_ws - CONVERSATION_PANEL_MIN).max(SETTINGS_PANEL_DEFAULT);
-        let upper = SETTINGS_PANEL_MAX.min(max_by_vp);
+        let (min_w, upper) = self.split_width_bounds(safe_ws);
         let safe_stored_w = if self.state.width_px.is_finite() {
             self.state.width_px
         } else {
@@ -646,9 +721,9 @@ impl OpenBotRightSidePanelState {
         let width_px = if !self.state.open {
             0.0
         } else if self.state.maximized {
-            safe_ws.max(SETTINGS_PANEL_DEFAULT)
+            safe_ws.max(min_w)
         } else {
-            safe_stored_w.clamp(SETTINGS_PANEL_DEFAULT, upper)
+            safe_stored_w.clamp(min_w, upper)
         };
         let effective_width_pct = if !self.state.open {
             0
@@ -689,9 +764,9 @@ impl OpenBotRightSidePanelState {
             open: self.state.open,
             width_px,
             persisted_width_px: safe_stored_w,
-            min_width_px: SETTINGS_PANEL_DEFAULT,
+            min_width_px: min_w,
             max_width_px: SETTINGS_PANEL_MAX,
-            conversation_min_px: CONVERSATION_PANEL_MIN,
+            conversation_min_px: THREE_COL_STAGE_MIN_WIDTH_PX.max(CONVERSATION_PANEL_MIN),
             maximized: self.state.maximized,
             effective_width_pct,
             launcher_visible: self.state.open && self.active_top_tab.is_none() && self.split_bottom_pane.is_none(),
@@ -708,6 +783,15 @@ impl OpenBotRightSidePanelState {
             header: self.compute_header_layout(target, width_px, false),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SidePanelWidthDragOutcome {
+    Resized {
+        width_px: f32,
+        pull_overshoot_px: f32,
+    },
+    EnteredFullView,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -870,18 +954,39 @@ pub struct ShellBotFusionState {
 pub const PROFILE_OPEN_ANIM_MS: u64 = 280;
 /// Duration (ms) for avatar flying back from right-edge profile panel to chat header center.
 pub const PROFILE_CLOSE_ANIM_MS: u64 = 250;
-/// Target width (px) of the right-edge docked profile panel.
-pub const PROFILE_CARD_DEFAULT_WIDTH_PX: f32 = 348.0;
+/// Target width (px) of the right-edge docked Bot Profile card (aligned to Dot `image_2.png` ~302px).
+pub const PROFILE_CARD_DEFAULT_WIDTH_PX: f32 = 304.0;
+/// Minimum width (px) of the right-edge docked Bot Profile card on very tight viewports.
+pub const PROFILE_CARD_MIN_WIDTH_PX: f32 = 280.0;
 /// Outer edge inset (px) between the right-edge profile panel and chat pane boundary.
 pub const PROFILE_CARD_EDGE_INSET_PX: f32 = 10.0;
+/// Maximum height (px) of the floating Bot Profile card (aligned to Dot `image_2.png` ~612px).
+pub const PROFILE_CARD_MAX_HEIGHT_PX: f32 = 612.0;
+/// Minimum height (px) of the floating Bot Profile card on very short windows.
+pub const PROFILE_CARD_MIN_HEIGHT_PX: f32 = 240.0;
+/// Bottom clearance (px) preserved below the floating Bot Profile card so the composer remains visible (`image_2.png`, `image_5.png`, `image_7.png`).
+pub const PROFILE_CARD_BOTTOM_COMPOSER_CLEARANCE_PX: f32 = 86.0;
+/// Height threshold (px) below which the Bot Profile card transforms into compact mode (shrunk avatar + everything below scrollable).
+pub const PROFILE_CARD_COMPACT_HEIGHT_THRESHOLD_PX: f32 = 520.0;
+/// Minimum width (px) of the middle chat column when all 3 columns coexist: exact Bot Profile card width + edge insets (`304 + 20 = 324px`, `image_5.png`).
+pub const THREE_COL_STAGE_MIN_WIDTH_PX: f32 =
+    PROFILE_CARD_DEFAULT_WIDTH_PX + PROFILE_CARD_EDGE_INSET_PX * 2.0;
+/// Adaptive minimum width (px) of the right tab panel when the window itself becomes narrow.
+pub const SIDE_PANEL_ADAPTIVE_MIN_WIDTH_PX: f32 = 300.0;
+/// Extra leftward drag distance (px) past the middle column's minimum width required to auto-enter right-tab Full View (`image_5.png` -> `image_6.png`).
+pub const SIDE_PANEL_FULLSCREEN_PULL_THRESHOLD_PX: f32 = 64.0;
 /// Avatar diameter (px) when resting at top-center of the chat stage header.
 pub const PROFILE_HEADER_AVATAR_PX: f32 = 50.0;
 /// Avatar top offset (px) when resting at top-center of the chat stage header.
 pub const PROFILE_HEADER_AVATAR_TOP_Y: f32 = 8.0;
-/// Hero avatar diameter (px) when resting inside the edge-docked profile panel.
-pub const PROFILE_HERO_AVATAR_PX: f32 = 76.0;
+/// Hero avatar diameter (px) when resting inside the normal-size edge-docked profile panel.
+pub const PROFILE_HERO_AVATAR_PX: f32 = 72.0;
+/// Shrunk avatar diameter (px) when the profile card enters compact mode on shorter windows (`image_7.png`, `image_9.png`).
+pub const PROFILE_COMPACT_AVATAR_PX: f32 = 34.0;
+/// Further refined avatar diameter (px) in compact mode once scrolled down (`image_7.png`, `image_10.png`).
+pub const PROFILE_COMPACT_SCROLLED_AVATAR_PX: f32 = 26.0;
 /// Top padding (px) inside the profile card above the hero avatar.
-pub const PROFILE_HERO_AVATAR_TOP_OFFSET_IN_CARD: f32 = 22.0;
+pub const PROFILE_HERO_AVATAR_TOP_OFFSET_IN_CARD: f32 = 20.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProfileCardMotionPhase {
@@ -918,6 +1023,8 @@ pub struct ProfileMotionFrame {
     /// `0.0` = center stage header, `1.0` = right-edge profile panel hero.
     pub eased_progress: f32,
     pub card_width_px: f32,
+    pub card_height_px: f32,
+    pub compact_card: bool,
     pub edge_inset_px: f32,
     pub avatar_center_x: f32,
     pub avatar_top_y: f32,
@@ -927,6 +1034,44 @@ pub struct ProfileMotionFrame {
     pub show_flying_avatar: bool,
     pub hide_stage_header_avatar: bool,
     pub hide_card_hero_avatar: bool,
+}
+
+/// Computes `(card_width_px, card_height_px, compact_card)` for the floating Bot Profile card
+/// inside `#app-shell-chat-column` of dimensions `stage_w x stage_h`.
+pub fn compute_profile_card_dimensions(
+    stage_w: f32,
+    stage_h: f32,
+    composer_visible: bool,
+) -> (f32, f32, bool) {
+    let safe_w = if stage_w.is_finite() && stage_w > 200.0 {
+        stage_w
+    } else {
+        680.0
+    };
+    let safe_h = if stage_h.is_finite() && stage_h > 180.0 {
+        stage_h
+    } else {
+        800.0
+    };
+    let edge = PROFILE_CARD_EDGE_INSET_PX;
+    let avail_w = (safe_w - edge * 2.0).max(200.0);
+    let card_w = PROFILE_CARD_DEFAULT_WIDTH_PX
+        .min(avail_w.max(PROFILE_CARD_MIN_WIDTH_PX))
+        .min(avail_w);
+    let bottom_clearance = if composer_visible {
+        PROFILE_CARD_BOTTOM_COMPOSER_CLEARANCE_PX
+    } else {
+        edge
+    };
+    let max_fit_h = (safe_h - edge * 2.0).max(180.0);
+    let avail_above_composer = (safe_h - edge - bottom_clearance)
+        .max(max_fit_h.min(PROFILE_CARD_MIN_HEIGHT_PX));
+    let card_h = avail_above_composer
+        .min(PROFILE_CARD_MAX_HEIGHT_PX)
+        .min(max_fit_h)
+        .max(180.0);
+    let compact = card_h < PROFILE_CARD_COMPACT_HEIGHT_THRESHOLD_PX || card_w < 284.0;
+    (card_w, card_h, compact)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1052,25 +1197,51 @@ impl ProfileCardMotionState {
         self.generation = self.generation.wrapping_add(1).max(1);
     }
 
-    /// Computes exact interpolated frame coordinates inside `#app-shell-chat-column` of width `stage_w`.
+    /// Computes exact interpolated frame coordinates inside `#app-shell-chat-column` of width `stage_w`
+    /// using a default tall desktop viewport height (`800px`).
     pub fn compute_frame(&self, stage_w: f32, now: std::time::Instant) -> ProfileMotionFrame {
+        self.compute_frame_for_viewport(stage_w, 800.0, true, now)
+    }
+
+    /// Computes exact interpolated frame coordinates inside `#app-shell-chat-column` of dimensions
+    /// `stage_w x stage_h`, adapting target height, compact mode, and shrunk-avatar landing position.
+    pub fn compute_frame_for_viewport(
+        &self,
+        stage_w: f32,
+        stage_h: f32,
+        composer_visible: bool,
+        now: std::time::Instant,
+    ) -> ProfileMotionFrame {
         let safe_w = if stage_w.is_finite() && stage_w > 200.0 {
             stage_w
         } else {
             680.0
         };
         let edge_inset = PROFILE_CARD_EDGE_INSET_PX;
-        let card_w = PROFILE_CARD_DEFAULT_WIDTH_PX.min((safe_w - edge_inset * 2.0).max(280.0));
+        let (card_w, card_h, compact_card) =
+            compute_profile_card_dimensions(safe_w, stage_h, composer_visible);
+        let card_left = (safe_w - edge_inset - card_w).max(edge_inset);
         let start_center_x = safe_w * 0.5;
-        let end_center_x = (safe_w - edge_inset - card_w * 0.5).max(card_w * 0.5);
+        let (end_center_x, end_top_y, end_avatar_px) = if compact_card {
+            (
+                card_left + 12.0 + PROFILE_COMPACT_AVATAR_PX * 0.5,
+                edge_inset + 10.0,
+                PROFILE_COMPACT_AVATAR_PX,
+            )
+        } else {
+            (
+                (safe_w - edge_inset - card_w * 0.5).max(card_w * 0.5),
+                edge_inset + PROFILE_HERO_AVATAR_TOP_OFFSET_IN_CARD,
+                PROFILE_HERO_AVATAR_PX,
+            )
+        };
         let start_top_y = PROFILE_HEADER_AVATAR_TOP_Y;
-        let end_top_y = edge_inset + PROFILE_HERO_AVATAR_TOP_OFFSET_IN_CARD;
         let p = self.eased_progress_at(now);
 
         let avatar_center_x = start_center_x + (end_center_x - start_center_x) * p;
         let avatar_top_y = start_top_y + (end_top_y - start_top_y) * p;
         let avatar_size_px =
-            PROFILE_HEADER_AVATAR_PX + (PROFILE_HERO_AVATAR_PX - PROFILE_HEADER_AVATAR_PX) * p;
+            PROFILE_HEADER_AVATAR_PX + (end_avatar_px - PROFILE_HEADER_AVATAR_PX) * p;
         let card_slide_x = (1.0 - p) * 38.0;
         let card_opacity = p.clamp(0.0, 1.0);
 
@@ -1078,6 +1249,8 @@ impl ProfileCardMotionState {
             phase: self.phase,
             eased_progress: p,
             card_width_px: card_w,
+            card_height_px: card_h,
+            compact_card,
             edge_inset_px: edge_inset,
             avatar_center_x,
             avatar_top_y,
@@ -6797,7 +6970,7 @@ impl AppShell {
             .gap(px(4.0));
 
         if maximized {
-            slot = slot.flex_1().min_w(px(SETTINGS_PANEL_DEFAULT));
+            slot = slot.flex_1().min_w(px(0.0));
         } else {
             slot = slot.w(px(width_px)).flex_shrink_0();
         }
@@ -7099,6 +7272,8 @@ impl AppShell {
         &mut self,
         pal: &TdesktopThemePalette,
         workspace_avail_px: f32,
+        resolved_panel_width_px: f32,
+        effective_maximized: bool,
         panel_height_px: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -7110,9 +7285,11 @@ impl AppShell {
             .bot_fusion
             .side_panel
             .compute_layout(workspace_avail_px, panel_height_px);
-        let maximized = sp_layout.maximized;
+        let maximized = effective_maximized || sp_layout.maximized;
         let clamped_w = if maximized {
-            sp_layout.width_px
+            workspace_avail_px.max(resolved_panel_width_px).max(SIDE_PANEL_ADAPTIVE_MIN_WIDTH_PX)
+        } else if resolved_panel_width_px.is_finite() && resolved_panel_width_px > 0.0 {
+            resolved_panel_width_px
         } else {
             self.bot_fusion
                 .side_panel
@@ -7120,15 +7297,30 @@ impl AppShell {
         };
         let active_top = sp_layout.active_top_tab;
         let bottom_pane = sp_layout.split_bottom_pane;
+        let is_resizing_now = self.bot_fusion.side_panel.is_resizing_width;
+        let pull_overshoot = self.bot_fusion.side_panel.resize_pull_overshoot_px;
+        let pull_ratio = (pull_overshoot / SIDE_PANEL_FULLSCREEN_PULL_THRESHOLD_PX).clamp(0.0, 1.0);
+        let drag_bar_color = if pull_overshoot > 0.5 {
+            ob.accent()
+        } else if is_resizing_now {
+            ob.border_strong_hairline()
+        } else {
+            Rgba::default()
+        };
 
         let resizer_handle = (!maximized).then(|| {
+            let start_w_on_press = clamped_w;
             div()
                 .id("openbot-side-panel-width-resizer")
-                .w(px(DRAG_START_PX))
+                .relative()
+                .w(px(DRAG_START_PX.max(6.0)))
                 .h_full()
                 .flex_shrink_0()
                 .cursor_col_resize()
-                .hover(|s| s.bg(ob.border_strong_hairline()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(ob.border_hairline()))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -7137,16 +7329,61 @@ impl AppShell {
                             this.bot_fusion.side_panel.state.width_px = SETTINGS_PANEL_DEFAULT;
                             this.bot_fusion.side_panel.is_resizing_width = false;
                             this.bot_fusion.side_panel.resize_drag_start_x = None;
+                            this.bot_fusion.side_panel.resize_pull_overshoot_px = 0.0;
                         } else {
                             this.bot_fusion.side_panel.is_resizing_width = true;
                             this.bot_fusion.side_panel.resize_drag_start_x =
                                 Some(f32::from(ev.position.x));
-                            this.bot_fusion.side_panel.resize_start_width =
-                                this.bot_fusion.side_panel.state.width_px;
+                            this.bot_fusion.side_panel.resize_start_width = start_w_on_press;
+                            this.bot_fusion.side_panel.resize_pull_overshoot_px = 0.0;
                         }
                         cx.notify();
                     }),
                 )
+                .child(
+                    div()
+                        .w(px(if pull_overshoot > 0.5 { 2.5 } else { 1.5 }))
+                        .h_full()
+                        .bg(drag_bar_color),
+                )
+        });
+        let pull_fullscreen_hint = (!maximized && is_resizing_now && pull_overshoot > 6.0).then(|| {
+            let pct = (pull_ratio * 100.0).round() as u32;
+            deferred(
+                div()
+                    .id("openbot-sp-pull-fullscreen-hint")
+                    .absolute()
+                    .left(px(12.0))
+                    .top(px(14.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded_full()
+                    .bg(ob.bg_surface())
+                    .border_1()
+                    .border_color(ob.accent())
+                    .shadow(pal.popover_shadows())
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(openbot_stage_icon(
+                        OpenBotStageIcon::MaximizeDiagonal,
+                        12.0,
+                        ob.accent(),
+                    ))
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_primary())
+                            .child(if pct >= 75 {
+                                tr_str(&lang, "即将进入全屏视图", "Entering Full View…")
+                            } else {
+                                tr_str(&lang, "继续左拉进入全屏视图", "Keep dragging left for Full View")
+                            }),
+                    ),
+            )
+            .with_priority(90)
         });
 
         let active_custom_tab = self.bot_fusion.side_panel.active_custom_tab().cloned();
@@ -7160,7 +7397,7 @@ impl AppShell {
                 cx,
             )
         } else if active_top.is_none() && bottom_pane.is_none() {
-            self.render_side_panel_new_tab_page(maximized, pal, &lang, cx)
+            self.render_side_panel_new_tab_page(maximized, clamped_w, pal, &lang, cx)
         } else {
             let top_kind = active_top.unwrap_or(SidePanelPaneKind::Settings);
             let top_body = self.render_unified_side_pane_body(top_kind, pal, &lang, cx);
@@ -7329,7 +7566,7 @@ impl AppShell {
             .overflow_hidden();
 
         if maximized {
-            panel = panel.flex_1().min_w(px(SETTINGS_PANEL_DEFAULT));
+            panel = panel.flex_1().min_w(px(0.0));
         } else {
             panel = panel.w(px(clamped_w)).flex_shrink_0();
         }
@@ -7347,15 +7584,17 @@ impl AppShell {
                     .overflow_hidden()
                     .child(content_area),
             )
+            .when_some(pull_fullscreen_hint, |p, hint| p.child(hint))
             .when_some(floating_bot_dock, |p, dock| p.child(dock))
             .into_any_element()
     }
 
     /// Renders the Muse-style New Tab (`+ 新标签页`) workspace (`image_6.png`, `image_8.png`)
-    /// with live search/URL input and `打开` quick-launch card grid.
+    /// with live search/URL input and adaptive `打开` quick-launch card grid.
     fn render_side_panel_new_tab_page(
         &mut self,
         maximized: bool,
+        panel_width_px: f32,
         pal: &TdesktopThemePalette,
         lang: &str,
         cx: &mut Context<Self>,
@@ -7407,7 +7646,14 @@ impl AppShell {
             })
             .collect();
 
-        let cols = if maximized { 3 } else { 2 };
+        let cols = if maximized || panel_width_px >= 600.0 {
+            3
+        } else if panel_width_px >= 340.0 {
+            2
+        } else {
+            1
+        };
+        let is_compact_panel = panel_width_px < 360.0 && !maximized;
         let mut grid = div().w_full().flex().flex_col().gap(px(10.0));
         for chunk in filtered.chunks(cols) {
             let mut row = div().w_full().flex().items_center().gap(px(10.0));
@@ -7417,8 +7663,9 @@ impl AppShell {
                     div()
                         .id(id)
                         .flex_1()
-                        .h(px(64.0))
-                        .px(px(14.0))
+                        .min_w(px(0.0))
+                        .h(px(if is_compact_panel { 56.0 } else { 64.0 }))
+                        .px(px(if is_compact_panel { 12.0 } else { 14.0 }))
                         .rounded(px(12.0))
                         .bg(ob.bg_surface())
                         .border_1()
@@ -7427,7 +7674,7 @@ impl AppShell {
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .gap(px(11.0))
+                        .gap(px(10.0))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -7477,7 +7724,7 @@ impl AppShell {
                 );
             }
             for _ in chunk.len()..cols {
-                row = row.child(div().flex_1().h(px(64.0)));
+                row = row.child(div().flex_1().min_w(px(0.0)).h(px(if is_compact_panel { 56.0 } else { 64.0 })));
             }
             grid = grid.child(row);
         }
@@ -7485,11 +7732,11 @@ impl AppShell {
         let card_col = div()
             .id("openbot-side-panel-launcher")
             .w_full()
-            .max_w(px(if maximized { 560.0 } else { 420.0 }))
+            .max_w(px(if maximized || panel_width_px >= 600.0 { 580.0 } else { 440.0 }))
             .mx_auto()
-            .px(px(24.0))
-            .pt(px(if maximized { 72.0 } else { 32.0 }))
-            .pb(px(if maximized { 110.0 } else { 32.0 }))
+            .px(px(if is_compact_panel { 16.0 } else { 24.0 }))
+            .pt(px(if maximized { 72.0 } else { 28.0 }))
+            .pb(px(if maximized { 110.0 } else { 28.0 }))
             .flex()
             .flex_col()
             .gap(px(18.0))
@@ -10518,7 +10765,7 @@ mod tests {
         assert_eq!(sp.clamp_width_for_workspace(200.0, 1000.0), SETTINGS_PANEL_DEFAULT);
         assert_eq!(
             sp.clamp_width_for_workspace(1500.0, 1000.0),
-            1000.0 - CONVERSATION_PANEL_MIN
+            1000.0 - THREE_COL_STAGE_MIN_WIDTH_PX
         );
 
         assert!(sp.close_tab(SidePanelPaneKind::Settings));

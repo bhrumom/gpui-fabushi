@@ -1,13 +1,17 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 use gpui::*;
-use gpui_telegram_client::{AccountScopeKey, ClientConfig, TelegramClient};
+use gpui_telegram_client::{
+    AccountScopeKey, ClientConfig, TelegramClient, ensure_rustls_crypto_provider,
+};
 use gpui_telegram_desktop::theme::TelegramAssetSource;
 use gpui_telegram_desktop::views::app_shell::account_isolation::AccountStorageLayout;
 use gpui_telegram_desktop::views::AppShell;
 use std::sync::Arc;
 
 fn main() {
+    ensure_rustls_crypto_provider();
+
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--probe-macos-permissions") {
         let screen_preflight =

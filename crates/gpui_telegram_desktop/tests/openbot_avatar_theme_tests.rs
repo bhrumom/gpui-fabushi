@@ -1221,3 +1221,229 @@ fn energy_avatar_and_backdrop_frame_caps_and_idle_zero_fps_regression() {
     assert!(!settled.is_animating);
 }
 
+const THROTTLED_WINDOW_CHILD_ENV: &str = "OPENBOT_AVATAR_THROTTLED_CHILD";
+#[cfg(target_os = "macos")]
+const THROTTLED_WINDOW_AFTER_CTORS_ENV: &str = "OPENBOT_AVATAR_THROTTLED_AFTER_CTORS";
+
+fn exit_throttled_window_child(code: i32, use_underscore_exit: bool) -> ! {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    if use_underscore_exit {
+        #[cfg(unix)]
+        unsafe {
+            unsafe extern "C" {
+                fn _exit(status: i32) -> !;
+            }
+            _exit(code);
+        }
+    }
+    std::process::exit(code);
+}
+
+fn dispatch_throttled_window_child(use_underscore_exit: bool) -> ! {
+    use futures::FutureExt as _;
+    use gpui::{
+        App, AppContext, Application, AsyncApp, Bounds, Context, IntoElement, ParentElement,
+        Render, Styled, Window, WindowBounds, WindowOptions, div,
+    };
+    use gpui_telegram_desktop::theme::TelegramAssetSource;
+    use openbot_contracts::avatar::AvatarMood;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    struct AnimatingAvatarAndBackdropView {
+        renders: Arc<AtomicUsize>,
+    }
+
+    impl Render for AnimatingAvatarAndBackdropView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders.fetch_add(1, Ordering::SeqCst);
+            let props = AgentAvatarProps::new("throttled-tick-repro-bot")
+                .with_size(48.0)
+                .with_mood(AvatarMood::Working);
+            let spec = LiveAvatarSpec::new("throttled-tick-repro-bot", props);
+            div()
+                .relative()
+                .w(px(320.0))
+                .h(px(240.0))
+                .child(render_chat_backdrop_at(
+                    ChatBackdropScene::Pond,
+                    OpenBotColorScheme::Light,
+                    None,
+                    false,
+                ))
+                .child(render_live_agent_avatar(spec))
+                .child(render_live_working_balls_badge(false, false, 1.0))
+        }
+    }
+
+    let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let renders = Arc::new(AtomicUsize::new(0));
+        let renders_view = Arc::clone(&renders);
+        let renders_check = Arc::clone(&renders);
+
+        let app = if cfg!(target_os = "macos") {
+            Application::headless()
+        } else {
+            Application::new()
+        };
+
+        app.with_assets(TelegramAssetSource::new())
+            .run(move |cx: &mut App| {
+                cx.activate(true);
+                let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(320.0), px(240.0)));
+                let win_handle = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(win_bounds)),
+                            focus: true,
+                            show: !cfg!(target_os = "macos"),
+                            ..Default::default()
+                        },
+                        move |window, cx| {
+                            window.activate_window();
+                            cx.new(move |_| AnimatingAvatarAndBackdropView {
+                                renders: renders_view,
+                            })
+                        },
+                    )
+                    .expect("open window for throttled animation frame regression test");
+
+                cx.spawn(async move |app: &mut AsyncApp| {
+                    let body = std::panic::AssertUnwindSafe(async {
+                        // Wait briefly for platform window mapping (X11 MapNotify), then activate
+                        // and draw so `is_window_active()` is true and `schedule_throttled_window_frame` runs.
+                        app.background_executor()
+                            .timer(Duration::from_millis(80))
+                            .await;
+                        let _ = app.update_window(win_handle.into(), |_, window, cx| {
+                            window.activate_window();
+                            let _ = window.draw(cx);
+                        });
+                        // Give X11 FocusIn / initial throttled timer (33ms..100ms) time to arrive,
+                        // then draw again so at least one paint occurs while active and async
+                        // throttled timers fire via `app.update_window(...)`.
+                        app.background_executor()
+                            .timer(Duration::from_millis(80))
+                            .await;
+                        let _ = app.update_window(win_handle.into(), |_, window, cx| {
+                            let _ = window.draw(cx);
+                        });
+                        app.background_executor()
+                            .timer(Duration::from_millis(260))
+                            .await;
+                        let _ = app.update_window(win_handle.into(), |_, window, cx| {
+                            let _ = window.draw(cx);
+                        });
+                        assert!(
+                            renders_check.load(Ordering::SeqCst) >= 2,
+                            "expected animating view to render across multiple frames without panicking, got {}",
+                            renders_check.load(Ordering::SeqCst)
+                        );
+                    })
+                    .catch_unwind()
+                    .await;
+
+                    match body {
+                        Ok(()) => exit_throttled_window_child(0, use_underscore_exit),
+                        Err(payload) => {
+                            let msg = payload
+                                .downcast_ref::<&str>()
+                                .copied()
+                                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                                .unwrap_or("panic");
+                            eprintln!("[throttled window child panic] {msg}");
+                            exit_throttled_window_child(101, use_underscore_exit);
+                        }
+                    }
+                })
+                .detach();
+            });
+    }));
+
+    if let Err(payload) = outer {
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("panic");
+        eprintln!("[throttled window outer panic] {msg}");
+        exit_throttled_window_child(101, use_underscore_exit);
+    }
+    eprintln!("[throttled window error] GPUI Application::run returned before async body finished");
+    exit_throttled_window_child(102, use_underscore_exit);
+}
+
+#[cfg(target_os = "macos")]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static MACOS_AVATAR_THROTTLED_MAIN_THREAD_ENTRY: extern "C" fn() = macos_mod_init_throttled_entry;
+
+#[cfg(target_os = "macos")]
+extern "C" fn macos_atexit_throttled_entry() {
+    dispatch_throttled_window_child(true);
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn macos_mod_init_throttled_entry() {
+    if std::env::var(THROTTLED_WINDOW_CHILD_ENV).as_deref() == Ok("1") {
+        if std::env::var(THROTTLED_WINDOW_AFTER_CTORS_ENV).as_deref() == Ok("1") {
+            unsafe extern "C" {
+                fn atexit(func: extern "C" fn()) -> i32;
+            }
+            unsafe {
+                atexit(macos_atexit_throttled_entry);
+            }
+            return;
+        }
+        dispatch_throttled_window_child(false);
+    }
+}
+
+#[test]
+fn throttled_window_frame_animation_loop_does_not_panic_and_repaints() {
+    if std::env::var(THROTTLED_WINDOW_CHILD_ENV).as_deref() == Ok("1") {
+        dispatch_throttled_window_child(false);
+    }
+
+    // On Linux without a display server (no X11/Wayland), GPUI 0.2.2's HeadlessClient
+    // cannot open a window. Under xvfb-run / desktop Linux (and macOS / Windows), run the
+    // full live window paint + throttled async timer loop in an isolated main-thread child.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return;
+    }
+
+    let cfg_dir = tempfile::TempDir::new().expect("create TempDir for throttled window test");
+    let exe = std::env::current_exe().expect("current_exe");
+    let mut cmd = std::process::Command::new(exe);
+    cmd.env(THROTTLED_WINDOW_CHILD_ENV, "1")
+        .env("GPUI_TELEGRAM_CONFIG_DIR", cfg_dir.path())
+        .env("GPUI_OFFLINE_TEST", "1");
+    #[cfg(target_os = "macos")]
+    {
+        cmd.env(THROTTLED_WINDOW_AFTER_CTORS_ENV, "1")
+            .arg("--exact")
+            .arg("__openbot_avatar_throttled_child_noop__");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cmd.arg("--exact")
+            .arg("throttled_window_frame_animation_loop_does_not_panic_and_repaints");
+    }
+    let output = cmd
+        .arg("--nocapture")
+        .output()
+        .expect("spawn throttled window gpui child");
+    assert!(
+        output.status.success(),
+        "throttled window test child failed (status {:?})\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

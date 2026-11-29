@@ -233,6 +233,7 @@ pub enum ContentHubEvent {
         slug: String,
         override_url: Option<String>,
     },
+    MarketplaceStartGitHubConnect,
     MarketplaceStartGitHubDeviceFlow,
     MarketplaceCancelConnectorWizard,
     MarketplaceStartConnectorOAuth {

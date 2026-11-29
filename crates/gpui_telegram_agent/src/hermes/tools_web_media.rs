@@ -659,7 +659,7 @@ fn percent_encode(input: &str) -> String {
 }
 
 // ----------------------------------------------------------------------------
-// Pure Obscura Browser & Zero-Knowledge Vault / Assist Tools
+// Built-in CEF Browser Engine & Zero-Knowledge Vault / Assist Tools
 // ----------------------------------------------------------------------------
 
 fn explicit_session_id(args: &Value) -> Option<&str> {
@@ -702,7 +702,7 @@ async fn resolve_and_lock_session(
         ));
     };
     let explicit_sid = explicit_session_id(args);
-    let cdp_url = resolve_obscura_endpoint(args, ctx);
+    let cdp_url = resolve_browser_cdp_endpoint(args, ctx);
     let session = registry
         .resolve_session(
             explicit_sid,
@@ -864,7 +864,7 @@ fn resolve_task_id(args: &Value, ctx: &HermesToolContext) -> String {
         .unwrap_or_else(|| format!("task_{}_{}", ctx.session_id, ctx.turn_index))
 }
 
-fn resolve_obscura_endpoint(args: &Value, ctx: &HermesToolContext) -> Option<String> {
+fn resolve_browser_cdp_endpoint(args: &Value, ctx: &HermesToolContext) -> Option<String> {
     args.get("cdp_url")
         .and_then(|v| v.as_str())
         .map(str::trim)
@@ -892,20 +892,20 @@ fn require_orchestrator<'a>(
     ctx.bot_browser.as_ref().ok_or_else(|| {
         HermesToolResult::err(
             tool_name,
-            "Obscura BotBrowserOrchestrator is not attached to HermesToolContext",
+            "Built-in CEF BotBrowserOrchestrator is not attached to HermesToolContext",
         )
     })
 }
 
-fn direct_obscura_bridge(
+fn direct_browser_cdp_bridge(
     tool_name: &str,
     args: &Value,
     ctx: &HermesToolContext,
 ) -> Result<CdpBridge, HermesToolResult> {
-    let Some(endpoint) = resolve_obscura_endpoint(args, ctx) else {
+    let Some(endpoint) = resolve_browser_cdp_endpoint(args, ctx) else {
         return Err(HermesToolResult::err(
             tool_name,
-            "Obscura browser engine is not attached (HermesToolContext.bot_browser is None) and no Obscura CDP endpoint (cdp_url / HERMES_BROWSER_CDP_URL) was provided.",
+            "Built-in CEF browser engine is not attached (HermesToolContext.bot_browser is None) and no CDP endpoint (cdp_url / HERMES_BROWSER_CDP_URL) was provided.",
         ));
     };
     let transport = WsCdpTransport::with_client(
@@ -1143,7 +1143,7 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
                 res.url = redact_url_for_trace(&res.url);
                 HermesToolResult::ok(
                     "browser_navigate",
-                    format!("Navigated Obscura session '{session_id}' to {redacted_url}"),
+                    format!("Navigated browser session '{session_id}' to {redacted_url}"),
                     serde_json::to_value(&res).ok(),
                 )
             }
@@ -1151,14 +1151,14 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
         };
     }
 
-    let bridge = match direct_obscura_bridge("browser_navigate", &args, ctx) {
+    let bridge = match direct_browser_cdp_bridge("browser_navigate", &args, ctx) {
         Ok(b) => b,
         Err(err_res) => return err_res,
     };
     match bridge.navigate(url).await {
         Ok(raw) => HermesToolResult::ok(
             "browser_navigate",
-            format!("Navigated Obscura page to {redacted_url}"),
+            format!("Navigated browser page to {redacted_url}"),
             Some(json!({ "session_id": session_id, "url": redacted_url, "origin": origin.as_str(), "cdp": raw })),
         ),
         Err(e) => HermesToolResult::err("browser_navigate", e.to_string()),
@@ -1226,7 +1226,7 @@ async fn tool_browser_snapshot(args: Value, ctx: &HermesToolContext) -> HermesTo
         };
     }
 
-    let bridge = match direct_obscura_bridge("browser_snapshot", &args, ctx) {
+    let bridge = match direct_browser_cdp_bridge("browser_snapshot", &args, ctx) {
         Ok(b) => b,
         Err(err_res) => return err_res,
     };
@@ -1365,7 +1365,7 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
         };
     }
 
-    let bridge = match direct_obscura_bridge("browser_click", &args, ctx) {
+    let bridge = match direct_browser_cdp_bridge("browser_click", &args, ctx) {
         Ok(b) => b,
         Err(err_res) => return err_res,
     };
@@ -1554,7 +1554,7 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
             Err(e) => HermesToolResult::err("browser_type", e.to_string()),
         };
     }
-    let bridge = match direct_obscura_bridge("browser_type", &args, ctx) {
+    let bridge = match direct_browser_cdp_bridge("browser_type", &args, ctx) {
         Ok(b) => b,
         Err(err_res) => return err_res,
     };
@@ -1659,7 +1659,7 @@ async fn tool_browser_screenshot(args: Value, ctx: &HermesToolContext) -> Hermes
                 Err(e) => return HermesToolResult::err("browser_screenshot", e.to_string()),
             }
         } else {
-            let bridge = match direct_obscura_bridge("browser_screenshot", &args, ctx) {
+            let bridge = match direct_browser_cdp_bridge("browser_screenshot", &args, ctx) {
                 Ok(b) => b,
                 Err(err_res) => return err_res,
             };
@@ -1699,7 +1699,7 @@ async fn tool_browser_screenshot(args: Value, ctx: &HermesToolContext) -> Hermes
     let b64 = base64_encode(&png_bytes);
     let res = HermesToolResult::ok(
         "browser_screenshot",
-        format!("Captured Obscura screenshot ({} bytes)", png_bytes.len()),
+        format!("Captured browser screenshot ({} bytes)", png_bytes.len()),
         Some(json!({ "format": "png", "byte_len": png_bytes.len(), "output_path": out_path })),
     )
     .with_artifact(HermesToolArtifact {
@@ -1708,7 +1708,7 @@ async fn tool_browser_screenshot(args: Value, ctx: &HermesToolContext) -> Hermes
         mime_type: "image/png".into(),
         path: out_path,
         data_base64: Some(b64),
-        metadata: json!({ "source": "obscura" }),
+        metadata: json!({ "source": "cef_engine" }),
     });
     if let Some(ref gate_info) = gate_info_opt {
         attach_resumed_context(res, gate_info)
@@ -2251,14 +2251,14 @@ async fn resolve_fallback_backend(
             .map(|b| b as Arc<dyn BrowserSessionBackend>)
             .map_err(|e| HermesToolResult::err(tool_name, e.to_string()));
     }
-    let Some(endpoint) = resolve_obscura_endpoint(args, ctx) else {
+    let Some(endpoint) = resolve_browser_cdp_endpoint(args, ctx) else {
         return Err(HermesToolResult::err(
             tool_name,
-            "Obscura browser engine is not attached and no CDP endpoint was provided.",
+            "Built-in browser engine is not attached and no CDP endpoint was provided.",
         ));
     };
     Ok(Arc::new(CdpBrowserBackend::connect_cdp(
-        BrowserBackendKind::ObscuraCdp,
+        BrowserBackendKind::CefEngine,
         endpoint,
         std::time::Duration::from_secs(15),
     )))
@@ -2310,7 +2310,7 @@ async fn tool_vault_list(args: Value, ctx: &HermesToolContext) -> HermesToolResu
                     }
                 } else {
                     Err(BotBrowserError::Cdp(
-                        "Obscura BotBrowserOrchestrator is not attached to HermesToolContext"
+                        "Built-in CEF BotBrowserOrchestrator is not attached to HermesToolContext"
                             .to_string(),
                     ))
                 }
@@ -2611,7 +2611,7 @@ async fn tool_vault_fill(args: Value, ctx: &HermesToolContext) -> HermesToolResu
                 SessionBackendSource::Registered(backend) => {
                     let Some(orch) = resolve_orchestrator_for_session(ctx, sess) else {
                         let elapsed_ms = start.elapsed().as_millis() as u64;
-                        let err_msg = "Obscura BotBrowserOrchestrator is not attached to HermesToolContext";
+                        let err_msg = "Built-in CEF BotBrowserOrchestrator is not attached to HermesToolContext";
                         sess.emit_step_failed(gate_info.step_index, "vault_fill", elapsed_ms, err_msg);
                         return HermesToolResult::err("vault_fill", err_msg);
                     };

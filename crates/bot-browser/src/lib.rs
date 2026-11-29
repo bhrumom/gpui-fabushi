@@ -2,6 +2,7 @@ pub mod backend;
 pub mod cdp;
 pub mod design_mode;
 pub mod e2ee_sync;
+pub mod engine;
 pub mod orchestrator;
 pub mod script_app;
 pub mod session_import;
@@ -15,6 +16,7 @@ pub use backend::{
     ChromeLaunchConfig, KeyEventKind, KeyInputEvent, NavigationResult, OffscreenFrameBuffer,
     PointerButton, PointerEventKind, PointerInputEvent, discover_chrome_binary,
 };
+pub use engine::*;
 pub use design_mode::{
     DesignBoxEdges, DesignBoxModel, DesignCaptureContract, DesignDiffMode, DesignDomPayload,
     DesignHoverTarget, DesignModeCapture, DesignModeCaptureOptions, DesignModeChatHandoff,

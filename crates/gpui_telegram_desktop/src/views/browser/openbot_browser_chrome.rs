@@ -46,6 +46,22 @@ pub enum OpenBotBrowserIcon {
     Group,
     Wrench,
     Sparkles,
+    ArrowRight,
+    SlidersHorizontal,
+    Lock,
+    ShieldAlert,
+    Folder,
+    Smartphone,
+    RotateCw,
+    Copy,
+    ExternalLink,
+    Minus,
+    Check,
+    Download,
+    Cookie,
+    Trash2,
+    SelectElement,
+    EyeOff,
 }
 
 fn stroke_poly(
@@ -438,6 +454,240 @@ fn paint_browser_icon(
                     (9.8, 9.8),
                     (12.0, 3.0),
                 ],
+                c,
+            );
+        }
+        OpenBotBrowserIcon::ArrowRight => {
+            stroke_poly(window, o, s, w, &[(5.0, 12.0), (19.0, 12.0)], c);
+            stroke_poly(window, o, s, w, &[(12.5, 5.5), (19.0, 12.0), (12.5, 18.5)], c);
+        }
+        OpenBotBrowserIcon::SlidersHorizontal => {
+            stroke_poly(window, o, s, w, &[(4.0, 8.0), (10.0, 8.0)], c);
+            stroke_poly(window, o, s, w, &[(14.0, 8.0), (20.0, 8.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(10.0, 5.8), (14.0, 5.8), (14.0, 10.2), (10.0, 10.2), (10.0, 5.8)],
+                c,
+            );
+            stroke_poly(window, o, s, w, &[(4.0, 16.0), (14.0, 16.0)], c);
+            stroke_poly(window, o, s, w, &[(18.0, 16.0), (20.0, 16.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(14.0, 13.8), (18.0, 13.8), (18.0, 18.2), (14.0, 18.2), (14.0, 13.8)],
+                c,
+            );
+        }
+        OpenBotBrowserIcon::Lock => {
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(5.5, 11.0), (18.5, 11.0), (18.5, 20.0), (5.5, 20.0), (5.5, 11.0)],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(8.0, 11.0), (8.0, 7.5), (9.5, 5.0), (12.0, 4.2), (14.5, 5.0), (16.0, 7.5), (16.0, 11.0)],
+                c,
+            );
+        }
+        OpenBotBrowserIcon::ShieldAlert => {
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (12.0, 3.0),
+                    (19.5, 6.0),
+                    (19.5, 12.0),
+                    (16.5, 17.5),
+                    (12.0, 21.0),
+                    (7.5, 17.5),
+                    (4.5, 12.0),
+                    (4.5, 6.0),
+                    (12.0, 3.0),
+                ],
+                c,
+            );
+            stroke_poly(window, o, s, w, &[(12.0, 8.0), (12.0, 13.0)], c);
+            fill_poly(
+                window,
+                o,
+                s,
+                &[(11.0, 15.2), (13.0, 15.2), (13.0, 17.0), (11.0, 17.0)],
+                c,
+            );
+        }
+        OpenBotBrowserIcon::Folder => {
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (3.5, 6.0),
+                    (9.5, 6.0),
+                    (11.5, 8.5),
+                    (20.5, 8.5),
+                    (20.5, 18.5),
+                    (3.5, 18.5),
+                    (3.5, 6.0),
+                ],
+                c,
+            );
+        }
+        OpenBotBrowserIcon::Smartphone => {
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(6.5, 3.5), (17.5, 3.5), (17.5, 20.5), (6.5, 20.5), (6.5, 3.5)],
+                c,
+            );
+            fill_poly(
+                window,
+                o,
+                s,
+                &[(11.0, 17.0), (13.0, 17.0), (13.0, 18.6), (11.0, 18.6)],
+                c,
+            );
+        }
+        OpenBotBrowserIcon::RotateCw => {
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (19.0, 12.5),
+                    (17.5, 17.5),
+                    (12.5, 19.8),
+                    (7.5, 18.0),
+                    (4.8, 13.0),
+                    (6.5, 7.5),
+                    (11.5, 5.0),
+                    (16.8, 6.5),
+                    (19.5, 9.5),
+                ],
+                c,
+            );
+            stroke_poly(window, o, s, w, &[(19.5, 5.0), (19.5, 9.5), (15.0, 9.5)], c);
+        }
+        OpenBotBrowserIcon::Copy => {
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(9.0, 9.0), (19.5, 9.0), (19.5, 19.5), (9.0, 19.5), (9.0, 9.0)],
+                c,
+            );
+            stroke_poly(window, o, s, w, &[(15.0, 9.0), (15.0, 4.5), (4.5, 4.5), (4.5, 15.0), (9.0, 15.0)], c);
+        }
+        OpenBotBrowserIcon::ExternalLink => {
+            stroke_poly(window, o, s, w, &[(14.0, 4.5), (19.5, 4.5), (19.5, 10.0)], c);
+            stroke_poly(window, o, s, w, &[(11.0, 13.0), (19.5, 4.5)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(17.5, 13.0), (17.5, 19.5), (4.5, 19.5), (4.5, 6.5), (11.0, 6.5)],
+                c,
+            );
+        }
+        OpenBotBrowserIcon::Minus => {
+            stroke_poly(window, o, s, w, &[(5.5, 12.0), (18.5, 12.0)], c);
+        }
+        OpenBotBrowserIcon::Check => {
+            stroke_poly(window, o, s, w, &[(5.0, 12.5), (10.0, 17.5), (19.0, 6.5)], c);
+        }
+        OpenBotBrowserIcon::Download => {
+            stroke_poly(window, o, s, w, &[(12.0, 4.5), (12.0, 15.0)], c);
+            stroke_poly(window, o, s, w, &[(7.5, 10.5), (12.0, 15.0), (16.5, 10.5)], c);
+            stroke_poly(window, o, s, w, &[(4.5, 16.5), (4.5, 19.5), (19.5, 19.5), (19.5, 16.5)], c);
+        }
+        OpenBotBrowserIcon::Cookie => {
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (12.0, 3.5),
+                    (18.0, 6.0),
+                    (20.5, 12.0),
+                    (18.0, 18.0),
+                    (12.0, 20.5),
+                    (6.0, 18.0),
+                    (3.5, 12.0),
+                    (6.0, 6.0),
+                    (12.0, 3.5),
+                ],
+                c,
+            );
+            for &(cx, cy) in &[(9.0_f32, 9.5_f32), (14.5, 9.0), (10.5, 14.5), (15.0, 14.5)] {
+                fill_poly(
+                    window,
+                    o,
+                    s,
+                    &[
+                        (cx - 1.0, cy - 1.0),
+                        (cx + 1.0, cy - 1.0),
+                        (cx + 1.0, cy + 1.0),
+                        (cx - 1.0, cy + 1.0),
+                    ],
+                    c,
+                );
+            }
+        }
+        OpenBotBrowserIcon::Trash2 => {
+            stroke_poly(window, o, s, w, &[(4.5, 6.5), (19.5, 6.5)], c);
+            stroke_poly(window, o, s, w, &[(9.0, 6.5), (9.0, 4.0), (15.0, 4.0), (15.0, 6.5)], c);
+            stroke_poly(window, o, s, w, &[(6.5, 6.5), (7.5, 19.5), (16.5, 19.5), (17.5, 6.5)], c);
+            stroke_poly(window, o, s, w, &[(10.2, 10.0), (10.2, 16.0)], c);
+            stroke_poly(window, o, s, w, &[(13.8, 10.0), (13.8, 16.0)], c);
+        }
+        OpenBotBrowserIcon::SelectElement => {
+            stroke_poly(window, o, s, w, &[(4.5, 15.0), (4.5, 4.5), (19.5, 4.5), (19.5, 11.0)], c);
+            stroke_poly(window, o, s, w, &[(4.5, 15.0), (9.5, 15.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(12.5, 12.5), (15.5, 20.5), (17.2, 17.2), (20.5, 15.5), (12.5, 12.5)],
+                c,
+            );
+        }
+        OpenBotBrowserIcon::EyeOff => {
+            stroke_poly(window, o, s, w, &[(4.0, 4.0), (20.0, 20.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(9.0, 6.2), (12.0, 5.5), (17.5, 7.8), (21.0, 12.0), (18.5, 15.2)],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(5.5, 8.8), (3.0, 12.0), (6.5, 16.2), (12.0, 18.5), (15.0, 17.8)],
                 c,
             );
         }

@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,12 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::task::JoinHandle;
 
-use crate::cdp::{CdpBridge, CdpTransport, ObscuraSidecarTransport, WsCdpTransport, check_eval_exception};
-use crate::sidecar::{
-    ObscuraBinaryManifest, ObscuraDownloader, ObscuraSidecar, ProfileNamespace, SidecarConfig,
-};
+use crate::cdp::{CdpBridge, CdpTransport, WsCdpTransport, check_eval_exception};
 use crate::types::{
     BotBrowserError, BrowserSnapshot, ElementRect, NormalizedOrigin,
 };
@@ -348,10 +344,6 @@ impl TelemetryRecorder {
 }
 
 enum BackendLifecycle {
-    Obscura {
-        sidecar: Arc<ObscuraSidecar>,
-        heartbeat: JoinHandle<()>,
-    },
     Chrome {
         child: Option<Child>,
     },
@@ -360,9 +352,6 @@ enum BackendLifecycle {
 impl Drop for BackendLifecycle {
     fn drop(&mut self) {
         match self {
-            Self::Obscura { heartbeat, .. } => {
-                heartbeat.abort();
-            }
             Self::Chrome { child } => {
                 if let Some(mut proc_child) = child.take() {
                     let _ = proc_child.start_kill();
@@ -406,34 +395,6 @@ impl CdpBrowserBackend {
     ) -> Self {
         let transport = Arc::new(WsCdpTransport::with_timeout(endpoint, command_timeout));
         Self::from_transport(kind, transport)
-    }
-
-    pub async fn launch_obscura(
-        session_id: impl Into<String>,
-        data_dir: &Path,
-        origin_hint: Option<&NormalizedOrigin>,
-    ) -> Result<Self, BotBrowserError> {
-        let session_id = session_id.into();
-        let http_client = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        let manifest = ObscuraBinaryManifest::default_obscura();
-        let binary_path =
-            ObscuraDownloader::ensure_binary(data_dir, &manifest, &http_client).await?;
-        let storage_dir = ProfileNamespace::storage_dir_for(data_dir, &session_id, origin_hint);
-        let sidecar_cfg = SidecarConfig::new(binary_path, storage_dir);
-        let sidecar = Arc::new(ObscuraSidecar::start(sidecar_cfg, &session_id, None).await?);
-        let heartbeat = sidecar.spawn_heartbeat();
-        let transport: Arc<dyn CdpTransport> =
-            Arc::new(ObscuraSidecarTransport::new(Arc::clone(&sidecar)));
-        let backend = Self::from_transport(BrowserBackendKind::ObscuraCdp, transport);
-        *backend.lifecycle.lock().await = Some(BackendLifecycle::Obscura { sidecar, heartbeat });
-        backend
-            .bridge
-            .configure_desktop_viewport_and_locale(1280, 800, "zh-CN")
-            .await;
-        Ok(backend)
     }
 
     pub async fn launch_chrome(config: ChromeLaunchConfig) -> Result<Self, BotBrowserError> {
@@ -1377,10 +1338,6 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         let mut lifecycle = self.lifecycle.lock().await.take();
         if let Some(ref mut lc) = lifecycle {
             match lc {
-                BackendLifecycle::Obscura { sidecar, heartbeat } => {
-                    heartbeat.abort();
-                    sidecar.shutdown().await?;
-                }
                 BackendLifecycle::Chrome { child } => {
                     if let Some(mut proc_child) = child.take() {
                         let _ = proc_child.start_kill();

@@ -15,7 +15,6 @@ use tokio::sync::{Mutex, RwLock};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 use zeroize::Zeroizing;
 
-use crate::sidecar::ObscuraSidecar;
 use crate::types::{
     BotBrowserError, BrowserCookie, BrowserSnapshot, DecryptedSecret, DomNodeSnapshot, ElementRect,
     NormalizedClickPoint, NormalizedOrigin,
@@ -176,7 +175,7 @@ impl WsCdpTransport {
 
         let session_id = if resolved.needs_target_attach {
             Some(
-                attach_or_create_obscura_session(&mut stream, &self.next_id, self.command_timeout)
+                attach_or_create_page_session(&mut stream, &self.next_id, self.command_timeout)
                     .await?,
             )
         } else {
@@ -199,7 +198,7 @@ fn extract_ws_url_from_list(targets: &Value) -> Option<String> {
         .map(ToString::to_string)
 }
 
-async fn attach_or_create_obscura_session(
+async fn attach_or_create_page_session(
     stream: &mut WsStream,
     next_id: &AtomicU64,
     command_timeout: Duration,
@@ -370,7 +369,7 @@ impl CdpTransport for WsCdpTransport {
                 Err(BotBrowserError::Cdp(msg))
                     if attempt == 0 && conn.session_id.is_none() && msg.contains("No page") =>
                 {
-                    let sid = attach_or_create_obscura_session(
+                    let sid = attach_or_create_page_session(
                         &mut conn.stream,
                         &self.next_id,
                         self.command_timeout,
@@ -415,31 +414,6 @@ fn parse_cdp_response_frame(
         )));
     }
     Ok(Some(msg.get("result").cloned().unwrap_or_else(|| json!({}))))
-}
-
-pub struct ObscuraSidecarTransport {
-    sidecar: Arc<ObscuraSidecar>,
-}
-
-impl ObscuraSidecarTransport {
-    pub fn new(sidecar: Arc<ObscuraSidecar>) -> Self {
-        Self { sidecar }
-    }
-
-    pub fn sidecar(&self) -> &Arc<ObscuraSidecar> {
-        &self.sidecar
-    }
-}
-
-#[async_trait]
-impl CdpTransport for ObscuraSidecarTransport {
-    async fn send_command(&self, method: &str, params: Value) -> Result<Value, BotBrowserError> {
-        self.sidecar.send_cdp_with_watchdog(method, params).await
-    }
-
-    async fn current_endpoint(&self) -> Result<String, BotBrowserError> {
-        self.sidecar.current_endpoint().await
-    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -584,7 +558,7 @@ impl CdpBridge {
     }
 
     /// Best-effort desktop viewport, locale, Accept-Language, and anti-headless stealth setup.
-    /// Safe against lightweight CDP servers (like Obscura or mock transports) that ignore optional domains.
+    /// Safe against lightweight CDP servers (like mock transports) that ignore optional domains.
     pub async fn configure_desktop_viewport_and_locale(
         &self,
         width: u32,
@@ -1433,7 +1407,7 @@ impl CdpBridge {
 
     async fn clear_focused_input(&self) -> Result<(), BotBrowserError> {
         // Clear via secret-free activeElement value reset so prefilled fields never leak or retain
-        // trailing characters when Input.insertText runs on Obscura v0.2.7.
+        // trailing characters when Input.insertText runs.
         let clear_expr = r#"(() => {
   const el = document.activeElement;
   if (el && typeof el.value === "string" && el.value.length > 0) {

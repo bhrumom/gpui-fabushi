@@ -1,4 +1,4 @@
-//! AppShell bridge for Pure-Obscura `BotBrowserOrchestrator`, strictly-local Bot Assist cards,
+//! AppShell bridge for built-in CEF `BotBrowserOrchestrator`, strictly-local Bot Assist cards,
 //! in-process local-first `FabushiBotHost`, and client-side Zero-Knowledge E2EE User Vault sync.
 //!
 //! Security Red Lines:
@@ -100,6 +100,7 @@ impl std::fmt::Debug for PendingDeviceSyncSession {
 /// client-side E2EE `UnlockedUserVaultKey`, Device Trust Ring state, and `card_id -> (chat_id, local_msg_id)`.
 pub struct ShellBotBrowserState {
     pub orchestrator: Option<Arc<BotBrowserOrchestrator>>,
+    pub cef_host: Option<Arc<bot_browser::engine::CefEngineHost>>,
     pub browser_registry: Arc<BrowserSessionRegistry>,
     pub local_fabushi: Option<Arc<FabushiBotHost>>,
     pub shared_local_fabushi: Arc<SyncRwLock<Option<Arc<FabushiBotHost>>>>,
@@ -139,6 +140,7 @@ impl ShellBotBrowserState {
     pub fn new() -> Self {
         Self {
             orchestrator: None,
+            cef_host: None,
             browser_registry: Arc::new(BrowserSessionRegistry::new()),
             local_fabushi: None,
             shared_local_fabushi: Arc::new(SyncRwLock::new(None)),
@@ -172,6 +174,9 @@ impl ShellBotBrowserState {
 
     pub fn reset_on_logout(&mut self) {
         self.orchestrator = None;
+        if let Some(host) = self.cef_host.take() {
+            host.shutdown();
+        }
         self.browser_registry = Arc::new(BrowserSessionRegistry::new());
         self.local_fabushi = None;
         *self.shared_local_fabushi.write() = None;
@@ -833,7 +838,7 @@ async fn pull_and_apply_user_vault_items_with_session(
     Ok(report)
 }
 
-/// Exports all local passwords, Obscura browser profile dirs, and optional AI OAuth bundle,
+/// Exports all local passwords, built-in browser profile dirs, and optional AI OAuth bundle,
 /// sealing and pushing each item client-side to the encrypted user vault API.
 pub async fn push_all_local_vault_items(
     client: &gpui_telegram_client::TelegramClient,
@@ -3844,7 +3849,7 @@ impl AppShell {
         .detach();
     }
 
-    /// Auto-packs and pushes Obscura `--storage-dir` profile cookies for `session_id` (or all active profiles)
+    /// Auto-packs and pushes built-in browser profile cookies for `session_id` (or all active profiles)
     /// when `unlocked_vault_key` is present.
     pub fn push_browser_cookies_for_session_if_unlocked(
         &mut self,
@@ -3918,7 +3923,7 @@ impl AppShell {
 
     /// Runs a Fabushi Bot turn locally in-process using `local_fabushi` + `BotBrowserOrchestrator`,
     /// displays the reply in `ConversationStage`, archives the non-secret final reply via
-    /// `client.archive_local_bot_reply`, and syncs Obscura cookies E2EE if unlocked.
+    /// `client.archive_local_bot_reply`, and syncs built-in browser cookies E2EE if unlocked.
     pub fn spawn_local_fabushi_turn(
         &mut self,
         chat_id: u64,
@@ -5125,7 +5130,7 @@ impl AppShell {
                 restored_url,
             } => {
                 eprintln!(
-                    "[BotBrowser] Obscura sidecar restarted (session={session_id}, count={restart_count}, restored_url={restored_url:?})"
+                    "[BotBrowser] Browser engine sidecar restarted (session={session_id}, count={restart_count}, restored_url={restored_url:?})"
                 );
             }
         }
@@ -5694,12 +5699,20 @@ impl AppShell {
         let pal = self.theme_state.palette;
         let lang = self.active_lang_id().to_string();
         let shared_fabushi = Arc::clone(&self.bot_browser.shared_local_fabushi);
+        let cef_host = self
+            .bot_browser
+            .cef_host
+            .get_or_insert_with(|| {
+                bot_browser::engine::CefEngineHost::new(data_dir.join("cef_engine"))
+            })
+            .clone();
         let cfg = BrowserWorkspaceConfig {
             data_dir,
             account_scope_slug: self.active_account_scope_slug(),
             client: Some(Arc::clone(&self.client)),
             session_registry: Arc::clone(&self.bot_browser.browser_registry),
             orchestrator: self.bot_browser.orchestrator.clone(),
+            cef_host: Some(cef_host),
             local_fabushi: self.bot_browser.local_fabushi.clone(),
             unlocked_vault_key: self.bot_browser.unlocked_vault_key.clone(),
             tokio_handle: Some(self.client.runtime().handle().clone()),

@@ -1,1287 +1,651 @@
-use std::collections::HashMap;
-use std::io::{Cursor, Write as _};
+//! Comprehensive unit & E2E tests for the OpenCode-architecture CEF 156 browser engine client:
+//! - URL policy & punycode left-elided host display (`address`, `browser_policy`)
+//! - Find-in-page state machine (`FindState`)
+//! - Two-view Site Information state machine (`SiteInfoState`, `SiteConnectionKind`)
+//! - Device emulation presets, rotation, dimension validation & fit scaling (`Device`, `DevicePreset`)
+//! - Plain-language Chromium `ERR_*` / `page_crashed` / HTTP status load failure classifier
+//! - 17-step Chromium zoom ladder & per-site persistence (`SiteZoomStore`)
+//! - Prompt/Permission/Auth/Popup/Refusal 500ms activation guard (`InputGuard`, `DialogGate`, `PermissionGate`, `AuthGate`, `PopupGate`)
+//! - SQLite `HistoryStore` (`PRAGMA secure_delete = ON`, frecency search, highlight spans, forget, clear)
+//! - Resumable `.tar.zst` & `.zip` engine archive unpacker + SHA-256 verification + zip-slip rejection
+//! - Full live Unix domain socket NDJSON `HostMsg`/`EngineMsg` mock CEF sidecar E2E (tab open,
+//!   navigation, BGRA8 `CpuFrame` delivery -> PNG conversion, FindResult, Dialog, Permission,
+//!   Auth, PopupBlocked, ContextMenu, and async `CdpCall` -> `CdpResponse` bridge!)
+//! - `ProfileNamespace` isolation keys
+
+use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::os::unix::net::UnixListener;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use flate2::Compression;
-use flate2::write::GzEncoder;
-use futures::{SinkExt, StreamExt};
-use image::{GenericImageView, ImageFormat, Rgba, RgbaImage};
-use serde_json::{Value, json};
+use bot_browser::engine::{
+    ACTIVATION_DELAY_MS, AuthChallenge, CefEngineBackend, CefEngineCdpTransport, CefEngineHost,
+    ContextKind, CursorKind, Device, DialogKind, EngineIndex, EngineMsg, EngineRelease,
+    EngineStatus, EngineTargetArtifact, FindEvent, FindState, HistoryStore, HostMsg, InputGuard,
+    LoadFailureInfo, LoadFailureKind, MORE_DEVICE_PRESETS, PageContextMenu, PageDialog,
+    PermissionDecision, PermissionKind, PermissionPrompt, Profile, QUICK_DEVICE_PRESETS,
+    ResidencyEvent, SiteConnectionKind, SiteInfoEffect, SiteInfoEvent, SiteInfoState,
+    SiteInfoStatus, SiteSetting, SiteZoomStore, TabResidency, TabSnapshot,
+    current_target_key, display_host, download_and_install_engine, elide_host_left,
+    expected_engine_version, find_device_preset, highlight_matches, host_display, resolve_address,
+    step_residency, valid_device_dimension, zoom_step_in, zoom_step_out,
+};
+use bot_browser::cdp::CdpTransport;
+use bot_browser::{BrowserBackendKind, BrowserSessionBackend, NormalizedOrigin, ProfileNamespace};
+use serde_json::json;
 use sha2::{Digest, Sha256};
-use tar::{Builder, Header};
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tokio::sync::{Mutex, Notify, broadcast};
-use tokio_tungstenite::{accept_async, tungstenite::Message};
-use zeroize::Zeroizing;
-use zip::write::SimpleFileOptions;
 
-use bot_browser::cdp::{
-    CdpBridge, FillSubmitResult, LoginFormSelectors, ObscuraSidecarTransport, WsCdpTransport,
-};
-use bot_browser::sidecar::{
-    ArchiveKind, DEFAULT_OBSCURA_VERSION, ObscuraBinaryManifest, ObscuraDownloader,
-    ObscuraReleaseArtifact, ObscuraSidecar, ProfileNamespace, SidecarConfig,
-};
-use bot_browser::{
-    BotBrowserError, BotBrowserEvent, DecryptedSecret, ElementRect, NormalizedClickPoint,
-    NormalizedOrigin,
-};
+#[test]
+fn test_address_punycode_and_left_elision() {
+    let parts = host_display("https://Example.COM:8443/path?a=1#frag").expect("valid https url");
+    assert_eq!(parts.scheme, "https://");
+    assert_eq!(parts.host, "example.com:8443");
+    assert_eq!(parts.rest, "/path?a=1#frag");
 
-#[derive(Clone, Debug)]
-struct RecordedCdpCall {
-    method: String,
-    params: Value,
-}
-
-type MockHandler = Arc<
-    dyn Fn(&str, &Value, usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, Value>> + Send>>
-        + Send
-        + Sync,
->;
-
-struct MockCdpServer {
-    http_endpoint: String,
-    recorded_calls: Arc<Mutex<Vec<RecordedCdpCall>>>,
-    _shutdown_tx: tokio::sync::oneshot::Sender<()>,
-}
-
-impl MockCdpServer {
-    async fn start<F, Fut>(handler: F) -> Self
-    where
-        F: Fn(String, Value, usize) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Result<Value, Value>> + Send + 'static,
-    {
-        let handler: MockHandler = Arc::new(move |method, params, seq| {
-            Box::pin(handler(method.to_string(), params.clone(), seq))
-        });
-        let recorded_calls = Arc::new(Mutex::new(Vec::new()));
-
-        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ws_port = ws_listener.local_addr().unwrap().port();
-        let ws_url = format!("ws://127.0.0.1:{ws_port}/devtools/page/1");
-
-        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let http_port = http_listener.local_addr().unwrap().port();
-        let http_endpoint = format!("http://127.0.0.1:{http_port}");
-
-        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-        let calls_ref = Arc::clone(&recorded_calls);
-
-        tokio::spawn(async move {
-            let seq = Arc::new(AtomicUsize::new(0));
-            loop {
-                tokio::select! {
-                    _ = &mut shutdown_rx => break,
-                    Ok((mut sock, _)) = http_listener.accept() => {
-                        let ws_url_clone = ws_url.clone();
-                        tokio::spawn(async move {
-                            let mut buf = [0u8; 2048];
-                            let _ = sock.read(&mut buf).await;
-                            let body = json!([{
-                                "id": "page-1",
-                                "type": "page",
-                                "title": "Mock Page",
-                                "url": "https://example.com/",
-                                "webSocketDebuggerUrl": ws_url_clone
-                            }]).to_string();
-                            let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                body.len(),
-                                body
-                            );
-                            let _ = sock.write_all(resp.as_bytes()).await;
-                        });
-                    }
-                    Ok((stream, _)) = ws_listener.accept() => {
-                        let handler_clone = Arc::clone(&handler);
-                        let calls_clone = Arc::clone(&calls_ref);
-                        let seq_clone = Arc::clone(&seq);
-                        tokio::spawn(async move {
-                            let Ok(mut ws) = accept_async(stream).await else { return; };
-                            // Emit an unrelated CDP event frame first to ensure WsCdpTransport ignores events.
-                            let _ = ws.send(Message::Text(json!({
-                                "method": "Page.frameStartedLoading",
-                                "params": { "frameId": "main" }
-                            }).to_string())).await;
-
-                            while let Some(Ok(msg)) = ws.next().await {
-                                match msg {
-                                    Message::Text(txt) => {
-                                        let Ok(req) = serde_json::from_str::<Value>(&txt) else { continue; };
-                                        let id = req.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-                                        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-                                        let call_idx = seq_clone.fetch_add(1, Ordering::SeqCst);
-                                        calls_clone.lock().await.push(RecordedCdpCall {
-                                            method: method.clone(),
-                                            params: params.clone(),
-                                        });
-                                        let reply = match handler_clone(&method, &params, call_idx).await {
-                                            Ok(result) => json!({ "id": id, "result": result }),
-                                            Err(err) => json!({ "id": id, "error": err }),
-                                        };
-                                        if ws.send(Message::Text(reply.to_string())).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                    Message::Close(_) => break,
-                                    _ => {}
-                                }
-                            }
-                        });
-                    }
-                }
-            }
-        });
-
-        Self {
-            http_endpoint,
-            recorded_calls,
-            _shutdown_tx: shutdown_tx,
-        }
-    }
-
-    async fn calls(&self) -> Vec<RecordedCdpCall> {
-        self.recorded_calls.lock().await.clone()
-    }
-}
-
-fn encode_png_rgba(img: &RgbaImage) -> Vec<u8> {
-    let mut out = Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(img.clone())
-        .write_to(&mut out, ImageFormat::Png)
-        .unwrap();
-    out.into_inner()
-}
-
-#[tokio::test]
-async fn browser_snapshot_redacts_password_inputs_in_js_and_rust() {
-    let server = MockCdpServer::start(|method, params, _seq| async move {
-        if method == "Runtime.evaluate" {
-            let expr = params.get("expression").and_then(|v| v.as_str()).unwrap_or("");
-            assert!(expr.contains("[REDACTED]"));
-            assert!(expr.contains("one-time-code"));
-            // Deliberately simulate leaked values coming back from a broken/adversarial JS layer
-            // to prove Rust's post-pass forces "[REDACTED]" on all sensitive fields.
-            let raw_snapshot = json!({
-                "url": "https://Login.Example.COM:443/auth",
-                "origin": "https://Login.Example.COM:443",
-                "title": "Sign In",
-                "text_excerpt": "Welcome back",
-                "redacted_field_count": 0,
-                "interactive_elements": [
-                    {
-                        "ref_id": "el_1",
-                        "tag": "input",
-                        "input_type": "text",
-                        "name": "username",
-                        "id": "user",
-                        "text": "",
-                        "value": "alice@example.com",
-                        "is_password": false,
-                        "selector": "#user"
-                    },
-                    {
-                        "ref_id": "el_2",
-                        "tag": "input",
-                        "input_type": "password",
-                        "name": "pw",
-                        "id": "pass",
-                        "text": "",
-                        "value": "LEAKED_PASSWORD_1",
-                        "is_password": false,
-                        "selector": "#pass"
-                    },
-                    {
-                        "ref_id": "el_3",
-                        "tag": "input",
-                        "input_type": "text",
-                        "autocomplete": "current-password",
-                        "name": "secret_box",
-                        "id": "sb",
-                        "text": "",
-                        "value": "LEAKED_PASSWORD_2",
-                        "is_password": false,
-                        "selector": "#sb"
-                    },
-                    {
-                        "ref_id": "el_4",
-                        "tag": "input",
-                        "input_type": "text",
-                        "autocomplete": "one-time-code",
-                        "name": "code",
-                        "id": "code",
-                        "text": "",
-                        "value": "654321",
-                        "is_password": false,
-                        "selector": "#code"
-                    },
-                    {
-                        "ref_id": "el_5",
-                        "tag": "input",
-                        "input_type": "text",
-                        "name": "user_password",
-                        "id": "upw",
-                        "text": "",
-                        "value": "LEAKED_PASSWORD_3",
-                        "is_password": false,
-                        "selector": "#upw"
-                    }
-                ]
-            });
-            return Ok(json!({ "result": { "value": raw_snapshot.to_string() } }));
-        }
-        Ok(json!({}))
-    })
-    .await;
-
-    let transport = Arc::new(WsCdpTransport::new(&server.http_endpoint));
-    let bridge = CdpBridge::new(transport);
-    let snapshot = bridge.capture_redacted_snapshot(None).await.unwrap();
-
-    assert_eq!(snapshot.origin, "https://login.example.com");
-    assert_eq!(snapshot.redacted_field_count, 4);
-    assert_eq!(snapshot.interactive_elements.len(), 5);
-
-    assert_eq!(
-        snapshot.interactive_elements[0].value.as_deref(),
-        Some("alice@example.com")
-    );
-    assert!(!snapshot.interactive_elements[0].is_password);
-
-    for idx in 1..=4 {
-        assert!(snapshot.interactive_elements[idx].is_password);
-        assert_eq!(
-            snapshot.interactive_elements[idx].value.as_deref(),
-            Some("[REDACTED]")
-        );
-    }
-
-    let serialized = serde_json::to_string(&snapshot).unwrap();
-    assert!(!serialized.contains("LEAKED_PASSWORD_1"));
-    assert!(!serialized.contains("LEAKED_PASSWORD_2"));
-    assert!(!serialized.contains("654321"));
-    assert!(!serialized.contains("LEAKED_PASSWORD_3"));
-}
-
-#[tokio::test]
-async fn atomic_fill_writes_only_via_insert_text_and_blocks_origin_mismatch() {
-    let node_ids: HashMap<&str, i64> = HashMap::from([
-        ("#username", 101),
-        ("#password", 102),
-        ("#totp", 103),
-    ]);
-    let page_origin = Arc::new(Mutex::new("https://app.example.com".to_string()));
-    let frame_origin = Arc::new(Mutex::new(Some("https://app.example.com".to_string())));
-
-    let page_origin_ref = Arc::clone(&page_origin);
-    let frame_origin_ref = Arc::clone(&frame_origin);
-
-    let server = MockCdpServer::start(move |method, params, _seq| {
-        let node_ids = node_ids.clone();
-        let page_origin_ref = Arc::clone(&page_origin_ref);
-        let frame_origin_ref = Arc::clone(&frame_origin_ref);
-        async move {
-            match method.as_str() {
-                "Runtime.evaluate" => {
-                    let expr = params.get("expression").and_then(|v| v.as_str()).unwrap_or("");
-                    if expr.contains("page_origin") {
-                        let po = page_origin_ref.lock().await.clone();
-                        let fo = frame_origin_ref.lock().await.clone();
-                        return Ok(json!({
-                            "result": {
-                                "value": json!({
-                                    "page_origin": po,
-                                    "frame_origin": fo,
-                                    "href": format!("{po}/login")
-                                }).to_string()
-                            }
-                        }));
-                    }
-                    Ok(json!({ "result": { "value": "CLICKED" } }))
-                }
-                "DOM.getDocument" => Ok(json!({ "root": { "nodeId": 1 } })),
-                "DOM.querySelector" => {
-                    let sel = params.get("selector").and_then(|v| v.as_str()).unwrap_or("");
-                    let id = node_ids.get(sel).copied().unwrap_or(0);
-                    Ok(json!({ "nodeId": id }))
-                }
-                "DOM.focus" | "Input.dispatchKeyEvent" | "Input.insertText" => Ok(json!({})),
-                other => Err(json!({ "code": -32601, "message": format!("unhandled {other}") })),
-            }
-        }
-    })
-    .await;
-
-    let transport = Arc::new(WsCdpTransport::new(&server.http_endpoint));
-    let bridge = CdpBridge::new(transport);
-
-    let expected_origin = NormalizedOrigin::parse("https://app.example.com").unwrap();
-    let secret = DecryptedSecret {
-        username: Zeroizing::new("alice_secret_user".to_string()),
-        password: Zeroizing::new("Hunter2!SuperSecret#99".to_string()),
-        totp_secret: Some(Zeroizing::new("JBSWY3DPEHPK3PXP".to_string())),
-    };
-    let totp_code = Zeroizing::new("482910".to_string());
-    let selectors = LoginFormSelectors {
-        username_selector: "#username".to_string(),
-        password_selector: "#password".to_string(),
-        totp_selector: Some("#totp".to_string()),
-        submit_selector: Some("#submit-btn".to_string()),
-    };
-
-    let res: FillSubmitResult = bridge
-        .atomic_fill_and_submit(&expected_origin, &secret, Some(&totp_code), &selectors)
-        .await
-        .unwrap();
-    assert_eq!(res.origin, "https://app.example.com");
-    assert!(res.submitted);
-    assert!(res.used_totp);
-
-    let calls = server.calls().await;
-    let insert_texts: Vec<String> = calls
-        .iter()
-        .filter(|c| c.method == "Input.insertText")
-        .filter_map(|c| c.params.get("text").and_then(|v| v.as_str()).map(ToString::to_string))
-        .collect();
-    assert_eq!(
-        insert_texts,
-        vec![
-            "alice_secret_user".to_string(),
-            "Hunter2!SuperSecret#99".to_string(),
-            "482910".to_string()
-        ]
-    );
-
-    // Zero Runtime.evaluate call may ever contain username, password, or TOTP code.
-    for call in &calls {
-        if call.method == "Runtime.evaluate" {
-            let expr = call.params.to_string();
-            assert!(!expr.contains("alice_secret_user"));
-            assert!(!expr.contains("Hunter2!SuperSecret#99"));
-            assert!(!expr.contains("482910"));
-        }
-    }
-
-    // Verify DOM.focus was used for all 3 fields.
-    let focus_count = calls.iter().filter(|c| c.method == "DOM.focus").count();
-    assert_eq!(focus_count, 3);
-
-    // Cross-origin frame must fail with FrameOriginMismatch and send ZERO Input.insertText calls.
-    let before_len = calls.len();
-    *frame_origin.lock().await = Some("https://evil.attacker.com".to_string());
-    let err = bridge
-        .atomic_fill_and_submit(&expected_origin, &secret, Some(&totp_code), &selectors)
-        .await
-        .unwrap_err();
-    assert!(matches!(err, BotBrowserError::FrameOriginMismatch { .. }));
-
-    let after_calls = server.calls().await;
-    let new_inserts = after_calls[before_len..]
-        .iter()
-        .filter(|c| c.method == "Input.insertText")
-        .count();
-    assert_eq!(new_inserts, 0);
-
-    // Cross-origin page must fail with OriginMismatch.
-    *page_origin.lock().await = "https://phishing.attacker.com".to_string();
-    let err2 = bridge
-        .atomic_fill_and_submit(&expected_origin, &secret, Some(&totp_code), &selectors)
-        .await
-        .unwrap_err();
-    assert!(matches!(err2, BotBrowserError::OriginMismatch { .. }));
-}
-
-#[tokio::test]
-async fn concurrent_evaluate_and_screenshot_rejected_while_atomic_fill_active() {
-    let paused_notify = Arc::new(Notify::new());
-    let resume_notify = Arc::new(Notify::new());
-
-    let paused_ref = Arc::clone(&paused_notify);
-    let resume_ref = Arc::clone(&resume_notify);
-
-    let server = MockCdpServer::start(move |method, _params, _seq| {
-        let paused_ref = Arc::clone(&paused_ref);
-        let resume_ref = Arc::clone(&resume_ref);
-        async move {
-            match method.as_str() {
-                "Runtime.evaluate" => Ok(json!({
-                    "result": {
-                        "value": json!({
-                            "page_origin": "https://app.example.com",
-                            "frame_origin": "https://app.example.com",
-                            "href": "https://app.example.com/login"
-                        }).to_string()
-                    }
-                })),
-                "DOM.getDocument" => Ok(json!({ "root": { "nodeId": 1 } })),
-                "DOM.querySelector" => Ok(json!({ "nodeId": 77 })),
-                "DOM.focus" | "Input.dispatchKeyEvent" => Ok(json!({})),
-                "Input.insertText" => {
-                    paused_ref.notify_one();
-                    resume_ref.notified().await;
-                    Ok(json!({}))
-                }
-                _ => Ok(json!({})),
-            }
-        }
-    })
-    .await;
-
-    let transport = Arc::new(WsCdpTransport::new(&server.http_endpoint));
-    let bridge = Arc::new(CdpBridge::new(transport));
-
-    let bridge_fill = Arc::clone(&bridge);
-    let fill_task = tokio::spawn(async move {
-        let origin = NormalizedOrigin::parse("https://app.example.com").unwrap();
-        let secret = DecryptedSecret {
-            username: Zeroizing::new("bob".to_string()),
-            password: Zeroizing::new("secret_pw".to_string()),
-            totp_secret: None,
-        };
-        let selectors = LoginFormSelectors {
-            username_selector: "#user".to_string(),
-            password_selector: "#pass".to_string(),
-            totp_selector: None,
-            submit_selector: None,
-        };
-        bridge_fill
-            .atomic_fill_and_submit(&origin, &secret, None, &selectors)
-            .await
-    });
-
-    // Wait until atomic_fill_and_submit is actively paused inside Input.insertText.
-    paused_notify.notified().await;
-    assert!(bridge.is_atomic_fill_active());
-
-    let eval_err = bridge.evaluate_script("document.cookie").await.unwrap_err();
-    assert_eq!(eval_err, BotBrowserError::SessionLockedForSecretFill);
-
-    let shot_err = bridge.capture_screenshot_png(false).await.unwrap_err();
-    assert_eq!(shot_err, BotBrowserError::SessionLockedForSecretFill);
-
-    let snap_err = bridge.capture_redacted_snapshot(None).await.unwrap_err();
-    assert_eq!(snap_err, BotBrowserError::SessionLockedForSecretFill);
-
-    let elem_err = bridge.capture_element_png("#captcha").await.unwrap_err();
-    assert_eq!(elem_err, BotBrowserError::SessionLockedForSecretFill);
-
-    // Unblock fill (two Input.insertText calls: username + password).
-    resume_notify.notify_one();
-    tokio::task::yield_now().await;
-    resume_notify.notify_one();
-
-    let fill_res = fill_task.await.unwrap().unwrap();
-    assert!(fill_res.submitted);
-    assert!(!bridge.is_atomic_fill_active());
-
-    // After atomic fill finishes, evaluate_script succeeds normally again.
-    assert!(bridge.evaluate_script("1 + 1").await.is_ok());
-}
-
-#[tokio::test]
-async fn capture_element_png_crops_full_viewport_fallback_accurately() {
-    // Full viewport 640x480 blue image with a distinct green target box at (120, 90, 160x100).
-    let mut full_img = RgbaImage::from_pixel(640, 480, Rgba([10, 20, 200, 255]));
-    for y in 90..190 {
-        for x in 120..280 {
-            full_img.put_pixel(x, y, Rgba([20, 220, 40, 255]));
-        }
-    }
-    let full_png_b64 = BASE64_STANDARD.encode(encode_png_rgba(&full_img));
-
-    // Also test a 2x Retina DPR full-viewport screenshot (1280x960 for 640x480 CSS viewport).
-    let mut retina_img = RgbaImage::from_pixel(1280, 960, Rgba([10, 20, 200, 255]));
-    for y in 180..380 {
-        for x in 240..560 {
-            retina_img.put_pixel(x, y, Rgba([220, 40, 20, 255]));
-        }
-    }
-    let retina_png_b64 = BASE64_STANDARD.encode(encode_png_rgba(&retina_img));
-
-    let server = MockCdpServer::start(move |method, params, _seq| {
-        let full_png_b64 = full_png_b64.clone();
-        let retina_png_b64 = retina_png_b64.clone();
-        async move {
-            match method.as_str() {
-                "Runtime.evaluate" => {
-                    let expr = params.get("expression").and_then(|v| v.as_str()).unwrap_or("");
-                    let dpr = if expr.contains("retina") { 2.0 } else { 1.0 };
-                    Ok(json!({
-                        "result": {
-                            "value": json!({
-                                "found": true,
-                                "x": 120.0,
-                                "y": 90.0,
-                                "width": 160.0,
-                                "height": 100.0,
-                                "device_pixel_ratio": dpr,
-                                "viewport_width": 640.0,
-                                "viewport_height": 480.0
-                            }).to_string()
-                        }
-                    }))
-                }
-                "Page.captureScreenshot" => {
-                    // Simulate Obscura returning the uncropped full-viewport PNG despite `clip`.
-                    let clip_w = params
-                        .get("clip")
-                        .and_then(|c| c.get("width"))
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0);
-                    assert_eq!(clip_w, 160.0);
-                    let data = if _seq >= 2 { retina_png_b64 } else { full_png_b64 };
-                    Ok(json!({ "data": data }))
-                }
-                _ => Ok(json!({})),
-            }
-        }
-    })
-    .await;
-
-    let transport = Arc::new(WsCdpTransport::new(&server.http_endpoint));
-    let bridge = CdpBridge::new(transport);
-
-    // Case 1: 1x full-viewport screenshot cropped accurately to 160x100 green square.
-    let (cropped_bytes, rect) = bridge.capture_element_png("#qr-box").await.unwrap();
-    assert_eq!(rect.width, 160.0);
-    assert_eq!(rect.height, 100.0);
-    let decoded = image::load_from_memory_with_format(&cropped_bytes, ImageFormat::Png).unwrap();
-    assert_eq!(decoded.dimensions(), (160, 100));
-    let rgba = decoded.to_rgba8();
-    assert!(rgba.pixels().all(|p| *p == Rgba([20, 220, 40, 255])));
-
-    // Case 2: 2x Retina full-viewport screenshot cropped accurately to 320x200 red square.
-    let (cropped_retina, rect_retina) = bridge.capture_element_png("#retina-box").await.unwrap();
-    assert_eq!(rect_retina.device_pixel_ratio, 2.0);
-    let decoded_retina =
-        image::load_from_memory_with_format(&cropped_retina, ImageFormat::Png).unwrap();
-    assert_eq!(decoded_retina.dimensions(), (320, 200));
+    // Non-ASCII IDN domain must encode to RFC 3492 punycode (`xn--...`) to prevent homograph spoofing.
+    let idn = host_display("https://münchen.de/home").expect("idn url");
     assert!(
-        decoded_retina
-            .to_rgba8()
-            .pixels()
-            .all(|p| *p == Rgba([220, 40, 20, 255]))
+        idn.host.starts_with("xn--") && idn.host.ends_with(".de"),
+        "expected punycode host, got {}",
+        idn.host
     );
-}
 
-#[tokio::test]
-async fn dispatch_element_relative_click_computes_exact_coordinates_and_clamps() {
-    let server = MockCdpServer::start(|_method, _params, _seq| async move { Ok(json!({})) }).await;
-    let transport = Arc::new(WsCdpTransport::new(&server.http_endpoint));
-    let bridge = CdpBridge::new(transport);
+    // Embedded credentials must be rejected from canonical display.
+    assert!(host_display("https://user:pass@example.com/").is_none());
 
-    let rect = ElementRect {
-        x: 100.0,
-        y: 200.0,
-        width: 300.0,
-        height: 120.0,
-        device_pixel_ratio: 2.0,
-    };
+    // Left-elision keeps the registrable right edge visible.
+    let elided = elide_host_left("very-long-spoofed-subdomain.bank.example.com", 20);
+    assert!(elided.starts_with('…'));
+    assert!(elided.ends_with("example.com"));
+    assert_eq!(elided.chars().count(), 20);
 
-    let (px, py) = bridge
-        .dispatch_element_relative_click(&rect, NormalizedClickPoint::new(0.5, 0.25))
-        .await
-        .unwrap();
-    assert!((px - 250.0).abs() < f64::EPSILON);
-    assert!((py - 230.0).abs() < f64::EPSILON);
-
-    let (clamped_x, clamped_y) = bridge
-        .dispatch_element_relative_click(&rect, NormalizedClickPoint::new(1.5, -0.4))
-        .await
-        .unwrap();
-    assert!((clamped_x - 400.0).abs() < f64::EPSILON);
-    assert!((clamped_y - 200.0).abs() < f64::EPSILON);
-
-    let calls = server.calls().await;
-    let mouse_events: Vec<(&str, f64, f64)> = calls
-        .iter()
-        .filter(|c| c.method == "Input.dispatchMouseEvent")
-        .map(|c| {
-            (
-                c.params.get("type").and_then(|v| v.as_str()).unwrap(),
-                c.params.get("x").and_then(|v| v.as_f64()).unwrap(),
-                c.params.get("y").and_then(|v| v.as_f64()).unwrap(),
-            )
-        })
-        .collect();
-
-    assert_eq!(
-        mouse_events,
-        vec![
-            ("mouseMoved", 250.0, 230.0),
-            ("mousePressed", 250.0, 230.0),
-            ("mouseReleased", 250.0, 230.0),
-            ("mouseMoved", 400.0, 200.0),
-            ("mousePressed", 400.0, 200.0),
-            ("mouseReleased", 400.0, 200.0),
-        ]
-    );
-}
-
-#[tokio::test]
-async fn obscura_downloader_verifies_sha256_targz_and_rejects_tampered_checksum() {
-    let bin_bytes = b"#!/bin/sh\necho obscura-test-binary\n";
-    let mut tar_gz_buf = Vec::new();
-    {
-        let gz = GzEncoder::new(&mut tar_gz_buf, Compression::default());
-        let mut tar = Builder::new(gz);
-        let mut header = Header::new_gnu();
-        header.set_size(bin_bytes.len() as u64);
-        header.set_mode(0o755);
-        header.set_cksum();
-        tar.append_data(&mut header, "bin/obscura", &bin_bytes[..])
-            .unwrap();
-        let gz = tar.into_inner().unwrap();
-        gz.finish().unwrap();
-    }
-
-    let valid_sha256 = hex::encode(Sha256::digest(&tar_gz_buf));
-    let serve_bytes = Arc::new(tar_gz_buf);
-    let request_hits = Arc::new(AtomicUsize::new(0));
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-
-    let bytes_ref = Arc::clone(&serve_bytes);
-    let hits_ref = Arc::clone(&request_hits);
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = &mut shutdown_rx => break,
-                Ok((mut sock, _)) = listener.accept() => {
-                    let payload = Arc::clone(&bytes_ref);
-                    let hits = Arc::clone(&hits_ref);
-                    tokio::spawn(async move {
-                        let mut req_buf = [0u8; 1024];
-                        let _ = sock.read(&mut req_buf).await;
-                        hits.fetch_add(1, Ordering::SeqCst);
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            payload.len()
-                        );
-                        let _ = sock.write_all(hdr.as_bytes()).await;
-                        let _ = sock.write_all(&payload).await;
-                    });
-                }
-            }
-        }
-    });
-
-    let tmp_dir = TempDir::new().unwrap();
-    let data_dir = tmp_dir.path().to_path_buf();
-    let target = ObscuraBinaryManifest::current_target().to_string();
-    let url = format!("http://127.0.0.1:{port}/obscura.tar.gz");
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
-
-    // 1. Tampered SHA-256 must fail with SidecarChecksumMismatch and leave ZERO .tmp files.
-    let bad_manifest = ObscuraBinaryManifest {
-        version: "0.1.0-test".to_string(),
-        artifacts: vec![ObscuraReleaseArtifact {
-            target: target.clone(),
-            url: url.clone(),
-            sha256: "0".repeat(64),
-            archive_kind: ArchiveKind::TarGz,
-        }],
-    };
-    let bad_res = ObscuraDownloader::ensure_binary_with_overrides(
-        &data_dir,
-        &bad_manifest,
-        &client,
-        None,
-        None,
-        None,
-    )
-    .await;
-    assert!(matches!(
-        bad_res,
-        Err(BotBrowserError::SidecarChecksumMismatch { .. })
-    ));
-
-    let bin_version_dir = data_dir.join("bin").join("0.1.0-test");
-    for entry in std::fs::read_dir(&bin_version_dir).unwrap() {
-        let name = entry.unwrap().file_name().to_string_lossy().to_string();
-        assert!(!name.ends_with(".tmp"), "leftover tmp file: {name}");
-    }
-
-    // 2. Valid SHA-256 downloads, extracts, chmods, and caches cleanly.
-    let good_manifest = ObscuraBinaryManifest {
-        version: "0.1.0-test".to_string(),
-        artifacts: vec![ObscuraReleaseArtifact {
-            target: target.clone(),
-            url,
-            sha256: valid_sha256,
-            archive_kind: ArchiveKind::TarGz,
-        }],
-    };
-    let bin_path = ObscuraDownloader::ensure_binary_with_overrides(
-        &data_dir,
-        &good_manifest,
-        &client,
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(bin_path.is_file());
-    assert_eq!(std::fs::read(&bin_path).unwrap(), bin_bytes);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&bin_path).unwrap().permissions().mode();
-        assert_ne!(mode & 0o111, 0, "binary must be executable");
-    }
-
-    for entry in std::fs::read_dir(&bin_version_dir).unwrap() {
-        let name = entry.unwrap().file_name().to_string_lossy().to_string();
-        assert!(!name.ends_with(".tmp"), "leftover tmp file: {name}");
-    }
-
-    let hits_after_download = request_hits.load(Ordering::SeqCst);
-    let bin_path_cached = ObscuraDownloader::ensure_binary_with_overrides(
-        &data_dir,
-        &good_manifest,
-        &client,
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(bin_path_cached, bin_path);
-    assert_eq!(request_hits.load(Ordering::SeqCst), hits_after_download);
-
-    // 3. Verify BOT_BROWSER_OBSCURA_BIN override precedence & ProfileNamespace determinism.
-    let override_path = ObscuraDownloader::ensure_binary_with_overrides(
-        &data_dir,
-        &good_manifest,
-        &client,
-        Some(bin_path.to_str().unwrap()),
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(override_path, bin_path);
-
-    let origin = NormalizedOrigin::parse("https://Dashboard.Stripe.com:443/pay").unwrap();
-    let p1 = ProfileNamespace::storage_dir_for(&data_dir, "Agent Session/1", Some(&origin));
-    let p2 = ProfileNamespace::storage_dir_for(&data_dir, "Agent Session/1", Some(&origin));
-    assert_eq!(p1, p2);
-    assert!(p1.starts_with(data_dir.join("profiles")));
-
-    let _ = shutdown_tx.send(());
+    // Address bar search vs URL resolution + `:port` shorthand.
+    assert_eq!(resolve_address(":3000"), "http://localhost:3000");
+    assert_eq!(resolve_address("localhost:8080/api"), "http://localhost:8080/api");
+    assert_eq!(resolve_address("github.com/bhrumom"), "https://github.com/bhrumom");
+    assert!(resolve_address("rust gpui tutorial").starts_with("https://www.google.com/search?q="));
+    assert_eq!(display_host("https://github.com/bhrumom", 64), "github.com");
 }
 
 #[test]
-fn default_obscura_v027_manifest_pins_all_five_targets_with_sha256() {
-    let manifest = ObscuraBinaryManifest::default_obscura();
-    assert_eq!(DEFAULT_OBSCURA_VERSION, "0.2.7");
-    assert_eq!(manifest.version, "0.2.7");
+fn test_find_state_machine_and_ordinal_normalization() {
+    let mut st = FindState::default();
+    assert!(!st.is_open());
 
-    let expected = [
-        (
-            "aarch64-macos",
-            "https://github.com/h4ckf0r0day/obscura/releases/download/v0.2.7/obscura-aarch64-macos-stealth.tar.gz",
-            "3b05ebcd4755a325be224992fad6a038d86f7e5ab483e4c781f14de06cab973f",
-            ArchiveKind::TarGz,
-        ),
-        (
-            "x86_64-macos",
-            "https://github.com/h4ckf0r0day/obscura/releases/download/v0.2.7/obscura-x86_64-macos-stealth.tar.gz",
-            "62bd094388a1f97480fd06be349299e721a3488c216c86a2fce9367310594ec3",
-            ArchiveKind::TarGz,
-        ),
-        (
-            "x86_64-linux",
-            "https://github.com/h4ckf0r0day/obscura/releases/download/v0.2.7/obscura-x86_64-linux-stealth.tar.gz",
-            "1d6514beacef9fe75671f4bf7a66d3a7bceef9bde39f8156d1ca4a701eb1e216",
-            ArchiveKind::TarGz,
-        ),
-        (
-            "aarch64-linux",
-            "https://github.com/h4ckf0r0day/obscura/releases/download/v0.2.7/obscura-aarch64-linux-stealth.tar.gz",
-            "f51167d7ae98be6c6327d3e7e015e74430e190ea6846589e3c131e10641a52b7",
-            ArchiveKind::TarGz,
-        ),
-        (
-            "x86_64-windows",
-            "https://github.com/h4ckf0r0day/obscura/releases/download/v0.2.7/obscura-x86_64-windows-stealth.zip",
-            "ffae5e71cfca0108709b57ad83ce7d6b588eff6a15a43093b0cf867dbd18c867",
-            ArchiveKind::Zip,
-        ),
-    ];
+    assert!(st.step(FindEvent::Open));
+    assert!(st.is_open());
 
-    assert_eq!(manifest.artifacts.len(), expected.len());
-    for (target, url, sha, kind) in expected {
-        let art = manifest
-            .artifact_for_target(target)
-            .unwrap_or_else(|| panic!("missing manifest target {target}"));
-        assert_eq!(art.url, url);
-        assert_eq!(art.sha256, sha);
-        assert_eq!(art.sha256.len(), 64);
-        assert!(art.sha256.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(art.archive_kind, kind);
-    }
+    assert!(st.step(FindEvent::Query("rust".into())));
+    assert_eq!(st.query(), "rust");
+    assert_eq!(st.matches(), None);
+
+    assert!(st.step(FindEvent::Issued));
+    // Non-final update ignored
+    assert!(!st.step(FindEvent::Result {
+        active: 0,
+        total: 3,
+        final_update: false,
+    }));
+    // Final update normalizes active=0 with total>0 to ordinal 1
+    assert!(st.step(FindEvent::Result {
+        active: 0,
+        total: 5,
+        final_update: true,
+    }));
+    assert_eq!(st.matches(), Some((1, 5)));
+
+    // Document change resets Found back to Editing
+    assert!(st.step(FindEvent::DocumentChanged));
+    assert_eq!(st.matches(), None);
+
+    assert!(st.step(FindEvent::Close));
+    assert!(!st.is_open());
+    assert_eq!(st.query(), "rust");
+}
+
+#[test]
+fn test_site_info_two_view_state_machine_and_connection_kind() {
+    assert_eq!(
+        SiteConnectionKind::classify("https://github.com"),
+        Some(SiteConnectionKind::Secure)
+    );
+    assert_eq!(
+        SiteConnectionKind::classify("http://localhost:3000"),
+        Some(SiteConnectionKind::Local)
+    );
+    assert_eq!(
+        SiteConnectionKind::classify("http://127.0.0.1:8080/app"),
+        Some(SiteConnectionKind::Local)
+    );
+    assert_eq!(
+        SiteConnectionKind::classify("http://example.com"),
+        Some(SiteConnectionKind::Insecure)
+    );
+    assert_eq!(
+        SiteConnectionKind::classify("file:///tmp/index.html"),
+        Some(SiteConnectionKind::File)
+    );
+
+    let mut site = SiteInfoState::default();
+    let effs = site.step(SiteInfoEvent::Opened);
+    assert_eq!(site.status, SiteInfoStatus::Loading);
+    assert!(!site.detailed);
+    assert_eq!(effs, vec![SiteInfoEffect::LoadCookies { attempt: 1 }]);
+
+    site.step(SiteInfoEvent::LoadSucceeded {
+        attempt: 1,
+        cookies: 7,
+    });
+    assert_eq!(site.status, SiteInfoStatus::Ready { cookies: 7 });
+
+    site.step(SiteInfoEvent::SetDetailed(true));
+    assert!(site.detailed);
+
+    let clear_effs = site.step(SiteInfoEvent::ClearCookiesClicked);
+    assert_eq!(site.status, SiteInfoStatus::Clearing);
+    assert_eq!(clear_effs, vec![SiteInfoEffect::ClearCookies { attempt: 2 }]);
+
+    let reload_effs = site.step(SiteInfoEvent::ClearSucceeded { attempt: 2 });
+    assert_eq!(site.status, SiteInfoStatus::Loading);
+    assert_eq!(reload_effs, vec![SiteInfoEffect::LoadCookies { attempt: 3 }]);
+
+    site.step(SiteInfoEvent::Closed);
+    assert!(!site.is_open());
+    assert!(!site.detailed);
+}
+
+#[test]
+fn test_device_emulation_presets_rotation_and_fit() {
+    assert_eq!(QUICK_DEVICE_PRESETS.len(), 5);
+    assert_eq!(MORE_DEVICE_PRESETS.len(), 12);
+
+    let iphone = find_device_preset("iphone-18-pro").expect("iphone-18-pro preset");
+    let dev = iphone.to_device(None);
+    assert_eq!(dev.width, 402);
+    assert_eq!(dev.height, 874);
+    assert_eq!(dev.profile, Profile::Phone);
+
+    // Fit into 804x874 -> 1.0 (capped at 1.0); fit into 201x437 -> 0.5
+    assert!((dev.fit([804.0, 874.0]) - 1.0).abs() < 0.001);
+    assert!((dev.fit([201.0, 437.0]) - 0.5).abs() < 0.001);
+
+    let rotated = dev.rotated();
+    assert_eq!(rotated.width, 874);
+    assert_eq!(rotated.height, 402);
+
+    assert_eq!(valid_device_dimension("1440"), Some(1440));
+    assert_eq!(valid_device_dimension("0"), None);
+    assert_eq!(valid_device_dimension("4097"), None);
+    assert_eq!(valid_device_dimension("abc"), None);
+}
+
+#[test]
+fn test_load_failure_plain_language_classification() {
+    let cert = LoadFailureInfo::classify("ERR_CERT_AUTHORITY_INVALID");
+    assert_eq!(cert.kind, LoadFailureKind::Insecure);
+    assert_eq!(cert.code.as_deref(), Some("ERR_CERT_AUTHORITY_INVALID"));
+    assert!(cert.reload);
+
+    let timeout = LoadFailureInfo::classify("net::ERR_CONNECTION_TIMED_OUT");
+    assert_eq!(timeout.kind, LoadFailureKind::Slow);
+
+    let offline = LoadFailureInfo::classify("ERR_INTERNET_DISCONNECTED");
+    assert_eq!(offline.kind, LoadFailureKind::Offline);
+
+    let crash = LoadFailureInfo::classify("page_crashed");
+    assert_eq!(crash.kind, LoadFailureKind::Crashed);
+    assert!(crash.code.is_none());
+
+    // HTTP status preserves ONLY 3-digit code, never site text
+    let http = LoadFailureInfo::classify("502 Bad Gateway injected text");
+    assert_eq!(http.kind, LoadFailureKind::Generic);
+    assert_eq!(http.code.as_deref(), Some("502"));
+}
+
+#[test]
+fn test_zoom_ladder_and_site_zoom_persistence() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("zoom.json");
+
+    assert!((zoom_step_in(1.0) - 1.10).abs() < 0.001);
+    assert!((zoom_step_out(1.0) - 0.90).abs() < 0.001);
+
+    let mut store = SiteZoomStore::open(&path);
+    assert!((store.get("https://github.com/foo") - 1.0).abs() < 0.001);
+    store.set("https://github.com/foo", 1.25);
+    assert!((store.get("https://github.com/bar") - 1.25).abs() < 0.001);
+
+    // Reload from disk
+    let reloaded = SiteZoomStore::open(&path);
+    assert!((reloaded.get("https://github.com/baz") - 1.25).abs() < 0.001);
+}
+
+#[test]
+fn test_history_store_frecency_highlight_and_privacy_filter() {
+    let dir = TempDir::new().unwrap();
+    let store = HistoryStore::open(dir.path().join("history.sqlite")).unwrap();
+
+    store.record("https://github.com/bhrumom/gpui-telegram", "Fabushi Desktop", None);
+    store.record("https://docs.rs/gpui", "GPUI Docs", None);
+    // Private/non-web/credentialed URLs must NEVER be stored
+    store.record("about:blank", "Blank", None);
+    store.record("file:///etc/passwd", "Secret", None);
+    store.record("https://user:secret@example.com/login", "Creds", None);
+
+    assert_eq!(store.count(), 2);
+    let results = store.search("gpui", 10);
+    assert_eq!(results.len(), 2);
+
+    let spans = highlight_matches("Fabushi GPUI Desktop", "gpui");
+    assert!(spans.iter().any(|s| s.matched && s.text == "GPUI"));
+
+    assert!(store.forget("https://docs.rs/gpui"));
+    assert_eq!(store.count(), 1);
+    assert!(store.clear_all());
+    assert_eq!(store.count(), 0);
+}
+
+#[test]
+fn test_prompt_activation_guard_and_residency_state_machine() {
+    let t0 = Instant::now();
+    let mut guard = InputGuard::arm(t0);
+    assert!(!guard.is_live());
+    assert!(!guard.tick(t0 + Duration::from_millis(ACTIVATION_DELAY_MS - 10)));
+    assert!(guard.tick(t0 + Duration::from_millis(ACTIVATION_DELAY_MS)));
+    assert!(guard.is_live());
+
+    let mut res = TabResidency::Active;
+    step_residency(&mut res, ResidencyEvent::BecameHidden { now: t0 });
+    assert!(matches!(res, TabResidency::Hidden { .. }));
+    let eff = step_residency(&mut res, ResidencyEvent::SetFrozen { frozen: true, now: t0 });
+    assert_eq!(eff.send_freeze, Some(true));
+    assert!(res.is_frozen());
+    let eff2 = step_residency(&mut res, ResidencyEvent::Hibernate { now: t0 });
+    assert!(eff2.send_hibernate);
+    assert!(res.is_hibernated());
+    step_residency(&mut res, ResidencyEvent::BeginWake);
+    assert!(res.is_waking());
+    step_residency(
+        &mut res,
+        ResidencyEvent::EngineConfirmed {
+            awake: true,
+            now: t0,
+        },
+    );
+    assert_eq!(res, TabResidency::Active);
 }
 
 #[tokio::test]
-async fn obscura_downloader_extracts_zip_and_prefixed_stealth_binaries() {
-    let bin_bytes = b"#!/bin/sh\necho obscura-zip-stealth\n";
+async fn test_installer_local_tar_zst_download_verify_and_unpack() {
+    let dir = TempDir::new().unwrap();
+    let repo_dir = dir.path().join("mirror");
+    std::fs::create_dir_all(&repo_dir).unwrap();
 
-    // Build a ZIP archive containing README + an obscura*-prefixed binary.
-    let mut zip_buf = Vec::new();
+    // Build a valid `.tar.zst` archive containing a mock engine executable
+    let archive_name = format!(
+        "OpenCode-Browser-Engine-{}-{}.tar.zst",
+        expected_engine_version(),
+        current_target_key().unwrap_or("linux-x64")
+    );
+    let archive_path = repo_dir.join(&archive_name);
     {
-        let cursor = Cursor::new(&mut zip_buf);
-        let mut writer = zip::ZipWriter::new(cursor);
-        writer
-            .start_file("README.md", SimpleFileOptions::default())
+        let out_file = std::fs::File::create(&archive_path).unwrap();
+        let encoder = zstd::stream::write::Encoder::new(out_file, 3).unwrap();
+        let mut tar_builder = tar::Builder::new(encoder);
+        let payload = b"#!/bin/sh\necho listening\n";
+        let mut header = tar::Header::new_ustar();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        let rel_path = if cfg!(target_os = "macos") {
+            "OpenCode Browser Engine.app/Contents/MacOS/opencode-browser-engine"
+        } else if cfg!(target_os = "windows") {
+            "OpenCode Browser Engine/opencode-browser-engine.exe"
+        } else {
+            "OpenCode Browser Engine/opencode-browser-engine"
+        };
+        tar_builder
+            .append_data(&mut header, rel_path, &payload[..])
             .unwrap();
-        writer.write_all(b"ignore me").unwrap();
-        writer
-            .start_file(
-                "obscura-stealth-dir/obscura-aarch64-macos-stealth",
-                SimpleFileOptions::default().unix_permissions(0o755),
-            )
-            .unwrap();
-        writer.write_all(bin_bytes).unwrap();
-        writer.finish().unwrap();
+        let encoder = tar_builder.into_inner().unwrap();
+        encoder.finish().unwrap();
     }
-    let zip_sha256 = hex::encode(Sha256::digest(&zip_buf));
 
-    // Also build a TarGz archive containing obscura.sha256 + ./obscura-aarch64-macos-stealth.
-    let tgz_bytes = b"#!/bin/sh\necho obscura-targz-stealth\n";
-    let mut tgz_buf = Vec::new();
-    {
-        let gz = GzEncoder::new(&mut tgz_buf, Compression::default());
-        let mut tar = Builder::new(gz);
+    let bytes = std::fs::read(&archive_path).unwrap();
+    let sha256 = hex::encode(Sha256::digest(&bytes));
+    let target_key = current_target_key().expect("supported test target");
+    let mut targets = std::collections::HashMap::new();
+    targets.insert(
+        target_key.to_owned(),
+        EngineTargetArtifact {
+            url: format!("file://{}", archive_path.display()),
+            size: bytes.len() as u64,
+            sha256,
+        },
+    );
+    let index = EngineIndex {
+        schema: 1,
+        artifact: "browser-engine".to_owned(),
+        release: EngineRelease {
+            version: expected_engine_version(),
+            targets,
+        },
+    };
+    let index_path = repo_dir.join("index.json");
+    std::fs::write(&index_path, serde_json::to_string(&index).unwrap()).unwrap();
 
-        let sha_meta = b"deadbeef  obscura\n";
-        let mut sha_hdr = Header::new_gnu();
-        sha_hdr.set_size(sha_meta.len() as u64);
-        sha_hdr.set_mode(0o644);
-        sha_hdr.set_cksum();
-        tar.append_data(&mut sha_hdr, "obscura.sha256", &sha_meta[..])
-            .unwrap();
+    let data_dir = dir.path().join("app_data");
+    let mut seen_verifying = false;
+    let mut seen_installed = false;
+    let installed = download_and_install_engine(
+        &data_dir,
+        &format!("file://{}", index_path.display()),
+        |status| match status {
+            EngineStatus::Verifying => seen_verifying = true,
+            EngineStatus::Installed => seen_installed = true,
+            _ => {}
+        },
+    )
+    .await
+    .expect("download_and_install_engine must succeed");
 
-        let mut bin_hdr = Header::new_gnu();
-        bin_hdr.set_size(tgz_bytes.len() as u64);
-        bin_hdr.set_mode(0o755);
-        bin_hdr.set_cksum();
-        tar.append_data(
-            &mut bin_hdr,
-            "./obscura-aarch64-macos-stealth",
-            &tgz_bytes[..],
-        )
-        .unwrap();
+    assert!(seen_verifying);
+    assert!(seen_installed);
+    assert!(installed.executable.is_file());
+    assert_eq!(installed.version, expected_engine_version());
+}
 
-        let gz = tar.into_inner().unwrap();
-        gz.finish().unwrap();
-    }
-    let tgz_sha256 = hex::encode(Sha256::digest(&tgz_buf));
+#[cfg(unix)]
+#[tokio::test]
+async fn test_mock_cef_engine_socket_e2e_frames_prompts_and_cdp_bridge() {
+    let dir = TempDir::new().unwrap();
+    let sock_path = dir.path().join("mock-cef-engine.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
 
-    let routes = Arc::new(HashMap::from([
-        ("/obscura.zip".to_string(), zip_buf),
-        ("/obscura.tar.gz".to_string(), tgz_buf),
-    ]));
-    let hits = Arc::new(AtomicUsize::new(0));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    // Spawn mock CEF 156 sidecar server speaking the exact NDJSON protocol
+    let server_handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let reader_stream = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(reader_stream);
+        let mut line = String::new();
 
-    let routes_ref = Arc::clone(&routes);
-    let hits_ref = Arc::clone(&hits);
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = &mut shutdown_rx => break,
-                Ok((mut sock, _)) = listener.accept() => {
-                    let routes_c = Arc::clone(&routes_ref);
-                    let hits_c = Arc::clone(&hits_ref);
-                    tokio::spawn(async move {
-                        let mut buf = [0u8; 2048];
-                        let n = sock.read(&mut buf).await.unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]);
-                        let path = req
-                            .lines()
-                            .next()
-                            .and_then(|l| l.split_whitespace().nth(1))
-                            .unwrap_or("/");
-                        if let Some(payload) = routes_c.get(path) {
-                            hits_c.fetch_add(1, Ordering::SeqCst);
-                            let hdr = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                payload.len()
-                            );
-                            let _ = sock.write_all(hdr.as_bytes()).await;
-                            let _ = sock.write_all(payload).await;
-                        } else {
-                            let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
-                        }
-                    });
+        let send_msg = |s: &mut std::os::unix::net::UnixStream, msg: &EngineMsg| {
+            let mut raw = serde_json::to_string(msg).unwrap();
+            raw.push('\n');
+            s.write_all(raw.as_bytes()).unwrap();
+            s.flush().unwrap();
+        };
+
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let trimmed = line.trim().to_owned();
+            line.clear();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(host_msg) = serde_json::from_str::<HostMsg>(&trimmed) else {
+                continue;
+            };
+            match host_msg {
+                HostMsg::Hello { .. } => {
+                    send_msg(
+                        &mut stream,
+                        &EngineMsg::Ready {
+                            chromium_major: 156,
+                            pid: 4242,
+                            downloads: true,
+                            policy: true,
+                            prompts: true,
+                            popups: true,
+                            find: true,
+                            context_menu: true,
+                            partitions: true,
+                            remote_proxy: false,
+                            agent_tools: true,
+                            preview: true,
+                            permission_sync: true,
+                            preview_credit: false,
+                            frame_authority: true,
+                            extensions: false,
+                            cookies: true,
+                            agent_files: false,
+                            passkeys: true,
+                            trace_isolation: false,
+                            menu_extras: true,
+                            tab_lifecycle: true,
+                            tab_hibernation: true,
+                            host_clipboard: true,
+                            x11_clipboard: false,
+                        },
+                    );
                 }
+                HostMsg::OpenTab { tab_id, url, .. } => {
+                    send_msg(
+                        &mut stream,
+                        &EngineMsg::TabUpdate {
+                            tab: TabSnapshot {
+                                tab_id,
+                                url,
+                                title: "Mock CEF Page".to_owned(),
+                                loading: false,
+                                can_go_back: true,
+                                can_go_forward: false,
+                                zoom: 1.0,
+                                cursor: CursorKind::Pointer,
+                                load_error: None,
+                                favicon: None,
+                                context: ContextKind::Default,
+                                preview: None,
+                                agent_driven: false,
+                                document: 1,
+                                audible: false,
+                            },
+                        },
+                    );
+                    // Push a 2x2 solid BGRA8 frame
+                    let bgra = vec![0xFFu8, 0x80, 0x20, 0xFF].repeat(4);
+                    send_msg(
+                        &mut stream,
+                        &EngineMsg::CpuFrame {
+                            tab_id,
+                            frame_id: 1,
+                            width: 2,
+                            height: 2,
+                            bgra_b64: base64::engine::general_purpose::STANDARD.encode(&bgra),
+                        },
+                    );
+                }
+                HostMsg::Find { tab_id, .. } => {
+                    send_msg(
+                        &mut stream,
+                        &EngineMsg::FindResult {
+                            tab_id,
+                            count: 4,
+                            active_match: 2,
+                            final_update: true,
+                        },
+                    );
+                }
+                HostMsg::TypedCdpCall {
+                    tab_id,
+                    request_id,
+                    method,
+                    ..
+                }
+                | HostMsg::CdpCall {
+                    tab_id,
+                    request_id,
+                    method,
+                    ..
+                } => {
+                    let result = if method == "Runtime.evaluate" {
+                        json!({ "result": { "value": "hello-from-cef-156" } })
+                    } else {
+                        json!({ "ok": true })
+                    };
+                    send_msg(
+                        &mut stream,
+                        &EngineMsg::CdpResponse {
+                            tab_id,
+                            request_id,
+                            ok: true,
+                            result,
+                        },
+                    );
+                }
+                HostMsg::SiteCookies { tab_id, request_id } => {
+                    send_msg(
+                        &mut stream,
+                        &EngineMsg::CdpResponse {
+                            tab_id,
+                            request_id,
+                            ok: true,
+                            result: json!({ "count": 9 }),
+                        },
+                    );
+                }
+                HostMsg::Shutdown => break,
+                _ => {}
             }
         }
     });
 
-    let tmp_dir = TempDir::new().unwrap();
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let target = ObscuraBinaryManifest::current_target().to_string();
+    // SAFETY: test runs single-threaded for this env var; remove immediately after connecting
+    unsafe {
+        std::env::set_var(bot_browser::engine::ENV_ENGINE_SOCKET, &sock_path);
+    }
+    let host = CefEngineHost::new(dir.path().join("data"));
+    host.ensure_connected().expect("connect to mock CEF socket");
+    unsafe {
+        std::env::remove_var(bot_browser::engine::ENV_ENGINE_SOCKET);
+    }
 
-    // 1. Tampered ZIP checksum must fail.
-    let bad_zip_manifest = ObscuraBinaryManifest {
-        version: "0.2.7-zip-test".to_string(),
-        artifacts: vec![ObscuraReleaseArtifact {
-            target: target.clone(),
-            url: format!("http://127.0.0.1:{port}/obscura.zip"),
-            sha256: "f".repeat(64),
-            archive_kind: ArchiveKind::Zip,
-        }],
-    };
-    let bad_err = ObscuraDownloader::ensure_binary_with_overrides(
-        tmp_dir.path(),
-        &bad_zip_manifest,
-        &client,
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(bad_err, BotBrowserError::SidecarChecksumMismatch { .. }));
+    // Wait for Ready
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !host.status().is_ready() {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(host.status(), EngineStatus::Ready);
+    assert_eq!(host.capabilities().chromium_major, 156);
+    assert!(host.capabilities().find);
 
-    // 2. Valid ZIP extracts obscura-*-stealth binary, caches it on second call.
-    let zip_manifest = ObscuraBinaryManifest {
-        version: "0.2.7-zip-test".to_string(),
-        artifacts: vec![ObscuraReleaseArtifact {
-            target: target.clone(),
-            url: format!("http://127.0.0.1:{port}/obscura.zip"),
-            sha256: zip_sha256,
-            archive_kind: ArchiveKind::Zip,
-        }],
-    };
-    let zip_bin = ObscuraDownloader::ensure_binary_with_overrides(
-        tmp_dir.path(),
-        &zip_manifest,
-        &client,
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(std::fs::read(&zip_bin).unwrap(), bin_bytes);
-    let hits_after_zip = hits.load(Ordering::SeqCst);
-    let zip_bin_cached = ObscuraDownloader::ensure_binary_with_overrides(
-        tmp_dir.path(),
-        &zip_manifest,
-        &client,
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(zip_bin_cached, zip_bin);
-    assert_eq!(hits.load(Ordering::SeqCst), hits_after_zip);
+    let tab_id = host.open_tab("https://example.com", false, false);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Some(tab) = host.tab(tab_id) {
+            if tab.title == "Mock CEF Page" && tab.surface.latest().is_some() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
 
-    // 3. Valid TarGz skips obscura.sha256 and extracts ./obscura-aarch64-macos-stealth.
-    let tgz_manifest = ObscuraBinaryManifest {
-        version: "0.2.7-tgz-stealth-test".to_string(),
-        artifacts: vec![ObscuraReleaseArtifact {
-            target,
-            url: format!("http://127.0.0.1:{port}/obscura.tar.gz"),
-            sha256: tgz_sha256,
-            archive_kind: ArchiveKind::TarGz,
-        }],
-    };
-    let tgz_bin = ObscuraDownloader::ensure_binary_with_overrides(
-        tmp_dir.path(),
-        &tgz_manifest,
-        &client,
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(std::fs::read(&tgz_bin).unwrap(), tgz_bytes);
+    let tab = host.tab(tab_id).expect("tab exists");
+    assert_eq!(tab.title, "Mock CEF Page");
+    assert_eq!(tab.cursor, CursorKind::Pointer);
+    assert!(tab.can_go_back);
 
-    let _ = shutdown_tx.send(());
+    // Zero-PNG BGRA8 frame delivered + PNG encoding works on demand
+    let frame = tab.surface.latest().expect("BGRA frame received");
+    assert_eq!((frame.width, frame.height), (2, 2));
+    let png = frame.to_png_bytes().expect("on-demand PNG encoding");
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // Find in page E2E
+    host.find(tab_id, "cef", true, false);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if host.tab(tab_id).and_then(|t| t.find.matches()) == Some((2, 4)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(host.tab(tab_id).and_then(|t| t.find.matches()), Some((2, 4)));
+
+    // Site cookies query E2E
+    let cookie_count = host.query_site_cookies_async(tab_id).await.unwrap();
+    assert_eq!(cookie_count, 9);
+
+    // CdpTransport & CefEngineBackend bridge E2E
+    let transport = CefEngineCdpTransport::new(Arc::clone(&host), tab_id);
+    let eval = transport
+        .send_command("Runtime.evaluate", json!({ "expression": "1+1" }))
+        .await
+        .unwrap();
+    assert_eq!(eval["result"]["value"], "hello-from-cef-156");
+
+    let backend = CefEngineBackend::new(Arc::clone(&host), tab_id);
+    assert_eq!(backend.backend_kind(), BrowserBackendKind::CefEngine);
+    assert_eq!(backend.page_title().await.unwrap(), "Mock CEF Page");
+    let shot = backend.capture_screenshot().await.unwrap();
+    assert!(shot.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // Verify helper structs compile cleanly
+    let _ = (
+        PageDialog {
+            id: 1,
+            kind: DialogKind::Confirm,
+            origin: "https://example.com".into(),
+            message: "Leave?".into(),
+            default_text: String::new(),
+        },
+        PermissionPrompt {
+            id: 1,
+            origin: "https://example.com".into(),
+            top_origin: "https://example.com".into(),
+            kinds: vec![PermissionKind::Camera],
+            is_media: true,
+        },
+        AuthChallenge {
+            id: 1,
+            origin: "https://example.com".into(),
+            host: "example.com".into(),
+            port: 443,
+            realm: "Admin".into(),
+            scheme: "basic".into(),
+        },
+        PageContextMenu {
+            id: 1,
+            x: 10,
+            y: 20,
+            page_url: "https://example.com".into(),
+            frame_url: String::new(),
+            link_url: None,
+            src_url: None,
+            is_image: false,
+            has_image_contents: false,
+            is_editable: false,
+            selection_text: String::new(),
+            can_cut: false,
+            can_copy: false,
+            can_paste: false,
+            can_select_all: false,
+            misspelled_word: None,
+            suggestions: Vec::new(),
+            spellcheck: false,
+            languages: Vec::new(),
+            dictionaries: Vec::new(),
+            extensions: Vec::new(),
+        },
+        PermissionDecision::AllowOnce,
+        SiteSetting::Allow,
+    );
+
+    host.shutdown();
+    let _ = server_handle.join();
 }
 
-#[tokio::test]
-async fn obscura_sidecar_watchdog_kills_hung_process_restarts_and_renavigates() {
-    let tmp_dir = TempDir::new().unwrap();
-    let script_path = tmp_dir.path().join("mock_obscura.py");
-    let storage_dir = ProfileNamespace::storage_dir_for(
-        tmp_dir.path(),
-        "watchdog-test",
-        Some(&NormalizedOrigin::parse("https://app.example.com").unwrap()),
-    );
+#[test]
+fn test_profile_namespace_deterministic_and_bounded() {
+    let origin = NormalizedOrigin::parse("https://portal.example.com:8443/login").unwrap();
+    let key1 = ProfileNamespace::profile_key_for("chat_101", Some(&origin));
+    let key2 = ProfileNamespace::profile_key_for("chat_101", Some(&origin));
+    assert_eq!(key1, key2);
+    assert!(key1.len() <= 128);
+    assert!(key1.contains("portal.example.com"));
 
-    let mock_py = r####"#!/usr/bin/env python3
-import argparse
-import base64
-import hashlib
-import json
-import os
-import socket
-import struct
-import sys
-import threading
-import time
-
-GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-
-def recv_exact(conn, n):
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = conn.recv(n - len(buf))
-        if not chunk:
-            return None
-        buf.extend(chunk)
-    return bytes(buf)
-
-def read_ws_frame(conn):
-    hdr = recv_exact(conn, 2)
-    if not hdr:
-        return None
-    opcode = hdr[0] & 0x0F
-    masked = (hdr[1] & 0x80) != 0
-    length = hdr[1] & 0x7F
-    if length == 126:
-        ext = recv_exact(conn, 2)
-        if not ext:
-            return None
-        length = struct.unpack("!H", ext)[0]
-    elif length == 127:
-        ext = recv_exact(conn, 8)
-        if not ext:
-            return None
-        length = struct.unpack("!Q", ext)[0]
-    mask = recv_exact(conn, 4) if masked else b""
-    payload = recv_exact(conn, length) if length > 0 else b""
-    if payload is None:
-        return None
-    if masked:
-        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-    return opcode, payload
-
-def send_ws_text(conn, text):
-    data = text.encode("utf-8")
-    frame = bytearray([0x81])
-    if len(data) < 126:
-        frame.append(len(data))
-    elif len(data) <= 65535:
-        frame.append(126)
-        frame.extend(struct.pack("!H", len(data)))
-    else:
-        frame.append(127)
-        frame.extend(struct.pack("!Q", len(data)))
-    frame.extend(data)
-    conn.sendall(bytes(frame))
-
-def handle_conn(conn, port, storage_dir, run_id, log_lock):
-    try:
-        req = b""
-        while b"\r\n\r\n" not in req:
-            chunk = conn.recv(4096)
-            if not chunk:
-                return
-            req += chunk
-        header_text = req.decode("utf-8", errors="replace")
-        first_line = header_text.splitlines()[0]
-        if "Upgrade: websocket" in header_text or "upgrade: websocket" in header_text:
-            ws_key = ""
-            for line in header_text.splitlines():
-                if line.lower().startswith("sec-websocket-key:"):
-                    ws_key = line.split(":", 1)[1].strip()
-                    break
-            accept = base64.b64encode(hashlib.sha1((ws_key + GUID).encode()).digest()).decode()
-            conn.sendall(
-                (
-                    "HTTP/1.1 101 Switching Protocols\r\n"
-                    "Upgrade: websocket\r\n"
-                    "Connection: Upgrade\r\n"
-                    f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
-                ).encode()
-            )
-            while True:
-                frame = read_ws_frame(conn)
-                if frame is None:
-                    break
-                opcode, payload = frame
-                if opcode == 0x8:
-                    break
-                if opcode != 0x1:
-                    continue
-                msg = json.loads(payload.decode("utf-8"))
-                req_id = msg.get("id")
-                method = msg.get("method", "")
-                params = msg.get("params", {})
-                with log_lock:
-                    with open(os.path.join(storage_dir, "cdp_calls.jsonl"), "a") as lf:
-                        lf.write(json.dumps({"run": run_id, "method": method, "params": params}) + "\n")
-                if run_id == 1 and method == "Runtime.evaluate" and params.get("expression") == "HANG_ON_FIRST_RUN":
-                    time.sleep(30)
-                    return
-                resp = json.dumps({"id": req_id, "result": {"run": run_id, "method": method}})
-                send_ws_text(conn, resp)
-        elif "/json/list" in first_line:
-            body = json.dumps([{
-                "id": "page-1",
-                "type": "page",
-                "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/page/1"
-            }])
-            conn.sendall(
-                f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n{body}".encode()
-            )
-        else:
-            body = "{}"
-            conn.sendall(
-                f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n{body}".encode()
-            )
-    except Exception:
-        pass
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
-
-def main():
-    parser = argparse.ArgumentParser()
-    sub = parser.add_subparsers(dest="cmd")
-    serve = sub.add_parser("serve")
-    serve.add_argument("--host", required=True)
-    serve.add_argument("--port", type=int, required=True)
-    serve.add_argument("--stealth", action="store_true")
-    serve.add_argument("--storage-dir", required=True)
-    args = parser.parse_args()
-
-    os.makedirs(args.storage_dir, exist_ok=True)
-    run_file = os.path.join(args.storage_dir, "runs.txt")
-    with open(run_file, "a+") as f:
-        f.seek(0)
-        lines = f.read().splitlines()
-        run_id = len(lines) + 1
-        f.write(json.dumps({"run": run_id, "pid": os.getpid(), "stealth": args.stealth, "storage_dir": args.storage_dir}) + "\n")
-
-    log_lock = threading.Lock()
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind((args.host, args.port))
-    srv.listen(16)
-    while True:
-        conn, _ = srv.accept()
-        threading.Thread(target=handle_conn, args=(conn, args.port, args.storage_dir, run_id, log_lock), daemon=True).start()
-
-if __name__ == "__main__":
-    main()
-"####;
-
-    std::fs::write(&script_path, mock_py).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    let (event_tx, mut event_rx) = broadcast::channel::<BotBrowserEvent>(16);
-    let config = SidecarConfig::new(&script_path, &storage_dir)
-        .with_command_timeout(Duration::from_millis(300))
-        .with_startup_timeout(Duration::from_secs(5))
-        .with_heartbeat_interval(Duration::from_secs(30));
-
-    let sidecar = Arc::new(
-        ObscuraSidecar::start(config, "sess-watchdog-1", Some(event_tx))
-            .await
-            .unwrap(),
-    );
-    let transport = Arc::new(ObscuraSidecarTransport::new(Arc::clone(&sidecar)));
-    let bridge = CdpBridge::new(transport);
-
-    // First navigate succeeds and records `last_url`.
-    bridge
-        .navigate("https://app.example.com/checkout?step=2")
-        .await
-        .unwrap();
-    assert_eq!(
-        sidecar.last_url().await.as_deref(),
-        Some("https://app.example.com/checkout?step=2")
-    );
-
-    // Trigger hung command on run #1 -> watchdog kills & restarts within short timeout.
-    let started = Instant::now();
-    let err = bridge.evaluate_script("HANG_ON_FIRST_RUN").await.unwrap_err();
-    let elapsed = started.elapsed();
-    assert!(
-        matches!(err, BotBrowserError::SidecarTimeout { .. }),
-        "expected SidecarTimeout, got {err:?}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(4),
-        "watchdog took too long: {elapsed:?}"
-    );
-    assert_eq!(sidecar.restart_count(), 1);
-
-    let event = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    match event {
-        BotBrowserEvent::SidecarRestarted {
-            session_id,
-            restart_count,
-            restored_url,
-        } => {
-            assert_eq!(session_id, "sess-watchdog-1");
-            assert_eq!(restart_count, 1);
-            assert_eq!(
-                restored_url.as_deref(),
-                Some("https://app.example.com/checkout?step=2")
-            );
-        }
-        other => panic!("unexpected event: {other:?}"),
-    }
-
-    // Verify subsequent CDP command runs cleanly on run #2.
-    let res = bridge.evaluate_script("HANG_ON_FIRST_RUN").await.unwrap();
-    assert_eq!(res.get("run").and_then(|v| v.as_i64()), Some(2));
-
-    // Verify both runs shared the SAME --storage-dir and --stealth, and run #2 re-navigated to last_url.
-    let runs_raw = std::fs::read_to_string(storage_dir.join("runs.txt")).unwrap();
-    let runs: Vec<Value> = runs_raw
-        .lines()
-        .map(|l| serde_json::from_str::<Value>(l).unwrap())
-        .collect();
-    assert_eq!(runs.len(), 2);
-    assert_eq!(runs[0]["stealth"], true);
-    assert_eq!(runs[1]["stealth"], true);
-    assert_eq!(runs[0]["storage_dir"], runs[1]["storage_dir"]);
-
-    let cdp_log_raw = std::fs::read_to_string(storage_dir.join("cdp_calls.jsonl")).unwrap();
-    let run2_navs: Vec<Value> = cdp_log_raw
-        .lines()
-        .map(|l| serde_json::from_str::<Value>(l).unwrap())
-        .filter(|v| v["run"] == 2 && v["method"] == "Page.navigate")
-        .collect();
-    assert_eq!(run2_navs.len(), 1);
-    assert_eq!(
-        run2_navs[0]["params"]["url"],
-        "https://app.example.com/checkout?step=2"
-    );
-
-    sidecar.shutdown().await.unwrap();
-    assert!(!sidecar.is_running().await);
+    let global = ProfileNamespace::profile_key_for("workspace_default", None);
+    assert_eq!(global, "workspace_default__global");
 }

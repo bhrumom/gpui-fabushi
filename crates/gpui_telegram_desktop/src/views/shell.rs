@@ -4405,11 +4405,15 @@ impl Render for AppShell {
                     }
                     let (clear_for_cdp_focus, had_window_flag) = {
                         let bw_read = bw.read(cx);
-                        let surf_focused = bw_read.active_engine
-                            == crate::views::browser::BrowserEngineKind::RustCdp
-                            && bw_read
+                        let surf_focused = match bw_read.active_engine {
+                            crate::views::browser::BrowserEngineKind::CefEngine => bw_read
+                                .cef_surface()
+                                .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window)),
+                            crate::views::browser::BrowserEngineKind::RustCdp => bw_read
                                 .cdp_surface()
-                                .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window));
+                                .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window)),
+                            crate::views::browser::BrowserEngineKind::WkWebView => false,
+                        };
                         let newly_focused = !self.bot_browser.last_rendered_cdp_surface_focused
                             || bw_read.last_set_active_input_had_window();
                         let should_clear = surf_focused

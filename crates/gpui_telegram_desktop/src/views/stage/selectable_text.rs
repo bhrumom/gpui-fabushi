@@ -924,9 +924,9 @@ mod tests {
 
     #[std::prelude::v1::test]
     fn word_range_at_handles_cjk_ascii_and_boundaries() {
-        let text = "已全程使用 (Obscura) 完成!";
-        let ob_pos = text.find("Obscura").unwrap() + 2;
-        assert_eq!(&text[word_range_at(text, ob_pos)], "Obscura");
+        let text = "已全程使用 (Fabushi) 完成!";
+        let ob_pos = text.find("Fabushi").unwrap() + 2;
+        assert_eq!(&text[word_range_at(text, ob_pos)], "Fabushi");
 
         let cjk_pos = "已全".len();
         assert_eq!(&text[word_range_at(text, cjk_pos)], "已全程使用");

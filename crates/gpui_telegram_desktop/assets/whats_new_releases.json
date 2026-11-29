@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.1.0",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面按照 OpenCode 浏览器架构重构内置浏览器：引入独立跨进程 CEF 156 渲染引擎（`apps/browser-engine`）、`browser-policy` 安全策略模块及 `CefEngineHost` + `CefEngineSurface` 原生零 PNG 解码 BGRA8 渲染管线（macOS `IOSurface` 共享纹理 + Linux/Windows CPU 零通道翻转帧传输）。",
+            "新增按需引擎下载与自动管理流程：支持版本化存储、断点续传、SHA-256 校验、`.tar.zst` / `.zip` 解压与多平台 CI 自动构建发布 `browser-engine-index.json`，未安装时展示 240px 进度条、兆字节读数、重试与「在系统浏览器中打开」降级入口。",
+            "完整复刻 OpenCode 1:1 浏览器交互体验：44px 地址工具栏（RFC 3492 Punycode 左侧省略、站点信息按钮、内联缩放 `%` 重置胶囊、元素选择与 `...` 选项菜单及嵌套「更多工具」子菜单）、261px 双视图站点信息与 Cookie/缓存/权限管理面板、36px 页内查找栏（`⌘F`/`Ctrl+F`）、36px 设备仿真工具栏（`⇧⌘M`/`Ctrl+Shift+M`，含 Galaxy S26 / iPhone 18 Pro / iPad Air / Laptop / Desktop 预设、旋转、比例缩放与自定义分辨率）、SQLite Frecency 历史与高亮 Omnibox、带 500ms 防误触延迟的拒载/弹窗/权限通知条、页内 JS 对话框与 HTTP 认证弹窗、右键上下文菜单及通俗加载错误页。"
+          ]
+        },
+        {
+          "type": "removed",
+          "items": [
+            "彻底移除原有内置 Rust 浏览器 Obscura（`obscura`）相关下载器、Sidecar 进程管理、传输桥接、CLI/Agent 工具分支及旧版测试代码，并修复 `attach_live_bot_session` 在会话事件回调时重复重建 CDP 视口的问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Completely rebuilt the built-in browser on OpenCode's architecture: introduced the out-of-process CEF 156 browser engine sidecar (`apps/browser-engine`), `browser-policy` URL/origin/app-link security crate, and `CefEngineHost` + `CefEngineSurface` zero-PNG-decode native BGRA8 rendering pipeline (macOS `IOSurface` + Linux/Windows zero-swap frames).",
+            "Added on-demand browser engine installation with versioned directories, resumable streaming downloads, SHA-256 verification, `.tar.zst`/`.zip` extraction, multi-platform GitHub Release CI packaging (`browser-engine-index.json`), and OpenCode status/progress views (240px bar, MB readout, Retry, and system-browser fallback).",
+            "Delivered 1:1 OpenCode browser UX: 44px toolbar (RFC 3492 left-elided punycode URL, Site Info trigger, inline Zoom `%` reset badge, Select Element, and `...` Options menu with nested More tools), 261px two-view Site Information popover (cookies/cache/permissions), 36px Find in Page bar (`Cmd/Ctrl+F`), 36px Device Emulation toolbar (`Cmd/Ctrl+Shift+M` with Quick/More presets, rotate, scale, and W×H inputs), SQLite frecency history & highlighted omnibox, 500ms-guarded Refusal/Popup/Permission bars, in-pane JS Dialog & HTTP Basic Auth modals, right-click page context menu, and plain-language load failure pages."
+          ]
+        },
+        {
+          "type": "removed",
+          "items": [
+            "Completely removed the legacy built-in Rust browser Obscura sidecar, downloader, transport, agent tool paths, and obsolete tests, and fixed `attach_live_bot_session` unnecessarily recreating `CdpViewportSurface` on wrapped backend callbacks."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.0.31",
     "date": "2026-11-29",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.31",

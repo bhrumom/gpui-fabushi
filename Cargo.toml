@@ -19,6 +19,7 @@ members = [
     "crates/fabushi_miniapp",
     "crates/magpie_gateway",
     "crates/bot-browser",
+    "crates/browser-policy",
     "crates/openbot_contracts",
     "crates/openbot_storage",
     "crates/openbot_runtime",
@@ -37,6 +38,7 @@ members = [
 
 exclude = [
     # Sub-workspaces isolated to avoid nested Cargo workspace collisions
+    "apps/browser-engine",
     "inherited/mahayana-rs",
     "inherited/codex-rs",
     "inherited/fabushi-backend",
@@ -48,7 +50,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "2.0.31"
+version = "2.1.0"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Teamwork GPUI Telegram Contributors"]
@@ -73,6 +75,7 @@ fabushi_remote_daemon = { path = "crates/fabushi_remote_daemon" }
 fabushi_miniapp = { path = "crates/fabushi_miniapp" }
 magpie_gateway = { path = "crates/magpie_gateway" }
 bot-browser = { path = "crates/bot-browser" }
+browser-policy = { path = "crates/browser-policy" }
 openbot_contracts = { path = "crates/openbot_contracts" }
 openbot_storage = { path = "crates/openbot_storage" }
 openbot_runtime = { path = "crates/openbot_runtime" }

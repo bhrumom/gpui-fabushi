@@ -1349,7 +1349,7 @@ fn e2ee_sync_helpers_encrypt_pull_merge_and_hydrate_fabushi_subscriptions() {
         UserVaultCrypto::initialize_new(user_id, "Passphrase!2026", Argon2KdfParams::fast_for_tests())
             .unwrap();
 
-    // Seed Device A vault password, Obscura browser profile cookies, and AI OAuth subscription
+    // Seed Device A vault password, built-in browser profile cookies, and AI OAuth subscription
     let vault_a = CredentialVault::open(dir_a.path().join("vault.db"), &unlocked_key).unwrap();
     vault_a
         .store_credential(
@@ -1367,7 +1367,7 @@ fn e2ee_sync_helpers_encrypt_pull_merge_and_hydrate_fabushi_subscriptions() {
     std::fs::create_dir_all(profiles_a.join(profile_key)).unwrap();
     std::fs::write(
         profiles_a.join(profile_key).join("Cookies"),
-        b"sid=super-secret-obscura-cookie",
+        b"sid=super-secret-browser-cookie",
     )
     .unwrap();
 
@@ -1398,7 +1398,7 @@ fn e2ee_sync_helpers_encrypt_pull_merge_and_hydrate_fabushi_subscriptions() {
         let all_stored = serde_json::to_string(&stored_vals).unwrap();
         assert!(!all_stored.contains("TopSecretVaultPw!88"));
         assert!(!all_stored.contains("JBSWY3DPEHPK3PXP"));
-        assert!(!all_stored.contains("super-secret-obscura-cookie"));
+        assert!(!all_stored.contains("super-secret-browser-cookie"));
         assert!(!all_stored.contains("vertex-refresh-token-secret"));
     }
 
@@ -1468,7 +1468,7 @@ fn e2ee_sync_helpers_encrypt_pull_merge_and_hydrate_fabushi_subscriptions() {
     );
     assert_eq!(
         std::fs::read(profiles_b.join(profile_key).join("Cookies")).unwrap(),
-        b"sid=super-secret-obscura-cookie"
+        b"sid=super-secret-browser-cookie"
     );
 
     let host_b = FabushiBotHost::new_unified_ephemeral("hermes-local-v1").unwrap();

@@ -506,7 +506,7 @@ async fn test_skip_server_bot_reply_and_archive_local_bot_reply_e2e() {
             welcome_chat_id,
             &ArchiveLocalBotReplyRequest {
                 bot_user_id: OFFICIAL_DEFAULT_BOT_USER_ID,
-                text: "Local Obscura task finished safely without leaking secrets.".to_string(),
+                text: "Local browser task finished safely without leaking secrets.".to_string(),
                 reply_to_msg_id: Some(send_resp.message_id),
                 client_nonce: Some(900_003),
             },
@@ -547,7 +547,7 @@ async fn test_skip_server_bot_reply_and_archive_local_bot_reply_e2e() {
     assert_eq!(last_msg.sender_id, OFFICIAL_DEFAULT_BOT_USER_ID as u64);
     assert_eq!(
         last_msg.text,
-        "Local Obscura task finished safely without leaking secrets."
+        "Local browser task finished safely without leaking secrets."
     );
 
     // 5. Alice creates her own custom Fabushi Bot and cannot have Bob use it, while Alice can archive with it

@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::process::Child;
 use tokio::sync::{Mutex, Notify, broadcast, oneshot};
-use tokio::task::JoinHandle;
 use url::Url;
 use uuid::Uuid;
 
@@ -19,18 +18,15 @@ use crate::backend::{
     discover_chrome_binary, spawn_chrome_cdp_process,
 };
 use crate::cdp::{
-    CdpBridge, CdpTransport, FillSubmitResult, LoginFormSelectors, ObscuraSidecarTransport,
-    WsCdpTransport,
+    CdpBridge, CdpTransport, FillSubmitResult, LoginFormSelectors, WsCdpTransport,
 };
+use crate::engine::CefEngineSessionFactory;
 use crate::script_app::{
     AutomationScriptApp, BrowserControlGate, CredentialVaultSecretResolver,
     DeterministicScriptRunner, ScriptReplayReport,
 };
 use crate::session_import::BrowserProfileStore;
-use crate::sidecar::{
-    ENV_OBSCURA_BIN, ObscuraBinaryManifest, ObscuraDownloader, ObscuraSidecar, ProfileNamespace,
-    SidecarConfig,
-};
+use crate::sidecar::ProfileNamespace;
 use crate::totp::generate_totp_now;
 use crate::types::{
     AssistCardPayload, AssistCardStatus, BotBrowserError, BotBrowserEvent, BrowserSnapshot,
@@ -50,7 +46,7 @@ pub struct OrchestratorConfig {
     pub qr_refresh_interval: Duration,
     pub qr_max_wait: Duration,
     pub click_wait_timeout: Duration,
-    /// Idle browser session timeout after which unused headless Chrome / Obscura processes are
+    /// Idle browser session timeout after which unused headless browser processes are
     /// automatically flushed and terminated to prevent background energy drain. Set to
     /// `Duration::ZERO` to disable automatic idle reaping.
     pub idle_session_ttl: Duration,
@@ -79,7 +75,7 @@ impl OrchestratorConfig {
     }
 }
 
-/// Pluggable factory creating per-session CDP transports (Obscura sidecar in production, mock in tests).
+/// Pluggable factory creating per-session CDP transports (CEF 156 sidecar or Chromium CDP in production, mock in tests).
 #[async_trait]
 pub trait SessionTransportFactory: Send + Sync {
     async fn create_transport(
@@ -99,116 +95,11 @@ pub trait SessionTransportFactory: Send + Sync {
     }
 }
 
-/// Production `SessionTransportFactory` launching isolated pure-Obscura sidecar processes.
-pub struct ObscuraSessionFactory {
-    manifest: ObscuraBinaryManifest,
-    http_client: reqwest::Client,
-    command_timeout: Duration,
-    startup_timeout: Duration,
-    heartbeat_interval: Duration,
-    max_auto_restarts: u32,
-    sidecars: Mutex<HashMap<String, (Arc<ObscuraSidecar>, JoinHandle<()>)>>,
-}
-
-impl Default for ObscuraSessionFactory {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ObscuraSessionFactory {
-    pub fn new() -> Self {
-        let http_client = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
-            manifest: ObscuraBinaryManifest::default_obscura(),
-            http_client,
-            command_timeout: Duration::from_secs(15),
-            startup_timeout: Duration::from_secs(10),
-            heartbeat_interval: Duration::from_secs(15),
-            max_auto_restarts: 5,
-            sidecars: Mutex::new(HashMap::new()),
-        }
-    }
-
-    pub fn with_manifest(mut self, manifest: ObscuraBinaryManifest) -> Self {
-        self.manifest = manifest;
-        self
-    }
-
-    pub fn with_timeouts(
-        mut self,
-        command_timeout: Duration,
-        startup_timeout: Duration,
-        heartbeat_interval: Duration,
-    ) -> Self {
-        self.command_timeout = command_timeout;
-        self.startup_timeout = startup_timeout;
-        self.heartbeat_interval = heartbeat_interval;
-        self
-    }
-}
-
-#[async_trait]
-impl SessionTransportFactory for ObscuraSessionFactory {
-    async fn create_transport(
-        &self,
-        session_id: &str,
-        data_dir: &Path,
-        origin_hint: Option<&NormalizedOrigin>,
-        event_tx: &broadcast::Sender<BotBrowserEvent>,
-    ) -> Result<Arc<dyn CdpTransport>, BotBrowserError> {
-        let binary_path =
-            ObscuraDownloader::ensure_binary(data_dir, &self.manifest, &self.http_client).await?;
-        let storage_dir = ProfileNamespace::storage_dir_for(data_dir, session_id, origin_hint);
-        let sidecar_cfg = SidecarConfig::new(binary_path, storage_dir)
-            .with_command_timeout(self.command_timeout)
-            .with_startup_timeout(self.startup_timeout)
-            .with_heartbeat_interval(self.heartbeat_interval)
-            .with_max_auto_restarts(self.max_auto_restarts);
-
-        let sidecar = Arc::new(
-            ObscuraSidecar::start(sidecar_cfg, session_id, Some(event_tx.clone())).await?,
-        );
-        let heartbeat = sidecar.spawn_heartbeat();
-
-        let prior = {
-            let mut guard = self.sidecars.lock().await;
-            guard.insert(session_id.to_string(), (Arc::clone(&sidecar), heartbeat))
-        };
-        if let Some((old_sidecar, old_hb)) = prior {
-            old_hb.abort();
-            let _ = old_sidecar.shutdown().await;
-        }
-
-        Ok(Arc::new(ObscuraSidecarTransport::new(sidecar)))
-    }
-
-    async fn close_transport(
-        &self,
-        session_id: &str,
-        _transport: Arc<dyn CdpTransport>,
-    ) -> Result<(), BotBrowserError> {
-        let removed = {
-            let mut guard = self.sidecars.lock().await;
-            guard.remove(session_id)
-        };
-        if let Some((sidecar, hb)) = removed {
-            hb.abort();
-            sidecar.shutdown().await?;
-        }
-        Ok(())
-    }
-}
-
-/// Production `SessionTransportFactory` preferring real system Chromium/Chrome/Edge/Brave
-/// headless CDP (full OS CJK font fallback, authentic Canvas/QR/SPA rendering, stealth flags)
-/// and gracefully falling back to `ObscuraSessionFactory` when no Chromium binary is installed
-/// or when `BOT_BROWSER_OBSCURA_BIN` / `BOT_BROWSER_FORCE_OBSCURA=1` is explicitly set.
+/// Production `SessionTransportFactory` using the OpenCode-architecture out-of-process CEF 156
+/// browser engine when installed/configured, gracefully falling back to system Chromium/Chrome/Edge/Brave
+/// headless CDP when the CEF 156 engine archive has not been downloaded yet.
 pub struct PreferredBrowserSessionFactory {
-    obscura: ObscuraSessionFactory,
+    cef: CefEngineSessionFactory,
     command_timeout: Duration,
     startup_timeout: Duration,
     chrome_children: Mutex<HashMap<String, Child>>,
@@ -223,23 +114,20 @@ impl Default for PreferredBrowserSessionFactory {
 impl PreferredBrowserSessionFactory {
     pub fn new() -> Self {
         Self {
-            obscura: ObscuraSessionFactory::new(),
+            cef: CefEngineSessionFactory::new(),
             command_timeout: Duration::from_secs(15),
             startup_timeout: Duration::from_secs(15),
             chrome_children: Mutex::new(HashMap::new()),
         }
     }
 
-    fn force_obscura_requested() -> bool {
-        if std::env::var("BOT_BROWSER_FORCE_OBSCURA")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
-        {
-            return true;
+    pub fn with_cef_host(host: Arc<crate::engine::CefEngineHost>) -> Self {
+        Self {
+            cef: CefEngineSessionFactory::with_shared_host(host),
+            command_timeout: Duration::from_secs(15),
+            startup_timeout: Duration::from_secs(15),
+            chrome_children: Mutex::new(HashMap::new()),
         }
-        std::env::var(ENV_OBSCURA_BIN)
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
     }
 }
 
@@ -252,55 +140,57 @@ impl SessionTransportFactory for PreferredBrowserSessionFactory {
         origin_hint: Option<&NormalizedOrigin>,
         event_tx: &broadcast::Sender<BotBrowserEvent>,
     ) -> Result<Arc<dyn CdpTransport>, BotBrowserError> {
-        if !Self::force_obscura_requested() {
-            if let Some(chrome_bin) = discover_chrome_binary() {
-                let user_data_dir =
-                    ProfileNamespace::storage_dir_for(data_dir, session_id, origin_hint)
-                        .join("chrome_profile");
-                let mut cfg = ChromeLaunchConfig::new(user_data_dir);
-                cfg.binary_path = Some(chrome_bin);
-                cfg.headless = true;
-                cfg.startup_timeout = self.startup_timeout;
-                cfg.command_timeout = self.command_timeout;
-
-                match spawn_chrome_cdp_process(&cfg).await {
-                    Ok((child, ws_endpoint)) => {
-                        let transport: Arc<dyn CdpTransport> = Arc::new(
-                            WsCdpTransport::with_timeout(ws_endpoint, self.command_timeout),
-                        );
-                        let init_bridge = CdpBridge::new(Arc::clone(&transport));
-                        init_bridge
-                            .configure_desktop_viewport_and_locale(1280, 800, "zh-CN")
-                            .await;
-                        let prior = {
-                            let mut guard = self.chrome_children.lock().await;
-                            guard.insert(session_id.to_string(), child)
-                        };
-                        if let Some(mut old_child) = prior {
-                            let _ = old_child.start_kill();
-                        }
-                        return Ok(transport);
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            session_id = %session_id,
-                            error = %err,
-                            "system Chromium CDP launch failed; falling back to Obscura sidecar"
-                        );
-                    }
+        // 1. Prefer the installed OpenCode-architecture CEF 156 browser engine sidecar.
+        if CefEngineSessionFactory::is_available(data_dir) {
+            match self
+                .cef
+                .create_transport(session_id, data_dir, origin_hint, event_tx)
+                .await
+            {
+                Ok(transport) => return Ok(transport),
+                Err(err) => {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        error = %err,
+                        "CEF 156 engine launch failed; trying system Chromium CDP fallback"
+                    );
                 }
             }
         }
 
-        let transport = self
-            .obscura
-            .create_transport(session_id, data_dir, origin_hint, event_tx)
-            .await?;
-        let init_bridge = CdpBridge::new(Arc::clone(&transport));
-        init_bridge
-            .configure_desktop_viewport_and_locale(1280, 800, "zh-CN")
-            .await;
-        Ok(transport)
+        // 2. Fallback to system Chromium/Chrome/Edge/Brave CDP when CEF engine is not yet installed.
+        if let Some(chrome_bin) = discover_chrome_binary() {
+            let user_data_dir =
+                ProfileNamespace::storage_dir_for(data_dir, session_id, origin_hint)
+                    .join("chrome_profile");
+            let mut cfg = ChromeLaunchConfig::new(user_data_dir);
+            cfg.binary_path = Some(chrome_bin);
+            cfg.headless = true;
+            cfg.startup_timeout = self.startup_timeout;
+            cfg.command_timeout = self.command_timeout;
+
+            let (child, ws_endpoint) = spawn_chrome_cdp_process(&cfg).await?;
+            let transport: Arc<dyn CdpTransport> = Arc::new(WsCdpTransport::with_timeout(
+                ws_endpoint,
+                self.command_timeout,
+            ));
+            let init_bridge = CdpBridge::new(Arc::clone(&transport));
+            init_bridge
+                .configure_desktop_viewport_and_locale(1280, 800, "zh-CN")
+                .await;
+            let prior = {
+                let mut guard = self.chrome_children.lock().await;
+                guard.insert(session_id.to_string(), child)
+            };
+            if let Some(mut old_child) = prior {
+                let _ = old_child.start_kill();
+            }
+            return Ok(transport);
+        }
+
+        Err(BotBrowserError::SidecarStartFailed(
+            "Built-in CEF browser engine is not installed yet (download it in the Browser tab) and no system Chromium binary was found.".to_string(),
+        ))
     }
 
     async fn close_transport(
@@ -322,7 +212,7 @@ impl SessionTransportFactory for PreferredBrowserSessionFactory {
             let _ = child.wait().await;
             return Ok(());
         }
-        self.obscura.close_transport(session_id, transport).await
+        self.cef.close_transport(session_id, transport).await
     }
 }
 
@@ -462,7 +352,7 @@ struct ActiveCardEntry {
     context: CardResumeContext,
 }
 
-/// Coordinates pure-Obscura browser sessions, zero-knowledge Vault operations,
+/// Coordinates built-in CEF 156 / Chromium browser sessions, zero-knowledge Vault operations,
 /// decoupled human-assist cards, 3s QR polling, and automatic late-submit wakeups.
 pub struct BotBrowserOrchestrator {
     config: OrchestratorConfig,
@@ -476,8 +366,8 @@ pub struct BotBrowserOrchestrator {
 }
 
 impl BotBrowserOrchestrator {
-    /// Creates an orchestrator backed by `PreferredBrowserSessionFactory` (system Chromium/Chrome/Edge
-    /// CDP with native CJK fonts & full SPA/QR support, automatically falling back to Obscura sidecar).
+    /// Creates an orchestrator backed by `PreferredBrowserSessionFactory` (OpenCode CEF 156
+    /// sidecar engine with graceful system Chromium CDP fallback).
     pub fn new(config: OrchestratorConfig, vault: Arc<CredentialVault>) -> Self {
         Self::with_transport_factory(
             config,
@@ -668,7 +558,7 @@ impl BotBrowserOrchestrator {
         ids
     }
 
-    /// Closes all active browser sessions and terminates their underlying Chrome / Obscura children.
+    /// Closes all active browser sessions and terminates their underlying browser processes.
     pub async fn close_all_sessions(&self) -> usize {
         let all: Vec<(String, SessionState)> = {
             let mut guard = self.sessions.lock().await;
@@ -702,7 +592,7 @@ impl BotBrowserOrchestrator {
             .await?;
         let bridge = Arc::new(CdpBridge::new(transport));
         let backend = Arc::new(CdpBrowserBackend::from_bridge(
-            BrowserBackendKind::ObscuraCdp,
+            BrowserBackendKind::CefEngine,
             Arc::clone(&bridge),
         ));
         sessions.insert(
@@ -735,7 +625,7 @@ impl BotBrowserOrchestrator {
             .await?;
         let bridge = Arc::new(CdpBridge::new(transport));
         let backend = Arc::new(CdpBrowserBackend::from_bridge(
-            BrowserBackendKind::ObscuraCdp,
+            BrowserBackendKind::CefEngine,
             Arc::clone(&bridge),
         ));
         sessions.insert(

@@ -1,9 +1,11 @@
-//! Split-pane `BrowserWorkspace` GPUI view (`F7.3`):
-//! - Top bar: Back/Forward/Reload, URL/address bar, Profile selector, Engine toggle (`WKWebView` / `Rust CDP`),
-//!   and `BrowserControlMode` takeover banner (`Take Over`, `Resume AI`, `Cancel AI`).
-//! - Left/Center Viewport: `EmbeddedWkWebView` on live macOS (when `WkWebView` active and not headless/offline)
-//!   or `CdpViewportSurface` (`RenderImage` + pointer/key/scroll input) on `RustCdp`/headless/non-macOS.
-//! - Right Collapsible Inspector: Tabs for Copilot, Recorder, Session, and App Store (`F8.1`, `F8.2`).
+//! Split-pane `BrowserWorkspace` GPUI view refactored to OpenCode's browser architecture:
+//! - Top bar: Multi-tab strip + OpenCode 44px Toolbar (Back/Forward/Reload, left-elided punycode
+//!   address bar with Site Info & inline Zoom `%` badge, Element Picker / Inspect, `...` Options).
+//! - Stacked OpenCode Bars: Refusal notice (500ms guard), Failure notice, Blocked Pop-up bar,
+//!   Site Permission bar, Find in Page bar, Device Emulation toolbar.
+//! - Primary Engine: Out-of-process OpenCode CEF 156 sidecar (`CefEngineSurface`, native BGRA8
+//!   zero-PNG rendering), with fallback to `CdpViewportSurface` (`RustCdp`) and `EmbeddedWkWebView`.
+//! - Right Collapsible Inspector: Tabs for Copilot, Recorder, Session, App Store, and Design Mode.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -12,6 +14,7 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 
 use bot_browser::e2ee_sync::UnlockedUserVaultKey;
+use bot_browser::engine::{CefEngineHost, CefHostUiEvent, EngineStatus};
 use bot_browser::orchestrator::BotBrowserOrchestrator;
 use bot_browser::{
     import_cookies_from_chrome_sqlite, import_cookies_from_text, probe_local_chrome_cookies,
@@ -55,6 +58,7 @@ use crate::views::browser::openbot_session::{
     BrowserTabOwner, BrowserTeachUiState, BrowserViewCommand, OpenBotBrowserSession, TabPlacement,
     BROWSER_NEW_TAB_URL,
 };
+use crate::views::browser::opencode_chrome::OpenCodeBrowserUiState;
 use crate::views::browser::recorder_panel::{
     format_locator_summary, render_copilot_tab, render_recorder_tab, render_session_tab,
     BrowserLogLevel, ChromeProbeUiState, RecorderPanelState,
@@ -62,6 +66,7 @@ use crate::views::browser::recorder_panel::{
 use crate::views::browser::store_panel::{render_store_tab, StorePanelState};
 use crate::views::browser::{
     decode_png_to_render_image, map_point_contain, BrowserEngineKind, CdpViewportSurface,
+    CefEngineSurface,
 };
 use crate::views::tdesktop_theme::tr_str;
 
@@ -430,6 +435,12 @@ pub enum BrowserInspectorTab {
 pub enum ActiveBrowserInput {
     None,
     AddressBar,
+    FindInPage,
+    DeviceWidth,
+    DeviceHeight,
+    DialogPrompt,
+    AuthUsername,
+    AuthPassword,
     BrowserDockInput,
     ProfileName,
     CookieImport,
@@ -448,7 +459,15 @@ pub enum ActiveBrowserInput {
 impl ActiveBrowserInput {
     pub fn owner_inspector_tab(&self) -> Option<BrowserInspectorTab> {
         match self {
-            Self::None | Self::AddressBar | Self::BrowserDockInput => None,
+            Self::None
+            | Self::AddressBar
+            | Self::FindInPage
+            | Self::DeviceWidth
+            | Self::DeviceHeight
+            | Self::DialogPrompt
+            | Self::AuthUsername
+            | Self::AuthPassword
+            | Self::BrowserDockInput => None,
             Self::CopilotPrompt => Some(BrowserInspectorTab::Copilot),
             Self::DistillName
             | Self::DistillVersion
@@ -468,6 +487,7 @@ pub struct BrowserWorkspaceConfig {
     pub client: Option<Arc<TelegramClient>>,
     pub session_registry: Arc<BrowserSessionRegistry>,
     pub orchestrator: Option<Arc<BotBrowserOrchestrator>>,
+    pub cef_host: Option<Arc<CefEngineHost>>,
     pub local_fabushi: Option<Arc<FabushiBotHost>>,
     pub unlocked_vault_key: Option<Arc<UnlockedUserVaultKey>>,
     pub tokio_handle: Option<tokio::runtime::Handle>,
@@ -484,6 +504,12 @@ pub struct BrowserWorkspace {
     pub client: Option<Arc<TelegramClient>>,
     pub session_registry: Arc<BrowserSessionRegistry>,
     pub orchestrator: Option<Arc<BotBrowserOrchestrator>>,
+    pub cef_host: Arc<CefEngineHost>,
+    pub(crate) cef_surface: Option<Entity<CefEngineSurface>>,
+    pub(crate) tab_cef_ids: BTreeMap<String, u64>,
+    _cef_surface_subscription: Option<gpui::Subscription>,
+    _cef_focus_subscription: Option<(EntityId, WindowId, gpui::Subscription)>,
+    pub opencode_ui: OpenCodeBrowserUiState,
     pub local_fabushi: Option<Arc<FabushiBotHost>>,
     shared_local_fabushi: Option<Arc<SyncRwLock<Option<Arc<FabushiBotHost>>>>>,
     pub unlocked_vault_key: Option<Arc<UnlockedUserVaultKey>>,
@@ -565,11 +591,7 @@ impl BrowserWorkspace {
     }
 
     pub fn new(config: BrowserWorkspaceConfig, cx: &mut Context<Self>) -> Self {
-        let initial_engine = if cfg!(target_os = "macos") && !Self::is_headless_or_offline_env() {
-            BrowserEngineKind::WkWebView
-        } else {
-            BrowserEngineKind::RustCdp
-        };
+        let initial_engine = BrowserEngineKind::CefEngine;
 
         let mut store = StorePanelState::default();
         if let Some(ref client) = config.client {
@@ -580,6 +602,11 @@ impl BrowserWorkspace {
             .tokio_handle
             .or_else(|| config.client.as_ref().map(|c| c.runtime().handle().clone()))
             .or_else(|| tokio::runtime::Handle::try_current().ok());
+
+        let cef_host = config
+            .cef_host
+            .unwrap_or_else(|| CefEngineHost::new(config.data_dir.join("cef_engine")));
+        cef_host.set_color_scheme(config.palette.openbot_palette().scheme.is_dark());
 
         cx.on_release(|this: &mut Self, cx: &mut gpui::App| {
             if let Some(prev) = this.design_mode.preview_image.take() {
@@ -607,6 +634,41 @@ impl BrowserWorkspace {
             .active_tab()
             .map(|t| t.title.clone())
             .unwrap_or_else(|| "Google".to_string());
+        let initial_tab_key = session
+            .active_tab_id
+            .clone()
+            .unwrap_or_else(|| DEFAULT_BROWSER_SESSION_ID.to_string());
+
+        let mut tab_cef_ids = BTreeMap::new();
+        let initial_cef_tab_id = cef_host.open_tab(&initial_url, false, false);
+        tab_cef_ids.insert(initial_tab_key, initial_cef_tab_id);
+
+        let host_for_surface = Arc::clone(&cef_host);
+        let handle_for_surface = tokio_handle.clone();
+        let pal_for_surface = config.palette;
+        let lang_for_surface = config.language_id.clone();
+        let cef_surface = cx.new(move |scx| {
+            CefEngineSurface::new(
+                host_for_surface,
+                initial_cef_tab_id,
+                handle_for_surface,
+                pal_for_surface,
+                lang_for_surface,
+                scx,
+            )
+        });
+        let cef_sub = cx.observe(&cef_surface, |this, surf, cx| {
+            this.sync_from_cef_surface(&surf, cx);
+        });
+
+        // Auto-connect if the CEF 156 sidecar is already installed locally (never blocks tests).
+        if !Self::is_headless_or_offline_env() && cef_host.is_installed() {
+            let host_conn = Arc::clone(&cef_host);
+            let h = resolve_browser_tokio_handle(tokio_handle.as_ref());
+            h.spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || host_conn.ensure_connected()).await;
+            });
+        }
 
         Self {
             active_engine: initial_engine,
@@ -617,6 +679,12 @@ impl BrowserWorkspace {
             client: config.client,
             session_registry: config.session_registry,
             orchestrator: config.orchestrator,
+            cef_host,
+            cef_surface: Some(cef_surface),
+            tab_cef_ids,
+            _cef_surface_subscription: Some(cef_sub),
+            _cef_focus_subscription: None,
+            opencode_ui: OpenCodeBrowserUiState::default(),
             local_fabushi: config.local_fabushi,
             shared_local_fabushi: None,
             unlocked_vault_key: config.unlocked_vault_key,
@@ -683,8 +751,26 @@ impl BrowserWorkspace {
         }
     }
 
+    pub fn cef_host(&self) -> &Arc<CefEngineHost> {
+        &self.cef_host
+    }
+
+    pub fn cef_surface(&self) -> Option<&Entity<CefEngineSurface>> {
+        self.cef_surface.as_ref()
+    }
+
+    pub fn cef_tab_count(&self) -> usize {
+        self.tab_cef_ids.len()
+    }
+
+    pub fn has_cef_tab(&self, tab_key: &str) -> bool {
+        self.tab_cef_ids.contains_key(tab_key)
+    }
+
     pub fn set_palette(&mut self, palette: TdesktopThemePalette) {
         self.palette = palette;
+        self.cef_host
+            .set_color_scheme(palette.openbot_palette().scheme.is_dark());
     }
 
     pub fn set_language(&mut self, lang_id: impl Into<String>) {
@@ -700,6 +786,12 @@ impl BrowserWorkspace {
         let lang = lang_id.into();
         self.palette = palette;
         self.language_id = lang.clone();
+        self.cef_host
+            .set_color_scheme(palette.openbot_palette().scheme.is_dark());
+        if let Some(ref surface) = self.cef_surface {
+            let lang_clone = lang.clone();
+            surface.update(cx, |s, scx| s.set_palette(palette, lang_clone, scx));
+        }
         if let Some(ref surface) = self.cdp_surface {
             surface.update(cx, |s, scx| s.set_palette(palette, lang, scx));
         }
@@ -901,6 +993,9 @@ impl BrowserWorkspace {
         let interactive = self.is_cdp_surface_visible()
             && !matches!(self.control_mode(), BrowserControlMode::AiControlling { .. })
             && !(self.design_mode.enabled && self.design_mode.picker_active);
+        if let Some(ref surface) = self.cef_surface {
+            surface.update(cx, |s, _| s.set_interactive_enabled(interactive));
+        }
         if let Some(ref surface) = self.cdp_surface {
             surface.update(cx, |s, _| s.set_interactive_enabled(interactive));
         }
@@ -945,13 +1040,20 @@ impl BrowserWorkspace {
     }
 
     pub fn is_cdp_viewport_focused(&self, window: &Window, cx: &App) -> bool {
-        !self.is_workspace_occluded()
-            && self.active_engine == BrowserEngineKind::RustCdp
-            && self.active_input == ActiveBrowserInput::None
-            && self
+        if self.is_workspace_occluded() || self.active_input != ActiveBrowserInput::None {
+            return false;
+        }
+        match self.active_engine {
+            BrowserEngineKind::CefEngine => self
+                .cef_surface
+                .as_ref()
+                .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window)),
+            BrowserEngineKind::RustCdp => self
                 .cdp_surface
                 .as_ref()
-                .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window))
+                .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window)),
+            BrowserEngineKind::WkWebView => false,
+        }
     }
 
     pub fn active_input_generation(&self) -> u64 {
@@ -966,7 +1068,7 @@ impl BrowserWorkspace {
         self.last_set_active_input_had_window = false;
     }
 
-    fn assign_active_input(&mut self, target: ActiveBrowserInput) {
+    pub(crate) fn assign_active_input(&mut self, target: ActiveBrowserInput) {
         if target == ActiveBrowserInput::None {
             self.last_set_active_input_had_window = false;
         }
@@ -1017,6 +1119,22 @@ impl BrowserWorkspace {
         match &self.active_input {
             ActiveBrowserInput::None => None,
             ActiveBrowserInput::AddressBar => Some((&mut self.url_input, false)),
+            ActiveBrowserInput::FindInPage => Some((&mut self.opencode_ui.find_query_draft, false)),
+            ActiveBrowserInput::DeviceWidth => {
+                Some((&mut self.opencode_ui.device_width_draft, false))
+            }
+            ActiveBrowserInput::DeviceHeight => {
+                Some((&mut self.opencode_ui.device_height_draft, false))
+            }
+            ActiveBrowserInput::DialogPrompt => {
+                Some((&mut self.opencode_ui.dialog_prompt_draft, false))
+            }
+            ActiveBrowserInput::AuthUsername => {
+                Some((&mut self.opencode_ui.auth_username_draft, false))
+            }
+            ActiveBrowserInput::AuthPassword => {
+                Some((&mut self.opencode_ui.auth_password_draft, false))
+            }
             ActiveBrowserInput::BrowserDockInput => Some((&mut self.dock.draft, false)),
             ActiveBrowserInput::ProfileName => Some((&mut self.recorder.profile_draft, false)),
             ActiveBrowserInput::CookieImport => Some((&mut self.recorder.cookie_import_draft, true)),
@@ -1050,6 +1168,12 @@ impl BrowserWorkspace {
         match &self.active_input {
             ActiveBrowserInput::None => String::new(),
             ActiveBrowserInput::AddressBar => self.url_input.clone(),
+            ActiveBrowserInput::FindInPage => self.opencode_ui.find_query_draft.clone(),
+            ActiveBrowserInput::DeviceWidth => self.opencode_ui.device_width_draft.clone(),
+            ActiveBrowserInput::DeviceHeight => self.opencode_ui.device_height_draft.clone(),
+            ActiveBrowserInput::DialogPrompt => self.opencode_ui.dialog_prompt_draft.clone(),
+            ActiveBrowserInput::AuthUsername => self.opencode_ui.auth_username_draft.clone(),
+            ActiveBrowserInput::AuthPassword => self.opencode_ui.auth_password_draft.clone(),
             ActiveBrowserInput::BrowserDockInput => self.dock.draft.clone(),
             ActiveBrowserInput::ProfileName => self.recorder.profile_draft.clone(),
             ActiveBrowserInput::CookieImport => self.recorder.cookie_import_draft.clone(),
@@ -1076,10 +1200,14 @@ impl BrowserWorkspace {
     }
 
     pub fn clear_active_input(&mut self, cx: &mut Context<Self>) {
+        let target = self.active_input.clone();
         if let Some((buf, _)) = self.active_input_mut() {
             buf.clear();
-            if self.active_input == ActiveBrowserInput::AddressBar {
+            if target == ActiveBrowserInput::AddressBar {
                 self.address_suggestion_active_idx = None;
+            } else if target == ActiveBrowserInput::FindInPage {
+                self.update_find_query(cx);
+                return;
             }
             cx.notify();
         }
@@ -1090,7 +1218,7 @@ impl BrowserWorkspace {
         raw_text: &str,
         cx: &mut Context<Self>,
     ) -> bool {
-        let is_address = self.active_input == ActiveBrowserInput::AddressBar;
+        let target = self.active_input.clone();
         let Some((buf, allow_newlines)) = self.active_input_mut() else {
             return false;
         };
@@ -1099,9 +1227,20 @@ impl BrowserWorkspace {
             return false;
         }
         buf.push_str(&clean);
-        if is_address {
-            self.address_suggestions_open = true;
-            self.address_suggestion_active_idx = None;
+        match target {
+            ActiveBrowserInput::AddressBar => {
+                self.address_suggestions_open = true;
+                self.address_suggestion_active_idx = None;
+            }
+            ActiveBrowserInput::FindInPage => {
+                self.update_find_query(cx);
+                return true;
+            }
+            ActiveBrowserInput::DeviceWidth | ActiveBrowserInput::DeviceHeight => {
+                self.apply_device_dimensions_from_drafts(cx);
+                return true;
+            }
+            _ => {}
         }
         cx.notify();
         true
@@ -1114,10 +1253,31 @@ impl BrowserWorkspace {
         cx: &mut Context<Self>,
     ) -> bool {
         if key == "escape" {
-            if self.page_menu_open || self.tab_context_menu_tab_id.is_some() {
-                self.page_menu_open = false;
-                self.tab_context_menu_tab_id = None;
+            if self.page_menu_open
+                || self.tab_context_menu_tab_id.is_some()
+                || self.opencode_ui.has_open_popover()
+            {
+                self.close_all_browser_popovers();
                 cx.notify();
+                return true;
+            }
+            if let Some(tab) = self.active_cef_tab_state() {
+                if let Some(menu) = tab.context_menu {
+                    self.cef_host.run_context_menu_action(tab.id, menu.id, None);
+                    cx.notify();
+                    return true;
+                }
+                if let Some(dlg) = tab.prompts.dialog.open() {
+                    self.answer_active_js_dialog(tab.id, dlg.id, false, cx);
+                    return true;
+                }
+                if let Some(auth) = tab.prompts.auth.active() {
+                    self.answer_active_http_auth(tab.id, auth.challenge.id, false, cx);
+                    return true;
+                }
+            }
+            if self.active_input == ActiveBrowserInput::FindInPage {
+                self.close_find_bar(cx);
                 return true;
             }
             if self.active_input != ActiveBrowserInput::None {
@@ -1125,6 +1285,10 @@ impl BrowserWorkspace {
                 self.address_suggestion_active_idx = None;
                 self.assign_active_input(ActiveBrowserInput::None);
                 cx.notify();
+                return true;
+            }
+            if self.opencode_ui.find_bar_open {
+                self.close_find_bar(cx);
                 return true;
             }
             if self.design_mode.enabled && self.design_mode.picker_active {
@@ -1164,8 +1328,19 @@ impl BrowserWorkspace {
                 } else {
                     pop_last_char(buf);
                 }
-                if target == ActiveBrowserInput::AddressBar {
-                    self.address_suggestion_active_idx = None;
+                match target {
+                    ActiveBrowserInput::AddressBar => {
+                        self.address_suggestion_active_idx = None;
+                    }
+                    ActiveBrowserInput::FindInPage => {
+                        self.update_find_query(cx);
+                        return true;
+                    }
+                    ActiveBrowserInput::DeviceWidth | ActiveBrowserInput::DeviceHeight => {
+                        self.apply_device_dimensions_from_drafts(cx);
+                        return true;
+                    }
+                    _ => {}
                 }
                 cx.notify();
                 true
@@ -1175,6 +1350,9 @@ impl BrowserWorkspace {
                 if target == ActiveBrowserInput::AddressBar {
                     self.address_suggestions_open = true;
                     self.address_suggestion_active_idx = None;
+                } else if target == ActiveBrowserInput::FindInPage {
+                    self.update_find_query(cx);
+                    return true;
                 }
                 cx.notify();
                 true
@@ -1210,6 +1388,32 @@ impl BrowserWorkspace {
                         self.address_suggestion_active_idx = None;
                         self.navigate(&url, cx);
                     }
+                    ActiveBrowserInput::FindInPage => {
+                        self.find_next(cx);
+                    }
+                    ActiveBrowserInput::DeviceWidth | ActiveBrowserInput::DeviceHeight => {
+                        self.apply_device_dimensions_from_drafts(cx);
+                        self.assign_active_input(ActiveBrowserInput::None);
+                        cx.notify();
+                    }
+                    ActiveBrowserInput::DialogPrompt => {
+                        if let Some(tab) = self.active_cef_tab_state() {
+                            if let Some(dlg) = tab.prompts.dialog.open() {
+                                self.answer_active_js_dialog(tab.id, dlg.id, true, cx);
+                            }
+                        }
+                    }
+                    ActiveBrowserInput::AuthUsername => {
+                        self.assign_active_input(ActiveBrowserInput::AuthPassword);
+                        cx.notify();
+                    }
+                    ActiveBrowserInput::AuthPassword => {
+                        if let Some(tab) = self.active_cef_tab_state() {
+                            if let Some(auth) = tab.prompts.auth.active() {
+                                self.answer_active_http_auth(tab.id, auth.challenge.id, true, cx);
+                            }
+                        }
+                    }
                     ActiveBrowserInput::BrowserDockInput => {
                         self.submit_dock_message(cx);
                     }
@@ -1235,6 +1439,18 @@ impl BrowserWorkspace {
             }
             "tab" => {
                 match target {
+                    ActiveBrowserInput::DeviceWidth => {
+                        self.assign_active_input(ActiveBrowserInput::DeviceHeight);
+                    }
+                    ActiveBrowserInput::DeviceHeight => {
+                        self.assign_active_input(ActiveBrowserInput::DeviceWidth);
+                    }
+                    ActiveBrowserInput::AuthUsername => {
+                        self.assign_active_input(ActiveBrowserInput::AuthPassword);
+                    }
+                    ActiveBrowserInput::AuthPassword => {
+                        self.assign_active_input(ActiveBrowserInput::AuthUsername);
+                    }
                     ActiveBrowserInput::DistillName => {
                         self.assign_active_input(ActiveBrowserInput::DistillVersion);
                     }
@@ -1741,11 +1957,15 @@ impl BrowserWorkspace {
         self.active_engine = BrowserEngineKind::RustCdp;
         self.control_mode = control_mode.unwrap_or_else(|| session.control_mode());
 
-        let need_new_surface = self.cdp_surface.is_none()
+        let same_backend = self
+            .attached_raw_backend
+            .as_ref()
+            .is_some_and(|prev| Arc::ptr_eq(prev, &backend))
             || self
-                .attached_raw_backend
+                .cdp_backend
                 .as_ref()
-                .is_none_or(|prev| !Arc::ptr_eq(prev, &backend));
+                .is_some_and(|prev| Arc::ptr_eq(prev, &backend));
+        let need_new_surface = self.cdp_surface.is_none() || !same_backend;
 
         if need_new_surface {
             self.attached_raw_backend = Some(Arc::clone(&backend));
@@ -1859,6 +2079,102 @@ impl BrowserWorkspace {
         cx.notify();
     }
 
+    /// Ensures a live CEF tab exists for `tab_key`, updates `cef_surface` to point to it, and
+    /// registers its `CefEngineBackend` in `BrowserSessionRegistry` when CEF is active.
+    pub(crate) fn ensure_cef_tab_for_key(
+        &mut self,
+        tab_key: &str,
+        initial_url: &str,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let tid = if let Some(&existing) = self.tab_cef_ids.get(tab_key) {
+            existing
+        } else {
+            let created = self.cef_host.open_tab(initial_url, false, false);
+            self.tab_cef_ids.insert(tab_key.to_string(), created);
+            created
+        };
+        self.cef_host.focus_tab(tid);
+        if let Some(ref surface) = self.cef_surface {
+            surface.update(cx, |s, scx| s.set_tab_id(tid, scx));
+        }
+        tid
+    }
+
+    /// Syncs URL, title, loading, history flags, native BGRA8 preview image, and CEF UI events
+    /// (clipboard copy, popup open, element picker) from `CefEngineSurface`.
+    fn sync_from_cef_surface(
+        &mut self,
+        surface: &Entity<CefEngineSurface>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_engine != BrowserEngineKind::CefEngine {
+            return;
+        }
+        let (tid, surf_img, surf_img_size) = {
+            let sr = surface.read(cx);
+            (
+                sr.tab_id(),
+                sr.rendered_image().cloned(),
+                sr.frame_pixel_size(),
+            )
+        };
+        if let Some(img) = surf_img {
+            let (w, h) = surf_img_size.unwrap_or((1280, 800));
+            self.update_active_tab_preview(img, w, h);
+        }
+        if let Some(tab) = self.cef_host.tab(tid) {
+            if !tab.url.is_empty() && !tab.url.eq_ignore_ascii_case("about:blank") {
+                self.current_url = tab.url.clone();
+                if self.active_input != ActiveBrowserInput::AddressBar {
+                    self.url_input = tab.url.clone();
+                }
+            }
+            if !tab.title.is_empty() {
+                self.page_title = tab.title.clone();
+            }
+            self.can_go_back = tab.can_go_back;
+            self.can_go_forward = tab.can_go_forward;
+            self.is_loading = tab.loading;
+            if let Some(ref err) = tab.load_error {
+                self.last_error = Some(err.clone());
+            }
+        }
+        for ev in self.cef_host.drain_ui_events() {
+            match ev {
+                CefHostUiEvent::CopiedText { text, .. } => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                CefHostUiEvent::PopupOpened { url, .. } => {
+                    let _ = self.open_new_tab(Some(&url), None, false, None, cx);
+                }
+                CefHostUiEvent::PickedElement { element, .. } => {
+                    let summary = match element
+                        .text
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                    {
+                        Some(txt) => {
+                            format!("<{}> {} — \"{}\"", element.label, element.selector, txt)
+                        }
+                        None => format!("<{}> {}", element.label, element.selector),
+                    };
+                    if !self.dock.draft.is_empty() {
+                        self.dock.draft.push(' ');
+                    }
+                    self.dock.draft.push_str(&summary);
+                    self.dock.tucked = false;
+                    self.status_banner = Some(summary);
+                }
+                CefHostUiEvent::CopiedImage { .. }
+                | CefHostUiEvent::DownloadSaveRequested { .. } => {}
+            }
+        }
+        self.sync_active_tab_from_fields(cx);
+        cx.notify();
+    }
+
     /// Ensures a real Rust CDP backend is initialized and registered in `BrowserSessionRegistry`
     /// so user-initiated Side Panel / Bot Profile browsing is immediately shared with bots.
     pub fn ensure_cdp_backend_ready(&mut self, cx: &mut Context<Self>) {
@@ -1872,12 +2188,12 @@ impl BrowserWorkspace {
         if engine == BrowserEngineKind::WkWebView
             && (cfg!(not(target_os = "macos")) || Self::is_headless_or_offline_env())
         {
-            self.active_engine = BrowserEngineKind::RustCdp;
+            self.active_engine = BrowserEngineKind::CefEngine;
             self.status_banner = Some(
                 tr_str(
                     &self.language_id,
-                    "当前环境不支持原生 WKWebView，已保持 Rust CDP 模式。",
-                    "Native WKWebView unavailable in headless/non-macOS env; staying on Rust CDP.",
+                    "当前环境不支持原生 WKWebView，已保持 OpenCode CEF 156 引擎模式。",
+                    "Native WKWebView unavailable in headless/non-macOS env; staying on OpenCode CEF 156.",
                 )
                 .to_string(),
             );
@@ -1889,6 +2205,34 @@ impl BrowserWorkspace {
         }
         self.active_engine = engine;
         match engine {
+            BrowserEngineKind::CefEngine => {
+                self.set_native_webview_hidden(true);
+                let tab_key = self
+                    .session
+                    .active_tab_id
+                    .clone()
+                    .unwrap_or_else(|| self.active_session_id.clone());
+                let cur_url = if !self.current_url.is_empty() {
+                    self.current_url.clone()
+                } else {
+                    self.url_input.clone()
+                };
+                let tid = self.ensure_cef_tab_for_key(&tab_key, &cur_url, cx);
+                if !Self::is_headless_or_offline_env() && self.cef_host.is_installed() {
+                    let host_conn = Arc::clone(&self.cef_host);
+                    let h = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
+                    h.spawn(async move {
+                        let _ =
+                            tokio::task::spawn_blocking(move || host_conn.ensure_connected()).await;
+                    });
+                }
+                let backend: Arc<dyn BrowserSessionBackend> =
+                    Arc::new(bot_browser::engine::CefEngineBackend::new(
+                        Arc::clone(&self.cef_host),
+                        tid,
+                    ));
+                self.register_current_backend_with_registry(backend, cx);
+            }
             BrowserEngineKind::RustCdp => {
                 self.set_native_webview_hidden(true);
                 if let Some(ref backend) = self.cdp_backend {
@@ -1991,6 +2335,45 @@ impl BrowserWorkspace {
             self.can_go_forward = tab.can_go_forward;
         }
         self.session.record_visit(&target, "");
+
+        if self.active_engine == BrowserEngineKind::CefEngine {
+            let tab_key = self
+                .session
+                .active_tab_id
+                .clone()
+                .unwrap_or_else(|| self.active_session_id.clone());
+            let tid = self.ensure_cef_tab_for_key(&tab_key, &target, cx);
+            match self.cef_host.navigate(tid, &target, true) {
+                Ok(resolved) => {
+                    self.current_url = resolved.clone();
+                    if self.active_input != ActiveBrowserInput::AddressBar {
+                        self.url_input = resolved;
+                    }
+                    if !Self::is_headless_or_offline_env()
+                        && self.cef_host.is_installed()
+                        && !self.cef_host.is_connected()
+                    {
+                        let host_conn = Arc::clone(&self.cef_host);
+                        let h = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
+                        h.spawn(async move {
+                            let _ =
+                                tokio::task::spawn_blocking(move || host_conn.ensure_connected())
+                                    .await;
+                        });
+                    }
+                }
+                Err(code) => {
+                    self.is_loading = false;
+                    self.opencode_ui.command_failure_notice = Some(
+                        bot_browser::engine::refusal_message(&code, self.language_id.starts_with("zh"))
+                            .to_string(),
+                    );
+                }
+            }
+            self.sync_active_tab_from_fields(cx);
+            cx.notify();
+            return;
+        }
 
         #[cfg(target_os = "macos")]
         if self.active_engine == BrowserEngineKind::WkWebView && !Self::is_headless_or_offline_env()
@@ -2117,6 +2500,15 @@ impl BrowserWorkspace {
                 self.can_go_forward = tab.can_go_forward;
             }
         }
+        if self.active_engine == BrowserEngineKind::CefEngine {
+            if let Some(tid) = self.active_cef_tab_id() {
+                self.is_loading = true;
+                self.last_error = None;
+                self.cef_host.back(tid);
+            }
+            cx.notify();
+            return;
+        }
         #[cfg(target_os = "macos")]
         if self.active_engine == BrowserEngineKind::WkWebView && !Self::is_headless_or_offline_env()
         {
@@ -2150,6 +2542,15 @@ impl BrowserWorkspace {
                 self.can_go_forward = tab.can_go_forward;
             }
         }
+        if self.active_engine == BrowserEngineKind::CefEngine {
+            if let Some(tid) = self.active_cef_tab_id() {
+                self.is_loading = true;
+                self.last_error = None;
+                self.cef_host.forward(tid);
+            }
+            cx.notify();
+            return;
+        }
         #[cfg(target_os = "macos")]
         if self.active_engine == BrowserEngineKind::WkWebView && !Self::is_headless_or_offline_env()
         {
@@ -2174,6 +2575,15 @@ impl BrowserWorkspace {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.active_engine == BrowserEngineKind::CefEngine {
+            if let Some(tid) = self.active_cef_tab_id() {
+                self.is_loading = true;
+                self.last_error = None;
+                self.cef_host.reload(tid, false);
+            }
+            cx.notify();
+            return;
+        }
         #[cfg(target_os = "macos")]
         if self.active_engine == BrowserEngineKind::WkWebView && !Self::is_headless_or_offline_env()
         {
@@ -2202,6 +2612,11 @@ impl BrowserWorkspace {
         self.pending_cdp_nav = None;
         self.cdp_nav_in_flight = false;
         self.nav_request_generation = self.nav_request_generation.wrapping_add(1);
+        if self.active_engine == BrowserEngineKind::CefEngine {
+            if let Some(tid) = self.active_cef_tab_id() {
+                self.cef_host.stop(tid);
+            }
+        }
         if let Some(tab) = self.session.active_tab_mut() {
             tab.loading = false;
         }
@@ -2220,6 +2635,9 @@ impl BrowserWorkspace {
             tab.user_control = true;
         }
         let interactive = self.is_cdp_surface_visible();
+        if let Some(ref surface) = self.cef_surface {
+            surface.update(cx, |s, _| s.set_interactive_enabled(interactive));
+        }
         if let Some(ref surface) = self.cdp_surface {
             if self.active_engine == BrowserEngineKind::RustCdp && self.cdp_nav_in_flight {
                 self.pending_cdp_refresh = true;
@@ -2275,6 +2693,9 @@ impl BrowserWorkspace {
             tab.user_control = false;
         }
         let interactive = self.is_cdp_surface_visible();
+        if let Some(ref surface) = self.cef_surface {
+            surface.update(cx, |s, _| s.set_interactive_enabled(interactive));
+        }
         if let Some(ref surface) = self.cdp_surface {
             surface.update(cx, |s, _| s.set_interactive_enabled(interactive));
         }
@@ -2317,13 +2738,15 @@ impl BrowserWorkspace {
     pub fn has_covering_popover(&self) -> bool {
         self.page_menu_open
             || self.tab_context_menu_tab_id.is_some()
+            || self.opencode_ui.has_open_popover()
             || (self.address_suggestions_open && !self.current_address_suggestions().is_empty())
     }
 
     pub fn close_all_browser_popovers(&mut self) -> bool {
         let had = self.page_menu_open
             || self.tab_context_menu_tab_id.is_some()
-            || self.address_suggestions_open;
+            || self.address_suggestions_open
+            || self.opencode_ui.close_popovers();
         self.page_menu_open = false;
         self.tab_context_menu_tab_id = None;
         self.address_suggestions_open = false;
@@ -2404,8 +2827,23 @@ impl BrowserWorkspace {
         }
     }
 
-    /// Captures a live PNG preview thumbnail for the active tab (both `RustCdp` & macOS `WKWebView`).
+    /// Captures a live preview thumbnail for the active tab (`CefEngine`, `RustCdp`, or `WKWebView`).
     pub fn capture_active_tab_preview(&mut self, cx: &mut Context<Self>) {
+        if self.active_engine == BrowserEngineKind::CefEngine {
+            if let Some(ref surface) = self.cef_surface {
+                let (img, sz) = {
+                    let sr = surface.read(cx);
+                    (sr.rendered_image().cloned(), sr.frame_pixel_size())
+                };
+                if let Some(image) = img {
+                    let (w, h) = sz.unwrap_or((1280, 800));
+                    self.update_active_tab_preview(image, w, h);
+                    cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         if let Some(ref surface) = self.cdp_surface {
             let (img, sz) = {
                 let sr = surface.read(cx);
@@ -2467,7 +2905,7 @@ impl BrowserWorkspace {
         .detach();
     }
 
-    /// Opens a new OpenBot browser tab (`BROWSER_NEW_TAB_URL` by default), optionally focusing the address bar.
+    /// Opens a new browser tab (`BROWSER_NEW_TAB_URL` by default), optionally focusing the address bar.
     pub fn open_new_tab(
         &mut self,
         raw_url: Option<&str>,
@@ -2506,6 +2944,9 @@ impl BrowserWorkspace {
         self.page_title = resolved_title;
         self.can_go_back = false;
         self.can_go_forward = false;
+        if self.active_engine == BrowserEngineKind::CefEngine {
+            let _ = self.ensure_cef_tab_for_key(&tab_id, &resolved_url, cx);
+        }
         if focus_address {
             self.set_active_input(ActiveBrowserInput::AddressBar, window, cx);
         }
@@ -2516,8 +2957,7 @@ impl BrowserWorkspace {
     }
 
     /// Switches to an existing tab in `self.session` and synchronizes the active engine
-    /// (attaching directly to a live `BrowserSessionRegistry` session when present so cookies
-    /// and DOM state stay intact).
+    /// (preserving live CEF tabs or attaching directly to a live `BrowserSessionRegistry` session).
     pub fn activate_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) -> bool {
         self.close_all_browser_popovers();
         let already_active = self.session.active_tab_id.as_deref() == Some(tab_id);
@@ -2547,7 +2987,26 @@ impl BrowserWorkspace {
             self.can_go_back = tab.can_go_back;
             self.can_go_forward = tab.can_go_forward;
             self.is_loading = tab.loading;
-            if !already_active && !tab.url.is_empty() {
+            if self.active_engine == BrowserEngineKind::CefEngine {
+                let had_live_cef = self.tab_cef_ids.contains_key(tab_id);
+                let tid = self.ensure_cef_tab_for_key(tab_id, &tab.url, cx);
+                if had_live_cef {
+                    if let Some(ct) = self.cef_host.tab(tid) {
+                        if !ct.url.is_empty() && !ct.url.eq_ignore_ascii_case("about:blank") {
+                            self.current_url = ct.url.clone();
+                            self.url_input = ct.url;
+                        }
+                        if !ct.title.is_empty() {
+                            self.page_title = ct.title;
+                        }
+                        self.can_go_back = ct.can_go_back;
+                        self.can_go_forward = ct.can_go_forward;
+                        self.is_loading = ct.loading;
+                    }
+                } else if !already_active && !tab.url.is_empty() {
+                    self.navigate(&tab.url, cx);
+                }
+            } else if !already_active && !tab.url.is_empty() {
                 self.navigate(&tab.url, cx);
             }
         }
@@ -2573,8 +3032,11 @@ impl BrowserWorkspace {
     pub fn close_tabs(&mut self, tab_ids: &[String], cx: &mut Context<Self>) -> usize {
         self.close_all_browser_popovers();
         let prev_active = self.session.active_tab_id.clone();
-        // Drop GPU images for closing tabs
+        // Drop GPU images and close CEF engine tabs for closing tabs
         for id in tab_ids {
+            if let Some(cef_tid) = self.tab_cef_ids.remove(id) {
+                self.cef_host.close_tab(cef_tid);
+            }
             if let Some(tab) = self.session.tab_by_id_mut(id) {
                 if let Some(img) = tab.preview.image.take() {
                     cx.drop_image(img, None);
@@ -2607,7 +3069,9 @@ impl BrowserWorkspace {
                     self.page_title = tab.title.clone();
                     self.can_go_back = tab.can_go_back;
                     self.can_go_forward = tab.can_go_forward;
-                    if !tab.url.is_empty() {
+                    if self.active_engine == BrowserEngineKind::CefEngine {
+                        let _ = self.ensure_cef_tab_for_key(&next_id, &tab.url, cx);
+                    } else if !tab.url.is_empty() {
                         self.navigate(&tab.url, cx);
                     }
                 }
@@ -4347,6 +4811,26 @@ impl Focusable for BrowserWorkspace {
 
 impl Render for BrowserWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(ref surface) = self.cef_surface {
+            let surf_id = surface.entity_id();
+            let win_id = window.window_handle().window_id();
+            let needs_focus_sub = self
+                ._cef_focus_subscription
+                .as_ref()
+                .is_none_or(|(eid, wid, _)| *eid != surf_id || *wid != win_id);
+            if needs_focus_sub {
+                let surf_focus = surface.read(cx).focus_handle(cx);
+                let sub = cx.on_focus_in(&surf_focus, window, |this, _window, cx| {
+                    if !this.is_workspace_occluded() && this.active_input != ActiveBrowserInput::None {
+                        this.assign_active_input(ActiveBrowserInput::None);
+                        cx.notify();
+                    }
+                });
+                self._cef_focus_subscription = Some((surf_id, win_id, sub));
+            }
+        } else {
+            self._cef_focus_subscription = None;
+        }
         if let Some(ref surface) = self.cdp_surface {
             let surf_id = surface.entity_id();
             let win_id = window.window_handle().window_id();
@@ -4393,7 +4877,70 @@ impl Render for BrowserWorkspace {
             .active_tab()
             .and_then(|t| t.preview.image.clone());
 
-        let viewport_element: AnyElement = if is_live_native_wkwebview {
+        let viewport_element: AnyElement = if self.active_engine == BrowserEngineKind::CefEngine {
+            let cef_tab = self.active_cef_tab_state();
+            let engine_status = self.cef_host.status();
+            let modal_overlay = self.render_opencode_modals(&ob, is_zh, cx);
+
+            let body: AnyElement = if let Some(ref tab) = cef_tab {
+                if let Some(ref load_err) = tab.load_error {
+                    if !tab.loading {
+                        self.render_opencode_load_failure_page(load_err, &tab.url, &ob, is_zh, cx)
+                    } else if let Some(ref surface) = self.cef_surface {
+                        surface.clone().into_any_element()
+                    } else {
+                        self.render_opencode_home_page(&ob, is_zh, cx)
+                    }
+                } else if tab.is_blank()
+                    && matches!(
+                        engine_status,
+                        EngineStatus::Ready | EngineStatus::Connecting | EngineStatus::Installed
+                    )
+                {
+                    self.render_opencode_home_page(&ob, is_zh, cx)
+                } else if let Some(ref surface) = self.cef_surface {
+                    surface.clone().into_any_element()
+                } else {
+                    self.render_opencode_home_page(&ob, is_zh, cx)
+                }
+            } else if let Some(ref surface) = self.cef_surface {
+                surface.clone().into_any_element()
+            } else {
+                self.render_opencode_home_page(&ob, is_zh, cx)
+            };
+
+            div()
+                .id("browser-cef-viewport-host")
+                .relative()
+                .flex_1()
+                .size_full()
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .on_any_mouse_down(cx.listener(|this, _, _, cx| {
+                    let had_popovers = this.close_all_browser_popovers();
+                    if this.active_input != ActiveBrowserInput::None {
+                        this.assign_active_input(ActiveBrowserInput::None);
+                        cx.notify();
+                    } else if had_popovers {
+                        cx.notify();
+                    }
+                }))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    if !this.is_workspace_occluded()
+                        && this.is_cdp_viewport_focused(window, cx)
+                        && !ev.keystroke.modifiers.platform
+                        && !ev.keystroke.modifiers.control
+                    {
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(body)
+                .when_some(modal_overlay, |host, modal| host.child(modal))
+                .when(self.design_mode.enabled, |host| {
+                    host.child(render_design_mode_overlay(self, pal, &lang, cx))
+                })
+                .into_any_element()
+        } else if is_live_native_wkwebview {
             #[cfg(target_os = "macos")]
             {
                 let entity = cx.entity().clone();

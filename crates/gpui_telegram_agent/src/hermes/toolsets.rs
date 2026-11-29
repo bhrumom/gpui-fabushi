@@ -178,7 +178,7 @@ impl ToolsetId {
             Self::Vision => "Multimodal image inspection and metadata probing",
             Self::ImageGen => "Image generation via provider APIs or deterministic local synthesis",
             Self::VideoGen => "Video generation adapter and storyboard synthesis",
-            Self::Browser => "Pure Obscura stealth headless browser navigation, redacted DOM snapshot, zero-knowledge Vault login/fill, QR polling, and click captcha assist",
+            Self::Browser => "Built-in CEF browser navigation, redacted DOM snapshot, zero-knowledge Vault login/fill, QR polling, and click captcha assist",
             Self::AudioTts => "Text-to-speech synthesis with local PCM/RIFF WAVE fallback",
             Self::AudioStt => "Speech-to-text transcription and WAV audio inspection",
             Self::Cronjob => "Scheduled recurring automation jobs, history, and immediate triggers",
@@ -1384,7 +1384,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             ToolRiskLevel::High,
             false,
         ),
-        // 5. Web & Pure Obscura Browser + Zero-Knowledge Vault / Assist (12)
+        // 5. Web & Built-in CEF Browser + Zero-Knowledge Vault / Assist (12)
         HermesToolSpec::new(
             "web_search",
             ToolsetId::Web,

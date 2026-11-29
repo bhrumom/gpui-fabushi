@@ -376,3 +376,298 @@ jobs:
             test -f "$asset"
             gh release upload "$TAG_NAME" "$asset" --clobber
           done
+
+  release-browser-engine-macos-arm64:
+    name: Build, Sign & Notarize OpenCode CEF 156 Browser Engine (macOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      RUSTC_WRAPPER: ""
+      SCCACHE_GHA_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Import Apple Developer ID Certificate into Temporary Keychain
+        shell: bash
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          CONFIGURED_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "$MACOS_CERTIFICATE_P12_BASE64" ] && [ -n "$MACOS_CERTIFICATE_PASSWORD" ]; then
+            keychain="$RUNNER_TEMP/fabushi-engine-signing.keychain-db"
+            keychain_password="$(openssl rand -hex 24)"
+            cert="$RUNNER_TEMP/apple-signing.p12"
+            echo "$MACOS_CERTIFICATE_P12_BASE64" | base64 --decode > "$cert"
+            security create-keychain -p "$keychain_password" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$keychain_password" "$keychain"
+            security import "$cert" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
+            security list-keychains -d user -s "$keychain"
+            security default-keychain -d user -s "$keychain"
+            rm -f "$cert"
+            identity="$CONFIGURED_IDENTITY"
+            if [ -z "$identity" ]; then
+              identity="$(security find-identity -v -p codesigning "$keychain" | awk -F '"' '/Developer ID Application/ {print $2; exit}')"
+            fi
+            echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+            echo "SIGNING_KEYCHAIN_PATH=$keychain" >> "$GITHUB_ENV"
+          fi
+          if [ -n "$APP_STORE_CONNECT_API_KEY_ID" ] && [ -n "$APP_STORE_CONNECT_API_ISSUER_ID" ] && [ -n "$APP_STORE_CONNECT_API_KEY_BASE64" ]; then
+            notary_key="$RUNNER_TEMP/AuthKey_${APP_STORE_CONNECT_API_KEY_ID}.p8"
+            echo "$APP_STORE_CONNECT_API_KEY_BASE64" | base64 --decode > "$notary_key"
+            chmod 600 "$notary_key"
+            echo "NOTARY_KEY_ID=$APP_STORE_CONNECT_API_KEY_ID" >> "$GITHUB_ENV"
+            echo "NOTARY_ISSUER=$APP_STORE_CONNECT_API_ISSUER_ID" >> "$GITHUB_ENV"
+            echo "NOTARY_KEY=$notary_key" >> "$GITHUB_ENV"
+          fi
+      - name: Ensure CMake, Ninja & Rust Target
+        run: |
+          command -v cmake >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install cmake
+          command -v ninja >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install ninja
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - name: Build, Sign & Package CEF 156 Browser Engine (macOS arm64)
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/engine-out"
+          mkdir -p "$out_dir"
+          if [ -n "${SIGN_IDENTITY:-}" ]; then
+            bash apps/browser-engine/scripts/package-release.sh --arch arm64 "$out_dir"
+          else
+            cef_build="$(grep -A1 '^name = "cef-dll-sys"$' apps/browser-engine/Cargo.lock | sed -n 's/^version = ".*+\(.*\)"$/\1/p')"
+            engine_rev="$(sed -n 's/^pub const ENGINE_REVISION: u32 = \([0-9]*\);$/\1/p' crates/bot-browser/src/engine/installer.rs)"
+            zip_name="OpenCode-Browser-Engine-${cef_build}.${engine_rev}-macos-arm64.zip"
+            bash apps/browser-engine/scripts/package-release.sh --arch arm64 --assemble-only "$out_dir/$zip_name"
+          fi
+          zip_path="$(ls "$out_dir"/OpenCode-Browser-Engine-*-macos-arm64.zip | head -n 1)"
+          zip_name="$(basename "$zip_path")"
+          size="$(stat -f '%z' "$zip_path")"
+          sha256="$(shasum -a 256 "$zip_path" | awk '{print $1}')"
+          cef_build="$(grep -A1 '^name = "cef-dll-sys"$' apps/browser-engine/Cargo.lock | sed -n 's/^version = ".*+\(.*\)"$/\1/p')"
+          engine_rev="$(sed -n 's/^pub const ENGINE_REVISION: u32 = \([0-9]*\);$/\1/p' crates/bot-browser/src/engine/installer.rs)"
+          python3 - "$out_dir/meta-macos-arm64.json" "${cef_build}-${engine_rev}" "$zip_name" "$size" "$sha256" <<'PY'
+          import json, sys
+          with open(sys.argv[1], "w") as f:
+              json.dump({
+                  "target": "macos-arm64",
+                  "version": sys.argv[2],
+                  "url": sys.argv[3],
+                  "size": int(sys.argv[4]),
+                  "sha256": sys.argv[5],
+              }, f, indent=2)
+          PY
+          ls -lh "$out_dir"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser-engine-meta-macos-arm64
+          path: ${{ runner.temp }}/engine-out/meta-macos-arm64.json
+          retention-days: 7
+      - name: Upload macOS Browser Engine Asset to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
+          gh release view "$TAG_NAME" >/dev/null 2>&1 || gh release create "$TAG_NAME" --title "Fabushi ${TAG_NAME}" --generate-notes
+          zip_path="$(ls "$RUNNER_TEMP/engine-out"/OpenCode-Browser-Engine-*-macos-arm64.zip | head -n 1)"
+          gh release upload "$TAG_NAME" "$zip_path" --clobber
+      - name: Clean Up Temporary Signing Keychain
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${SIGNING_KEYCHAIN_PATH:-}" ] && [ -f "$SIGNING_KEYCHAIN_PATH" ]; then
+            security delete-keychain "$SIGNING_KEYCHAIN_PATH" || true
+          fi
+          rm -f "${NOTARY_KEY:-}" || true
+
+  release-browser-engine-linux-x86_64:
+    name: Build & Package OpenCode CEF 156 Browser Engine (Linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUSTC_WRAPPER: ""
+      SCCACHE_GHA_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux Browser Engine Build & CEF Dependencies
+        run: |
+          sudo apt-get update -o Acquire::Languages=none
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build binutils bzip2 curl jq zstd libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libdbus-1-3 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libasound2t64
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build & Package CEF 156 Browser Engine (Linux x86_64)
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/engine-out"
+          mkdir -p "$out_dir"
+          bash apps/browser-engine/scripts/package-linux.sh --arch x64 "$out_dir"
+          archive_path="$(ls "$out_dir"/OpenCode-Browser-Engine-*-linux-x64.tar.zst | head -n 1)"
+          archive_name="$(basename "$archive_path")"
+          size="$(stat -c '%s' "$archive_path")"
+          sha256="$(sha256sum "$archive_path" | awk '{print $1}')"
+          cef_build="$(grep -A1 '^name = "cef-dll-sys"$' apps/browser-engine/Cargo.lock | sed -n 's/^version = ".*+\(.*\)"$/\1/p')"
+          engine_rev="$(sed -n 's/^pub const ENGINE_REVISION: u32 = \([0-9]*\);$/\1/p' crates/bot-browser/src/engine/installer.rs)"
+          python3 - "$out_dir/meta-linux-x64.json" "${cef_build}-${engine_rev}" "$archive_name" "$size" "$sha256" <<'PY'
+          import json, sys
+          with open(sys.argv[1], "w") as f:
+              json.dump({
+                  "target": "linux-x64",
+                  "version": sys.argv[2],
+                  "url": sys.argv[3],
+                  "size": int(sys.argv[4]),
+                  "sha256": sys.argv[5],
+              }, f, indent=2)
+          PY
+          ls -lh "$out_dir"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser-engine-meta-linux-x64
+          path: ${{ runner.temp }}/engine-out/meta-linux-x64.json
+          retention-days: 7
+      - name: Upload Linux Browser Engine Asset to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
+          gh release view "$TAG_NAME" >/dev/null 2>&1 || gh release create "$TAG_NAME" --title "Fabushi ${TAG_NAME}" --generate-notes
+          archive_path="$(ls "$RUNNER_TEMP/engine-out"/OpenCode-Browser-Engine-*-linux-x64.tar.zst | head -n 1)"
+          gh release upload "$TAG_NAME" "$archive_path" --clobber
+
+  release-browser-engine-windows-x86_64:
+    name: Build & Package OpenCode CEF 156 Browser Engine (Windows x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      RUSTC_WRAPPER: ""
+      SCCACHE_GHA_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Ensure CMake and Ninja on Windows Runner
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vs = & $vswhere -latest -products * -property installationPath
+            if ($vs) {
+              foreach ($sub in @(
+                'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin',
+                'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
+              )) {
+                $dir = Join-Path $vs $sub
+                if (Test-Path -LiteralPath $dir) {
+                  $env:PATH = "$dir;$env:PATH"
+                  $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+                }
+              }
+            }
+          }
+          cmake --version
+          ninja --version
+      - name: Build & Package CEF 156 Browser Engine (Windows x86_64)
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $env:RUNNER_TEMP 'engine-out'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          apps/browser-engine/scripts/package-windows.ps1 -Arch x64 -Out $outDir
+          $archive = Get-ChildItem -Path $outDir -Filter 'OpenCode-Browser-Engine-*-windows-x64.tar.zst' | Select-Object -First 1
+          if (-not $archive) { throw 'Windows browser engine archive not found' }
+          $sha256 = (Get-FileHash -Algorithm SHA256 $archive.FullName).Hash.ToLower()
+          $idx = Get-Content -Raw (Join-Path $outDir 'index.json') | ConvertFrom-Json
+          $meta = @{
+            target = 'windows-x64'
+            version = $idx.release.version
+            url = $archive.Name
+            size = [int64]$archive.Length
+            sha256 = $sha256
+          }
+          $meta | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $outDir 'meta-windows-x64.json')
+          Get-ChildItem $outDir
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser-engine-meta-windows-x64
+          path: ${{ runner.temp }}/engine-out/meta-windows-x64.json
+          retention-days: 7
+      - name: Upload Windows Browser Engine Asset to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
+          gh release view "$TAG_NAME" >/dev/null 2>&1 || gh release create "$TAG_NAME" --title "Fabushi ${TAG_NAME}" --generate-notes
+          archive_path="$(ls "$RUNNER_TEMP/engine-out"/OpenCode-Browser-Engine-*-windows-x64.tar.zst | head -n 1)"
+          gh release upload "$TAG_NAME" "$archive_path" --clobber
+
+  publish-browser-engine-index:
+    name: Publish Unified browser-engine-index.json
+    needs:
+      - release-browser-engine-macos-arm64
+      - release-browser-engine-linux-x86_64
+      - release-browser-engine-windows-x86_64
+    if: always() && (needs.release-browser-engine-macos-arm64.result == 'success' || needs.release-browser-engine-linux-x86_64.result == 'success' || needs.release-browser-engine-windows-x86_64.result == 'success')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: browser-engine-meta-*
+          path: ${{ runner.temp }}/engine-meta
+          merge-multiple: true
+      - name: Build Unified browser-engine-index.json
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/engine-meta" "$RUNNER_TEMP/browser-engine-index.json" <<'PY'
+          import glob, json, os, sys
+          meta_dir, out_path = sys.argv[1], sys.argv[2]
+          targets = {}
+          version = None
+          for p in sorted(glob.glob(os.path.join(meta_dir, "meta-*.json"))):
+              with open(p) as f:
+                  d = json.load(f)
+              version = version or d["version"]
+              targets[d["target"]] = {
+                  "url": d["url"],
+                  "size": int(d["size"]),
+                  "sha256": d["sha256"],
+              }
+          assert targets, "No browser-engine metadata files found"
+          index = {
+              "schema": 1,
+              "artifact": "browser-engine",
+              "release": {
+                  "version": version,
+                  "targets": targets,
+              },
+          }
+          with open(out_path, "w") as f:
+              json.dump(index, f, indent=2)
+              f.write("\n")
+          print(json.dumps(index, indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser-engine-index
+          path: ${{ runner.temp }}/browser-engine-index.json
+          retention-days: 30
+      - name: Upload browser-engine-index.json to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
+          gh release view "$TAG_NAME" >/dev/null 2>&1 || gh release create "$TAG_NAME" --title "Fabushi ${TAG_NAME}" --generate-notes
+          gh release upload "$TAG_NAME" "$RUNNER_TEMP/browser-engine-index.json" --clobber
+

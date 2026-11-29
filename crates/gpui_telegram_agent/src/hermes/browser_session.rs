@@ -1273,7 +1273,7 @@ impl BrowserAutomationSession {
 
 /// Shared registry mapping `session_id`s to active `BrowserAutomationSession`s.
 /// Supports registered in-app `Arc<dyn BrowserSessionBackend>` tabs (zero duplicate tab
-/// spawning) and lazy headless `Obscura` / CDP session creation via `BotBrowserOrchestrator`.
+/// spawning) and lazy built-in CEF / CDP session creation via `BotBrowserOrchestrator`.
 pub struct BrowserSessionRegistry {
     sessions: SyncRwLock<HashMap<String, Arc<BrowserAutomationSession>>>,
     orchestrator: SyncRwLock<Option<Arc<BotBrowserOrchestrator>>>,
@@ -1457,7 +1457,7 @@ impl BrowserSessionRegistry {
 
         if let Some(url) = cdp_url.map(str::trim).filter(|s| !s.is_empty()) {
             let backend: Arc<dyn BrowserSessionBackend> = Arc::new(CdpBrowserBackend::connect_cdp(
-                BrowserBackendKind::ObscuraCdp,
+                BrowserBackendKind::CefEngine,
                 url,
                 Duration::from_secs(15),
             ));
@@ -1465,7 +1465,7 @@ impl BrowserSessionRegistry {
         }
 
         Err(BotBrowserError::Cdp(format!(
-            "Obscura browser engine is not attached and no browser session or CDP endpoint is registered for '{target_id}'."
+            "Built-in CEF browser engine is not attached and no browser session or CDP endpoint is registered for '{target_id}'."
         )))
     }
 

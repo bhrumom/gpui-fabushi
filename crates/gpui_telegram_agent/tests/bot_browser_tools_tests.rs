@@ -460,7 +460,7 @@ async fn test_hermes_browser_vault_and_assist_tools_zero_knowledge() {
     assert_no_secrets_in_result(&click_res, &forbidden);
     assert_eq!(click_res.structured.as_ref().unwrap()["count"], 1);
 
-    // 8. Pure Obscura error when neither orchestrator nor endpoint is configured (zero Chrome msg)
+    // 8. Clean browser engine error when neither orchestrator nor endpoint is configured (zero Chrome msg)
     let bare_ctx = HermesToolContext::new(dir.path());
     let bare_res = HermesToolExecutor::execute(
         "browser_navigate",

@@ -550,9 +550,9 @@ fn selectable_text_word_ranges_and_non_overlapping_highlight_merging() {
         merge_selection_highlight, word_range_at,
     };
 
-    let text = "已全程使用 (Obscura) 完成!";
-    let ob_pos = text.find("Obscura").unwrap() + 2;
-    assert_eq!(&text[word_range_at(text, ob_pos)], "Obscura");
+    let text = "已全程使用 (Fabushi) 完成!";
+    let ob_pos = text.find("Fabushi").unwrap() + 2;
+    assert_eq!(&text[word_range_at(text, ob_pos)], "Fabushi");
 
     let cjk_pos = "已全".len();
     assert_eq!(&text[word_range_at(text, cjk_pos)], "已全程使用");

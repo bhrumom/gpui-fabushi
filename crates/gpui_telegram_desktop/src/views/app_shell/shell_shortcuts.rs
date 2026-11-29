@@ -338,6 +338,23 @@ impl AppShell {
         let content_hub_ime_active = target == ShellInputTarget::ContentHubInput;
         match key_lower.as_str() {
             "v" => {
+                if matches!(
+                    target,
+                    ShellInputTarget::Composer
+                        | ShellInputTarget::AppleCompose
+                        | ShellInputTarget::OpenBotInput
+                ) {
+                    let pasted_images =
+                        crate::views::composer::clipboard_image::read_clipboard_image_paths(cx);
+                    if !pasted_images.is_empty() {
+                        self.composer.update(cx, |c, ccx| {
+                            c.stage_attachments(pasted_images);
+                            ccx.notify();
+                        });
+                        cx.notify();
+                        return true;
+                    }
+                }
                 if let Some(clip_text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     self.insert_committed_text(&clip_text, cx);
                 }

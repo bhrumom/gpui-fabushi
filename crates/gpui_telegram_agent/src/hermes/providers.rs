@@ -186,6 +186,14 @@ impl ProviderToolCall {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderImageAttachment {
+    pub mime_type: String,
+    pub data_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderChatMessage {
     pub role: ProviderMessageRole,
@@ -200,6 +208,8 @@ pub struct ProviderChatMessage {
     pub reasoning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<CacheControl>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ProviderImageAttachment>,
 }
 
 impl ProviderChatMessage {
@@ -212,6 +222,23 @@ impl ProviderChatMessage {
             tool_calls: Vec::new(),
             reasoning: None,
             cache_control: None,
+            images: Vec::new(),
+        }
+    }
+
+    pub fn user_with_images(
+        content: impl Into<String>,
+        images: Vec<ProviderImageAttachment>,
+    ) -> Self {
+        Self {
+            role: ProviderMessageRole::User,
+            content: content.into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            reasoning: None,
+            cache_control: None,
+            images,
         }
     }
 
@@ -224,6 +251,7 @@ impl ProviderChatMessage {
             tool_calls: Vec::new(),
             reasoning: None,
             cache_control: None,
+            images: Vec::new(),
         }
     }
 
@@ -240,6 +268,7 @@ impl ProviderChatMessage {
             tool_calls,
             reasoning,
             cache_control: None,
+            images: Vec::new(),
         }
     }
 
@@ -256,6 +285,7 @@ impl ProviderChatMessage {
             tool_calls: Vec::new(),
             reasoning: None,
             cache_control: None,
+            images: Vec::new(),
         }
     }
 }
@@ -6606,9 +6636,26 @@ pub fn build_chat_completions_payload(req: &ProviderRequest) -> Value {
                 }));
             }
             ProviderMessageRole::User => {
+                let content_val = if !msg.images.is_empty() {
+                    let mut parts = Vec::new();
+                    if !msg.content.is_empty() {
+                        parts.push(json!({ "type": "text", "text": msg.content }));
+                    }
+                    for img in &msg.images {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": format!("data:{};base64,{}", img.mime_type, img.data_base64)
+                            }
+                        }));
+                    }
+                    Value::Array(parts)
+                } else {
+                    Value::String(msg.content.clone())
+                };
                 messages_json.push(json!({
                     "role": "user",
-                    "content": msg.content,
+                    "content": content_val,
                 }));
             }
             ProviderMessageRole::Assistant => {
@@ -6708,10 +6755,25 @@ pub fn build_codex_responses_payload(req: &ProviderRequest) -> Value {
                 }));
             }
             ProviderMessageRole::User => {
+                let content_val = if !msg.images.is_empty() {
+                    let mut parts = Vec::new();
+                    if !msg.content.is_empty() {
+                        parts.push(json!({ "type": "input_text", "text": msg.content }));
+                    }
+                    for img in &msg.images {
+                        parts.push(json!({
+                            "type": "input_image",
+                            "image_url": format!("data:{};base64,{}", img.mime_type, img.data_base64),
+                        }));
+                    }
+                    Value::Array(parts)
+                } else {
+                    Value::String(msg.content.clone())
+                };
                 input_items.push(json!({
                     "type": "message",
                     "role": "user",
-                    "content": msg.content,
+                    "content": content_val,
                 }));
             }
             ProviderMessageRole::Assistant => {
@@ -6822,16 +6884,32 @@ pub fn build_anthropic_messages_payload(req: &ProviderRequest) -> Value {
                 }
             }
             ProviderMessageRole::User => {
-                let mut block = json!({
-                    "type": "text",
-                    "text": msg.content,
-                });
-                if let Some(cc) = &msg.cache_control {
-                    block["cache_control"] = json!({ "type": cc.cache_type });
+                let mut blocks = Vec::new();
+                for img in &msg.images {
+                    blocks.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": img.mime_type,
+                            "data": img.data_base64,
+                        }
+                    }));
+                }
+                if !msg.content.is_empty() || blocks.is_empty() {
+                    let mut block = json!({
+                        "type": "text",
+                        "text": msg.content,
+                    });
+                    if let Some(cc) = &msg.cache_control {
+                        block["cache_control"] = json!({ "type": cc.cache_type });
+                    }
+                    blocks.push(block);
+                } else if let (Some(cc), Some(last)) = (&msg.cache_control, blocks.last_mut()) {
+                    last["cache_control"] = json!({ "type": cc.cache_type });
                 }
                 raw_messages.push(json!({
                     "role": "user",
-                    "content": [block],
+                    "content": blocks,
                 }));
             }
             ProviderMessageRole::Assistant => {
@@ -8918,6 +8996,15 @@ fn provider_request_to_unified(req: &ProviderRequest) -> UnifiedRequest {
                     })
                     .collect(),
                 reasoning: m.reasoning.clone(),
+                images: m
+                    .images
+                    .iter()
+                    .map(|img| magpie_gateway::UnifiedImageAttachment {
+                        mime_type: img.mime_type.clone(),
+                        data_base64: img.data_base64.clone(),
+                        filename: img.filename.clone(),
+                    })
+                    .collect(),
             })
             .collect(),
         tools: req
@@ -10667,6 +10754,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     reasoning: None,
                     cache_control: None,
+                    images: Vec::new(),
                 },
                 ProviderChatMessage::user("List files"),
                 ProviderChatMessage::assistant_with_tools(

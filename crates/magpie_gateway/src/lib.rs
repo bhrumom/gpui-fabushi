@@ -50,8 +50,8 @@ pub use protocol::{
     resolve_gemini_endpoint_url, unified_to_anthropic_json, unified_to_anthropic_request_json,
     unified_to_chat_completions_json, unified_to_chat_completions_request_json,
     unified_to_responses_json, unified_to_responses_request_json, GeminiSseDelta, ProtocolError,
-    UnifiedMessage, UnifiedRequest, UnifiedResponse, UnifiedRole, UnifiedStreamChunk,
-    UnifiedToolCall, UnifiedToolSpec, UnifiedUsage,
+    UnifiedImageAttachment, UnifiedMessage, UnifiedRequest, UnifiedResponse, UnifiedRole,
+    UnifiedStreamChunk, UnifiedToolCall, UnifiedToolSpec, UnifiedUsage,
 };
 pub use routing::{
     classify_intent, parse_retry_after_header, resolve_group_targets, split_target_spec,
@@ -1570,6 +1570,7 @@ account = fallback-account@example.com
                     tool_call_id: None,
                     tool_calls: Vec::new(),
                     reasoning: None,
+                    images: Vec::new(),
                 },
             ],
             tools: vec![

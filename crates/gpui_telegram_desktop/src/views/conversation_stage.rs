@@ -236,9 +236,9 @@ impl RowHeightCache {
                     },
                     AssistCardPayload::QrLogin { status, .. } => match status {
                         AssistCardStatus::AwaitingUser | AssistCardStatus::TimedOutResumable => {
-                            290.0
+                            336.0
                         }
-                        _ => 112.0,
+                        _ => 152.0,
                     },
                     AssistCardPayload::ClickCaptcha {
                         status,
@@ -251,6 +251,7 @@ impl RowHeightCache {
                         }
                         _ => 112.0,
                     },
+                    AssistCardPayload::BrowserLivePreview { .. } => 316.0,
                 };
                 h + margin
             }

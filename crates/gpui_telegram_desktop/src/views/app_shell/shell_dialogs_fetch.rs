@@ -19,6 +19,7 @@ use crate::views::chat_sidebar::{
     PendingCreateGroupRequest,
 };
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
+use crate::views::MessageContent;
 
 impl AppShell {
     /// Dispatches `POST /api/v1/contacts/add` for adding a friend or creating an AI bot dialog.
@@ -797,6 +798,7 @@ impl AppShell {
                                 insp.sync_shared_content(media, files, links, voices, Vec::new());
                                 insp_cx.notify();
                             });
+                            shell.prefetch_uncached_photo_media_in_stage(cx);
                         }
                     }
                     Err(err) => {
@@ -882,5 +884,114 @@ impl AppShell {
             }
             _ => {}
         }
+    }
+
+    /// Downloads any remote `Photo` messages whose `url` is an uncached `file_id` into
+    /// `temp_dir/fabushi_media_cache` via authenticated `download_media_range_with_token`,
+    /// registers them in `LOCAL_MEDIA_PATH_CACHE`, and refreshes `ConversationStage`.
+    pub fn prefetch_uncached_photo_media_in_stage(&mut self, cx: &mut Context<Self>) {
+        if !self.is_authenticated {
+            return;
+        }
+        let Some(fence) = self.capture_client_fence() else {
+            return;
+        };
+        let mut missing_ids: Vec<String> = Vec::new();
+        {
+            let st = self.stage.read(cx);
+            for msg in st.messages.iter().rev() {
+                if let MessageContent::Media {
+                    media_type: crate::views::stage::cards::models::MediaType::Photo,
+                    url,
+                    ..
+                } = &msg.content
+                {
+                    let trimmed = url.trim();
+                    if trimmed.is_empty()
+                        || trimmed.starts_with("http://")
+                        || trimmed.starts_with("https://")
+                        || trimmed.starts_with("file://")
+                        || std::path::Path::new(trimmed).is_file()
+                        || crate::views::stage::rich_meta::lookup_local_media_path(trimmed)
+                            .is_some()
+                    {
+                        continue;
+                    }
+                    if !missing_ids.iter().any(|existing| existing == trimmed) {
+                        missing_ids.push(trimmed.to_string());
+                        if missing_ids.len() >= 8 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if missing_ids.is_empty() {
+            return;
+        }
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let mut any_cached = false;
+            for file_id in missing_ids {
+                if !fence.preflight_ui(&weak, app).await {
+                    return;
+                }
+                let dl_client = fence.client.clone();
+                let exp_epoch = fence.client_epoch;
+                let exp_tok = fence.token.clone();
+                let fid = file_id.clone();
+                let cached_path = fence
+                    .client
+                    .runtime()
+                    .spawn(async move {
+                        let cache_dir = std::env::temp_dir().join("fabushi_media_cache");
+                        let _ = tokio::fs::create_dir_all(&cache_dir).await;
+                        let safe_name: String = fid
+                            .chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect();
+                        let (status, bytes, ctype) = dl_client
+                            .download_media_range_with_token(&exp_tok, exp_epoch, &fid, 0, None)
+                            .await
+                            .ok()?;
+                        if !(200..300).contains(&status) || bytes.is_empty() {
+                            return None;
+                        }
+                        let ext = match ctype.as_deref().unwrap_or("").to_ascii_lowercase().as_str()
+                        {
+                            s if s.contains("png") => "png",
+                            s if s.contains("webp") => "webp",
+                            s if s.contains("gif") => "gif",
+                            s if s.contains("jpeg") || s.contains("jpg") => "jpg",
+                            _ => "png",
+                        };
+                        let dest = cache_dir.join(format!("{safe_name}.{ext}"));
+                        tokio::fs::write(&dest, &bytes).await.ok()?;
+                        Some(dest)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(dest) = cached_path {
+                    crate::views::stage::rich_meta::register_local_media_path(&file_id, dest);
+                    any_cached = true;
+                }
+            }
+            if any_cached {
+                let _ = weak.update(app, |shell, cx| {
+                    if fence.is_valid(shell) {
+                        shell.stage.update(cx, |_, st_cx| st_cx.notify());
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 }

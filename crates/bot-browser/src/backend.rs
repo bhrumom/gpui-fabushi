@@ -429,108 +429,25 @@ impl CdpBrowserBackend {
             Arc::new(ObscuraSidecarTransport::new(Arc::clone(&sidecar)));
         let backend = Self::from_transport(BrowserBackendKind::ObscuraCdp, transport);
         *backend.lifecycle.lock().await = Some(BackendLifecycle::Obscura { sidecar, heartbeat });
+        backend
+            .bridge
+            .configure_desktop_viewport_and_locale(1280, 800, "zh-CN")
+            .await;
         Ok(backend)
     }
 
     pub async fn launch_chrome(config: ChromeLaunchConfig) -> Result<Self, BotBrowserError> {
-        let binary = match config.binary_path {
-            Some(path) if path.is_file() => path,
-            Some(path) => {
-                return Err(BotBrowserError::SidecarStartFailed(format!(
-                    "Chrome binary does not exist at {}",
-                    path.display()
-                )));
-            }
-            None => discover_chrome_binary().ok_or_else(|| {
-                BotBrowserError::SidecarStartFailed(
-                    "could not locate system Chrome/Chromium binary".to_string(),
-                )
-            })?,
-        };
-
-        std::fs::create_dir_all(&config.user_data_dir)?;
-        let active_port_file = config.user_data_dir.join("DevToolsActivePort");
-        let _ = std::fs::remove_file(&active_port_file);
-
-        let mut cmd = Command::new(&binary);
-        cmd.arg("--remote-debugging-port=0")
-            .arg(format!("--user-data-dir={}", config.user_data_dir.display()))
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .arg("--disable-background-networking")
-            .arg("--disable-sync");
-        if config.headless {
-            cmd.arg("--headless=new");
-        }
-        for arg in &config.extra_args {
-            cmd.arg(arg);
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let mut child = cmd.spawn().map_err(|e| {
-            BotBrowserError::SidecarStartFailed(format!(
-                "failed to spawn Chrome '{}': {e}",
-                binary.display()
-            ))
-        })?;
-
-        let stderr = child.stderr.take();
-        let (ws_tx, mut ws_rx) = tokio::sync::oneshot::channel::<String>();
-        if let Some(err_stream) = stderr {
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(err_stream).lines();
-                let mut tx_opt = Some(ws_tx);
-                while let Ok(Some(line)) = reader.next_line().await {
-                    if let Some(idx) = line.find("ws://") {
-                        let url = line[idx..].trim().to_string();
-                        if let Some(tx) = tx_opt.take() {
-                            let _ = tx.send(url);
-                        }
-                    }
-                }
-            });
-        }
-
-        let deadline = tokio::time::Instant::now() + config.startup_timeout;
-        let ws_endpoint = loop {
-            if let Ok(url) = ws_rx.try_recv() {
-                break url;
-            }
-            if let Ok(contents) = std::fs::read_to_string(&active_port_file) {
-                let mut lines = contents.lines();
-                if let (Some(port_str), Some(path_str)) = (lines.next(), lines.next()) {
-                    if let Ok(port) = port_str.trim().parse::<u16>() {
-                        let ws_path = path_str.trim();
-                        if !ws_path.is_empty() {
-                            break format!("ws://127.0.0.1:{port}{ws_path}");
-                        }
-                    }
-                }
-            }
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(BotBrowserError::SidecarStartFailed(format!(
-                    "Chrome exited prematurely with status {status}"
-                )));
-            }
-            if tokio::time::Instant::now() >= deadline {
-                let _ = child.start_kill();
-                return Err(BotBrowserError::SidecarTimeout {
-                    method: "launch_chrome".to_string(),
-                    timeout_ms: config.startup_timeout.as_millis() as u64,
-                });
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
-
+        let (child, ws_endpoint) = spawn_chrome_cdp_process(&config).await?;
         let backend = Self::connect_cdp(
             BrowserBackendKind::ChromeCdp,
             ws_endpoint,
             config.command_timeout,
         );
         *backend.lifecycle.lock().await = Some(BackendLifecycle::Chrome { child: Some(child) });
+        backend
+            .bridge
+            .configure_desktop_viewport_and_locale(1280, 800, "zh-CN")
+            .await;
         Ok(backend)
     }
 
@@ -1717,7 +1634,7 @@ fn build_resolve_locator_js(
   }
 
   if (shouldScroll && typeof matched.scrollIntoView === "function") {
-    try { matched.scrollIntoView({ block: "center", inline: "center" }); } catch (_) {}
+    try { matched.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (_) {}
   }
   if (shouldFocus && typeof matched.focus === "function") {
     try { matched.focus(); } catch (_) {}
@@ -1788,7 +1705,113 @@ fn validate_navigation_url(url: &str) -> Result<NormalizedOrigin, BotBrowserErro
     Ok(origin)
 }
 
-fn discover_chrome_binary() -> Option<PathBuf> {
+pub(crate) async fn spawn_chrome_cdp_process(
+    config: &ChromeLaunchConfig,
+) -> Result<(Child, String), BotBrowserError> {
+    let binary = match &config.binary_path {
+        Some(path) if path.is_file() => path.clone(),
+        Some(path) => {
+            return Err(BotBrowserError::SidecarStartFailed(format!(
+                "Chrome binary does not exist at {}",
+                path.display()
+            )));
+        }
+        None => discover_chrome_binary().ok_or_else(|| {
+            BotBrowserError::SidecarStartFailed(
+                "could not locate system Chrome/Chromium binary".to_string(),
+            )
+        })?,
+    };
+
+    std::fs::create_dir_all(&config.user_data_dir)?;
+    let active_port_file = config.user_data_dir.join("DevToolsActivePort");
+    let _ = std::fs::remove_file(&active_port_file);
+
+    let mut cmd = Command::new(&binary);
+    cmd.arg("--remote-debugging-port=0")
+        .arg(format!("--user-data-dir={}", config.user_data_dir.display()))
+        .arg("--window-size=1280,800")
+        .arg("--lang=zh-CN")
+        .arg("--disable-blink-features=AutomationControlled")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-background-networking")
+        .arg("--disable-sync")
+        .arg("--mute-audio");
+    if config.headless {
+        cmd.arg("--headless=new");
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::var("BOT_BROWSER_CHROME_NO_SANDBOX").as_deref() == Ok("1") {
+        cmd.arg("--no-sandbox");
+    }
+    for arg in &config.extra_args {
+        cmd.arg(arg);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        BotBrowserError::SidecarStartFailed(format!(
+            "failed to spawn Chrome '{}': {e}",
+            binary.display()
+        ))
+    })?;
+
+    let stderr = child.stderr.take();
+    let (ws_tx, mut ws_rx) = tokio::sync::oneshot::channel::<String>();
+    if let Some(err_stream) = stderr {
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(err_stream).lines();
+            let mut tx_opt = Some(ws_tx);
+            while let Ok(Some(line)) = reader.next_line().await {
+                if let Some(idx) = line.find("ws://") {
+                    let url = line[idx..].trim().to_string();
+                    if let Some(tx) = tx_opt.take() {
+                        let _ = tx.send(url);
+                    }
+                }
+            }
+        });
+    }
+
+    let deadline = tokio::time::Instant::now() + config.startup_timeout;
+    let ws_endpoint = loop {
+        if let Ok(url) = ws_rx.try_recv() {
+            break url;
+        }
+        if let Ok(contents) = std::fs::read_to_string(&active_port_file) {
+            let mut lines = contents.lines();
+            if let (Some(port_str), Some(path_str)) = (lines.next(), lines.next()) {
+                if let Ok(port) = port_str.trim().parse::<u16>() {
+                    let ws_path = path_str.trim();
+                    if !ws_path.is_empty() {
+                        break format!("ws://127.0.0.1:{port}{ws_path}");
+                    }
+                }
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(BotBrowserError::SidecarStartFailed(format!(
+                "Chrome exited prematurely with status {status}"
+            )));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = child.start_kill();
+            return Err(BotBrowserError::SidecarTimeout {
+                method: "launch_chrome".to_string(),
+                timeout_ms: config.startup_timeout.as_millis() as u64,
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    Ok((child, ws_endpoint))
+}
+
+pub fn discover_chrome_binary() -> Option<PathBuf> {
     if let Ok(env_bin) = std::env::var("CHROME_BIN") {
         let p = PathBuf::from(env_bin.trim());
         if p.is_file() {
@@ -1798,20 +1821,29 @@ fn discover_chrome_binary() -> Option<PathBuf> {
     let candidates: &[&str] = if cfg!(target_os = "macos") {
         &[
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
             "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Arc.app/Contents/MacOS/Arc",
+            "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi",
+            "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
         ]
     } else if cfg!(target_os = "windows") {
         &[
             r"C:\Program Files\Google\Chrome\Application\chrome.exe",
             r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
         ]
     } else {
         &[
             "/usr/bin/google-chrome",
             "/usr/bin/google-chrome-stable",
+            "/usr/bin/microsoft-edge",
             "/usr/bin/chromium",
             "/usr/bin/chromium-browser",
+            "/usr/bin/brave-browser",
             "/snap/bin/chromium",
         ]
     };

@@ -66,27 +66,125 @@ pub struct MessageRichMeta {
     pub is_spoiler_media: bool,
 }
 
+use std::collections::VecDeque;
+use std::sync::{Arc, OnceLock};
+use parking_lot::Mutex;
+
+/// Thread-safe registry mapping uploaded/downloaded `file_id` -> local cached file path
+/// so optimistic photo bubbles, PTS echo messages, and reloaded history render crisply on Frame 1.
+static LOCAL_MEDIA_PATH_CACHE: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+
+pub fn register_local_media_path(file_id: &str, path: PathBuf) {
+    let trimmed = file_id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let cache = LOCAL_MEDIA_PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock();
+    if guard.len() >= 512 {
+        guard.clear();
+    }
+    guard.insert(trimmed.to_string(), path);
+}
+
+pub fn lookup_local_media_path(file_id: &str) -> Option<PathBuf> {
+    let trimmed = file_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cache = LOCAL_MEDIA_PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let path = cache.lock().get(trimmed).cloned()?;
+    if path.is_file() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+type CachedFileImageEntry = (PathBuf, u64, Arc<gpui::RenderImage>);
+static LOCAL_FILE_RENDER_IMAGE_CACHE: OnceLock<Mutex<VecDeque<CachedFileImageEntry>>> =
+    OnceLock::new();
+
+/// Synchronously decodes a local raster image file (PNG/JPEG/WebP/GIF/BMP) into a cached
+/// BGRA8 [`gpui::RenderImage`] so composer attachment thumbnails and chat photo bubbles render
+/// immediately on Frame 1 without async `ImageAssetLoader` blank frames.
+pub fn cached_local_file_render_image(path: &std::path::Path) -> Option<Arc<gpui::RenderImage>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 24 * 1024 * 1024 {
+        return None;
+    }
+    let size_key = meta.len();
+    let path_buf = path.to_path_buf();
+    let cache =
+        LOCAL_FILE_RENDER_IMAGE_CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(64)));
+    {
+        let guard = cache.lock();
+        if let Some((_, _, img)) = guard
+            .iter()
+            .rev()
+            .find(|(p, sz, _)| *p == path_buf && *sz == size_key)
+        {
+            return Some(Arc::clone(img));
+        }
+    }
+
+    let bytes = std::fs::read(path).ok()?;
+    let dyn_img = image::load_from_memory(&bytes).ok()?;
+    let mut rgba = dyn_img.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let render_img = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(rgba)]));
+    let mut guard = cache.lock();
+    if guard.len() >= 64 {
+        guard.pop_front();
+    }
+    guard.push_back((path_buf, size_key, Arc::clone(&render_img)));
+    Some(render_img)
+}
+
 pub type MessageMetaMap = HashMap<u64, MessageRichMeta>;
 
-/// Build a safe GPUI `ImageSource` from either an HTTP(S)/file URL or a local file path.
+/// Build a safe GPUI `ImageSource` from either a local cached file (synchronous BGRA8 `RenderImage`)
+/// or an HTTP(S)/file URL.
 pub fn resolve_image_source(url: &str, local_path: Option<&str>) -> Option<ImageSource> {
     if let Some(lp) = local_path {
         let trimmed = lp.trim();
-        if !trimmed.is_empty() && std::path::Path::new(trimmed).exists() {
-            return Some(ImageSource::Resource(Resource::Path(std::sync::Arc::from(
-                PathBuf::from(trimmed),
-            ))));
+        if !trimmed.is_empty() {
+            let p = std::path::Path::new(trimmed);
+            if p.is_file() {
+                if let Some(render_img) = cached_local_file_render_image(p) {
+                    return Some(ImageSource::Render(render_img));
+                }
+                return Some(ImageSource::Resource(Resource::Path(Arc::from(
+                    PathBuf::from(trimmed),
+                ))));
+            }
         }
     }
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return None;
     }
+    if let Some(cached) = lookup_local_media_path(trimmed) {
+        if let Some(render_img) = cached_local_file_render_image(&cached) {
+            return Some(ImageSource::Render(render_img));
+        }
+        return Some(ImageSource::Resource(Resource::Path(Arc::from(cached))));
+    }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("file://") {
         return Some(ImageSource::Resource(Resource::Uri(trimmed.to_string().into())));
     }
-    if std::path::Path::new(trimmed).exists() {
-        return Some(ImageSource::Resource(Resource::Path(std::sync::Arc::from(
+    let p = std::path::Path::new(trimmed);
+    if p.is_file() {
+        if let Some(render_img) = cached_local_file_render_image(p) {
+            return Some(ImageSource::Render(render_img));
+        }
+        return Some(ImageSource::Resource(Resource::Path(Arc::from(
             PathBuf::from(trimmed),
         ))));
     }

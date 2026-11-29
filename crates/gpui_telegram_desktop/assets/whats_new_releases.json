@@ -1,5 +1,54 @@
 [
   {
+    "version": "2.0.18",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.18",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "聊天流新增实时浏览器预览卡片：内置橙色地球图标、「浏览器 / 等待中 · 须采取行动」状态栏、清晰网页实时缩略图与圆角胶囊「打开预览」按钮，一键在右侧侧边栏展开可交互的实时浏览器。",
+            "右侧侧边栏全面升级为实时可交互浏览器视图：顶部呈现「须采取行动 / 等待中 · 域名 ↗」、红色「● 停止」、蓝色「控制浏览器」（接管后切换为绿色「完成控制」）与关闭按钮，支持直接点击操作、多标签页实时镜像与一键最大化进入内置浏览器。",
+            "Bot 资料页（含悬浮资料卡与侧边栏资料页）新增与内置浏览器实时同步的浏览器预览卡片，自动镜像当前标签页、状态与网页截图，支持一键「打开预览」或进入「内置浏览器」。",
+            "聊天输入框全面支持粘贴图片（⌘V / Ctrl+V）：新增 macOS 原生 NSPasteboard 桥接（兼容截图、TIFF 自动转 PNG、Safari/微信复制图片与访达文件粘贴）及跨平台剪贴板读取，输入框上方展示 60×60 图片缩略图预览条与单项移除按钮，并自动通过多模态视觉接口将图片发送给 AI Bot（Gemini / OpenAI / Codex / Anthropic）。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复「安全助手」二维码卡片空白无法显示的问题：改用首帧同步 BGRA8 RenderImage 缓存解码，修复超时后倒计时残留「2s」徽章的问题，并为二维码卡片提供「打开预览」交互入口与更健壮的 CDP 区域裁剪及容错轮询。",
+            "修复 Bot 浏览器截图出现中文豆腐块（□□□）、水平裁切与二维码破损的问题：优先调用本机 Chrome / Edge / Brave / Chromium CDP（1280×800、zh-CN 语言与系统 CJK 字体回退），优化元素截图滚动定位与图片加载就绪等待，并禁止 Bot 调用系统预览弹出外部图片窗口。",
+            "修复发送图片时仅粘贴图片无法回车发送、图文分离以及历史/实时图片消息显示异常的问题，新增受鉴权保护的远端图片本地缓存预取。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Added inline Browser Live Preview cards directly in the chat stream featuring an orange globe badge, \"Browser / Waiting · Action Required\" status header, crisp live webpage thumbnail, and a full-width pill \"Open Preview\" CTA that opens the synchronized right-hand live browser.",
+            "Upgraded the right Side Panel Browser into a live interactive browser view with an Action Required header, domain jump link, red Stop button, blue Control Browser takeover button (switching to green Done during manual control), synced tab strip, compact navigation bar, and embedded interactive CDP viewport.",
+            "Added a real-time synchronized Browser card inside Bot Profile (both floating assistant profile cards and sidebar profiles) mirroring tabs, takeover status, and live screenshots with one-click \"Open Preview\" and \"Full Browser\" actions.",
+            "Added full clipboard image paste (⌘V / Ctrl+V) to the chat composer via a native macOS NSPasteboard Objective-C bridge (screenshots, TIFF-to-PNG conversion, Safari/WeChat Copy Image, Finder file URLs) plus cross-platform GPUI image/URI extraction, 60×60 thumbnail preview strip with per-item remove, and end-to-end multimodal vision forwarding to AI bots across Gemini, OpenAI, Codex, and Anthropic."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed Safety Assistant QR login cards rendering blank white frames by switching to a synchronous Frame-1 BGRA8 RenderImage cache, fixed stale \"2s\" countdown badges on expiry, added an \"Open Preview\" action, and hardened CDP QR cropping & polling resilience.",
+            "Fixed garbled CJK tofu boxes and clipped QR codes in bot browser screenshots by preferring native system Chrome/Edge/Brave/Chromium CDP at 1280×800 with zh-CN locale and OS font fallback, improving element screenshot readiness, and stopping bots from shelling out to OS Preview.",
+            "Fixed Enter-to-send for image-only messages, coupled caption+image delivery into a single photo message, and added authenticated remote photo prefetching for instant Frame-1 chat photo bubbles."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.0.17",
     "date": "2026-11-29",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.17",

@@ -924,7 +924,16 @@ impl AppShell {
     }
 
     pub fn upload_and_send_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if !self.is_authenticated {
+        self.upload_and_send_paths_with_caption(paths, None, cx);
+    }
+
+    pub fn upload_and_send_paths_with_caption(
+        &mut self,
+        paths: Vec<PathBuf>,
+        caption: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_authenticated || paths.is_empty() {
             return;
         }
         if self.theme_state.palette.is_apple_style() && self.sidebar.read(cx).is_plus_menu_open {
@@ -954,7 +963,57 @@ impl AppShell {
             .send_as_peers
             .chosen(chat_id)
             .or_else(|| self.composer.read(cx).selected_send_as_peer_id);
+        let clean_caption = caption
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+
+        let local_bot_target = if self.can_run_local_fabushi_turn(cx) {
+            self.resolve_fabushi_bot_target(chat_id, cx)
+        } else {
+            None
+        };
+        let skip_server_bot_reply = local_bot_target.is_some();
+
+        // Prepare multimodal image attachments for local Fabushi AI bot turns (up to 4 images, <= 6 MiB each).
+        let mut vision_images: Vec<gpui_telegram_agent::hermes::HermesImageAttachment> = Vec::new();
+        if local_bot_target.is_some() {
+            use base64::Engine as _;
+            for p in paths.iter().take(4) {
+                if !crate::views::composer::clipboard_image::is_image_path(p) {
+                    continue;
+                }
+                if let Ok(raw_bytes) = std::fs::read(p) {
+                    if raw_bytes.is_empty() || raw_bytes.len() > 6 * 1024 * 1024 {
+                        continue;
+                    }
+                    let ext = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("png")
+                        .to_ascii_lowercase();
+                    let mime = match ext.as_str() {
+                        "png" => "image/png",
+                        "jpg" | "jpeg" => "image/jpeg",
+                        "webp" => "image/webp",
+                        "gif" => "image/gif",
+                        _ => "image/png",
+                    };
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
+                    vision_images.push(gpui_telegram_agent::hermes::HermesImageAttachment {
+                        mime_type: mime.to_string(),
+                        data_base64: b64,
+                        filename: p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(ToString::to_string),
+                    });
+                }
+            }
+        }
+
+        let caption_for_bot = clean_caption.clone();
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let mut remaining_caption = clean_caption;
             for path in paths {
                 if !fence.preflight_ui(&weak, app).await {
                     return;
@@ -962,44 +1021,70 @@ impl AppShell {
                 let upload_client = fence.client.clone();
                 let exp_epoch = fence.client_epoch;
                 let exp_tok = fence.token.clone();
+                let caption_for_item = remaining_caption.take();
+                let path_for_upload = path.clone();
                 let uploaded = fence
                     .client
                     .runtime()
                     .spawn(async move {
-                        let bytes = tokio::fs::read(&path).await.ok()?;
-                        let filename = path
+                        let bytes = tokio::fs::read(&path_for_upload).await.ok()?;
+                        let filename = path_for_upload
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("attachment.bin")
                             .to_string();
-                        let ext = path
+                        let ext = path_for_upload
                             .extension()
                             .and_then(|e| e.to_str())
                             .unwrap_or("")
                             .to_ascii_lowercase();
                         let (mime, kind) = match ext.as_str() {
                             "png" => ("image/png", "photo"),
-                            "jpg" | "jpeg" | "webp" | "gif" => ("image/jpeg", "photo"),
+                            "jpg" | "jpeg" => ("image/jpeg", "photo"),
+                            "webp" => ("image/webp", "photo"),
+                            "gif" => ("image/gif", "photo"),
+                            "bmp" => ("image/bmp", "photo"),
                             "mp4" | "mov" | "webm" => ("video/mp4", "video"),
                             _ => ("application/octet-stream", "doc"),
+                        };
+                        let probed_dims = if kind == "photo" {
+                            image::image_dimensions(&path_for_upload).ok()
+                        } else {
+                            None
                         };
                         let up = upload_client
                             .upload_media_with_token(&exp_tok, exp_epoch, &filename, mime, bytes)
                             .await
                             .ok()?;
+                        crate::views::stage::rich_meta::register_local_media_path(
+                            &up.file_id,
+                            path_for_upload.clone(),
+                        );
+                        let (w, h) = (
+                            up.width
+                                .filter(|&v| v > 0)
+                                .or_else(|| probed_dims.map(|d| d.0))
+                                .unwrap_or(0),
+                            up.height
+                                .filter(|&v| v > 0)
+                                .or_else(|| probed_dims.map(|d| d.1))
+                                .unwrap_or(0),
+                        );
+                        let text_field =
+                            caption_for_item.clone().unwrap_or_else(|| filename.clone());
                         let content = match kind {
                             "photo" => ProtoMessageContent::Photo {
                                 file_id: up.file_id.clone(),
-                                caption: None,
-                                width: up.width.unwrap_or(0),
-                                height: up.height.unwrap_or(0),
+                                caption: caption_for_item,
+                                width: w,
+                                height: h,
                             },
                             "video" => ProtoMessageContent::Video {
                                 file_id: up.file_id.clone(),
                                 duration: up.duration_seconds.unwrap_or(0),
-                                width: up.width.unwrap_or(0),
-                                height: up.height.unwrap_or(0),
-                                caption: None,
+                                width: w,
+                                height: h,
+                                caption: caption_for_item,
                             },
                             _ => ProtoMessageContent::Document {
                                 file_id: up.file_id.clone(),
@@ -1008,16 +1093,15 @@ impl AppShell {
                                 size_bytes: up.size_bytes,
                             },
                         };
-                        Some((filename, content))
+                        Some((text_field, content))
                     })
                     .await
                     .ok()
                     .flatten();
 
-                let Some((filename, content)) = uploaded else {
+                let Some((text_field, content)) = uploaded else {
                     continue;
                 };
-                // Re-verify GPUI AppShell session AFTER upload_media completes before staging/sending.
                 if !fence.preflight_ui(&weak, app).await {
                     return;
                 }
@@ -1036,7 +1120,7 @@ impl AppShell {
                         }
                         let req = RichSendMessageRequest {
                             chat_id: chat_id as i64,
-                            text: Some(filename),
+                            text: Some(text_field),
                             content: Some(content),
                             entities: Vec::new(),
                             reply_to: None,
@@ -1049,7 +1133,7 @@ impl AppShell {
                             scheduled_at_ms: None,
                             inline_keyboard: None,
                             send_as_peer_id,
-                            skip_server_bot_reply: false,
+                            skip_server_bot_reply,
                         };
                         let _ = send_client
                             .send_message_durable_with_token(&exp_tok, exp_epoch, req)
@@ -1058,8 +1142,28 @@ impl AppShell {
                     .await;
             }
             let _ = weak.update(app, |s, cx| {
-                if fence.is_valid(s) && s.stage.read(cx).active_chat_id == Some(chat_id) {
-                    s.load_historical_messages(chat_id, cx);
+                if fence.is_valid(s) {
+                    if s.stage.read(cx).active_chat_id == Some(chat_id) {
+                        s.load_historical_messages(chat_id, cx);
+                    }
+                    if let Some(target) = local_bot_target {
+                        let prompt = caption_for_bot.unwrap_or_else(|| {
+                            if s.active_lang_id().starts_with("zh") {
+                                "请查看并分析我刚刚发送的图片。".to_string()
+                            } else {
+                                "Please inspect and respond to the image(s) I just sent."
+                                    .to_string()
+                            }
+                        });
+                        s.spawn_local_fabushi_turn_with_images(
+                            chat_id,
+                            target,
+                            None,
+                            prompt,
+                            vision_images,
+                            cx,
+                        );
+                    }
                 }
             });
         })
@@ -1080,6 +1184,7 @@ impl AppShell {
                 compose_gif,
             ) = self.composer.update(cx, |c, _| {
                 let _ = c.pending_attached_files.take();
+                let _ = c.pending_attached_caption.take();
                 (
                     c.submitted_message
                         .take()
@@ -1130,6 +1235,7 @@ impl AppShell {
             sched_text,
             edit_commit,
             attached_files,
+            attached_caption,
             sticker,
             dice,
             gif,
@@ -1149,6 +1255,7 @@ impl AppShell {
                 c.pending_schedule_message.take(),
                 c.pending_edit_commit.take(),
                 c.pending_attached_files.take(),
+                c.pending_attached_caption.take(),
                 c.pending_send_sticker_emoji.take(),
                 c.pending_send_dice.take(),
                 c.pending_send_gif.take(),
@@ -1230,7 +1337,7 @@ impl AppShell {
             }
         }
         if let Some(paths) = attached_files {
-            self.upload_and_send_paths(paths, cx);
+            self.upload_and_send_paths_with_caption(paths, attached_caption, cx);
         }
         if let Some(emoji) = sticker {
             self.append_non_composer_outgoing_text(emoji, cx);

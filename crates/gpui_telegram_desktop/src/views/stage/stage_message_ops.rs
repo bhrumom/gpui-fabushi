@@ -1349,12 +1349,28 @@ impl ConversationStage {
                 .or_default();
         }
 
+        let is_browser_preview = matches!(
+            payload,
+            bot_browser::AssistCardPayload::BrowserLivePreview { .. }
+        );
         let model = MessageItemModel {
             id: local_msg_id,
             sender_id: 0,
-            sender_name: "安全助手".to_string(),
-            avatar_initials: "🔒".to_string(),
-            avatar_color: 0x1E293B,
+            sender_name: if is_browser_preview {
+                "浏览器助手".to_string()
+            } else {
+                "安全助手".to_string()
+            },
+            avatar_initials: if is_browser_preview {
+                "🌐".to_string()
+            } else {
+                "🔒".to_string()
+            },
+            avatar_color: if is_browser_preview {
+                0xEA580C
+            } else {
+                0x1E293B
+            },
             direction: MessageDirection::Incoming,
             timestamp,
             delivery_status: DeliveryStatus::Read,
@@ -1373,7 +1389,31 @@ impl ConversationStage {
                         MessageContent::LocalBotAssistCard(c) if c.card_id() == card_id
                     )
             }) {
-                existing.content = model.content.clone();
+                let mut next_content = model.content.clone();
+                // Keep the last valid screenshot thumbnail when an incremental status
+                // update arrives without a new PNG frame.
+                if let (
+                    MessageContent::LocalBotAssistCard(prev_card),
+                    MessageContent::LocalBotAssistCard(next_card),
+                ) = (&existing.content, &mut next_content)
+                {
+                    if let (
+                        bot_browser::AssistCardPayload::BrowserLivePreview {
+                            png_bytes: prev_png,
+                            ..
+                        },
+                        bot_browser::AssistCardPayload::BrowserLivePreview {
+                            png_bytes: next_png,
+                            ..
+                        },
+                    ) = (&prev_card.payload, &mut next_card.payload)
+                    {
+                        if next_png.is_empty() && !prev_png.is_empty() {
+                            *next_png = prev_png.clone();
+                        }
+                    }
+                }
+                existing.content = next_content;
             } else {
                 list.push(model.clone());
             }

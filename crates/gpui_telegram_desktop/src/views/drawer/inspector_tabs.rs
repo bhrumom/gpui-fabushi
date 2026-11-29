@@ -468,7 +468,51 @@ pub enum OpenBotInspectorAction {
         icon_name: Option<String>,
         hue: Option<u16>,
     },
+    /// Opens the synchronized Right Side Panel live interactive browser preview from Bot Profile.
+    OpenBrowserPreview {
+        session_id: Option<String>,
+    },
+    /// Opens the synchronized full-screen built-in BrowserWorkspace from Bot Profile.
+    OpenBuiltInBrowser {
+        session_id: Option<String>,
+    },
     NotifyStatus(String),
+}
+
+/// Compact tab metadata mirrored from `BrowserWorkspace` into Bot Profile (`bot资料页`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncedBrowserTabSummary {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub loading: bool,
+    pub user_control: bool,
+}
+
+/// Live synchronized snapshot of the built-in browser rendered inside Bot Profile (`bot资料页`).
+#[derive(Clone, Default)]
+pub struct SyncedBrowserProfileSnapshot {
+    pub active_session_id: Option<String>,
+    pub active_url: String,
+    pub active_title: String,
+    pub status_label: String,
+    pub needs_takeover: bool,
+    pub tabs: Vec<SyncedBrowserTabSummary>,
+    pub preview_image: Option<std::sync::Arc<gpui::RenderImage>>,
+}
+
+impl std::fmt::Debug for SyncedBrowserProfileSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncedBrowserProfileSnapshot")
+            .field("active_session_id", &self.active_session_id)
+            .field("active_url", &self.active_url)
+            .field("active_title", &self.active_title)
+            .field("status_label", &self.status_label)
+            .field("needs_takeover", &self.needs_takeover)
+            .field("tabs_len", &self.tabs.len())
+            .field("has_preview_image", &self.preview_image.is_some())
+            .finish()
+    }
 }
 
 /// Live AI provider & model catalog synchronized from Settings (`MagpieStateDto` + discovered subscriptions).

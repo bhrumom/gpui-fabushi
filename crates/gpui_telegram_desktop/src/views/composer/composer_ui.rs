@@ -16,6 +16,7 @@ use super::voice_gesture::VoiceGestureMachine;
 pub enum ComposerBarAction {
     CancelContext,
     ClearAttachments,
+    RemoveAttachment(usize),
     ToggleAttachments,
     ToggleFormatting,
     ToggleEmojiPicker,
@@ -75,7 +76,7 @@ pub fn render_composer_context_banner<V: 'static>(
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, ComposerBarAction, &mut Context<V>) + Clone + 'static,
 ) -> Option<AnyElement> {
-    let mut col = div().flex().flex_col().w_full();
+    let mut col = div().flex().flex_col().w_full().gap(px(4.0));
     let mut has_any = false;
 
     if let Some((_id, sender, snippet)) = replying_to {
@@ -104,23 +105,192 @@ pub fn render_composer_context_banner<V: 'static>(
 
     if !attachments.is_empty() {
         has_any = true;
-        let a = on_action;
-        let names = attachments
-            .iter()
-            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-            .collect::<Vec<_>>()
-            .join(", ");
-        col = col.child(banner_row(
-            IconName::Paperclip,
-            &format!("{} ({})", tr_key_or(lang_id, "lng_attach_files_title", "Attachments"), attachments.len()),
-            &names,
+        col = col.child(render_staged_attachments_strip(
+            attachments,
             palette,
+            lang_id,
             cx,
-            move |this, cx| a(this, ComposerBarAction::ClearAttachments, cx),
+            on_action,
         ));
     }
 
     if has_any { Some(col.into_any_element()) } else { None }
+}
+
+fn render_staged_attachments_strip<V: 'static>(
+    attachments: &[PathBuf],
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, ComposerBarAction, &mut Context<V>) + Clone + 'static,
+) -> AnyElement {
+    let is_apple = palette.is_apple_style();
+    let ob = palette.openbot_palette();
+    let is_dark = palette.mode.is_dark();
+    let strip_bg: Rgba = if is_dark { rgb(0x161922).into() } else { rgb(0xF6F7FA).into() };
+    let strip_border: Rgba = if is_dark { rgb(0x2A303E).into() } else { rgb(0xE2E8F0).into() };
+
+    let mut items_row = div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.0))
+        .flex_1()
+        .min_w(px(0.0));
+
+    for (idx, path) in attachments.iter().enumerate() {
+        let filename = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| format!("file_{idx}"));
+        let is_img = super::clipboard_image::is_image_path(path);
+        let thumb_img = is_img
+            .then(|| crate::views::stage::rich_meta::cached_local_file_render_image(path))
+            .flatten();
+        let act_rm = on_action.clone();
+
+        if let Some(render_img) = thumb_img {
+            items_row = items_row.child(
+                div()
+                    .id(("composer-att-thumb", idx))
+                    .relative()
+                    .w(px(60.0))
+                    .h(px(60.0))
+                    .rounded(px(10.0))
+                    .overflow_hidden()
+                    .bg(rgb(0x0F172A))
+                    .border_1()
+                    .border_color(strip_border)
+                    .child(img(render_img).size_full().object_fit(ObjectFit::Cover))
+                    .child(
+                        div()
+                            .id(("composer-att-remove", idx))
+                            .absolute()
+                            .top(px(3.0))
+                            .right(px(3.0))
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded_full()
+                            .bg(TdesktopThemePalette::rgba_with_alpha(0x0F172A, 0.82))
+                            .hover(|s| s.bg(rgb(0xEF4444)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    act_rm(this, ComposerBarAction::RemoveAttachment(idx), cx);
+                                }),
+                            )
+                            .child("×"),
+                    ),
+            );
+        } else {
+            items_row = items_row.child(
+                div()
+                    .id(("composer-att-chip", idx))
+                    .h(px(34.0))
+                    .max_w(px(200.0))
+                    .px(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(if is_dark { rgb(0x1F2533) } else { rgb(0xFFFFFF) })
+                    .border_1()
+                    .border_color(strip_border)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(tg_icon(
+                        if is_img { IconName::WorkflowImage } else { IconName::Paperclip },
+                        13.0,
+                        palette.accent,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(rgb(palette.text_primary))
+                            .child(filename),
+                    )
+                    .child(
+                        div()
+                            .id(("composer-att-remove", idx))
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded_full()
+                            .hover(|s| s.bg(ob.hover()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.text_secondary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    act_rm(this, ComposerBarAction::RemoveAttachment(idx), cx);
+                                }),
+                            )
+                            .child("×"),
+                    ),
+            );
+        }
+    }
+
+    let act_clear = on_action;
+    let is_zh = lang_id.starts_with("zh");
+    div()
+        .id("composer-staged-attachments-strip")
+        .w_full()
+        .px(px(12.0))
+        .py(px(8.0))
+        .when(is_apple, |el| {
+            el.rounded(px(12.0))
+                .bg(strip_bg)
+                .border_1()
+                .border_color(strip_border)
+        })
+        .when(!is_apple, |el| {
+            el.bg(rgb(palette.compose_bg))
+                .border_b_1()
+                .border_color(rgb(palette.border_fg))
+        })
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(items_row)
+        .child(
+            div()
+                .id("composer-att-clear-all")
+                .px(px(8.0))
+                .h(px(24.0))
+                .rounded(px(6.0))
+                .hover(|s| s.bg(ob.hover()))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .text_size(px(11.0))
+                .text_color(rgb(palette.text_secondary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        act_clear(this, ComposerBarAction::ClearAttachments, cx);
+                    }),
+                )
+                .child(if is_zh { "清空" } else { "Clear" }),
+        )
+        .into_any_element()
 }
 
 fn banner_row<V: 'static>(

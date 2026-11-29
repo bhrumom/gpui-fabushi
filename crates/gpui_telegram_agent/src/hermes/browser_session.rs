@@ -85,6 +85,16 @@ pub enum BrowserAutomationEvent {
         session_id: String,
         app: AutomationScriptApp,
     },
+    FrameUpdated {
+        session_id: String,
+        url: String,
+        title: String,
+        png_bytes: Vec<u8>,
+        status_label: String,
+        needs_takeover: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        takeover_reason: Option<String>,
+    },
 }
 
 /// Forwards events from a `broadcast::Receiver<BrowserAutomationEvent>` into a `tokio::sync::mpsc::Sender`.
@@ -655,6 +665,27 @@ impl BrowserAutomationSession {
             operation: operation.to_string(),
             duration_ms,
             error: error.into(),
+        });
+    }
+
+    pub fn emit_frame_updated(
+        &self,
+        url: impl Into<String>,
+        title: impl Into<String>,
+        png_bytes: Vec<u8>,
+        status_label: impl Into<String>,
+        needs_takeover: bool,
+        takeover_reason: Option<String>,
+    ) {
+        let raw_url = url.into();
+        self.emit_event(BrowserAutomationEvent::FrameUpdated {
+            session_id: self.session_id.clone(),
+            url: redact_url_for_trace(&raw_url),
+            title: title.into(),
+            png_bytes,
+            status_label: status_label.into(),
+            needs_takeover,
+            takeover_reason,
         });
     }
 
@@ -1417,6 +1448,10 @@ impl BrowserSessionRegistry {
                 Some(self.event_tx.clone()),
             );
             guard.insert(target_id.to_string(), Arc::clone(&session));
+            drop(guard);
+            if self.active_session_id().is_none() {
+                self.set_active_session_id(Some(target_id.to_string()));
+            }
             return Ok(session);
         }
 

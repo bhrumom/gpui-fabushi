@@ -743,36 +743,63 @@ fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
             is_playing: false,
             playback_speed: 1.0,
         },
-        Some("photo") | Some("image") | Some("video") | Some("media") => MessageContent::Media {
-            media_type: if kind_lower.as_deref() == Some("video") {
-                MediaType::Video
-            } else {
-                MediaType::Photo
-            },
-            url: payload
+        Some("photo") | Some("image") | Some("video") | Some("media") => {
+            let explicit_url = payload
                 .get("url")
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            width: payload.get("width").and_then(|v| v.as_u64()).unwrap_or(640) as u32,
-            height: payload.get("height").and_then(|v| v.as_u64()).unwrap_or(480) as u32,
-            duration_secs: payload
-                .get("duration_secs")
-                .or_else(|| payload.get("duration_seconds"))
-                .and_then(|v| v.as_u64())
-                .map(|n| n as u32),
-            file_size_bytes: payload
-                .get("file_size_bytes")
-                .or_else(|| payload.get("size_bytes"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0),
-            caption: payload
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let file_id = payload
+                .get("file_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let resolved_url = explicit_url
+                .map(ToString::to_string)
+                .or_else(|| {
+                    file_id.and_then(|fid| {
+                        crate::views::stage::rich_meta::lookup_local_media_path(fid)
+                            .map(|p| p.display().to_string())
+                            .or_else(|| Some(fid.to_string()))
+                    })
+                })
+                .unwrap_or_default();
+            let raw_caption = payload
                 .get("caption")
                 .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .or_else(|| (!hm.text.is_empty()).then(|| hm.text.clone())),
-            is_streaming: false,
-        },
+                .or_else(|| {
+                    let t = hm.text.trim();
+                    (!t.is_empty() && t != "[Photo]" && t != "[Video]" && t != "[Media]")
+                        .then(|| t.to_string())
+                });
+            let w = payload.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let h = payload.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            MessageContent::Media {
+                media_type: if kind_lower.as_deref() == Some("video") {
+                    MediaType::Video
+                } else {
+                    MediaType::Photo
+                },
+                url: resolved_url,
+                width: if w > 0 { w } else { 640 },
+                height: if h > 0 { h } else { 480 },
+                duration_secs: payload
+                    .get("duration_secs")
+                    .or_else(|| payload.get("duration_seconds"))
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32),
+                file_size_bytes: payload
+                    .get("file_size_bytes")
+                    .or_else(|| payload.get("size_bytes"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                caption: raw_caption,
+                is_streaming: false,
+            }
+        }
         Some("location") => MessageContent::Location {
             latitude: payload.get("latitude").and_then(|v| v.as_f64()).unwrap_or(0.0),
             longitude: payload.get("longitude").and_then(|v| v.as_f64()).unwrap_or(0.0),

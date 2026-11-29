@@ -1421,7 +1421,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_navigate",
             ToolsetId::Browser,
-            "Navigate the Obscura headless browser session to an http/https URL.",
+            "Navigate the synchronized built-in browser session to an http/https URL and update the live preview card and side panel.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1437,7 +1437,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_snapshot",
             ToolsetId::Browser,
-            "Capture a redacted DOM accessibility/text snapshot of the active Obscura browser session (password/OTP input values are forced to [REDACTED]).",
+            "Capture a redacted DOM accessibility/text snapshot of the active built-in browser session (password/OTP input values are forced to [REDACTED]).",
             json!({
                 "type": "object",
                 "properties": {
@@ -1498,7 +1498,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_screenshot",
             ToolsetId::Browser,
-            "Capture a PNG screenshot of the active Obscura browser session.",
+            "Capture a crisp PNG screenshot of the active synchronized built-in browser session and refresh the live preview card in chat (do not open saved PNG files via shell/Preview).",
             json!({
                 "type": "object",
                 "properties": {
@@ -1588,7 +1588,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_request_takeover",
             ToolsetId::Browser,
-            "Pause AI browser automation and request human takeover so the user can manually sign in, complete 2FA/captcha, or adjust the page, then resume with refreshed live DOM state.",
+            "Pause AI browser automation, show a live interactive browser preview card in chat ('须采取行动' / '打开预览'), and wait for the user to scan QR codes, sign in, complete 2FA/captcha, or adjust the page directly in the synchronized side-panel browser, then resume with refreshed live DOM state.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1696,7 +1696,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "human_assist_qr",
             ToolsetId::Browser,
-            "Crop a login QR code element, display it on a local GPUI card, silently refresh every 3s, and resolve automatically when the page redirects or auth cookies appear.",
+            "Crop a login QR code element, display it directly on an inline GPUI card AND in the synchronized built-in browser preview, silently refresh every 3s, and resolve automatically when the page redirects or auth cookies appear.",
             json!({
                 "type": "object",
                 "properties": {

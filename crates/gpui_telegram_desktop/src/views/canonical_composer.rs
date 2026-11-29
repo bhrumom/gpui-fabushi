@@ -204,6 +204,7 @@ pub struct CanonicalComposer {
     pub pending_schedule_message: Option<String>,
     pub pending_edit_commit: Option<(u64, String)>,
     pub pending_attached_files: Option<Vec<PathBuf>>,
+    pub pending_attached_caption: Option<String>,
     pub pending_send_sticker_emoji: Option<String>,
     pub pending_send_dice: Option<String>,
     pub pending_send_gif: Option<(u64, String)>,
@@ -286,6 +287,7 @@ impl CanonicalComposer {
             pending_schedule_message: None,
             pending_edit_commit: None,
             pending_attached_files: None,
+            pending_attached_caption: None,
             pending_send_sticker_emoji: None,
             pending_send_dice: None,
             pending_send_gif: None,
@@ -599,6 +601,7 @@ impl CanonicalComposer {
         self.editor.attachments.clear();
         self.submitted_attachment = None;
         self.pending_attached_files = None;
+        self.pending_attached_caption = None;
         self.editor.send_options_open = false;
         self.editor.send_silent = false;
         self.editor.scheduled_at_secs = None;
@@ -854,7 +857,11 @@ impl CanonicalComposer {
         } else {
             !is_shift
         };
-        self.ime_machine.handle_enter_key(insert_newline)
+        let action = self.ime_machine.handle_enter_key(insert_newline);
+        if action == KeyAction::None && !insert_newline && !self.editor.attachments.is_empty() {
+            return KeyAction::SendMessage;
+        }
+        action
     }
 
     pub fn toggle_attachments(&mut self) {
@@ -997,9 +1004,7 @@ impl Render for CanonicalComposer {
             .on_drop::<gpui::ExternalPaths>(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
                 let files = paths.paths().to_vec();
                 if !files.is_empty() {
-                    this.submitted_attachment = Some(files[0].display().to_string());
-                    this.editor.attachments.extend(files.clone());
-                    this.pending_attached_files = Some(files);
+                    this.stage_attachments(files);
                     cx.notify();
                 }
             }))

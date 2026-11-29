@@ -924,3 +924,76 @@ async fn test_reuse_confirm_late_approval_auto_wakeup_and_cancel_card() {
         AssistCardStatus::Cancelled
     );
 }
+
+#[tokio::test]
+async fn test_qr_countdown_zeroed_on_expiry_and_browser_live_preview_accessors() {
+    let dir = TempDir::new().unwrap();
+    let state = Arc::new(SyncMutex::new(MockPageState::new(
+        "https://mp.weixin.qq.com/",
+        make_test_png(640, 480),
+    )));
+    let mut cfg = OrchestratorConfig::new(dir.path());
+    cfg.qr_refresh_interval = Duration::from_millis(20);
+    cfg.qr_max_wait = Duration::from_millis(80);
+    let orch = make_orchestrator(&dir, Arc::clone(&state), cfg);
+
+    // 1. Expired QR card MUST zero countdown_secs (never stay frozen at "2s")
+    let mut events_rx = orch.subscribe_events();
+    let res = orch
+        .tool_human_assist_qr(
+            "sess_qr_exp",
+            "task_qr_exp",
+            Some(555),
+            "#qr",
+            Some("/cgi-bin/home"),
+            vec![],
+        )
+        .await
+        .expect("expired QR polling should return QrAssistResult");
+    assert_eq!(res.status, "expired");
+    let cid = res.card_id;
+    let _ = events_rx.try_recv();
+    match orch.get_card(&cid).expect("stored card") {
+        AssistCardPayload::QrLogin {
+            status,
+            countdown_secs,
+            ..
+        } => {
+            assert_eq!(status, AssistCardStatus::Expired);
+            assert_eq!(
+                countdown_secs, 0,
+                "countdown_secs must be reset to 0 on expiry"
+            );
+        }
+        other => panic!("expected QrLogin, got {other:?}"),
+    }
+
+    // 2. External card upsert + BrowserLivePreview accessors
+    let mut live_card = AssistCardPayload::BrowserLivePreview {
+        card_id: "browser_live_sess_1".to_string(),
+        task_id: "sess_1".to_string(),
+        session_id: "sess_1".to_string(),
+        chat_id: Some(777),
+        origin: "https://mp.weixin.qq.com".to_string(),
+        target_url: "https://mp.weixin.qq.com/".to_string(),
+        page_title: "微信公众平台".to_string(),
+        status_label: "等待中 · 须采取行动".to_string(),
+        reason: Some("请扫码登录".to_string()),
+        png_bytes: make_test_png(320, 200),
+        status: AssistCardStatus::AwaitingUser,
+        status_note: None,
+        created_at_ms: 1_700_000_000_000,
+    };
+    assert_eq!(live_card.card_id(), "browser_live_sess_1");
+    assert_eq!(live_card.session_id(), "sess_1");
+    assert_eq!(live_card.target_url(), "https://mp.weixin.qq.com/");
+    live_card.set_status(AssistCardStatus::Completed, Some("done".to_string()));
+    assert_eq!(live_card.status(), AssistCardStatus::Completed);
+
+    orch.upsert_external_card(live_card.clone());
+    assert_eq!(
+        orch.get_card("browser_live_sess_1").unwrap().status(),
+        AssistCardStatus::Completed
+    );
+}
+

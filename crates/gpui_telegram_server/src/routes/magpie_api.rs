@@ -1495,6 +1495,15 @@ fn unified_to_provider_request(req: UnifiedRequest) -> ProviderRequest {
                 tool_calls: Vec::new(),
                 reasoning: None,
                 cache_control: None,
+                images: msg
+                    .images
+                    .into_iter()
+                    .map(|img| gpui_telegram_agent::hermes::HermesImageAttachment {
+                        mime_type: img.mime_type,
+                        data_base64: img.data_base64,
+                        filename: img.filename,
+                    })
+                    .collect(),
             }),
             UnifiedRole::Assistant => messages.push(ProviderChatMessage {
                 role: ProviderMessageRole::Assistant,
@@ -1513,6 +1522,7 @@ fn unified_to_provider_request(req: UnifiedRequest) -> ProviderRequest {
                     .collect(),
                 reasoning: msg.reasoning,
                 cache_control: None,
+                images: Vec::new(),
             }),
             UnifiedRole::Tool => messages.push(ProviderChatMessage {
                 role: ProviderMessageRole::Tool,
@@ -1522,6 +1532,7 @@ fn unified_to_provider_request(req: UnifiedRequest) -> ProviderRequest {
                 tool_calls: Vec::new(),
                 reasoning: None,
                 cache_control: None,
+                images: Vec::new(),
             }),
         }
     }

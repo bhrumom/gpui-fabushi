@@ -1,5 +1,7 @@
 //! Event, keyboard, autocomplete, action handlers, and Hermes overlay builders for `CanonicalComposer`.
 
+use std::path::PathBuf;
+
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -558,6 +560,20 @@ impl CanonicalComposer {
         changed
     }
 
+    pub fn stage_attachments(&mut self, paths: Vec<PathBuf>) -> usize {
+        let mut added = 0usize;
+        for p in paths {
+            if !self.editor.attachments.contains(&p) {
+                self.editor.attachments.push(p);
+                added += 1;
+            }
+        }
+        if let Some(first) = self.editor.attachments.first() {
+            self.submitted_attachment = Some(first.display().to_string());
+        }
+        added
+    }
+
     pub fn submit_primary(&mut self) {
         let msg = self.text().trim().to_string();
         if let Some((edit_id, _)) = self.editing_message.take() {
@@ -567,14 +583,17 @@ impl CanonicalComposer {
             self.clear();
             return;
         }
-        if !msg.is_empty() {
-            self.submitted_message = Some(msg);
-            self.clear();
-        }
         if !self.editor.attachments.is_empty() {
             let paths = std::mem::take(&mut self.editor.attachments);
             self.submitted_attachment = Some(paths[0].display().to_string());
             self.pending_attached_files = Some(paths);
+            self.pending_attached_caption = (!msg.is_empty()).then_some(msg);
+            self.clear();
+            return;
+        }
+        if !msg.is_empty() {
+            self.submitted_message = Some(msg);
+            self.clear();
         }
     }
 
@@ -589,9 +608,7 @@ impl CanonicalComposer {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = weak_this.update(app, |this, cx| {
                     if !paths.is_empty() {
-                        this.submitted_attachment = Some(paths[0].display().to_string());
-                        this.editor.attachments.extend(paths.clone());
-                        this.pending_attached_files = Some(paths);
+                        this.stage_attachments(paths);
                         cx.notify();
                     }
                 });
@@ -654,7 +671,10 @@ impl CanonicalComposer {
                     }
                 }
                 "v" => {
-                    if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    let pasted_images = super::clipboard_image::read_clipboard_image_paths(cx);
+                    if !pasted_images.is_empty() {
+                        self.stage_attachments(pasted_images);
+                    } else if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
                         self.editor.insert_at_cursor(&mut self.ime_machine, &clip);
                     }
                 }
@@ -888,6 +908,20 @@ impl CanonicalComposer {
             ComposerBarAction::ClearAttachments => {
                 self.editor.attachments.clear();
                 self.submitted_attachment = None;
+                self.pending_attached_caption = None;
+            }
+            ComposerBarAction::RemoveAttachment(idx) => {
+                if idx < self.editor.attachments.len() {
+                    self.editor.attachments.remove(idx);
+                }
+                self.submitted_attachment = self
+                    .editor
+                    .attachments
+                    .first()
+                    .map(|p| p.display().to_string());
+                if self.editor.attachments.is_empty() {
+                    self.pending_attached_caption = None;
+                }
             }
             ComposerBarAction::ToggleAttachments => self.toggle_attachments(),
             ComposerBarAction::ToggleFormatting => self.toggle_formatting(),

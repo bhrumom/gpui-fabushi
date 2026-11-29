@@ -1261,6 +1261,7 @@ impl AppShell {
         self.sync_active_bot_computer_to_inspector(cx);
         self.sync_fabushi_bots_to_views(cx);
         self.sync_bot_published_creations_to_inspector(cx);
+        self.sync_side_browser_pane_from_workspace(cx);
         if self.theme_state.palette.is_apple_style() {
             self.sync_unified_side_panel_flags(cx);
         }

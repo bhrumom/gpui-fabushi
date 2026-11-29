@@ -205,6 +205,7 @@ pub struct CdpViewportSurface {
     last_error_origin: Option<SurfaceErrorOrigin>,
     interactive_enabled: bool,
     auto_refresh_generation: u64,
+    auto_refresh_active: bool,
     focus_handle: FocusHandle,
     viewport_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     tokio_handle: Option<tokio::runtime::Handle>,
@@ -256,6 +257,7 @@ impl CdpViewportSurface {
             last_error_origin: None,
             interactive_enabled: true,
             auto_refresh_generation: 0,
+            auto_refresh_active: false,
             focus_handle: cx.focus_handle(),
             viewport_bounds: Arc::new(Mutex::new(None)),
             tokio_handle,
@@ -1002,9 +1004,41 @@ impl CdpViewportSurface {
         .detach();
     }
 
+    /// Immediately applies an externally captured BGRA8 `RenderImage` (for example from a
+    /// live `BrowserAutomationEvent::FrameUpdated`) so side-panel and full-view surfaces
+    /// display the latest bot frame on Frame 1 without waiting for a redundant capture.
+    pub fn apply_external_frame(
+        &mut self,
+        render_img: Arc<gpui::RenderImage>,
+        dims: (u32, u32),
+        url: Option<String>,
+        title: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(u) = url.filter(|s| !s.trim().is_empty()) {
+            self.current_url = u;
+        }
+        if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+            self.page_title = t;
+        }
+        self.apply_frame_outcome(Ok((render_img, dims)), SurfaceErrorOrigin::ScreenshotCapture, false, cx);
+        cx.notify();
+    }
+
+    pub fn is_auto_refresh_active(&self) -> bool {
+        self.auto_refresh_active
+    }
+
+    pub fn ensure_auto_refresh(&mut self, interval: Duration, cx: &mut Context<Self>) {
+        if !self.auto_refresh_active {
+            self.start_auto_refresh(interval, cx);
+        }
+    }
+
     pub fn start_auto_refresh(&mut self, interval: Duration, cx: &mut Context<Self>) {
         let clamped = interval.max(Duration::from_millis(16));
         self.auto_refresh_generation = self.auto_refresh_generation.wrapping_add(1);
+        self.auto_refresh_active = true;
         let generation = self.auto_refresh_generation;
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| loop {
             app.background_executor().timer(clamped).await;
@@ -1028,6 +1062,7 @@ impl CdpViewportSurface {
 
     pub fn stop_auto_refresh(&mut self) {
         self.auto_refresh_generation = self.auto_refresh_generation.wrapping_add(1);
+        self.auto_refresh_active = false;
     }
 
     pub fn map_window_point_to_viewport(&self, point: Point<Pixels>) -> (f64, f64) {

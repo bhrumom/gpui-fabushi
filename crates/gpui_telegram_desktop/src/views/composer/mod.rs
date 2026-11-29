@@ -76,3 +76,4 @@ pub mod selector_ui;
 pub mod popups_ui;
 pub mod composer_ui;
 pub mod composer_event_handlers;
+pub mod clipboard_image;

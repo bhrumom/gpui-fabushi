@@ -30,6 +30,15 @@ pub struct UnifiedToolCall {
     pub thought_signature: Option<String>,
 }
 
+/// Inline base64 image attachment carried inside a `UnifiedMessage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnifiedImageAttachment {
+    pub mime_type: String,
+    pub data_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+}
+
 /// Canonical chat message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnifiedMessage {
@@ -43,6 +52,8 @@ pub struct UnifiedMessage {
     pub tool_calls: Vec<UnifiedToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<UnifiedImageAttachment>,
 }
 
 /// Canonical token usage summary.
@@ -316,9 +327,21 @@ pub fn build_gemini_generate_content_payload(req: &UnifiedRequest) -> Value {
                     &mut last_turn_is_tool_response,
                 );
                 last_turn_is_tool_response = false;
+                let mut parts = Vec::new();
+                if !msg.content.is_empty() || msg.images.is_empty() {
+                    parts.push(json!({ "text": msg.content }));
+                }
+                for img in &msg.images {
+                    parts.push(json!({
+                        "inlineData": {
+                            "mimeType": img.mime_type,
+                            "data": img.data_base64,
+                        }
+                    }));
+                }
                 contents.push(json!({
                     "role": "user",
-                    "parts": [{ "text": msg.content }],
+                    "parts": parts,
                 }));
             }
             UnifiedRole::Assistant => {
@@ -793,6 +816,7 @@ pub fn inbound_chat_completions_to_unified(body: &Value) -> Result<UnifiedReques
                         tool_call_id: None,
                         tool_calls,
                         reasoning: extract_message_reasoning(msg),
+                        images: Vec::new(),
                     });
                 }
                 "tool" => {
@@ -806,6 +830,7 @@ pub fn inbound_chat_completions_to_unified(body: &Value) -> Result<UnifiedReques
                             .map(ToString::to_string),
                         tool_calls: Vec::new(),
                         reasoning: extract_message_reasoning(msg),
+                        images: Vec::new(),
                     });
                 }
                 _ => {
@@ -816,6 +841,7 @@ pub fn inbound_chat_completions_to_unified(body: &Value) -> Result<UnifiedReques
                         tool_call_id: None,
                         tool_calls: Vec::new(),
                         reasoning: extract_message_reasoning(msg),
+                        images: extract_images_from_content_value(msg.get("content")),
                     });
                 }
             }
@@ -885,6 +911,7 @@ pub fn inbound_responses_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
             tool_call_id: None,
             tool_calls: Vec::new(),
             reasoning: None,
+            images: Vec::new(),
         });
     } else if let Some(items) = body.get("input").and_then(Value::as_array) {
         for item in items {
@@ -915,6 +942,7 @@ pub fn inbound_responses_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
                             thought_signature: None,
                         }],
                         reasoning: None,
+                        images: Vec::new(),
                     });
                 }
                 "function_call_output" => {
@@ -932,6 +960,7 @@ pub fn inbound_responses_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
                             .map(ToString::to_string),
                         tool_calls: Vec::new(),
                         reasoning: None,
+                        images: Vec::new(),
                     });
                 }
                 "reasoning" => {
@@ -998,6 +1027,7 @@ pub fn inbound_responses_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
                             tool_call_id: None,
                             tool_calls: Vec::new(),
                             reasoning: Some(parts.join("\n")),
+                            images: Vec::new(),
                         });
                     }
                 }
@@ -1014,6 +1044,7 @@ pub fn inbound_responses_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
                         tool_call_id: None,
                         tool_calls: Vec::new(),
                         reasoning: extract_message_reasoning(item),
+                        images: extract_images_from_content_value(item.get("content")),
                     });
                 }
             }
@@ -1075,11 +1106,26 @@ pub fn inbound_anthropic_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
                 let mut text_parts = Vec::new();
                 let mut tool_calls = Vec::new();
                 let mut reasoning_parts = Vec::new();
+                let mut image_parts = Vec::new();
                 for block in blocks {
                     match block.get("type").and_then(Value::as_str).unwrap_or("") {
                         "text" => {
                             if let Some(t) = block.get("text").and_then(Value::as_str) {
                                 text_parts.push(t.to_string());
+                            }
+                        }
+                        "image" => {
+                            if let Some(src) = block.get("source") {
+                                if let (Some(mime), Some(data)) = (
+                                    src.get("media_type").and_then(Value::as_str),
+                                    src.get("data").and_then(Value::as_str),
+                                ) {
+                                    image_parts.push(UnifiedImageAttachment {
+                                        mime_type: mime.to_string(),
+                                        data_base64: data.to_string(),
+                                        filename: None,
+                                    });
+                                }
                             }
                         }
                         "thinking" | "reasoning" => {
@@ -1119,6 +1165,7 @@ pub fn inbound_anthropic_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
                                     .map(ToString::to_string),
                                 tool_calls: Vec::new(),
                                 reasoning: None,
+                                images: Vec::new(),
                             });
                         }
                         _ => {}
@@ -1129,7 +1176,11 @@ pub fn inbound_anthropic_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
                         push_unique_reasoning_part(&mut reasoning_parts, s);
                     }
                 }
-                if !text_parts.is_empty() || !tool_calls.is_empty() || !reasoning_parts.is_empty() {
+                if !text_parts.is_empty()
+                    || !tool_calls.is_empty()
+                    || !reasoning_parts.is_empty()
+                    || !image_parts.is_empty()
+                {
                     messages.push(UnifiedMessage {
                         role: if role_str == "assistant" {
                             UnifiedRole::Assistant
@@ -1142,6 +1193,7 @@ pub fn inbound_anthropic_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
                         tool_calls,
                         reasoning: (!reasoning_parts.is_empty())
                             .then(|| reasoning_parts.join("\n")),
+                        images: image_parts,
                     });
                 }
             } else {
@@ -1157,6 +1209,7 @@ pub fn inbound_anthropic_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
                     tool_call_id: None,
                     tool_calls: Vec::new(),
                     reasoning: extract_message_reasoning(msg),
+                    images: Vec::new(),
                 });
             }
         }
@@ -1349,6 +1402,43 @@ pub struct UnifiedStreamChunk {
     pub usage: Option<UnifiedUsage>,
 }
 
+/// Extracts inline base64 images from OpenAI Chat / Responses `content` arrays (`image_url` / `input_image`).
+fn extract_images_from_content_value(content: Option<&Value>) -> Vec<UnifiedImageAttachment> {
+    let mut out = Vec::new();
+    let Some(arr) = content.and_then(Value::as_array) else {
+        return out;
+    };
+    for part in arr {
+        let ptype = part.get("type").and_then(Value::as_str).unwrap_or("");
+        let data_url = match ptype {
+            "image_url" => part
+                .get("image_url")
+                .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str))),
+            "input_image" => part.get("image_url").and_then(Value::as_str),
+            _ => None,
+        };
+        if let Some(url) = data_url {
+            if let Some(rest) = url.strip_prefix("data:") {
+                if let Some((meta, b64)) = rest.split_once(",") {
+                    let mime = meta.split(';').next().unwrap_or("image/png").trim();
+                    if !b64.trim().is_empty() {
+                        out.push(UnifiedImageAttachment {
+                            mime_type: if mime.is_empty() {
+                                "image/png".to_string()
+                            } else {
+                                mime.to_string()
+                            },
+                            data_base64: b64.trim().to_string(),
+                            filename: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Outbound `UnifiedRequest` -> OpenAI `/v1/chat/completions` request JSON.
 pub fn unified_to_chat_completions_request_json(req: &UnifiedRequest) -> Value {
     let mut messages = Vec::new();
@@ -1365,9 +1455,26 @@ pub fn unified_to_chat_completions_request_json(req: &UnifiedRequest) -> Value {
             UnifiedRole::Assistant => "assistant",
             UnifiedRole::Tool => "tool",
         };
+        let content_val = if msg.role == UnifiedRole::User && !msg.images.is_empty() {
+            let mut parts = Vec::new();
+            if !msg.content.is_empty() {
+                parts.push(json!({ "type": "text", "text": msg.content }));
+            }
+            for img in &msg.images {
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": format!("data:{};base64,{}", img.mime_type, img.data_base64)
+                    }
+                }));
+            }
+            Value::Array(parts)
+        } else {
+            Value::String(msg.content.clone())
+        };
         let mut obj = json!({
             "role": role_str,
-            "content": msg.content,
+            "content": content_val,
         });
         if let Some(ref name) = msg.name {
             obj["name"] = Value::String(name.clone());
@@ -1463,10 +1570,25 @@ pub fn unified_to_responses_request_json(req: &UnifiedRequest) -> Value {
                 }));
             }
             UnifiedRole::User => {
+                let content_val = if !msg.images.is_empty() {
+                    let mut parts = Vec::new();
+                    if !msg.content.is_empty() {
+                        parts.push(json!({ "type": "input_text", "text": msg.content }));
+                    }
+                    for img in &msg.images {
+                        parts.push(json!({
+                            "type": "input_image",
+                            "image_url": format!("data:{};base64,{}", img.mime_type, img.data_base64),
+                        }));
+                    }
+                    Value::Array(parts)
+                } else {
+                    Value::String(msg.content.clone())
+                };
                 input.push(json!({
                     "type": "message",
                     "role": "user",
-                    "content": msg.content,
+                    "content": content_val,
                 }));
             }
         }
@@ -1550,12 +1672,26 @@ pub fn unified_to_anthropic_request_json(req: &UnifiedRequest) -> Value {
                 }));
             }
             UnifiedRole::User => {
-                messages.push(json!({
-                    "role": "user",
-                    "content": [{
+                let mut blocks = Vec::new();
+                for img in &msg.images {
+                    blocks.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": img.mime_type,
+                            "data": img.data_base64,
+                        }
+                    }));
+                }
+                if !msg.content.is_empty() || blocks.is_empty() {
+                    blocks.push(json!({
                         "type": "text",
                         "text": msg.content,
-                    }]
+                    }));
+                }
+                messages.push(json!({
+                    "role": "user",
+                    "content": blocks,
                 }));
             }
         }
@@ -2638,6 +2774,7 @@ mod tests {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 reasoning: None,
+                images: Vec::new(),
             }],
             tools: vec![
                 UnifiedToolSpec {
@@ -2695,6 +2832,7 @@ mod tests {
                     tool_call_id: None,
                     tool_calls: Vec::new(),
                     reasoning: None,
+                    images: Vec::new(),
                 },
                 UnifiedMessage {
                     role: UnifiedRole::Assistant,
@@ -2703,6 +2841,7 @@ mod tests {
                     tool_call_id: None,
                     tool_calls: parsed.tool_calls.clone(),
                     reasoning: None,
+                    images: Vec::new(),
                 },
                 UnifiedMessage {
                     role: UnifiedRole::Tool,
@@ -2711,6 +2850,7 @@ mod tests {
                     tool_call_id: Some("call_gemini_1".to_string()),
                     tool_calls: Vec::new(),
                     reasoning: None,
+                    images: Vec::new(),
                 },
                 UnifiedMessage {
                     role: UnifiedRole::Tool,
@@ -2719,6 +2859,7 @@ mod tests {
                     tool_call_id: Some("call_gemini_2".to_string()),
                     tool_calls: Vec::new(),
                     reasoning: None,
+                    images: Vec::new(),
                 },
             ],
             tools: Vec::new(),
@@ -2755,6 +2896,7 @@ mod tests {
                     tool_call_id: None,
                     tool_calls: Vec::new(),
                     reasoning: None,
+                    images: Vec::new(),
                 },
                 UnifiedMessage {
                     role: UnifiedRole::Assistant,
@@ -2776,6 +2918,7 @@ mod tests {
                         },
                     ],
                     reasoning: None,
+                    images: Vec::new(),
                 },
                 UnifiedMessage {
                     role: UnifiedRole::Tool,
@@ -2784,6 +2927,7 @@ mod tests {
                     tool_call_id: Some("c1".into()),
                     tool_calls: Vec::new(),
                     reasoning: None,
+                    images: Vec::new(),
                 },
                 UnifiedMessage {
                     role: UnifiedRole::User,
@@ -2792,6 +2936,7 @@ mod tests {
                     tool_call_id: None,
                     tool_calls: Vec::new(),
                     reasoning: None,
+                    images: Vec::new(),
                 },
             ],
             tools: Vec::new(),
@@ -2812,5 +2957,68 @@ mod tests {
         assert_eq!(padded_parts.len(), 2);
         assert_eq!(padded_parts[0]["functionResponse"]["name"], "think");
         assert_eq!(padded_parts[1]["functionResponse"]["name"], "webmcp_discover");
+    }
+
+    #[test]
+    fn test_multimodal_image_attachments_across_all_protocols() {
+        let img = UnifiedImageAttachment {
+            mime_type: "image/png".to_string(),
+            data_base64: "iVBORw0KGgo=".to_string(),
+            filename: Some("shot.png".to_string()),
+        };
+        let req = UnifiedRequest {
+            model: "gpt-4o".to_string(),
+            system_prompt: String::new(),
+            messages: vec![UnifiedMessage {
+                role: UnifiedRole::User,
+                content: "What is in this screenshot?".to_string(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                reasoning: None,
+                images: vec![img],
+            }],
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+            thinking_budget_tokens: None,
+            stream: false,
+        };
+
+        // Gemini inlineData
+        let gem = build_gemini_generate_content_payload(&req);
+        let gem_parts = gem["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(gem_parts.len(), 2);
+        assert_eq!(gem_parts[1]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(gem_parts[1]["inlineData"]["data"], "iVBORw0KGgo=");
+
+        // OpenAI Chat Completions image_url
+        let oai = unified_to_chat_completions_request_json(&req);
+        let oai_content = oai["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(oai_content[0]["type"], "text");
+        assert_eq!(oai_content[1]["type"], "image_url");
+        assert_eq!(
+            oai_content[1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+
+        // OpenAI Responses input_image
+        let resp = unified_to_responses_request_json(&req);
+        let resp_content = resp["input"][0]["content"].as_array().unwrap();
+        assert_eq!(resp_content[0]["type"], "input_text");
+        assert_eq!(resp_content[1]["type"], "input_image");
+        assert_eq!(
+            resp_content[1]["image_url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+
+        // Anthropic base64 image block (placed before text per Anthropic vision best practices)
+        let anth = unified_to_anthropic_request_json(&req);
+        let anth_content = anth["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(anth_content[0]["type"], "image");
+        assert_eq!(anth_content[0]["source"]["type"], "base64");
+        assert_eq!(anth_content[0]["source"]["media_type"], "image/png");
+        assert_eq!(anth_content[0]["source"]["data"], "iVBORw0KGgo=");
+        assert_eq!(anth_content[1]["type"], "text");
     }
 }

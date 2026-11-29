@@ -1310,6 +1310,7 @@ impl AppShell {
             self.apply_bot_browser_event(BotBrowserEvent::UpsertCard(card), cx);
         }
         self.spawn_bot_browser_event_listener(orchestrator, listener_gen, cx);
+        self.spawn_bot_browser_registry_listener(listener_gen, cx);
     }
 
     /// Attaches an in-process `FabushiBotHost`, immediately wiring the active `BotBrowserOrchestrator` if attached.
@@ -3919,6 +3920,27 @@ impl AppShell {
         prompt: String,
         cx: &mut Context<Self>,
     ) {
+        self.spawn_local_fabushi_turn_with_images(
+            chat_id,
+            target,
+            explicit_session_id,
+            prompt,
+            Vec::new(),
+            cx,
+        );
+    }
+
+    /// Multimodal variant of [`Self::spawn_local_fabushi_turn`] that attaches base64-encoded
+    /// images (from pasted screenshots or uploaded photos) directly to the Hermes LLM turn.
+    pub fn spawn_local_fabushi_turn_with_images(
+        &mut self,
+        chat_id: u64,
+        target: LocalFabushiBotTarget,
+        explicit_session_id: Option<String>,
+        prompt: String,
+        images: Vec<gpui_telegram_agent::hermes::HermesImageAttachment>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(host) = self.bot_browser.local_fabushi.clone() else {
             return;
         };
@@ -4014,7 +4036,8 @@ impl AppShell {
                     let mut req = HermesTurnRequest::new(effective_prompt)
                         .with_chat_bot(chat_id as i64, bot_user_id.to_string())
                         .with_bot_name(bot_display_name.clone())
-                        .with_session(session_id_for_run.clone());
+                        .with_session(session_id_for_run.clone())
+                        .with_images(images);
                     req.user_id = Some(user_id.to_string());
                     req.source = "desktop_local_fabushi".to_string();
                     req.preset = Some(ToolsetPreset::Full);
@@ -4584,6 +4607,367 @@ impl AppShell {
         .detach();
     }
 
+    fn spawn_bot_browser_registry_listener(
+        &self,
+        expected_gen: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let mut rx = self.bot_browser.browser_registry.subscribe();
+        cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        let keep_running = weak_shell
+                            .update(app, |shell, cx| {
+                                if shell.bot_browser.listener_generation != expected_gen {
+                                    return false;
+                                }
+                                shell.apply_browser_automation_event(ev, cx);
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep_running {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn extract_chat_id_from_browser_session_id(session_id: &str) -> Option<u64> {
+        let rest = session_id.strip_prefix("local_chat_")?;
+        let digits = rest.split("_bot_").next()?;
+        digits.parse::<u64>().ok().filter(|&cid| cid > 0)
+    }
+
+    fn derive_browser_origin(url: &str) -> String {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        bot_browser::NormalizedOrigin::parse(trimmed)
+            .map(|o| o.as_str().to_string())
+            .unwrap_or_else(|_| trimmed.to_string())
+    }
+
+    /// Synchronizes live `BrowserAutomationEvent`s emitted by any bot browser session into:
+    /// 1. The built-in `BrowserWorkspace` (tabs + live `CdpViewportSurface` backend/frame)
+    /// 2. The chat's inline `AssistCardPayload::BrowserLivePreview` card (Image 3 UX)
+    /// 3. The Right Side Panel Browser and Bot Profile (`bot资料页`) synchronized preview
+    pub fn apply_browser_automation_event(
+        &mut self,
+        event: gpui_telegram_agent::hermes::browser_session::BrowserAutomationEvent,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui_telegram_agent::hermes::browser_session::BrowserAutomationEvent;
+
+        match event {
+            BrowserAutomationEvent::FrameUpdated {
+                session_id,
+                url,
+                title,
+                png_bytes,
+                status_label,
+                needs_takeover,
+                takeover_reason,
+            } => {
+                if let Some(live_sess) = self.bot_browser.browser_registry.get_session(&session_id)
+                {
+                    let backend = live_sess.backend();
+                    let raw_mode = live_sess.control_mode();
+                    let mode = if needs_takeover
+                        && !matches!(
+                            raw_mode,
+                            bot_browser::BrowserControlMode::UserTakeover { .. }
+                                | bot_browser::BrowserControlMode::WaitingForTakeover { .. }
+                        )
+                    {
+                        bot_browser::BrowserControlMode::WaitingForTakeover {
+                            reason: takeover_reason
+                                .clone()
+                                .unwrap_or_else(|| status_label.clone()),
+                        }
+                    } else {
+                        raw_mode
+                    };
+                    let bw = self.ensure_browser_workspace_background(cx);
+                    bw.update(cx, |w, wcx| {
+                        w.attach_live_bot_session(
+                            session_id.clone(),
+                            backend,
+                            live_sess,
+                            (!url.trim().is_empty()).then(|| url.clone()),
+                            (!title.trim().is_empty()).then(|| title.clone()),
+                            (!png_bytes.is_empty()).then(|| png_bytes.clone()),
+                            Some(mode),
+                            wcx,
+                        );
+                    });
+                }
+                let chat_id_opt = Self::extract_chat_id_from_browser_session_id(&session_id)
+                    .or_else(|| {
+                        resolve_active_target_chat_id(
+                            self.stage.read(cx).active_chat_id,
+                            self.sidebar.read(cx).active_chat_id,
+                        )
+                    });
+                if let Some(chat_id) = chat_id_opt {
+                    let card_id = format!("browser_live_{session_id}");
+                    let origin = Self::derive_browser_origin(&url);
+                    let card_status = if needs_takeover {
+                        AssistCardStatus::AwaitingUser
+                    } else {
+                        AssistCardStatus::ApprovedAndFilling
+                    };
+                    let payload = AssistCardPayload::BrowserLivePreview {
+                        card_id: card_id.clone(),
+                        task_id: session_id.clone(),
+                        session_id: session_id.clone(),
+                        chat_id: Some(chat_id as i64),
+                        origin,
+                        target_url: url,
+                        page_title: title,
+                        status_label,
+                        reason: takeover_reason,
+                        png_bytes,
+                        status: card_status,
+                        status_note: None,
+                        created_at_ms: chrono::Utc::now().timestamp_millis(),
+                    };
+                    let local_msg_id = self
+                        .bot_browser
+                        .allocate_local_msg_id(&card_id, chat_id);
+                    let ts = format_authoritative_timestamp(Some(
+                        chrono::Utc::now().timestamp_millis(),
+                    ));
+                    self.stage.update(cx, |st, st_cx| {
+                        st.upsert_bot_assist_card(chat_id, local_msg_id, payload, ts);
+                        st_cx.notify();
+                    });
+                }
+                self.sync_side_browser_pane_from_workspace(cx);
+                cx.notify();
+            }
+            BrowserAutomationEvent::TakeoverRequested {
+                session_id,
+                reason,
+                ..
+            } => {
+                let mut cur_url = String::new();
+                let mut cur_title = String::new();
+                if let Some(live_sess) = self.bot_browser.browser_registry.get_session(&session_id)
+                {
+                    let backend = live_sess.backend();
+                    let bw = self.ensure_browser_workspace_background(cx);
+                    bw.update(cx, |w, wcx| {
+                        w.attach_live_bot_session(
+                            session_id.clone(),
+                            backend,
+                            live_sess,
+                            None,
+                            None,
+                            None,
+                            Some(bot_browser::BrowserControlMode::WaitingForTakeover {
+                                reason: reason.clone(),
+                            }),
+                            wcx,
+                        );
+                        cur_url = w.current_url.clone();
+                        cur_title = w.page_title.clone();
+                    });
+                }
+                let chat_id_opt = Self::extract_chat_id_from_browser_session_id(&session_id)
+                    .or_else(|| {
+                        resolve_active_target_chat_id(
+                            self.stage.read(cx).active_chat_id,
+                            self.sidebar.read(cx).active_chat_id,
+                        )
+                    });
+                if let Some(chat_id) = chat_id_opt {
+                    let card_id = format!("browser_live_{session_id}");
+                    let origin = Self::derive_browser_origin(&cur_url);
+                    let payload = AssistCardPayload::BrowserLivePreview {
+                        card_id: card_id.clone(),
+                        task_id: session_id.clone(),
+                        session_id: session_id.clone(),
+                        chat_id: Some(chat_id as i64),
+                        origin,
+                        target_url: cur_url,
+                        page_title: cur_title,
+                        status_label: "等待中 · 须采取行动".to_string(),
+                        reason: Some(reason),
+                        png_bytes: Vec::new(),
+                        status: AssistCardStatus::AwaitingUser,
+                        status_note: None,
+                        created_at_ms: chrono::Utc::now().timestamp_millis(),
+                    };
+                    let local_msg_id = self
+                        .bot_browser
+                        .allocate_local_msg_id(&card_id, chat_id);
+                    let ts = format_authoritative_timestamp(Some(
+                        chrono::Utc::now().timestamp_millis(),
+                    ));
+                    self.stage.update(cx, |st, st_cx| {
+                        st.upsert_bot_assist_card(chat_id, local_msg_id, payload, ts);
+                        st_cx.notify();
+                    });
+                }
+                self.sync_side_browser_pane_from_workspace(cx);
+                cx.notify();
+            }
+            BrowserAutomationEvent::ControlModeChanged { session_id, mode } => {
+                if let Some(live_sess) = self.bot_browser.browser_registry.get_session(&session_id)
+                {
+                    let backend = live_sess.backend();
+                    let bw = self.ensure_browser_workspace_background(cx);
+                    bw.update(cx, |w, wcx| {
+                        w.attach_live_bot_session(
+                            session_id.clone(),
+                            backend,
+                            live_sess,
+                            None,
+                            None,
+                            None,
+                            Some(mode.clone()),
+                            wcx,
+                        );
+                    });
+                }
+                let card_id = format!("browser_live_{session_id}");
+                let cid_u64 = Self::extract_chat_id_from_browser_session_id(&session_id);
+                let (new_status, note) = match mode {
+                    bot_browser::BrowserControlMode::WaitingForTakeover { reason } => {
+                        (AssistCardStatus::AwaitingUser, Some(reason))
+                    }
+                    bot_browser::BrowserControlMode::UserTakeover { .. } => (
+                        AssistCardStatus::ApprovedAndFilling,
+                        Some("正在手动控制浏览器".to_string()),
+                    ),
+                    bot_browser::BrowserControlMode::AiControlling { .. } => (
+                        AssistCardStatus::ApprovedAndFilling,
+                        Some("浏览器运行中".to_string()),
+                    ),
+                    bot_browser::BrowserControlMode::Idle => (AssistCardStatus::Completed, None),
+                };
+                self.stage.update(cx, |st, st_cx| {
+                    if st.update_bot_assist_card_status(
+                        cid_u64,
+                        &card_id,
+                        new_status,
+                        note,
+                        None,
+                        None,
+                        None,
+                    ) {
+                        st_cx.notify();
+                    }
+                });
+                self.sync_side_browser_pane_from_workspace(cx);
+                cx.notify();
+            }
+            BrowserAutomationEvent::StepStarted {
+                session_id, url, ..
+            }
+            | BrowserAutomationEvent::StepCompleted {
+                session_id, url, ..
+            } => {
+                if let Some(live_sess) = self.bot_browser.browser_registry.get_session(&session_id)
+                {
+                    let backend = live_sess.backend();
+                    let mode = live_sess.control_mode();
+                    let bw = self.ensure_browser_workspace_background(cx);
+                    bw.update(cx, |w, wcx| {
+                        w.attach_live_bot_session(
+                            session_id.clone(),
+                            backend,
+                            live_sess,
+                            url,
+                            None,
+                            None,
+                            Some(mode),
+                            wcx,
+                        );
+                    });
+                }
+                self.sync_side_browser_pane_from_workspace(cx);
+                cx.notify();
+            }
+            BrowserAutomationEvent::StepFailed { .. }
+            | BrowserAutomationEvent::TraceCompleted { .. }
+            | BrowserAutomationEvent::ScriptDistilled { .. } => {}
+        }
+    }
+
+    /// Opens the synchronized Right Side Panel directly in interactive live browser preview mode
+    /// (matching Image 3), attached to `session_id` (or the active bot/browser session).
+    pub fn open_browser_live_preview_in_side_panel(
+        &mut self,
+        session_id: Option<&str>,
+        target_url: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let bw = self.ensure_browser_workspace_background(cx);
+        let requested_sid = session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| self.bot_browser.browser_registry.active_session_id());
+
+        if let Some(ref sid) = requested_sid {
+            if let Some(live_sess) = self.bot_browser.browser_registry.get_session(sid) {
+                let backend = live_sess.backend();
+                let mode = live_sess.control_mode();
+                bw.update(cx, |w, wcx| {
+                    w.attach_live_bot_session(
+                        sid.clone(),
+                        backend,
+                        live_sess,
+                        target_url
+                            .map(str::trim)
+                            .filter(|u| !u.is_empty())
+                            .map(ToString::to_string),
+                        None,
+                        None,
+                        Some(mode),
+                        wcx,
+                    );
+                });
+            } else {
+                bw.update(cx, |w, wcx| {
+                    if !w.activate_tab(sid, wcx) {
+                        w.ensure_cdp_backend_ready(wcx);
+                        if let Some(u) = target_url.map(str::trim).filter(|u| !u.is_empty()) {
+                            w.navigate(u, wcx);
+                        }
+                    }
+                });
+            }
+        } else {
+            bw.update(cx, |w, wcx| {
+                w.ensure_cdp_backend_ready(wcx);
+                if let Some(u) = target_url.map(str::trim).filter(|u| !u.is_empty()) {
+                    w.navigate(u, wcx);
+                }
+            });
+        }
+
+        self.bot_fusion.side_panel.browser_page_tabs_shown = true;
+        self.open_unified_side_panel_pane(
+            crate::views::openbot::side_panel::SidePanelPaneKind::Browser,
+            cx,
+        );
+        bw.update(cx, |w, wcx| {
+            w.session.page_tabs_shown = true;
+            w.set_side_panel_preview_active(true, wcx);
+        });
+        self.sync_side_browser_pane_from_workspace(cx);
+        cx.notify();
+    }
+
     /// Applies a `BotBrowserEvent` strictly to the local `ConversationStage` transcript without MTProto leakage.
     pub fn apply_bot_browser_event(&mut self, event: BotBrowserEvent, cx: &mut Context<Self>) {
         match event {
@@ -5067,6 +5451,15 @@ impl AppShell {
                     .detach();
                 }
             }
+            BotAssistCardAction::OpenBrowserPreview {
+                session_id,
+                target_url,
+                ..
+            } => {
+                let sid_opt = (!session_id.trim().is_empty()).then_some(session_id.as_str());
+                let url_opt = (!target_url.trim().is_empty()).then_some(target_url.as_str());
+                self.open_browser_live_preview_in_side_panel(sid_opt, url_opt, cx);
+            }
         }
     }
 
@@ -5161,14 +5554,15 @@ impl AppShell {
         });
     }
 
-    /// Mirrors live `BrowserWorkspace::session` tabs into `bot_fusion.side_panel.state.browser`
-    /// so legacy callers and `openbot_ui_fusion_tests` stay synchronized with the single source of truth.
-    pub fn sync_side_browser_pane_from_workspace(&mut self, cx: &App) {
-        let Some(ref bw) = self.browser_workspace else {
+    /// Mirrors live `BrowserWorkspace::session` tabs, status, and preview image into both
+    /// `bot_fusion.side_panel.state.browser` and `ContextInspector::synced_browser` (`bot资料页`)
+    /// so all surfaces share the single source of truth.
+    pub fn sync_side_browser_pane_from_workspace(&mut self, cx: &mut Context<Self>) {
+        let Some(bw) = self.browser_workspace.clone() else {
             return;
         };
         let is_zh = self.active_lang_id().starts_with("zh");
-        let (tabs, active_id, url_input) = {
+        let (tabs, active_id, url_input, inspector_snap) = {
             let r = bw.read(cx);
             let tabs: Vec<crate::views::openbot::side_panel::SideBrowserTab> = r
                 .session
@@ -5182,11 +5576,88 @@ impl AppShell {
                     loading: t.loading,
                 })
                 .collect();
-            (tabs, r.session.active_tab_id.clone(), r.url_input.clone())
+            let active_tab = r
+                .session
+                .active_tab_id
+                .as_deref()
+                .and_then(|aid| r.session.tabs.iter().find(|t| t.id == aid))
+                .or_else(|| r.session.tabs.first());
+            let ctrl = r.control_mode();
+            let needs_takeover = matches!(
+                ctrl,
+                bot_browser::BrowserControlMode::WaitingForTakeover { .. }
+            );
+            let status_label = match &ctrl {
+                bot_browser::BrowserControlMode::WaitingForTakeover { .. } => {
+                    if is_zh { "须采取行动" } else { "Action needed" }.to_string()
+                }
+                bot_browser::BrowserControlMode::UserTakeover { .. } => {
+                    if is_zh { "控制中" } else { "Controlling" }.to_string()
+                }
+                bot_browser::BrowserControlMode::AiControlling { .. } => {
+                    if is_zh { "运行中" } else { "Running" }.to_string()
+                }
+                bot_browser::BrowserControlMode::Idle => {
+                    if is_zh {
+                        format!("已同步 · {} 页", r.session.tabs.len())
+                    } else {
+                        format!("Synced · {} tab(s)", r.session.tabs.len())
+                    }
+                }
+            };
+            let preview_image = active_tab
+                .and_then(|t| t.preview.image.clone())
+                .or_else(|| {
+                    r.cdp_surface()
+                        .and_then(|s| s.read(cx).rendered_image().cloned())
+                });
+            let active_url = if !r.current_url.trim().is_empty() {
+                r.current_url.clone()
+            } else {
+                active_tab
+                    .map(|t| t.url.clone())
+                    .unwrap_or_else(|| r.url_input.clone())
+            };
+            let active_title = if !r.page_title.trim().is_empty() {
+                r.page_title.clone()
+            } else {
+                active_tab
+                    .map(|t| t.preview_title(is_zh))
+                    .unwrap_or_default()
+            };
+            let insp_tabs: Vec<crate::views::drawer::inspector_tabs::SyncedBrowserTabSummary> = r
+                .session
+                .tabs
+                .iter()
+                .map(|t| crate::views::drawer::inspector_tabs::SyncedBrowserTabSummary {
+                    id: t.id.clone(),
+                    title: t.preview_title(is_zh),
+                    url: t.url.clone(),
+                    loading: t.loading,
+                    user_control: t.user_control,
+                })
+                .collect();
+            let snap = crate::views::drawer::inspector_tabs::SyncedBrowserProfileSnapshot {
+                active_session_id: r
+                    .session
+                    .active_tab_id
+                    .clone()
+                    .or_else(|| Some(r.active_session_id.clone())),
+                active_url,
+                active_title,
+                status_label,
+                needs_takeover,
+                tabs: insp_tabs,
+                preview_image,
+            };
+            (tabs, r.session.active_tab_id.clone(), r.url_input.clone(), snap)
         };
         self.bot_fusion.side_panel.state.browser.tabs = tabs;
         self.bot_fusion.side_panel.state.browser.active_tab_id = active_id;
         self.bot_fusion.side_panel.state.browser.address_input = url_input;
+        self.inspector.update(cx, |insp, icx| {
+            insp.sync_browser_snapshot(inspector_snap, icx);
+        });
     }
 
     /// Ensures `self.browser_workspace` exists in the background (hidden & occluded) so the Chat
@@ -5195,6 +5666,10 @@ impl AppShell {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Entity<BrowserWorkspace> {
+        if self.bot_browser.listener_generation == 0 {
+            self.bot_browser.listener_generation = 1;
+            self.spawn_bot_browser_registry_listener(1, cx);
+        }
         if let Some(existing) = self.browser_workspace.clone() {
             return existing;
         }

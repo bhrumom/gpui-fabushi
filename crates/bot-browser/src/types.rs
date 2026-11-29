@@ -388,6 +388,21 @@ pub enum AssistCardPayload {
         status_note: Option<String>,
         created_at_ms: i64,
     },
+    BrowserLivePreview {
+        card_id: String,
+        task_id: String,
+        session_id: String,
+        chat_id: Option<i64>,
+        origin: String,
+        target_url: String,
+        page_title: String,
+        status_label: String,
+        reason: Option<String>,
+        png_bytes: Vec<u8>,
+        status: AssistCardStatus,
+        status_note: Option<String>,
+        created_at_ms: i64,
+    },
 }
 
 impl AssistCardPayload {
@@ -396,7 +411,28 @@ impl AssistCardPayload {
             Self::VaultLogin { card_id, .. }
             | Self::ReuseConfirm { card_id, .. }
             | Self::QrLogin { card_id, .. }
-            | Self::ClickCaptcha { card_id, .. } => card_id,
+            | Self::ClickCaptcha { card_id, .. }
+            | Self::BrowserLivePreview { card_id, .. } => card_id,
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        match self {
+            Self::VaultLogin { session_id, .. }
+            | Self::ReuseConfirm { session_id, .. }
+            | Self::QrLogin { session_id, .. }
+            | Self::ClickCaptcha { session_id, .. }
+            | Self::BrowserLivePreview { session_id, .. } => session_id,
+        }
+    }
+
+    pub fn target_url(&self) -> &str {
+        match self {
+            Self::VaultLogin { target_url, .. }
+            | Self::ReuseConfirm { target_url, .. }
+            | Self::QrLogin { target_url, .. }
+            | Self::ClickCaptcha { target_url, .. }
+            | Self::BrowserLivePreview { target_url, .. } => target_url,
         }
     }
 
@@ -405,7 +441,8 @@ impl AssistCardPayload {
             Self::VaultLogin { chat_id, .. }
             | Self::ReuseConfirm { chat_id, .. }
             | Self::QrLogin { chat_id, .. }
-            | Self::ClickCaptcha { chat_id, .. } => *chat_id,
+            | Self::ClickCaptcha { chat_id, .. }
+            | Self::BrowserLivePreview { chat_id, .. } => *chat_id,
         }
     }
 
@@ -414,7 +451,8 @@ impl AssistCardPayload {
             Self::VaultLogin { status, .. }
             | Self::ReuseConfirm { status, .. }
             | Self::QrLogin { status, .. }
-            | Self::ClickCaptcha { status, .. } => *status,
+            | Self::ClickCaptcha { status, .. }
+            | Self::BrowserLivePreview { status, .. } => *status,
         }
     }
 
@@ -430,18 +468,35 @@ impl AssistCardPayload {
                 status_note,
                 ..
             }
-            | Self::QrLogin {
+            | Self::ClickCaptcha {
                 status,
                 status_note,
                 ..
             }
-            | Self::ClickCaptcha {
+            | Self::BrowserLivePreview {
                 status,
                 status_note,
                 ..
             } => {
                 *status = new_status;
                 *status_note = note;
+            }
+            Self::QrLogin {
+                status,
+                status_note,
+                countdown_secs,
+                ..
+            } => {
+                *status = new_status;
+                *status_note = note;
+                if matches!(
+                    new_status,
+                    AssistCardStatus::Expired
+                        | AssistCardStatus::Cancelled
+                        | AssistCardStatus::Denied
+                ) {
+                    *countdown_secs = 0;
+                }
             }
         }
     }

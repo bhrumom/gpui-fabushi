@@ -269,6 +269,8 @@ pub struct ContextInspector {
     pub floating_card_mode: bool,
     pub bot_profile_card_tab: u8,
     pub bot_identity_editing: bool,
+    /// Live synchronized snapshot of the built-in `BrowserWorkspace` shown in Bot Profile (`bot资料页`).
+    pub synced_browser: crate::views::drawer::inspector_tabs::SyncedBrowserProfileSnapshot,
 }
 
 impl ContextInspector {
@@ -377,7 +379,19 @@ impl ContextInspector {
             floating_card_mode: false,
             bot_profile_card_tab: 0,
             bot_identity_editing: false,
+            synced_browser:
+                crate::views::drawer::inspector_tabs::SyncedBrowserProfileSnapshot::default(),
         }
+    }
+
+    /// Updates the live built-in browser snapshot displayed inside Bot Profile (`bot资料页`).
+    pub fn sync_browser_snapshot(
+        &mut self,
+        snapshot: crate::views::drawer::inspector_tabs::SyncedBrowserProfileSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        self.synced_browser = snapshot;
+        cx.notify();
     }
 
     pub fn new_demo() -> Self {

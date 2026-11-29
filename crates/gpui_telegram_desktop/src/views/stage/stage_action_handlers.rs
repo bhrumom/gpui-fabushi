@@ -1111,7 +1111,8 @@ impl ConversationStage {
                     BotAssistCardAction::SubmitLogin { .. }
                     | BotAssistCardAction::ApproveReuse { .. }
                     | BotAssistCardAction::CancelCard { .. }
-                    | BotAssistCardAction::SubmitCaptchaClicks { .. } => {
+                    | BotAssistCardAction::SubmitCaptchaClicks { .. }
+                    | BotAssistCardAction::OpenBrowserPreview { .. } => {
                         self.pending_bot_assist_action = Some(ba);
                     }
                 },

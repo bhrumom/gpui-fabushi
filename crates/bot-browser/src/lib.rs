@@ -13,7 +13,7 @@ pub mod vault;
 pub use backend::{
     ActionOutcome, BrowserPerformanceMetrics, BrowserSessionBackend, CdpBrowserBackend,
     ChromeLaunchConfig, KeyEventKind, KeyInputEvent, NavigationResult, OffscreenFrameBuffer,
-    PointerButton, PointerEventKind, PointerInputEvent,
+    PointerButton, PointerEventKind, PointerInputEvent, discover_chrome_binary,
 };
 pub use design_mode::{
     DesignBoxEdges, DesignBoxModel, DesignCaptureContract, DesignDiffMode, DesignDomPayload,

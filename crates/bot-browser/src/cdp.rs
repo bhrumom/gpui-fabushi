@@ -282,7 +282,7 @@ async fn send_raw_cdp_on_stream(
         "params": params,
     });
     if let (Some(sid), Some(map)) = (session_id, payload_obj.as_object_mut()) {
-        if !method.starts_with("Target.") {
+        if !method.starts_with("Target.") && !method.starts_with("Browser.") {
             map.insert("sessionId".to_string(), Value::String(sid.to_string()));
         }
     }
@@ -569,13 +569,143 @@ impl CdpBridge {
         self.transport.send_command(method, params).await
     }
 
+    /// Best-effort desktop viewport, locale, Accept-Language, and anti-headless stealth setup.
+    /// Safe against lightweight CDP servers (like Obscura or mock transports) that ignore optional domains.
+    pub async fn configure_desktop_viewport_and_locale(
+        &self,
+        width: u32,
+        height: u32,
+        locale: &str,
+    ) {
+        let _guard = match self.acquire_public_guard() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let _ = self.transport.send_command("Page.enable", json!({})).await;
+        let _ = self
+            .transport
+            .send_command(
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": width.max(320),
+                    "height": height.max(240),
+                    "deviceScaleFactor": 1,
+                    "mobile": false
+                }),
+            )
+            .await;
+
+        let accept_lang = if locale.to_ascii_lowercase().starts_with("zh") {
+            "zh-CN,zh;q=0.9,en;q=0.8"
+        } else {
+            "en-US,en;q=0.9,zh-CN;q=0.8"
+        };
+        let _ = self
+            .transport
+            .send_command("Emulation.setLocaleOverride", json!({ "locale": locale }))
+            .await;
+        let _ = self
+            .transport
+            .send_command(
+                "Network.setExtraHTTPHeaders",
+                json!({ "headers": { "Accept-Language": accept_lang } }),
+            )
+            .await;
+
+        // Replace `HeadlessChrome` token with standard desktop Chrome UA when running headless Chrome.
+        if let Ok(ua_res) = self
+            .transport
+            .send_command(
+                "Runtime.evaluate",
+                json!({ "expression": "navigator.userAgent", "returnByValue": true }),
+            )
+            .await
+        {
+            if let Some(ua) = ua_res
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(|v| v.as_str())
+            {
+                if ua.contains("HeadlessChrome") {
+                    let clean_ua = ua.replace("HeadlessChrome", "Chrome");
+                    let _ = self
+                        .transport
+                        .send_command(
+                            "Emulation.setUserAgentOverride",
+                            json!({
+                                "userAgent": clean_ua,
+                                "acceptLanguage": accept_lang
+                            }),
+                        )
+                        .await;
+                }
+            }
+        }
+        let _ = self
+            .transport
+            .send_command(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({
+                    "source": "try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); } catch (_) {}"
+                }),
+            )
+            .await;
+    }
+
+    /// Briefly waits for the current document to reach interactive/complete state and paint pending images.
+    pub async fn wait_for_page_settled(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            let state = {
+                let Ok(_guard) = self.acquire_public_guard() else {
+                    return;
+                };
+                self.transport
+                    .send_command(
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": "(() => { const rs = document.readyState || ''; const imgs = Array.from(document.images || []); const pending = imgs.filter(i => i.src && !i.complete).length; return JSON.stringify({ rs, pending }); })()",
+                            "returnByValue": true
+                        }),
+                    )
+                    .await
+            };
+            if let Ok(val) = state {
+                if let Some(raw) = val
+                    .get("result")
+                    .and_then(|r| r.get("value"))
+                    .and_then(|v| v.as_str())
+                {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+                        let rs = parsed.get("rs").and_then(|v| v.as_str()).unwrap_or("");
+                        let pending = parsed.get("pending").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if rs == "complete" && pending == 0 {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            return;
+                        }
+                    }
+                } else {
+                    // Mock or minimal transport returned a non-JSON value; don't stall tests.
+                    return;
+                }
+            } else {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+    }
+
     pub async fn capture_screenshot_png(&self, full_page: bool) -> Result<Vec<u8>, BotBrowserError> {
         let _guard = self.acquire_public_guard()?;
         let res = self
             .transport
             .send_command(
                 "Page.captureScreenshot",
-                json!({ "format": "png", "captureBeyondViewport": full_page }),
+                json!({
+                    "format": "png",
+                    "fromSurface": true,
+                    "captureBeyondViewport": full_page
+                }),
             )
             .await?;
         decode_screenshot_png(&res)
@@ -850,37 +980,88 @@ impl CdpBridge {
             .map_err(|e| BotBrowserError::Cdp(format!("invalid selector: {e}")))?;
         let script = format!(
             r#"(() => {{
-  const el = document.querySelector({sel_json});
-  if (!el) return JSON.stringify({{ found: false }});
-  if (typeof el.scrollIntoView === "function") {{
-    try {{ el.scrollIntoView({{ block: "center", inline: "center" }}); }} catch (_) {{}}
+  function findInDoc(doc, ox, oy) {{
+    let el = null;
+    try {{ el = doc.querySelector({sel_json}); }} catch (_) {{}}
+    if (el) {{
+      const r0 = el.getBoundingClientRect();
+      const vw = Number(window.innerWidth || 0);
+      const vh = Number(window.innerHeight || 0);
+      const outOfView = (r0.top < 0 || r0.bottom > vh || r0.left < 0 || r0.right > vw);
+      if (outOfView && typeof el.scrollIntoView === "function") {{
+        try {{ el.scrollIntoView({{ block: "nearest", inline: "nearest" }}); }} catch (_) {{}}
+      }}
+      const r = el.getBoundingClientRect();
+      let imgReady = true;
+      const imgs = el.tagName === "IMG" ? [el] : Array.from(el.querySelectorAll ? el.querySelectorAll("img") : []);
+      for (const im of imgs) {{
+        const src = String(im.getAttribute("src") || im.currentSrc || "").trim();
+        if (src && (!im.complete || Number(im.naturalWidth || 0) === 0)) {{
+          imgReady = false;
+          break;
+        }}
+      }}
+      return {{
+        found: true,
+        x: Number(r.x || 0) + ox,
+        y: Number(r.y || 0) + oy,
+        width: Number(r.width || 0),
+        height: Number(r.height || 0),
+        scroll_x: Number(window.scrollX || window.pageXOffset || 0),
+        scroll_y: Number(window.scrollY || window.pageYOffset || 0),
+        image_ready: imgReady,
+        device_pixel_ratio: Number(window.devicePixelRatio || 1),
+        viewport_width: Number(window.innerWidth || 0),
+        viewport_height: Number(window.innerHeight || 0)
+      }};
+    }}
+    const frames = Array.from(doc.querySelectorAll ? doc.querySelectorAll("iframe") : []);
+    for (const f of frames) {{
+      try {{
+        const fdoc = f.contentDocument;
+        if (!fdoc) continue;
+        const fr = f.getBoundingClientRect();
+        const nested = findInDoc(fdoc, ox + Number(fr.x || 0), oy + Number(fr.y || 0));
+        if (nested && nested.found) return nested;
+      }} catch (_) {{}}
+    }}
+    return {{ found: false }};
   }}
-  const r = el.getBoundingClientRect();
-  return JSON.stringify({{
-    found: true,
-    x: Number(r.x || 0),
-    y: Number(r.y || 0),
-    width: Number(r.width || 0),
-    height: Number(r.height || 0),
-    device_pixel_ratio: Number(window.devicePixelRatio || 1),
-    viewport_width: Number(window.innerWidth || 0),
-    viewport_height: Number(window.innerHeight || 0)
-  }});
+  return JSON.stringify(findInDoc(document, 0, 0));
 }})()"#
         );
 
-        let eval_res = self
-            .transport
-            .send_command(
-                "Runtime.evaluate",
-                json!({ "expression": script, "returnByValue": true }),
-            )
-            .await?;
-        let info: ElementBoundsPayload = parse_eval_json(&eval_res, "capture_element_png")?;
-        if !info.found || info.width <= 0.0 || info.height <= 0.0 {
-            return Err(BotBrowserError::Cdp(format!(
-                "element '{selector}' not found or has zero bounds"
-            )));
+        let mut info = ElementBoundsPayload {
+            found: false,
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            image_ready: true,
+            device_pixel_ratio: 1.0,
+            viewport_width: 0.0,
+            viewport_height: 0.0,
+        };
+        for attempt in 0..6 {
+            let eval_res = self
+                .transport
+                .send_command(
+                    "Runtime.evaluate",
+                    json!({ "expression": script, "returnByValue": true }),
+                )
+                .await?;
+            info = parse_eval_json(&eval_res, "capture_element_png")?;
+            if !info.found || info.width <= 0.0 || info.height <= 0.0 {
+                return Err(BotBrowserError::Cdp(format!(
+                    "element '{selector}' not found or has zero bounds"
+                )));
+            }
+            if info.image_ready || attempt == 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
 
         let dpr = if info.device_pixel_ratio.is_finite() && info.device_pixel_ratio > 0.0 {
@@ -895,6 +1076,8 @@ impl CdpBridge {
             height: info.height,
             device_pixel_ratio: dpr,
         };
+        let clip_x = (rect.x + info.scroll_x).max(0.0);
+        let clip_y = (rect.y + info.scroll_y).max(0.0);
 
         let shot = self
             .transport
@@ -902,9 +1085,10 @@ impl CdpBridge {
                 "Page.captureScreenshot",
                 json!({
                     "format": "png",
+                    "fromSurface": true,
                     "clip": {
-                        "x": rect.x.max(0.0),
-                        "y": rect.y.max(0.0),
+                        "x": clip_x,
+                        "y": clip_y,
                         "width": rect.width.max(1.0),
                         "height": rect.height.max(1.0),
                         "scale": 1
@@ -1305,6 +1489,12 @@ struct ElementBoundsPayload {
     width: f64,
     #[serde(default)]
     height: f64,
+    #[serde(default)]
+    scroll_x: f64,
+    #[serde(default)]
+    scroll_y: f64,
+    #[serde(default = "default_true")]
+    image_ready: bool,
     #[serde(default = "default_dpr")]
     device_pixel_ratio: f64,
     #[serde(default)]
@@ -1315,6 +1505,10 @@ struct ElementBoundsPayload {
 
 fn default_dpr() -> f64 {
     1.0
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize)]

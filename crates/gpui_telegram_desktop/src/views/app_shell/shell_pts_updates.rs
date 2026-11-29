@@ -1687,21 +1687,132 @@ impl AppShell {
             }
         }
 
-        let raw_text = match &msg.content {
-            gpui_telegram_proto::message::MessageContent::Text { text, .. } => text.clone(),
-            gpui_telegram_proto::message::MessageContent::Encrypted(_) => {
-                "🔒 Encrypted message".to_string()
+        let (stage_content, raw_text, sidebar_preview) = match &msg.content {
+            gpui_telegram_proto::message::MessageContent::Text { text, .. } => (
+                MessageContent::Text {
+                    text: text.clone(),
+                    is_edited: false,
+                },
+                text.clone(),
+                format_sidebar_preview(text),
+            ),
+            gpui_telegram_proto::message::MessageContent::Photo {
+                file_id,
+                caption,
+                width,
+                height,
+            } => {
+                let resolved_url =
+                    crate::views::stage::rich_meta::lookup_local_media_path(file_id)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| file_id.clone());
+                let preview = caption
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|c| format!("📷 {c}"))
+                    .unwrap_or_else(|| "📷 图片".to_string());
+                (
+                    MessageContent::Media {
+                        media_type: crate::views::stage::cards::models::MediaType::Photo,
+                        url: resolved_url,
+                        width: if *width > 0 { *width } else { 640 },
+                        height: if *height > 0 { *height } else { 480 },
+                        duration_secs: None,
+                        file_size_bytes: 0,
+                        caption: caption.clone(),
+                        is_streaming: false,
+                    },
+                    caption.clone().unwrap_or_else(|| "[Photo]".to_string()),
+                    preview,
+                )
             }
-            _ => "[Media attachment]".to_string(),
-        };
-        let sidebar_preview = match &msg.content {
-            gpui_telegram_proto::message::MessageContent::Text { text, .. } => {
-                format_sidebar_preview(text)
+            gpui_telegram_proto::message::MessageContent::Video {
+                file_id,
+                duration,
+                width,
+                height,
+                caption,
+            } => {
+                let resolved_url =
+                    crate::views::stage::rich_meta::lookup_local_media_path(file_id)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| file_id.clone());
+                let preview = caption
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|c| format!("🎬 {c}"))
+                    .unwrap_or_else(|| "🎬 视频".to_string());
+                (
+                    MessageContent::Media {
+                        media_type: crate::views::stage::cards::models::MediaType::Video,
+                        url: resolved_url,
+                        width: if *width > 0 { *width } else { 640 },
+                        height: if *height > 0 { *height } else { 480 },
+                        duration_secs: Some(*duration),
+                        file_size_bytes: 0,
+                        caption: caption.clone(),
+                        is_streaming: false,
+                    },
+                    caption.clone().unwrap_or_else(|| "[Video]".to_string()),
+                    preview,
+                )
             }
-            gpui_telegram_proto::message::MessageContent::Encrypted(_) => {
-                "🔒 Encrypted message".to_string()
+            gpui_telegram_proto::message::MessageContent::Media(m) => {
+                let resolved_url =
+                    crate::views::stage::rich_meta::lookup_local_media_path(&m.file_id)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| m.file_id.clone());
+                let is_video = m.mime_type.starts_with("video/");
+                let preview = m
+                    .caption
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        if is_video {
+                            "🎬 视频".to_string()
+                        } else {
+                            "📷 图片".to_string()
+                        }
+                    });
+                (
+                    MessageContent::Media {
+                        media_type: if is_video {
+                            crate::views::stage::cards::models::MediaType::Video
+                        } else {
+                            crate::views::stage::cards::models::MediaType::Photo
+                        },
+                        url: resolved_url,
+                        width: m.width.filter(|&v| v > 0).unwrap_or(640),
+                        height: m.height.filter(|&v| v > 0).unwrap_or(480),
+                        duration_secs: m.duration_seconds,
+                        file_size_bytes: m.size_bytes,
+                        caption: m.caption.clone(),
+                        is_streaming: false,
+                    },
+                    m.caption.clone().unwrap_or_else(|| "[Media]".to_string()),
+                    preview,
+                )
             }
-            _ => "[Media attachment]".to_string(),
+            gpui_telegram_proto::message::MessageContent::Encrypted(_) => (
+                MessageContent::Text {
+                    text: "🔒 Encrypted message".to_string(),
+                    is_edited: false,
+                },
+                "🔒 Encrypted message".to_string(),
+                "🔒 Encrypted message".to_string(),
+            ),
+            _ => (
+                MessageContent::Text {
+                    text: "[Media attachment]".to_string(),
+                    is_edited: false,
+                },
+                "[Media attachment]".to_string(),
+                "[Media attachment]".to_string(),
+            ),
         };
         let inline_kb = msg
             .inline_keyboard
@@ -1744,10 +1855,7 @@ impl AppShell {
             delivery_status: DeliveryStatus::Read,
             reply_to: None,
             reactions: vec![],
-            content: MessageContent::Text {
-                text: raw_text.clone(),
-                is_edited: false,
-            },
+            content: stage_content,
             bot_keyboard: inline_kb.clone(),
             is_pinned: false,
         };

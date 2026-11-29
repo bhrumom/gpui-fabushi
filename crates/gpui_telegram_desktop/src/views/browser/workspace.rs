@@ -51,8 +51,8 @@ use crate::views::browser::design_mode::{
 };
 use crate::views::browser::openbot_session::{
     browser_address_url, browser_completion, browser_display_url, browser_suggestions,
-    format_teach_message_for_chat, BrowserDockUiState, BrowserSuggestion, BrowserTabOwner,
-    BrowserTeachUiState, BrowserViewCommand, OpenBotBrowserSession, TabPlacement,
+    format_teach_message_for_chat, BrowserDockUiState, BrowserSuggestion, BrowserTabEntry,
+    BrowserTabOwner, BrowserTeachUiState, BrowserViewCommand, OpenBotBrowserSession, TabPlacement,
     BROWSER_NEW_TAB_URL,
 };
 use crate::views::browser::recorder_panel::{
@@ -501,6 +501,7 @@ pub struct BrowserWorkspace {
     #[cfg(target_os = "macos")]
     last_recorded_nav_url: Option<String>,
     cdp_backend: Option<Arc<dyn BrowserSessionBackend>>,
+    attached_raw_backend: Option<Arc<dyn BrowserSessionBackend>>,
     cdp_nav_in_flight: bool,
     pending_cdp_nav: Option<PendingCdpNav>,
     pending_cdp_refresh: bool,
@@ -539,6 +540,7 @@ pub struct BrowserWorkspace {
     >,
     external_occluded: bool,
     workspace_visible: bool,
+    side_panel_preview_active: bool,
     pub close_requested: bool,
     pub focus_handle: FocusHandle,
     pub active_input: ActiveBrowserInput,
@@ -632,6 +634,7 @@ impl BrowserWorkspace {
             #[cfg(target_os = "macos")]
             last_recorded_nav_url: None,
             cdp_backend: None,
+            attached_raw_backend: None,
             cdp_nav_in_flight: false,
             pending_cdp_nav: None,
             pending_cdp_refresh: false,
@@ -668,6 +671,7 @@ impl BrowserWorkspace {
             on_design_handoff: None,
             external_occluded: false,
             workspace_visible: true,
+            side_panel_preview_active: false,
             close_requested: false,
             focus_handle: cx.focus_handle(),
             active_input: ActiveBrowserInput::None,
@@ -772,10 +776,10 @@ impl BrowserWorkspace {
     }
 
     pub fn control_mode(&self) -> BrowserControlMode {
-        self.automation_session
-            .as_ref()
-            .map(|s| s.control_mode())
-            .unwrap_or_else(|| self.control_mode.clone())
+        match self.automation_session.as_ref().map(|s| s.control_mode()) {
+            Some(BrowserControlMode::Idle) | None => self.control_mode.clone(),
+            Some(active) => active,
+        }
     }
 
     pub fn is_externally_occluded(&self) -> bool {
@@ -857,8 +861,44 @@ impl BrowserWorkspace {
         let _ = hidden;
     }
 
+    pub fn is_cdp_surface_visible(&self) -> bool {
+        !self.is_workspace_occluded() || self.side_panel_preview_active
+    }
+
+    pub fn is_side_panel_preview_active(&self) -> bool {
+        self.side_panel_preview_active
+    }
+
+    pub fn set_side_panel_preview_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.side_panel_preview_active == active {
+            if active {
+                if let Some(ref surface) = self.cdp_surface {
+                    surface.update(cx, |s, scx| {
+                        s.ensure_auto_refresh(std::time::Duration::from_millis(900), scx);
+                    });
+                }
+            }
+            return;
+        }
+        self.side_panel_preview_active = active;
+        self.sync_cdp_surface_interactivity(cx);
+        if let Some(ref surface) = self.cdp_surface {
+            if self.is_cdp_surface_visible() {
+                surface.update(cx, |s, scx| {
+                    if !s.has_rendered_frame() && !s.is_refreshing() {
+                        s.refresh_frame(scx);
+                    }
+                    s.ensure_auto_refresh(std::time::Duration::from_millis(900), scx);
+                });
+            } else {
+                surface.update(cx, |s, _| s.stop_auto_refresh());
+            }
+        }
+        cx.notify();
+    }
+
     fn sync_cdp_surface_interactivity(&self, cx: &mut Context<Self>) {
-        let interactive = !self.is_workspace_occluded()
+        let interactive = self.is_cdp_surface_visible()
             && !matches!(self.control_mode(), BrowserControlMode::AiControlling { .. })
             && !(self.design_mode.enabled && self.design_mode.picker_active);
         if let Some(ref surface) = self.cdp_surface {
@@ -874,6 +914,11 @@ impl BrowserWorkspace {
         }
         if was_workspace_occluded != self.is_workspace_occluded() {
             self.sync_cdp_surface_interactivity(cx);
+            if !self.is_cdp_surface_visible() {
+                if let Some(ref surface) = self.cdp_surface {
+                    surface.update(cx, |s, _| s.stop_auto_refresh());
+                }
+            }
         }
         cx.notify();
     }
@@ -886,6 +931,11 @@ impl BrowserWorkspace {
         }
         if was_workspace_occluded != self.is_workspace_occluded() {
             self.sync_cdp_surface_interactivity(cx);
+            if !self.is_cdp_surface_visible() {
+                if let Some(ref surface) = self.cdp_surface {
+                    surface.update(cx, |s, _| s.stop_auto_refresh());
+                }
+            }
         }
         cx.notify();
     }
@@ -1330,6 +1380,8 @@ impl BrowserWorkspace {
                         surface.update(cx, |s, scx| s.refresh_frame(scx));
                     }
                 }
+                self.sync_active_tab_from_fields(cx);
+                cx.emit(BrowserWorkspaceEvent::TabsUpdated);
             }
             BrowserAutomationEvent::StepFailed {
                 step_index,
@@ -1353,7 +1405,7 @@ impl BrowserWorkspace {
                 self.control_mode = BrowserControlMode::WaitingForTakeover {
                     reason: reason.clone(),
                 };
-                let interactive = !self.is_workspace_occluded();
+                let interactive = self.is_cdp_surface_visible();
                 if let Some(ref surface) = self.cdp_surface {
                     if self.active_engine == BrowserEngineKind::RustCdp && self.cdp_nav_in_flight {
                         self.pending_cdp_refresh = true;
@@ -1369,11 +1421,12 @@ impl BrowserWorkspace {
                     reason,
                     None,
                 );
+                cx.emit(BrowserWorkspaceEvent::TabsUpdated);
             }
             BrowserAutomationEvent::ControlModeChanged { mode, .. } => {
                 self.control_mode = mode.clone();
-                let interactive =
-                    !matches!(mode, BrowserControlMode::AiControlling { .. }) && !self.is_workspace_occluded();
+                let interactive = !matches!(mode, BrowserControlMode::AiControlling { .. })
+                    && self.is_cdp_surface_visible();
                 if let Some(ref surface) = self.cdp_surface {
                     if !matches!(mode, BrowserControlMode::AiControlling { .. })
                         && self.cdp_nav_in_flight
@@ -1387,7 +1440,65 @@ impl BrowserWorkspace {
                         }
                     });
                 }
+                if let Some(tab) = self.session.active_tab_mut() {
+                    tab.user_control = matches!(mode, BrowserControlMode::UserTakeover { .. });
+                }
                 self.sync_url_title_from_active_backend(cx);
+                cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+            }
+            BrowserAutomationEvent::FrameUpdated {
+                session_id,
+                url,
+                title,
+                png_bytes,
+                ..
+            } => {
+                if !url.trim().is_empty() && !self.cdp_nav_in_flight && self.pending_cdp_nav.is_none() {
+                    self.current_url = url.clone();
+                    if self.active_input != ActiveBrowserInput::AddressBar {
+                        self.url_input = url.clone();
+                    }
+                }
+                if !title.trim().is_empty() {
+                    self.page_title = title.clone();
+                }
+                if !png_bytes.is_empty() {
+                    if let Ok((render_img, (w, h))) = decode_png_to_render_image(&png_bytes) {
+                        if let Some(ref surface) = self.cdp_surface {
+                            let img_for_surf = Arc::clone(&render_img);
+                            let u_opt = (!url.trim().is_empty()).then(|| url.clone());
+                            let t_opt = (!title.trim().is_empty()).then(|| title.clone());
+                            surface.update(cx, |s, scx| {
+                                s.apply_external_frame(img_for_surf, (w, h), u_opt, t_opt, scx);
+                            });
+                        }
+                        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+                        let target_tab_id = if self.session.tab_by_id(&session_id).is_some() {
+                            Some(session_id.clone())
+                        } else {
+                            self.session.active_tab_id.clone()
+                        };
+                        if let Some(tab) = target_tab_id
+                            .as_deref()
+                            .and_then(|tid| self.session.tab_by_id_mut(tid))
+                        {
+                            if !url.trim().is_empty() {
+                                tab.record_navigation(&url);
+                            }
+                            if !title.trim().is_empty() {
+                                tab.title = title.clone();
+                            }
+                            tab.loading = false;
+                            tab.preview.image = Some(render_img);
+                            tab.preview.width = w;
+                            tab.preview.height = h;
+                            tab.preview.failed = false;
+                            tab.preview.captured_at_ms = now_ms;
+                        }
+                    }
+                }
+                self.sync_active_tab_from_fields(cx);
+                cx.emit(BrowserWorkspaceEvent::TabsUpdated);
             }
             BrowserAutomationEvent::TraceCompleted { trace, .. } => {
                 self.recorder.push_log(
@@ -1522,6 +1633,7 @@ impl BrowserWorkspace {
         self.cdp_nav_in_flight = false;
         self.pending_cdp_nav = None;
         self.pending_cdp_refresh = false;
+        self.attached_raw_backend = Some(Arc::clone(&backend));
         let sf = Arc::new(SingleFlightNavBackend::new(backend));
         let wrapped: Arc<dyn BrowserSessionBackend> = sf as Arc<dyn BrowserSessionBackend>;
         self.cdp_backend = Some(Arc::clone(&wrapped));
@@ -1530,7 +1642,7 @@ impl BrowserWorkspace {
         let pal = self.palette;
         let lang = self.language_id.clone();
         let surface_backend = Arc::clone(&wrapped);
-        let initial_interactive = !self.is_workspace_occluded()
+        let initial_interactive = self.is_cdp_surface_visible()
             && !matches!(self.control_mode(), BrowserControlMode::AiControlling { .. });
         let surface = cx.new(|cx| {
             let mut s = CdpViewportSurface::with_options(
@@ -1553,6 +1665,207 @@ impl BrowserWorkspace {
         self.cdp_surface = Some(surface);
         self.register_current_backend_with_registry(wrapped, cx);
         cx.notify();
+    }
+
+    /// Synchronizes this `BrowserWorkspace` directly onto a live bot automation session from
+    /// `BrowserSessionRegistry`, sharing the exact underlying CDP backend, tabs, live frames,
+    /// and takeover controls across Chat, Side Panel, Bot Profile, and Built-in Browser.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_live_bot_session(
+        &mut self,
+        session_id: String,
+        backend: Arc<dyn BrowserSessionBackend>,
+        session: Arc<BrowserAutomationSession>,
+        url: Option<String>,
+        title: Option<String>,
+        frame_png: Option<Vec<u8>>,
+        control_mode: Option<BrowserControlMode>,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed_sid = session_id.trim().to_string();
+        if trimmed_sid.is_empty() {
+            return;
+        }
+        let target_url = url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let target_title = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        // Replace untouched default Google tab if it was never navigated, so the bot's
+        // live session becomes the primary synced tab without clutter.
+        if self.session.tab_by_id(&trimmed_sid).is_none() {
+            if self.session.tabs.len() == 1
+                && self.session.tabs[0].id == "tab_1"
+                && self.session.tabs[0].url == BROWSER_NEW_TAB_URL
+                && self.session.tabs[0].preview.image.is_none()
+            {
+                let tab = &mut self.session.tabs[0];
+                tab.id = trimmed_sid.clone();
+                if let Some(ref u) = target_url {
+                    tab.url = u.clone();
+                    tab.nav_history = vec![u.clone()];
+                    tab.nav_index = 0;
+                }
+                if let Some(ref t) = target_title {
+                    tab.title = t.clone();
+                }
+                self.session.active_tab_id = Some(trimmed_sid.clone());
+            } else {
+                let mut entry = BrowserTabEntry::new(
+                    trimmed_sid.clone(),
+                    target_url
+                        .clone()
+                        .unwrap_or_else(|| BROWSER_NEW_TAB_URL.to_string()),
+                    Some(self.dock.active_agent.agent_id.clone()),
+                    None,
+                    self.active_profile_id.clone(),
+                );
+                if let Some(ref t) = target_title {
+                    entry.title = t.clone();
+                }
+                self.session.tabs.push(entry);
+                self.session.active_tab_id = Some(trimmed_sid.clone());
+            }
+        } else {
+            self.session.active_tab_id = Some(trimmed_sid.clone());
+        }
+
+        self.set_native_webview_hidden(true);
+        self.active_session_id = trimmed_sid.clone();
+        self.active_engine = BrowserEngineKind::RustCdp;
+        self.control_mode = control_mode.unwrap_or_else(|| session.control_mode());
+
+        let need_new_surface = self.cdp_surface.is_none()
+            || self
+                .attached_raw_backend
+                .as_ref()
+                .is_none_or(|prev| !Arc::ptr_eq(prev, &backend));
+
+        if need_new_surface {
+            self.attached_raw_backend = Some(Arc::clone(&backend));
+            self.cdp_nav_in_flight = false;
+            self.pending_cdp_nav = None;
+            self.pending_cdp_refresh = false;
+            let sf = Arc::new(SingleFlightNavBackend::new(Arc::clone(&backend)));
+            let wrapped: Arc<dyn BrowserSessionBackend> = sf as Arc<dyn BrowserSessionBackend>;
+            self.cdp_backend = Some(Arc::clone(&wrapped));
+            self.active_backend = Some(Arc::clone(&wrapped));
+
+            let handle = self.tokio_handle.clone();
+            let profile = Some(self.active_profile_id.clone());
+            let pal = self.palette;
+            let lang = self.language_id.clone();
+            let surface_backend = Arc::clone(&wrapped);
+            let initial_interactive = self.is_cdp_surface_visible()
+                && !matches!(self.control_mode(), BrowserControlMode::AiControlling { .. });
+            let surface = cx.new(|cx| {
+                let mut s = CdpViewportSurface::with_options(
+                    surface_backend,
+                    profile,
+                    (1280, 800),
+                    handle,
+                    cx,
+                );
+                s.set_interactive_enabled(initial_interactive);
+                s.set_palette(pal, lang, cx);
+                s
+            });
+            let sub = cx.observe(&surface, |this, surf, cx| {
+                this.sync_from_cdp_surface(&surf, cx);
+            });
+            self._cdp_surface_subscription = Some(sub);
+            self._cdp_focus_subscription = None;
+            self.cdp_surface = Some(surface);
+        }
+
+        let should_attach_listener = self
+            .automation_session
+            .as_ref()
+            .is_none_or(|existing| !Arc::ptr_eq(existing, &session));
+        if should_attach_listener {
+            self.automation_session = Some(Arc::clone(&session));
+            self.start_automation_event_listener(session, cx);
+        }
+
+        if let Some(ref u) = target_url {
+            self.current_url = u.clone();
+            if self.active_input != ActiveBrowserInput::AddressBar {
+                self.url_input = u.clone();
+            }
+        }
+        if let Some(ref t) = target_title {
+            self.page_title = t.clone();
+        }
+
+        let decoded_frame = frame_png
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .and_then(|bytes| decode_png_to_render_image(bytes).ok());
+
+        if let Some((render_img, (w, h))) = decoded_frame {
+            if let Some(ref surface) = self.cdp_surface {
+                let img_for_surf = Arc::clone(&render_img);
+                let u_opt = target_url.clone();
+                let t_opt = target_title.clone();
+                surface.update(cx, |s, scx| {
+                    s.apply_external_frame(img_for_surf, (w, h), u_opt, t_opt, scx);
+                });
+            }
+            let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+            if let Some(tab) = self.session.tab_by_id_mut(&trimmed_sid) {
+                if let Some(ref u) = target_url {
+                    tab.record_navigation(u);
+                }
+                if let Some(ref t) = target_title {
+                    tab.title = t.clone();
+                }
+                tab.loading = matches!(self.control_mode, BrowserControlMode::AiControlling { .. });
+                tab.user_control = matches!(self.control_mode, BrowserControlMode::UserTakeover { .. });
+                tab.preview.image = Some(render_img);
+                tab.preview.width = w;
+                tab.preview.height = h;
+                tab.preview.failed = false;
+                tab.preview.captured_at_ms = now_ms;
+            }
+        } else if let Some(tab) = self.session.tab_by_id_mut(&trimmed_sid) {
+            if let Some(ref u) = target_url {
+                tab.record_navigation(u);
+            }
+            if let Some(ref t) = target_title {
+                tab.title = t.clone();
+            }
+            tab.loading = matches!(self.control_mode, BrowserControlMode::AiControlling { .. });
+            tab.user_control = matches!(self.control_mode, BrowserControlMode::UserTakeover { .. });
+        }
+
+        self.sync_cdp_surface_interactivity(cx);
+        if self.is_cdp_surface_visible() {
+            if let Some(ref surface) = self.cdp_surface {
+                surface.update(cx, |s, scx| {
+                    if !s.has_rendered_frame() && !s.is_refreshing() {
+                        s.refresh_frame(scx);
+                    }
+                    s.ensure_auto_refresh(std::time::Duration::from_millis(900), scx);
+                });
+            }
+        }
+        cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+        cx.notify();
+    }
+
+    /// Ensures a real Rust CDP backend is initialized and registered in `BrowserSessionRegistry`
+    /// so user-initiated Side Panel / Bot Profile browsing is immediately shared with bots.
+    pub fn ensure_cdp_backend_ready(&mut self, cx: &mut Context<Self>) {
+        if self.cdp_backend.is_none() && self.orchestrator.is_some() {
+            self.active_engine = BrowserEngineKind::RustCdp;
+            self.ensure_cdp_backend_async(cx);
+        }
     }
 
     pub fn set_engine_kind(&mut self, engine: BrowserEngineKind, cx: &mut Context<Self>) {
@@ -1906,7 +2219,7 @@ impl BrowserWorkspace {
         if let Some(tab) = self.session.active_tab_mut() {
             tab.user_control = true;
         }
-        let interactive = !self.is_workspace_occluded();
+        let interactive = self.is_cdp_surface_visible();
         if let Some(ref surface) = self.cdp_surface {
             if self.active_engine == BrowserEngineKind::RustCdp && self.cdp_nav_in_flight {
                 self.pending_cdp_refresh = true;
@@ -1914,6 +2227,9 @@ impl BrowserWorkspace {
             surface.update(cx, |s, scx| {
                 s.set_interactive_enabled(interactive);
                 s.refresh_frame(scx);
+                if interactive {
+                    s.ensure_auto_refresh(std::time::Duration::from_millis(900), scx);
+                }
             });
         }
         self.recorder.push_log(
@@ -1958,7 +2274,7 @@ impl BrowserWorkspace {
         if let Some(tab) = self.session.active_tab_mut() {
             tab.user_control = false;
         }
-        let interactive = !self.is_workspace_occluded();
+        let interactive = self.is_cdp_surface_visible();
         if let Some(ref surface) = self.cdp_surface {
             surface.update(cx, |s, _| s.set_interactive_enabled(interactive));
         }
@@ -2199,12 +2515,30 @@ impl BrowserWorkspace {
         Ok(tab_id)
     }
 
-    /// Switches to an existing tab in `self.session` and navigates the active engine to its URL.
+    /// Switches to an existing tab in `self.session` and synchronizes the active engine
+    /// (attaching directly to a live `BrowserSessionRegistry` session when present so cookies
+    /// and DOM state stay intact).
     pub fn activate_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) -> bool {
         self.close_all_browser_popovers();
         let already_active = self.session.active_tab_id.as_deref() == Some(tab_id);
         if !self.session.activate_tab(tab_id) {
             return false;
+        }
+        if let Some(live_sess) = self.session_registry.get_session(tab_id) {
+            let tab_meta = self.session.tab_by_id(tab_id).cloned();
+            let backend = live_sess.backend();
+            let mode = live_sess.control_mode();
+            self.attach_live_bot_session(
+                tab_id.to_string(),
+                backend,
+                live_sess,
+                tab_meta.as_ref().map(|t| t.url.clone()),
+                tab_meta.as_ref().map(|t| t.title.clone()),
+                None,
+                Some(mode),
+                cx,
+            );
+            return true;
         }
         if let Some(tab) = self.session.tab_by_id(tab_id).cloned() {
             self.url_input = tab.url.clone();

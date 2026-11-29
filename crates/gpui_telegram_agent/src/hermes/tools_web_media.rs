@@ -766,6 +766,52 @@ fn has_non_css_semantic_fields(locator: &SemanticLocator) -> bool {
         || locator.name_attr.is_some()
 }
 
+/// Best-effort live frame broadcaster used to keep the Chat Browser Action Card,
+/// Right Side Panel Browser, Bot Profile Browser, and Built-in `BrowserWorkspace`
+/// synchronized on every bot browser action.
+async fn emit_session_live_frame(
+    sess: &Arc<BrowserAutomationSession>,
+    known_url: Option<&str>,
+    status_label: &str,
+    needs_takeover: bool,
+    takeover_reason: Option<String>,
+    pre_captured_png: Option<Vec<u8>>,
+) {
+    let backend = sess.backend();
+    let url = match known_url {
+        Some(u) if !u.trim().is_empty() => u.to_string(),
+        _ => tokio::time::timeout(std::time::Duration::from_millis(800), backend.current_url())
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default(),
+    };
+    let title = tokio::time::timeout(std::time::Duration::from_millis(800), backend.page_title())
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+    let png_bytes = match pre_captured_png {
+        Some(bytes) => bytes,
+        None => tokio::time::timeout(
+            std::time::Duration::from_millis(2500),
+            backend.capture_screenshot(),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default(),
+    };
+    sess.emit_frame_updated(
+        url,
+        title,
+        png_bytes,
+        status_label,
+        needs_takeover,
+        takeover_reason,
+    );
+}
+
 fn attach_resumed_context(mut res: HermesToolResult, gate_info: &StepGateInfo) -> HermesToolResult {
     if !gate_info.resumed_from_takeover {
         return res;
@@ -1057,6 +1103,15 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
                     None,
                     Some(final_url.clone()),
                 );
+                emit_session_live_frame(
+                    sess,
+                    Some(&final_url),
+                    "运行中 · 已打开页面",
+                    false,
+                    None,
+                    None,
+                )
+                .await;
                 let tool_res = HermesToolResult::ok(
                     "browser_navigate",
                     format!(
@@ -1273,8 +1328,17 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
                     "browser_click",
                     elapsed_ms,
                     opt_loc,
-                    page_url,
+                    page_url.clone(),
                 );
+                emit_session_live_frame(
+                    sess,
+                    page_url.as_deref(),
+                    "浏览器运行中",
+                    false,
+                    None,
+                    None,
+                )
+                .await;
                 let output = serde_json::to_string_pretty(&val).unwrap_or_default();
                 attach_resumed_context(
                     HermesToolResult::ok("browser_click", output, Some(val)),
@@ -1606,7 +1670,17 @@ async fn tool_browser_screenshot(args: Value, ctx: &HermesToolContext) -> Hermes
         };
         (bytes, None, None)
     };
-    let _ = session_opt;
+    if let Some(ref sess) = session_opt {
+        emit_session_live_frame(
+            sess,
+            None,
+            "已同步浏览器画面",
+            false,
+            None,
+            Some(png_bytes.clone()),
+        )
+        .await;
+    }
 
     let mut out_path = None;
     if let Some(raw_p) = args.get("output_path").and_then(|v| v.as_str()) {
@@ -1961,6 +2035,16 @@ async fn tool_browser_request_takeover(args: Value, ctx: &HermesToolContext) -> 
         }),
     };
     ctx.emit_ui(&ui_action);
+
+    emit_session_live_frame(
+        sess,
+        None,
+        "等待中 · 须采取行动",
+        true,
+        Some(reason.to_string()),
+        None,
+    )
+    .await;
 
     let start = Instant::now();
     match sess
@@ -2741,6 +2825,15 @@ async fn tool_human_assist_qr(args: Value, ctx: &HermesToolContext) -> HermesToo
         let start = Instant::now();
         match sess.source() {
             SessionBackendSource::Orchestrator { orchestrator, .. } => {
+                emit_session_live_frame(
+                    sess,
+                    None,
+                    "等待中 · 须采取行动",
+                    true,
+                    Some("请扫码完成登录".to_string()),
+                    None,
+                )
+                .await;
                 let res = orchestrator
                     .tool_human_assist_qr(
                         sess.session_id(),
@@ -2764,8 +2857,21 @@ async fn tool_human_assist_qr(args: Value, ctx: &HermesToolContext) -> HermesToo
                             "human_assist_qr",
                             elapsed_ms,
                             None,
-                            page_url,
+                            page_url.clone(),
                         );
+                        emit_session_live_frame(
+                            sess,
+                            page_url.as_deref(),
+                            if qr_res.status == "qr_login_succeeded" {
+                                "已完成 · 扫码登录成功"
+                            } else {
+                                "二维码轮询已结束"
+                            },
+                            false,
+                            None,
+                            None,
+                        )
+                        .await;
                         attach_resumed_context(
                             serialize_tool_json("human_assist_qr", &qr_res),
                             &gate_info,
@@ -2807,11 +2913,15 @@ async fn tool_human_assist_qr(args: Value, ctx: &HermesToolContext) -> HermesToo
                         return HermesToolResult::err("human_assist_qr", e.to_string());
                     }
                 };
-                let png_b64 = backend
-                    .capture_screenshot()
-                    .await
-                    .ok()
-                    .map(|bytes| base64_encode(&bytes));
+                let captured_png = if let Some(bridge) = backend.cdp_bridge() {
+                    match bridge.capture_element_png(qr_selector).await {
+                        Ok((bytes, _)) if !bytes.is_empty() => bytes,
+                        _ => backend.capture_screenshot().await.unwrap_or_default(),
+                    }
+                } else {
+                    backend.capture_screenshot().await.unwrap_or_default()
+                };
+                let png_b64 = (!captured_png.is_empty()).then(|| base64_encode(&captured_png));
                 let card_id = format!("card_{}", uuid::Uuid::new_v4().simple());
                 let sid = sess.session_id().to_string();
                 let ui_action = HermesUiAction {
@@ -2831,6 +2941,42 @@ async fn tool_human_assist_qr(args: Value, ctx: &HermesToolContext) -> HermesToo
                 };
                 ctx.emit_ui(&ui_action);
 
+                let external_orch = resolve_orchestrator_for_session(ctx, sess);
+                let (refresh_interval, max_wait) = external_orch
+                    .as_ref()
+                    .map(|o| (o.config().qr_refresh_interval, o.config().qr_max_wait))
+                    .unwrap_or((
+                        std::time::Duration::from_millis(200),
+                        std::time::Duration::from_secs(180),
+                    ));
+                if let Some(ref orch) = external_orch {
+                    orch.upsert_external_card(bot_browser::AssistCardPayload::QrLogin {
+                        card_id: card_id.clone(),
+                        task_id: task_id.clone(),
+                        session_id: sid.clone(),
+                        chat_id: ctx.chat_id,
+                        origin: origin.as_str().to_string(),
+                        target_url: initial_url.clone(),
+                        png_bytes: captured_png.clone(),
+                        countdown_secs: max_wait.as_secs().max(1) as u32,
+                        refresh_interval_secs: refresh_interval.as_secs().max(1) as u32,
+                        poll_attempt: 0,
+                        status: bot_browser::AssistCardStatus::AwaitingUser,
+                        status_note: None,
+                        redirected_url: None,
+                        created_at_ms: chrono::Utc::now().timestamp_millis(),
+                    });
+                }
+                emit_session_live_frame(
+                    sess,
+                    Some(&initial_url),
+                    "等待中 · 须采取行动",
+                    true,
+                    Some("请扫码完成登录".to_string()),
+                    (!captured_png.is_empty()).then_some(captured_png),
+                )
+                .await;
+
                 if let Err(e) = sess
                     .request_takeover_and_wait(
                         &format!("Human QR login checkpoint ({qr_selector})"),
@@ -2839,6 +2985,15 @@ async fn tool_human_assist_qr(args: Value, ctx: &HermesToolContext) -> HermesToo
                     )
                     .await
                 {
+                    if let Some(ref orch) = external_orch {
+                        orch.update_external_card_status(
+                            &card_id,
+                            ctx.chat_id,
+                            bot_browser::AssistCardStatus::Cancelled,
+                            Some(e.to_string()),
+                            None,
+                        );
+                    }
                     sess.emit_step_failed(
                         gate_info.step_index,
                         "human_assist_qr",
@@ -2848,16 +3003,10 @@ async fn tool_human_assist_qr(args: Value, ctx: &HermesToolContext) -> HermesToo
                     return HermesToolResult::err("human_assist_qr", e.to_string());
                 }
 
-                let (refresh_interval, max_wait) = resolve_orchestrator_for_session(ctx, sess)
-                    .map(|o| (o.config().qr_refresh_interval, o.config().qr_max_wait))
-                    .unwrap_or((
-                        std::time::Duration::from_millis(200),
-                        std::time::Duration::from_secs(180),
-                    ));
                 let wait_res = sess
                     .wait_for_qr_assist_or_resume(
                         gate_info.step_index,
-                        card_id,
+                        card_id.clone(),
                         &initial_url,
                         success_url_contains,
                         &auth_cookie_names,
@@ -2868,6 +3017,25 @@ async fn tool_human_assist_qr(args: Value, ctx: &HermesToolContext) -> HermesToo
                 let elapsed_ms = start.elapsed().as_millis() as u64;
                 return match wait_res {
                     Ok(qr_res) => {
+                        if let Some(ref orch) = external_orch {
+                            if qr_res.status == "qr_login_succeeded" {
+                                orch.update_external_card_status(
+                                    &card_id,
+                                    ctx.chat_id,
+                                    bot_browser::AssistCardStatus::Completed,
+                                    None,
+                                    qr_res.redirected_url.clone(),
+                                );
+                            } else {
+                                orch.update_external_card_status(
+                                    &card_id,
+                                    ctx.chat_id,
+                                    bot_browser::AssistCardStatus::Expired,
+                                    Some("二维码已过期，请点击「打开预览」刷新二维码或重新发起扫码登录".to_string()),
+                                    None,
+                                );
+                            }
+                        }
                         sess.emit_step_completed(
                             gate_info.step_index,
                             "human_assist_qr",
@@ -2882,6 +3050,15 @@ async fn tool_human_assist_qr(args: Value, ctx: &HermesToolContext) -> HermesToo
                         )
                     }
                     Err(e) => {
+                        if let Some(ref orch) = external_orch {
+                            orch.update_external_card_status(
+                                &card_id,
+                                ctx.chat_id,
+                                bot_browser::AssistCardStatus::Cancelled,
+                                Some(e.to_string()),
+                                None,
+                            );
+                        }
                         sess.emit_step_failed(
                             gate_info.step_index,
                             "human_assist_qr",

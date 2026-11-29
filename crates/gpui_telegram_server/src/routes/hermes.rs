@@ -3674,6 +3674,7 @@ pub async fn hermes_turns_create(
         caller_allowed_chat_ids: Some(caller_scope.allowed_chat_ids),
         caller_is_admin: caller_scope.is_admin,
         caller_owns_bot: Some(owns_bot),
+        images: Vec::new(),
     };
 
     match engine.run_turn(req).await {
@@ -7939,6 +7940,7 @@ pub async fn openai_chat_completions(
         caller_allowed_chat_ids: Some(caller_scope.allowed_chat_ids),
         caller_is_admin: caller_scope.is_admin,
         caller_owns_bot: Some(owns_bot),
+        images: Vec::new(),
     };
 
     if stream_flag {

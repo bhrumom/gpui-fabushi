@@ -50,10 +50,11 @@ use context::{
 use gpui_telegram_core::error::{Result, TelegramError};
 use memory::{HonchoDialectics, MemoryManager, MemoryTarget, ObservationCategory, SoulProfile};
 use providers::{
-    ApiMode, CacheControl, MoaCoordinator, MoaModelSpec, ProviderChatMessage, ProviderMessageRole,
-    ProviderRequest, ProviderRouter, ProviderStreamEvent, ProviderToolCall, ProviderToolSpec,
-    SystemPromptTier, TokenUsage,
+    ApiMode, CacheControl, MoaCoordinator, MoaModelSpec, ProviderChatMessage,
+    ProviderImageAttachment, ProviderMessageRole, ProviderRequest, ProviderRouter,
+    ProviderStreamEvent, ProviderToolCall, ProviderToolSpec, SystemPromptTier, TokenUsage,
 };
+pub use providers::ProviderImageAttachment as HermesImageAttachment;
 use security::{ApprovalDecisionAction, ApprovalMode, PendingApproval, SecurityEngine};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -155,6 +156,8 @@ pub struct HermesTurnRequest {
     pub caller_is_admin: bool,
     #[serde(default)]
     pub caller_owns_bot: Option<bool>,
+    #[serde(default)]
+    pub images: Vec<ProviderImageAttachment>,
 }
 
 impl HermesTurnRequest {
@@ -164,6 +167,11 @@ impl HermesTurnRequest {
             prompt: prompt.into(),
             ..Default::default()
         }
+    }
+
+    pub fn with_images(mut self, images: Vec<ProviderImageAttachment>) -> Self {
+        self.images = images;
+        self
     }
 
     pub fn with_chat_bot(mut self, chat_id: i64, bot_id: impl Into<String>) -> Self {
@@ -5316,6 +5324,15 @@ impl HermesEngine {
         // Convert stored messages into ProviderChatMessages (expanding @refs on latest user turn)
         let mut llm_messages =
             records_to_provider_messages(&history_records, &user_record.id, &resolved_refs.expanded_prompt);
+        if !req.images.is_empty() {
+            if let Some(last_user) = llm_messages
+                .iter_mut()
+                .rev()
+                .find(|m| m.role == ProviderMessageRole::User)
+            {
+                last_user.images = req.images.clone();
+            }
+        }
         if self.inner.config.enable_prompt_caching {
             if let Some(last) = llm_messages.last_mut() {
                 last.cache_control = Some(CacheControl::ephemeral());
@@ -6695,6 +6712,7 @@ fn records_to_provider_messages(
                 tool_call_id: None,
                 name: None,
                 cache_control: None,
+                images: Vec::new(),
             }),
             "user" => out.push(ProviderChatMessage::user(content)),
             "tool" => out.push(ProviderChatMessage::tool_result(

@@ -8,14 +8,19 @@ use chrono::Utc;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::process::Child;
 use tokio::sync::{Mutex, Notify, broadcast, oneshot};
 use tokio::task::JoinHandle;
 use url::Url;
 use uuid::Uuid;
 
-use crate::backend::{BrowserBackendKind, BrowserSessionBackend, CdpBrowserBackend};
+use crate::backend::{
+    BrowserBackendKind, BrowserSessionBackend, CdpBrowserBackend, ChromeLaunchConfig,
+    discover_chrome_binary, spawn_chrome_cdp_process,
+};
 use crate::cdp::{
     CdpBridge, CdpTransport, FillSubmitResult, LoginFormSelectors, ObscuraSidecarTransport,
+    WsCdpTransport,
 };
 use crate::script_app::{
     AutomationScriptApp, BrowserControlGate, CredentialVaultSecretResolver,
@@ -23,7 +28,8 @@ use crate::script_app::{
 };
 use crate::session_import::BrowserProfileStore;
 use crate::sidecar::{
-    ObscuraBinaryManifest, ObscuraDownloader, ObscuraSidecar, ProfileNamespace, SidecarConfig,
+    ENV_OBSCURA_BIN, ObscuraBinaryManifest, ObscuraDownloader, ObscuraSidecar, ProfileNamespace,
+    SidecarConfig,
 };
 use crate::totp::generate_totp_now;
 use crate::types::{
@@ -192,6 +198,129 @@ impl SessionTransportFactory for ObscuraSessionFactory {
     }
 }
 
+/// Production `SessionTransportFactory` preferring real system Chromium/Chrome/Edge/Brave
+/// headless CDP (full OS CJK font fallback, authentic Canvas/QR/SPA rendering, stealth flags)
+/// and gracefully falling back to `ObscuraSessionFactory` when no Chromium binary is installed
+/// or when `BOT_BROWSER_OBSCURA_BIN` / `BOT_BROWSER_FORCE_OBSCURA=1` is explicitly set.
+pub struct PreferredBrowserSessionFactory {
+    obscura: ObscuraSessionFactory,
+    command_timeout: Duration,
+    startup_timeout: Duration,
+    chrome_children: Mutex<HashMap<String, Child>>,
+}
+
+impl Default for PreferredBrowserSessionFactory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PreferredBrowserSessionFactory {
+    pub fn new() -> Self {
+        Self {
+            obscura: ObscuraSessionFactory::new(),
+            command_timeout: Duration::from_secs(15),
+            startup_timeout: Duration::from_secs(15),
+            chrome_children: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn force_obscura_requested() -> bool {
+        if std::env::var("BOT_BROWSER_FORCE_OBSCURA")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        {
+            return true;
+        }
+        std::env::var(ENV_OBSCURA_BIN)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    }
+}
+
+#[async_trait]
+impl SessionTransportFactory for PreferredBrowserSessionFactory {
+    async fn create_transport(
+        &self,
+        session_id: &str,
+        data_dir: &Path,
+        origin_hint: Option<&NormalizedOrigin>,
+        event_tx: &broadcast::Sender<BotBrowserEvent>,
+    ) -> Result<Arc<dyn CdpTransport>, BotBrowserError> {
+        if !Self::force_obscura_requested() {
+            if let Some(chrome_bin) = discover_chrome_binary() {
+                let user_data_dir =
+                    ProfileNamespace::storage_dir_for(data_dir, session_id, origin_hint)
+                        .join("chrome_profile");
+                let mut cfg = ChromeLaunchConfig::new(user_data_dir);
+                cfg.binary_path = Some(chrome_bin);
+                cfg.headless = true;
+                cfg.startup_timeout = self.startup_timeout;
+                cfg.command_timeout = self.command_timeout;
+
+                match spawn_chrome_cdp_process(&cfg).await {
+                    Ok((child, ws_endpoint)) => {
+                        let transport: Arc<dyn CdpTransport> = Arc::new(
+                            WsCdpTransport::with_timeout(ws_endpoint, self.command_timeout),
+                        );
+                        let init_bridge = CdpBridge::new(Arc::clone(&transport));
+                        init_bridge
+                            .configure_desktop_viewport_and_locale(1280, 800, "zh-CN")
+                            .await;
+                        let prior = {
+                            let mut guard = self.chrome_children.lock().await;
+                            guard.insert(session_id.to_string(), child)
+                        };
+                        if let Some(mut old_child) = prior {
+                            let _ = old_child.start_kill();
+                        }
+                        return Ok(transport);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            error = %err,
+                            "system Chromium CDP launch failed; falling back to Obscura sidecar"
+                        );
+                    }
+                }
+            }
+        }
+
+        let transport = self
+            .obscura
+            .create_transport(session_id, data_dir, origin_hint, event_tx)
+            .await?;
+        let init_bridge = CdpBridge::new(Arc::clone(&transport));
+        init_bridge
+            .configure_desktop_viewport_and_locale(1280, 800, "zh-CN")
+            .await;
+        Ok(transport)
+    }
+
+    async fn close_transport(
+        &self,
+        session_id: &str,
+        transport: Arc<dyn CdpTransport>,
+    ) -> Result<(), BotBrowserError> {
+        let removed_chrome = {
+            let mut guard = self.chrome_children.lock().await;
+            guard.remove(session_id)
+        };
+        if let Some(mut child) = removed_chrome {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(250),
+                transport.send_command("Browser.close", json!({})),
+            )
+            .await;
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Ok(());
+        }
+        self.obscura.close_transport(session_id, transport).await
+    }
+}
+
 /// AI-safe navigation outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserNavigateResult {
@@ -341,9 +470,14 @@ pub struct BotBrowserOrchestrator {
 }
 
 impl BotBrowserOrchestrator {
-    /// Creates an orchestrator backed by the production `ObscuraSessionFactory`.
+    /// Creates an orchestrator backed by `PreferredBrowserSessionFactory` (system Chromium/Chrome/Edge
+    /// CDP with native CJK fonts & full SPA/QR support, automatically falling back to Obscura sidecar).
     pub fn new(config: OrchestratorConfig, vault: Arc<CredentialVault>) -> Self {
-        Self::with_transport_factory(config, vault, Arc::new(ObscuraSessionFactory::new()))
+        Self::with_transport_factory(
+            config,
+            vault,
+            Arc::new(PreferredBrowserSessionFactory::new()),
+        )
     }
 
     /// Creates an orchestrator with a custom `SessionTransportFactory` (e.g. mock CDP in tests).
@@ -535,7 +669,7 @@ impl BotBrowserOrchestrator {
         Ok(())
     }
 
-    /// Navigates the session's Obscura tab to an `http://` or `https://` URL.
+    /// Navigates the session's browser tab to an `http://` or `https://` URL and waits briefly for settle.
     pub async fn browser_navigate(
         &self,
         session_id: &str,
@@ -544,6 +678,7 @@ impl BotBrowserOrchestrator {
         let origin = validate_navigation_url(url)?;
         let bridge = self.ensure_session_bridge(session_id, Some(&origin)).await?;
         bridge.navigate(url).await?;
+        bridge.wait_for_page_settled(Duration::from_secs(3)).await;
         Ok(BrowserNavigateResult {
             session_id: session_id.to_string(),
             url: url.to_string(),
@@ -1276,7 +1411,8 @@ impl BotBrowserOrchestrator {
         let bridge = self.ensure_session_bridge(session_id, None).await?;
         let (origin, _, initial_url) = bridge.inspect_true_origin(None).await?;
         let initial_cookies = extract_cookie_map(&bridge.get_cookies().await.unwrap_or_default());
-        let (initial_png, _) = bridge.capture_element_png(qr_selector).await?;
+        let initial_png = capture_qr_png_with_fallback(&bridge, qr_selector).await?;
+        let mut last_valid_png = initial_png.clone();
 
         let refresh_interval = self.config.qr_refresh_interval.max(Duration::from_millis(5));
         let max_wait = self.config.qr_max_wait.max(refresh_interval);
@@ -1344,7 +1480,7 @@ impl BotBrowserOrchestrator {
                     &card_id,
                     chat_id,
                     AssistCardStatus::Expired,
-                    Some("二维码已过期，请重新发起扫码登录".to_string()),
+                    Some("二维码已过期，请点击「打开预览」刷新二维码或重新发起扫码登录".to_string()),
                     None,
                 );
                 return Ok(QrAssistResult {
@@ -1391,7 +1527,13 @@ impl BotBrowserOrchestrator {
                 });
             }
 
-            let (refreshed_png, _) = bridge.capture_element_png(qr_selector).await?;
+            let refreshed_png = match capture_qr_png_with_fallback(&bridge, qr_selector).await {
+                Ok(png) if !png.is_empty() => {
+                    last_valid_png = png.clone();
+                    png
+                }
+                _ => last_valid_png.clone(),
+            };
             let countdown_secs = max_wait.saturating_sub(elapsed).as_secs() as u32;
             {
                 let mut cards = self.cards.write();
@@ -1707,6 +1849,71 @@ impl BotBrowserOrchestrator {
         self.broadcast_card_status(card_id, chat_id, status, note, None, None, redirected_url);
     }
 
+    /// Upserts an assist card originating from an external/registered browser backend (e.g. WKWebView
+    /// or BrowserWorkspace) through the unified `BotBrowserEvent` stream.
+    pub fn upsert_external_card(&self, payload: AssistCardPayload) {
+        let card_id = payload.card_id().to_string();
+        let cancel_notify = Arc::new(Notify::new());
+        {
+            let mut cards = self.cards.write();
+            cards.insert(
+                card_id,
+                ActiveCardEntry {
+                    payload: payload.clone(),
+                    waiter: None,
+                    context: CardResumeContext::Qr { cancel_notify },
+                },
+            );
+        }
+        let _ = self.event_tx.send(BotBrowserEvent::UpsertCard(payload));
+    }
+
+    /// Broadcasts a QR image refresh for a card managed by an external/registered backend.
+    pub fn refresh_external_qr_image(
+        &self,
+        card_id: &str,
+        chat_id: Option<i64>,
+        png_bytes: Vec<u8>,
+        countdown_secs: u32,
+        poll_attempt: u32,
+    ) {
+        {
+            let mut cards = self.cards.write();
+            if let Some(entry) = cards.get_mut(card_id) {
+                if let AssistCardPayload::QrLogin {
+                    png_bytes: ref mut png,
+                    countdown_secs: ref mut cd,
+                    poll_attempt: ref mut pa,
+                    ..
+                } = entry.payload
+                {
+                    *png = png_bytes.clone();
+                    *cd = countdown_secs;
+                    *pa = poll_attempt;
+                }
+            }
+        }
+        let _ = self.event_tx.send(BotBrowserEvent::RefreshQrImage {
+            card_id: card_id.to_string(),
+            chat_id,
+            png_bytes,
+            countdown_secs,
+            poll_attempt,
+        });
+    }
+
+    /// Updates status for a card managed by an external/registered backend.
+    pub fn update_external_card_status(
+        &self,
+        card_id: &str,
+        chat_id: Option<i64>,
+        status: AssistCardStatus,
+        note: Option<String>,
+        redirected_url: Option<String>,
+    ) {
+        self.update_card_status(card_id, chat_id, status, note, redirected_url);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn broadcast_card_status(
         &self,
@@ -1728,6 +1935,44 @@ impl BotBrowserOrchestrator {
             redirected_url,
         });
     }
+}
+
+async fn capture_qr_png_with_fallback(
+    bridge: &CdpBridge,
+    primary_selector: &str,
+) -> Result<Vec<u8>, BotBrowserError> {
+    if let Ok((png, _)) = bridge.capture_element_png(primary_selector).await {
+        if !png.is_empty() {
+            return Ok(png);
+        }
+    }
+
+    const FALLBACK_QR_SELECTORS: &[&str] = &[
+        "img[src*='qrcode']",
+        "img[src*='qr']",
+        "img[alt*='二维码']",
+        "img[alt*='QR']",
+        ".login__type__container__scan__qrcode",
+        ".login_qrcode img",
+        ".qrcode img",
+        "[class*='qrcode'] img",
+        "canvas[class*='qr']",
+        ".qrcode",
+        "[class*='qrcode']",
+    ];
+    for sel in FALLBACK_QR_SELECTORS {
+        if *sel == primary_selector {
+            continue;
+        }
+        if let Ok((png, _)) = bridge.capture_element_png(sel).await {
+            if !png.is_empty() {
+                return Ok(png);
+            }
+        }
+    }
+
+    // Final fallback: capture viewport screenshot so the user still gets a scannable login screen.
+    bridge.capture_screenshot_png(false).await
 }
 
 fn validate_navigation_url(url: &str) -> Result<NormalizedOrigin, BotBrowserError> {
@@ -1805,7 +2050,8 @@ fn card_created_at_ms(payload: &AssistCardPayload) -> i64 {
         AssistCardPayload::VaultLogin { created_at_ms, .. }
         | AssistCardPayload::ReuseConfirm { created_at_ms, .. }
         | AssistCardPayload::QrLogin { created_at_ms, .. }
-        | AssistCardPayload::ClickCaptcha { created_at_ms, .. } => *created_at_ms,
+        | AssistCardPayload::ClickCaptcha { created_at_ms, .. }
+        | AssistCardPayload::BrowserLivePreview { created_at_ms, .. } => *created_at_ms,
     }
 }
 

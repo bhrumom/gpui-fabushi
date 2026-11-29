@@ -67,7 +67,165 @@ pub(crate) fn sanitize_remote_magpie_state(
     state.providers.retain(|p| {
         !p.is_subscription && !is_cloud_synced_subscription_provider_id(&p.provider_id)
     });
+    let active_pid = state.active_provider.trim().to_string();
+    let active_stripped = !active_pid.is_empty()
+        && active_pid != "local_hermes"
+        && (is_cloud_synced_subscription_provider_id(&active_pid)
+            || !state
+                .providers
+                .iter()
+                .any(|p| p.provider_id == active_pid));
+    if active_stripped {
+        state.active_provider.clear();
+        state.active_model.clear();
+    }
     state
+}
+
+fn model_belongs_to_subscription(sub: &SubscriptionAccountDto, model: &str) -> bool {
+    let trimmed = model.trim();
+    if trimmed.is_empty() || InspectorAiModelCatalog::is_placeholder_model(trimmed) {
+        return false;
+    }
+    if trimmed.starts_with("group/") {
+        return true;
+    }
+    sub.models.is_empty() || sub.models.iter().any(|m| m.eq_ignore_ascii_case(trimmed))
+}
+
+fn default_model_for_subscription(sub: &SubscriptionAccountDto) -> String {
+    sub.models
+        .iter()
+        .find(|m| !InspectorAiModelCatalog::is_placeholder_model(m))
+        .map(|m| m.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Reconciles sanitized remote `MagpieStateDto` (which only retains custom API-key providers)
+/// against verified local desktop OAuth subscriptions (`local_dtos`) and persisted local active
+/// provider/model preferences so desktop views NEVER inherit stale cloud models (such as
+/// `gemini-2.5-flash` from another machine) when only local providers (e.g. ChatGPT) are usable.
+pub(crate) fn reconcile_magpie_state_with_local_providers(
+    state: &mut MagpieStateDto,
+    local_dtos: &[SubscriptionAccountDto],
+    preferred_local_provider: Option<&str>,
+    preferred_local_model: Option<&str>,
+    default_provider_key: &str,
+) {
+    let usable_locals: Vec<&SubscriptionAccountDto> =
+        local_dtos.iter().filter(|s| s.is_selectable()).collect();
+    let usable_customs: Vec<&gpui_telegram_client::net::hermes_client::MagpieProviderDto> = state
+        .providers
+        .iter()
+        .filter(|p| !p.is_subscription && p.provider_id != "local_hermes" && p.is_selectable())
+        .collect();
+
+    let active_pid = state.active_provider.trim().to_string();
+    let active_is_usable_custom = !active_pid.is_empty()
+        && usable_customs.iter().any(|p| p.provider_id == active_pid);
+
+    // 1. Honor explicit verified local subscription activation (e.g. user activated ChatGPT locally
+    //    while connected to a remote server that doesn't store local OAuth credentials).
+    if let Some(pref_pid) = preferred_local_provider.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(sub) = usable_locals.iter().copied().find(|s| s.id == pref_pid) {
+            state.active_provider = sub.id.clone();
+            let chosen_model = preferred_local_model
+                .filter(|m| model_belongs_to_subscription(sub, m))
+                .map(|m| m.trim().to_string())
+                .or_else(|| {
+                    model_belongs_to_subscription(sub, &state.active_model)
+                        .then(|| state.active_model.trim().to_string())
+                })
+                .unwrap_or_else(|| default_model_for_subscription(sub));
+            state.active_model = chosen_model;
+            state.needs_provider_selection = false;
+            return;
+        }
+    }
+
+    // 2. If a usable custom API-key provider is explicitly active on the server, keep it and ensure
+    //    its active_model is valid for that provider.
+    if active_is_usable_custom && !state.needs_provider_selection {
+        if let Some(prov) = usable_customs.iter().copied().find(|p| p.provider_id == active_pid) {
+            let trimmed = state.active_model.trim();
+            let valid = !trimmed.is_empty()
+                && !InspectorAiModelCatalog::is_placeholder_model(trimmed)
+                && (trimmed.starts_with("group/")
+                    || (prov.models.is_empty() && prov.default_model.trim().is_empty())
+                    || prov.default_model.eq_ignore_ascii_case(trimmed)
+                    || prov.models.iter().any(|m| m.eq_ignore_ascii_case(trimmed))
+                    || prov
+                        .preset_id
+                        .as_deref()
+                        .and_then(|pid| state.presets.iter().find(|pr| pr.id == pid))
+                        .is_some_and(|pr| {
+                            pr.default_model.eq_ignore_ascii_case(trimmed)
+                                || pr
+                                    .suggested_models
+                                    .iter()
+                                    .any(|m| m.eq_ignore_ascii_case(trimmed))
+                        }));
+            if !valid {
+                state.active_model = if !prov.default_model.trim().is_empty() {
+                    prov.default_model.trim().to_string()
+                } else {
+                    prov.models.first().cloned().unwrap_or_default()
+                };
+            }
+            return;
+        }
+    }
+
+    // 3. If active_provider already matches a usable local subscription, ensure its model is valid.
+    if let Some(sub) = usable_locals.iter().copied().find(|s| s.id == active_pid) {
+        if !model_belongs_to_subscription(sub, &state.active_model) {
+            state.active_model = default_model_for_subscription(sub);
+        }
+        state.needs_provider_selection = false;
+        return;
+    }
+
+    // 4. Otherwise auto-select the best usable local subscription (preferring default_provider_key),
+    //    or fall back to the first usable custom provider.
+    let def_key = default_provider_key.trim().to_ascii_lowercase();
+    let best_local = (!def_key.is_empty() && def_key != "custom")
+        .then(|| {
+            usable_locals.iter().copied().find(|s| {
+                crate::views::settings::sections::openbot_providers_catalog::canonical_builtin_provider_id(&s.kind)
+                    == Some(def_key.as_str())
+            })
+        })
+        .flatten()
+        .or_else(|| usable_locals.first().copied());
+
+    if let Some(sub) = best_local {
+        state.active_provider = sub.id.clone();
+        if !model_belongs_to_subscription(sub, &state.active_model) {
+            state.active_model = default_model_for_subscription(sub);
+        }
+        state.needs_provider_selection = false;
+        return;
+    }
+
+    if let Some(prov) = usable_customs.first().copied() {
+        state.active_provider = prov.provider_id.clone();
+        state.active_model = if !prov.default_model.trim().is_empty() {
+            prov.default_model.trim().to_string()
+        } else {
+            prov.models.first().cloned().unwrap_or_default()
+        };
+        state.needs_provider_selection = false;
+        return;
+    }
+
+    // 5. No usable local subscription or custom provider exists.
+    let allow_local_hermes =
+        active_pid == "local_hermes" && state.allow_local_fallback && !state.needs_provider_selection;
+    if !allow_local_hermes {
+        state.active_provider.clear();
+        state.active_model.clear();
+        state.needs_provider_selection = true;
+    }
 }
 
 async fn http_fetch_subscriptions(
@@ -405,6 +563,16 @@ impl AppShell {
         };
 
         if let Some(pid) = target_provider_id {
+            self.magpie_local.active_local_provider_id = None;
+            self.magpie_local.active_local_model = None;
+            if self.magpie_local.provider_prefs.active_subscription_id.is_some()
+                || self.magpie_local.provider_prefs.active_model.is_some()
+            {
+                self.magpie_local.provider_prefs.active_subscription_id = None;
+                self.magpie_local.provider_prefs.active_model = None;
+                let data_dir = self.openbot_data_dir();
+                let _ = self.magpie_local.provider_prefs.save(&data_dir);
+            }
             let req = MagpieSaveProviderRequest {
                 provider_id: Some(pid),
                 default_model: Some(trimmed.clone()),
@@ -445,7 +613,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let base_url = self.client.http_client.base_url.clone();
-        let state = sanitize_remote_magpie_state(&base_url, state);
+        let mut state = sanitize_remote_magpie_state(&base_url, state);
         let _ = subs;
         self.magpie_local.server_subscriptions.clear();
         let subs: Option<Vec<SubscriptionAccountDto>> = Some(Vec::new());
@@ -494,6 +662,27 @@ impl AppShell {
             }
         }
         self.sync_local_health_to_fabushi();
+        let pre_local_dtos = self
+            .magpie_local
+            .cached_dtos(Some(state.active_provider.as_str()));
+        let pref_local_pid = self
+            .magpie_local
+            .active_local_provider_id
+            .clone()
+            .or_else(|| self.magpie_local.provider_prefs.active_subscription_id.clone());
+        let pref_local_model = self
+            .magpie_local
+            .active_local_model
+            .clone()
+            .or_else(|| self.magpie_local.provider_prefs.active_model.clone());
+        let default_prov_key = self.magpie_local.provider_prefs.default_provider.clone();
+        reconcile_magpie_state_with_local_providers(
+            &mut state,
+            &pre_local_dtos,
+            pref_local_pid.as_deref(),
+            pref_local_model.as_deref(),
+            &default_prov_key,
+        );
         let lang = self.active_lang_id().to_string();
         let (summary, needs_sel) = summarize_magpie_for_main(&state, &lang);
         let local_dtos = self
@@ -1228,40 +1417,61 @@ impl AppShell {
                 let lang = shell.active_lang_id().to_string();
                 match act_res {
                     Ok(resp) => {
+                        let activated_pid = resp.active_provider_id.clone();
+                        let activated_model = resp.active_model.clone();
+                        shell.magpie_local.active_local_provider_id = Some(activated_pid.clone());
+                        shell.magpie_local.active_local_model =
+                            (!activated_model.trim().is_empty()).then(|| activated_model.clone());
+                        shell.magpie_local.provider_prefs.active_subscription_id =
+                            Some(activated_pid.clone());
+                        shell.magpie_local.provider_prefs.active_model =
+                            (!activated_model.trim().is_empty()).then(|| activated_model.clone());
+                        let data_dir = shell.openbot_data_dir();
+                        let _ = shell.magpie_local.provider_prefs.save(&data_dir);
+
                         let display_name = shell
                             .magpie_local
                             .discovered_items
                             .iter()
-                            .find(|i| i.account.id == resp.active_provider_id)
+                            .find(|i| i.account.id == activated_pid)
                             .map(|i| i.account.label.clone())
                             .or_else(|| {
                                 resp.state.as_ref().and_then(|st| {
                                     st.providers
                                         .iter()
-                                        .find(|p| p.provider_id == resp.active_provider_id)
+                                        .find(|p| p.provider_id == activated_pid)
                                         .map(|p| p.name.clone())
                                 })
                             })
-                            .unwrap_or_else(|| resp.active_provider_id.clone());
+                            .unwrap_or_else(|| activated_pid.clone());
                         let toast = if lang.starts_with("zh") {
                             format!(
                                 "已成功激活「{}」为主要模型供应商 (模型: {})",
-                                display_name, resp.active_model
+                                display_name, activated_model
                             )
                         } else {
                             format!(
                                 "Activated \"{}\" as primary provider ({})",
-                                display_name, resp.active_model
+                                display_name, activated_model
                             )
                         };
-                        if let Some(state) = resp.state {
-                            let subs = subs_res.ok();
-                            shell.apply_magpie_state_and_subscriptions_to_views(state, subs, cx);
-                        }
+                        let state_to_apply = resp.state.unwrap_or_else(|| {
+                            shell
+                                .magpie_local
+                                .latest_state
+                                .clone()
+                                .unwrap_or_default()
+                        });
+                        let subs = subs_res.ok();
+                        shell.apply_magpie_state_and_subscriptions_to_views(
+                            state_to_apply,
+                            subs,
+                            cx,
+                        );
                         if resp.used_legacy_fallback {
                             shell.schedule_legacy_token_keepalive(
-                                resp.active_provider_id,
-                                Some(resp.active_model),
+                                activated_pid,
+                                Some(activated_model),
                                 cx,
                             );
                         }
@@ -2588,6 +2798,12 @@ impl AppShell {
                 let data_dir = self.openbot_data_dir();
                 let pid = provider_id.trim().to_ascii_lowercase();
                 self.magpie_local.provider_prefs.default_provider = pid.clone();
+                if pid == "custom" {
+                    self.magpie_local.active_local_provider_id = None;
+                    self.magpie_local.active_local_model = None;
+                    self.magpie_local.provider_prefs.active_subscription_id = None;
+                    self.magpie_local.provider_prefs.active_model = None;
+                }
                 let _ = self.magpie_local.provider_prefs.save(&data_dir);
                 self.sync_openbot_provider_stores_to_views(cx);
                 // Also activate matching local subscription or custom provider when present
@@ -2692,8 +2908,19 @@ impl AppShell {
                     }
                 }
                 shell.magpie_local.model_visibility = vis;
+                if shell.magpie_local.active_local_provider_id.is_none() {
+                    shell.magpie_local.active_local_provider_id =
+                        prefs.active_subscription_id.clone();
+                }
+                if shell.magpie_local.active_local_model.is_none() {
+                    shell.magpie_local.active_local_model = prefs.active_model.clone();
+                }
                 shell.magpie_local.provider_prefs = prefs;
-                shell.sync_openbot_provider_stores_to_views(cx);
+                if let Some(latest) = shell.magpie_local.latest_state.clone() {
+                    shell.apply_magpie_state_to_views(latest, cx);
+                } else {
+                    shell.sync_openbot_provider_stores_to_views(cx);
+                }
             });
         })
         .detach();
@@ -3134,7 +3361,98 @@ mod sanitize_remote_magpie_state_tests {
             );
             assert_eq!(clean.providers.len(), 1);
             assert_eq!(clean.providers[0].provider_id, "custom-deepseek");
+            assert!(
+                clean.active_provider.is_empty(),
+                "stripped cloud subscription active_provider must be cleared"
+            );
+            assert!(
+                clean.active_model.is_empty(),
+                "stripped cloud subscription active_model must be cleared"
+            );
         }
+    }
+
+    #[std::prelude::v1::test]
+    fn sanitize_and_reconcile_replaces_stale_cloud_gemini_with_local_chatgpt_model() {
+        let remote_raw = MagpieStateDto {
+            active_provider: "magpie_provider:google-vertex".to_string(),
+            active_model: "gemini-2.5-flash".to_string(),
+            needs_provider_selection: false,
+            subscriptions: vec![MagpieSubscriptionDto {
+                id: "google_vertex:other-machine@gmail.com".to_string(),
+                kind: "google_vertex".to_string(),
+                label: "Google Vertex AI".to_string(),
+                active: true,
+                default_model: Some("gemini-2.5-flash".to_string()),
+                ..Default::default()
+            }],
+            providers: vec![MagpieProviderDto {
+                provider_id: "magpie_provider:google-vertex".to_string(),
+                name: "Google Vertex AI".to_string(),
+                is_subscription: true,
+                default_model: "gemini-2.5-flash".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let mut clean = sanitize_remote_magpie_state("http://34.46.77.133:8080", remote_raw);
+        assert!(clean.active_provider.is_empty());
+        assert!(clean.active_model.is_empty());
+
+        let local_chatgpt = vec![SubscriptionAccountDto {
+            id: "codex:user@example.com".to_string(),
+            kind: "codex_chatgpt".to_string(),
+            label: "ChatGPT".to_string(),
+            models: vec![
+                "gpt-6.2-sol".to_string(),
+                "gpt-6.2-astra".to_string(),
+                "gpt-6.1-terra".to_string(),
+            ],
+            active: true,
+            usable: true,
+            ..Default::default()
+        }];
+
+        // Reconciling against verified local ChatGPT selects ChatGPT + gpt-6.2-sol (never gemini-2.5-flash).
+        reconcile_magpie_state_with_local_providers(&mut clean, &local_chatgpt, None, None, "codex");
+        assert_eq!(clean.active_provider, "codex:user@example.com");
+        assert_eq!(clean.active_model, "gpt-6.2-sol");
+        assert!(!clean.needs_provider_selection);
+
+        // Explicit local user preference survives subsequent remote refreshes.
+        let mut refreshed = sanitize_remote_magpie_state(
+            "http://34.46.77.133:8080",
+            MagpieStateDto {
+                active_provider: "magpie_provider:google-vertex".to_string(),
+                active_model: "gemini-2.5-flash".to_string(),
+                ..Default::default()
+            },
+        );
+        reconcile_magpie_state_with_local_providers(
+            &mut refreshed,
+            &local_chatgpt,
+            Some("codex:user@example.com"),
+            Some("gpt-6.2-astra"),
+            "codex",
+        );
+        assert_eq!(refreshed.active_provider, "codex:user@example.com");
+        assert_eq!(refreshed.active_model, "gpt-6.2-astra");
+        assert!(!refreshed.needs_provider_selection);
+
+        // With zero usable local or custom providers, needs_provider_selection becomes true and active_model is empty.
+        let mut empty_machine = sanitize_remote_magpie_state(
+            "http://34.46.77.133:8080",
+            MagpieStateDto {
+                active_provider: "magpie_provider:google-vertex".to_string(),
+                active_model: "gemini-2.5-flash".to_string(),
+                ..Default::default()
+            },
+        );
+        reconcile_magpie_state_with_local_providers(&mut empty_machine, &[], None, None, "");
+        assert!(empty_machine.needs_provider_selection);
+        assert!(empty_machine.active_provider.is_empty());
+        assert!(empty_machine.active_model.is_empty());
     }
 }
 

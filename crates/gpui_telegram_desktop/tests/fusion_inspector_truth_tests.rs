@@ -114,6 +114,7 @@ fn set_peer_clears_prior_peer_facts_on_selection_change_and_preserves_same_peer_
         color: 0x2AABEE,
         role: "Owner".to_string(),
         is_online: true,
+        ..Default::default()
     });
     inspector.members.search_query = "Alice".to_string();
     inspector.shared_media.active_subtab = SharedMediaSubTab::Files;

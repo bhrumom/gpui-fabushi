@@ -269,14 +269,20 @@ pub fn render_autocomplete_popup<V: 'static>(
                     .child(openbot_stage_icon(OpenBotStageIcon::UsersRound, 11.5, ob.text_primary()))
                     .into_any_element()
             } else if m.is_bot && is_apple {
-                render_plush_bot_avatar(
-                    &m.name,
-                    None,
-                    None,
-                    None,
+                let seed = m
+                    .avatar_seed
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&m.name);
+                crate::components::avatar::render_canonical_bot_avatar(
+                    seed,
+                    m.avatar_shape.as_deref(),
+                    m.avatar_color.as_deref(),
                     18.0,
                     openbot_contracts::avatar::AvatarMood::Idle,
                     None,
+                    is_dark,
                 )
                 .into_any_element()
             } else if m.is_bot {

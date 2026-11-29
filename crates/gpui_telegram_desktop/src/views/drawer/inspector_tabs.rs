@@ -29,7 +29,7 @@ pub enum SharedMediaSubTab {
     Music,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberItem {
     pub id: u64,
     pub name: String,
@@ -37,6 +37,14 @@ pub struct MemberItem {
     pub color: u32,
     pub role: String,
     pub is_online: bool,
+    #[serde(default)]
+    pub is_bot: bool,
+    #[serde(default)]
+    pub avatar_seed: Option<String>,
+    #[serde(default)]
+    pub avatar_shape: Option<String>,
+    #[serde(default)]
+    pub avatar_color: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -651,7 +659,7 @@ impl InspectorAiModelCatalog {
                         .flatten()
                 })
         };
-        let active_sub = active_sub_raw.filter(|s| s.is_selectable());
+        let mut active_sub = active_sub_raw.filter(|s| s.is_selectable());
 
         let active_prov_raw = if state.needs_provider_selection {
             None
@@ -662,7 +670,7 @@ impl InspectorAiModelCatalog {
                 .find(|p| !active_pid_raw.is_empty() && p.provider_id == active_pid_raw)
                 .or_else(|| state.providers.iter().find(|p| p.is_active && p.is_selectable()))
         };
-        let active_prov = active_prov_raw.filter(|p| p.is_selectable());
+        let mut active_prov = active_prov_raw.filter(|p| p.is_selectable());
 
         let active_explicitly_unavailable = !active_pid_raw.is_empty()
             && active_pid_raw != "local_hermes"
@@ -673,15 +681,65 @@ impl InspectorAiModelCatalog {
             && state.allow_local_fallback
             && !state.needs_provider_selection;
 
+        // If `state.active_provider` pointed to a stripped cloud-synced subscription or disappeared
+        // provider while usable local subscriptions or custom providers exist, automatically fall
+        // back to a usable local/custom provider rather than leaking a dead cloud model (e.g.
+        // `gemini-2.5-flash` when only local ChatGPT is available).
+        let mut used_fallback_provider = false;
+        if !state.needs_provider_selection
+            && !active_explicitly_unavailable
+            && active_sub.is_none()
+            && active_prov.is_none()
+            && !allow_local
+        {
+            if let Some(fallback_sub) = merged_subs
+                .iter()
+                .find(|s| s.active && s.is_selectable())
+                .or_else(|| merged_subs.iter().find(|s| s.is_selectable()))
+            {
+                active_sub = Some(fallback_sub);
+                used_fallback_provider = true;
+            } else if let Some(fallback_prov) = state
+                .providers
+                .iter()
+                .find(|p| p.provider_id != "local_hermes" && p.is_selectable())
+            {
+                active_prov = Some(fallback_prov);
+                used_fallback_provider = true;
+            }
+        }
+
+        let lower_pid = active_pid_raw.to_ascii_lowercase();
+        let active_pid_is_stripped_sub = lower_pid.starts_with("codex:")
+            || lower_pid.starts_with("magpie_codex:")
+            || lower_pid.starts_with("claude_code:")
+            || lower_pid.starts_with("claude:")
+            || lower_pid.starts_with("google_vertex:")
+            || lower_pid.starts_with("gemini:")
+            || lower_pid.starts_with("magpie_gemini:")
+            || lower_pid.starts_with("antigravity:")
+            || lower_pid.starts_with("github_copilot:")
+            || lower_pid.starts_with("grok:")
+            || lower_pid.starts_with("magpie_provider:google-vertex")
+            || lower_pid.starts_with("magpie_provider:codex")
+            || lower_pid.starts_with("magpie_provider:gemini");
+
         let effective_needs_selection = state.needs_provider_selection
             || active_explicitly_unavailable
             || (active_sub.is_none()
                 && active_prov.is_none()
                 && !allow_local
-                && (active_pid_raw.is_empty() || active_pid_raw == "local_hermes"));
+                && (active_pid_raw.is_empty()
+                    || active_pid_raw == "local_hermes"
+                    || active_pid_is_stripped_sub));
 
         let active_provider_id = if effective_needs_selection {
             String::new()
+        } else if used_fallback_provider {
+            active_sub
+                .map(|s| s.id.clone())
+                .or_else(|| active_prov.map(|p| p.provider_id.clone()))
+                .unwrap_or_default()
         } else if !active_pid_raw.is_empty() {
             active_pid_raw.to_string()
         } else if let Some(sub) = active_sub {
@@ -709,9 +767,49 @@ impl InspectorAiModelCatalog {
             String::new()
         };
 
+        // Ensure `state.active_model` actually belongs to the resolved active provider/subscription
+        // (or is a routing group) so a stale model from a removed provider never leaks into UI.
+        let state_model_matches_active_provider = {
+            let trimmed = state.active_model.trim();
+            if !Self::is_usable_model(trimmed, allow_local) {
+                false
+            } else if trimmed.starts_with("group/") {
+                true
+            } else if used_fallback_provider {
+                active_sub.is_some_and(|s| {
+                    s.models.iter().any(|m| m.eq_ignore_ascii_case(trimmed))
+                }) || active_prov.is_some_and(|p| {
+                    p.default_model.eq_ignore_ascii_case(trimmed)
+                        || p.models.iter().any(|m| m.eq_ignore_ascii_case(trimmed))
+                })
+            } else if let Some(sub) = active_sub {
+                sub.models.is_empty()
+                    || sub.models.iter().any(|m| m.eq_ignore_ascii_case(trimmed))
+            } else if let Some(prov) = active_prov {
+                let has_explicit_models =
+                    !prov.models.is_empty() || !prov.default_model.trim().is_empty();
+                !has_explicit_models
+                    || prov.default_model.eq_ignore_ascii_case(trimmed)
+                    || prov.models.iter().any(|m| m.eq_ignore_ascii_case(trimmed))
+                    || prov
+                        .preset_id
+                        .as_deref()
+                        .and_then(|pid| state.presets.iter().find(|pr| pr.id == pid))
+                        .is_some_and(|pr| {
+                            pr.default_model.eq_ignore_ascii_case(trimmed)
+                                || pr
+                                    .suggested_models
+                                    .iter()
+                                    .any(|m| m.eq_ignore_ascii_case(trimmed))
+                        })
+            } else {
+                true
+            }
+        };
+
         let active_model = if effective_needs_selection {
             String::new()
-        } else if Self::is_usable_model(&state.active_model, allow_local) {
+        } else if state_model_matches_active_provider {
             state.active_model.trim().to_string()
         } else if let Some(m) = active_prov
             .map(|p| p.default_model.trim())
@@ -720,6 +818,10 @@ impl InspectorAiModelCatalog {
             m.to_string()
         } else if let Some(m) = active_sub
             .and_then(|s| s.models.iter().find(|m| Self::is_usable_model(m, allow_local)))
+        {
+            m.trim().to_string()
+        } else if let Some(m) = active_prov
+            .and_then(|p| p.models.iter().find(|m| Self::is_usable_model(m, allow_local)))
         {
             m.trim().to_string()
         } else {

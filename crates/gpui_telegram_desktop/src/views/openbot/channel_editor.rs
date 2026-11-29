@@ -2244,6 +2244,7 @@ pub struct ChannelCreateMemberCandidate {
     pub description: String,
     pub is_bot: bool,
     pub avatar_seed: Option<String>,
+    pub avatar_shape: Option<String>,
     pub avatar_hue: Option<AvatarHue>,
     pub avatar_color: Option<String>,
     pub avatar_url: Option<String>,
@@ -2321,8 +2322,18 @@ impl ChannelCreateDialogModal {
         std::mem::take(&mut self.pending_close)
     }
 
+    fn effective_name_with_preedit(&self) -> String {
+        if self.active_field == ChannelCreateInputField::Name {
+            if let Some(pre) = self.ime.ime_preedit.as_deref().filter(|s| !s.is_empty()) {
+                return format!("{}{}", self.name, pre);
+            }
+        }
+        self.name.clone()
+    }
+
     pub fn can_submit(&self) -> bool {
-        let trimmed = self.name.trim();
+        let effective = self.effective_name_with_preedit();
+        let trimmed = effective.trim();
         !trimmed.is_empty()
             && utf16_len(trimmed) <= CHANNEL_NAME_MAX_LEN
             && !self.selected_ids.is_empty()
@@ -2361,6 +2372,11 @@ impl ChannelCreateDialogModal {
     }
 
     pub fn try_submit(&mut self, cx: &mut Context<Self>) {
+        if self.active_field == ChannelCreateInputField::Name {
+            if let Some(pre) = self.ime.ime_preedit.take().filter(|s| !s.is_empty()) {
+                self.insert_committed_text(&pre, cx);
+            }
+        }
         let trimmed = self.name.trim();
         if trimmed.is_empty() {
             self.validation_error = Some(
@@ -2470,7 +2486,7 @@ impl ChannelCreateDialogModal {
         }
     }
 
-    fn insert_committed_text(&mut self, raw: &str, cx: &mut Context<Self>) {
+    pub fn insert_committed_text(&mut self, raw: &str, cx: &mut Context<Self>) {
         let clean = crate::components::ui::sanitize_paste_text(raw, false);
         if clean.is_empty() {
             return;
@@ -2492,6 +2508,79 @@ impl ChannelCreateDialogModal {
 }
 
 impl ChannelCreateDialogModal {
+    /// Window-level key handler wired to `.on_key_down(...)` so GPUI's native macOS
+    /// `NSTextInputClient` / Linux IME routes printable characters (including Chinese Pinyin)
+    /// cleanly through `EntityInputHandler` without being swallowed by `cx.stop_propagation()`.
+    pub fn handle_window_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        let cmd = mods.platform || mods.control;
+
+        if cmd && !mods.shift && !mods.alt && key.eq_ignore_ascii_case("v") {
+            cx.stop_propagation();
+            self.ime.clear_ime_state();
+            if let Some(clip) = cx.read_from_clipboard() {
+                if let Some(text) = clip.text() {
+                    self.insert_committed_text(&text, cx);
+                }
+            }
+            return;
+        }
+        if cmd && !mods.shift && !mods.alt && (key.eq_ignore_ascii_case("backspace") || key.eq_ignore_ascii_case("u")) {
+            cx.stop_propagation();
+            self.ime.clear_ime_state();
+            self.active_text_mut().clear();
+            self.validation_error = None;
+            cx.notify();
+            return;
+        }
+
+        // While the OS IME is actively composing preedit (e.g. macOS Pinyin candidate bar),
+        // let all non-Cmd keys (Backspace, Space, digits, arrows, Enter, Escape, letters)
+        // pass through to `NSTextInputClient::interpretKeyEvents:`.
+        if self.ime.has_preedit() {
+            return;
+        }
+
+        if key.eq_ignore_ascii_case("escape") {
+            cx.stop_propagation();
+            self.request_close(cx);
+            return;
+        }
+        if key.eq_ignore_ascii_case("tab") {
+            cx.stop_propagation();
+            self.ime.clear_ime_state();
+            self.active_field = match self.active_field {
+                ChannelCreateInputField::Name => ChannelCreateInputField::MemberSearch,
+                ChannelCreateInputField::MemberSearch => ChannelCreateInputField::Name,
+            };
+            cx.notify();
+            return;
+        }
+        if key.eq_ignore_ascii_case("enter") {
+            cx.stop_propagation();
+            if self.ime.take_just_committed() {
+                return;
+            }
+            self.try_submit(cx);
+            return;
+        }
+        if key.eq_ignore_ascii_case("backspace") {
+            cx.stop_propagation();
+            if mods.alt {
+                crate::components::ui::delete_prev_word(self.active_text_mut());
+            } else {
+                self.active_text_mut().pop();
+            }
+            self.validation_error = None;
+            cx.notify();
+        }
+        // Printable characters (`space`, `key_char`) are intentionally NOT stopped here so
+        // GPUI routes both ASCII (`insertText:`) and CJK Pinyin (`setMarkedText:`) through
+        // `EntityInputHandler`.
+    }
+
+    /// Synthetic/test key handler (for unit tests without OS `NSTextInputClient`).
     pub fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
@@ -2518,6 +2607,9 @@ impl ChannelCreateDialogModal {
                 if let Some(p) = self.ime.ime_preedit.take().filter(|s| !s.is_empty()) {
                     self.insert_committed_text(&p, cx);
                 }
+                return;
+            }
+            if self.ime.take_just_committed() {
                 return;
             }
             if self.can_submit() {
@@ -2645,12 +2737,13 @@ impl EntityInputHandler for ChannelCreateDialogModal {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(committed) = self.ime.handle_replace_and_mark(new_text) {
-            self.insert_committed_text(&committed, cx);
-            self.ime.mark_ime_committed();
+        if new_text.is_empty() {
+            self.ime.clear_ime_state();
         } else {
-            cx.notify();
+            self.ime.ime_preedit = Some(new_text.to_string());
+            self.ime.clear_commit_fence();
         }
+        cx.notify();
     }
 
     fn bounds_for_range(
@@ -2666,14 +2759,14 @@ impl EntityInputHandler for ChannelCreateDialogModal {
                 .ime_preedit
                 .as_deref()
                 .map_or(0, |p| p.chars().count());
-        let caret_x = element_bounds.origin.x + px(24.0 + (chars as f32 * 8.0).min(240.0));
+        let caret_x = element_bounds.origin.x + px(28.0 + (chars as f32 * 8.5).min(280.0));
         let y_off = match self.active_field {
-            ChannelCreateInputField::Name => 92.0,
-            ChannelCreateInputField::MemberSearch => 176.0,
+            ChannelCreateInputField::Name => 112.0,
+            ChannelCreateInputField::MemberSearch => 188.0,
         };
         Some(Bounds::new(
             point(caret_x, element_bounds.origin.y + px(y_off)),
-            size(px(2.0), px(20.0)),
+            size(px(2.0), px(22.0)),
         ))
     }
 
@@ -2724,18 +2817,20 @@ impl Render for ChannelCreateDialogModal {
         .inset_0()
         .size_full();
 
-        let preedit = self.ime.ime_preedit.as_deref().unwrap_or("");
+        let preedit = self.ime.ime_preedit.clone().unwrap_or_default();
         let name_focused = self.active_field == ChannelCreateInputField::Name;
         let search_focused = self.active_field == ChannelCreateInputField::MemberSearch;
-        let name_display = if name_focused && !preedit.is_empty() {
-            format!("{}{}", self.name, preedit)
+        let name_base = self.name.clone();
+        let name_preedit = if name_focused {
+            preedit.clone()
         } else {
-            self.name.clone()
+            String::new()
         };
-        let search_display = if search_focused && !preedit.is_empty() {
-            format!("{}{}", self.search_query, preedit)
+        let search_base = self.search_query.clone();
+        let search_preedit = if search_focused {
+            preedit
         } else {
-            self.search_query.clone()
+            String::new()
         };
 
         let filtered: Vec<ChannelCreateMemberCandidate> =
@@ -2774,14 +2869,19 @@ impl Render for ChannelCreateDialogModal {
                 let is_checked = self.selected_ids.iter().any(|s| s == &cand.id);
                 let cid = cand.id.clone();
                 let avatar_el: AnyElement = if cand.is_bot {
-                    crate::components::avatar::render_plush_bot_avatar(
-                        cand.avatar_seed.as_deref().unwrap_or(&cand.name),
-                        None,
-                        cand.avatar_hue,
-                        cand.avatar_color.as_deref(),
+                    let seed = cand.avatar_seed.as_deref().unwrap_or(&cand.name);
+                    let color_hint = cand.avatar_color.clone().or_else(|| {
+                        cand.avatar_hue
+                            .map(|h| avatar_head_color(seed, Some(h), None))
+                    });
+                    crate::components::avatar::render_canonical_bot_avatar(
+                        seed,
+                        cand.avatar_shape.as_deref(),
+                        color_hint.as_deref(),
                         24.0,
                         AvatarMood::Idle,
                         None,
+                        is_dark,
                     )
                     .into_any_element()
                 } else {
@@ -2897,13 +2997,15 @@ impl Render for ChannelCreateDialogModal {
         }
 
         let mut editor_state = ChannelEditorState::new_create();
-        editor_state.name = self.name.clone();
+        editor_state.name = self.effective_name_with_preedit();
         editor_state.members = self.selected_ids.clone();
         let dlg_layout = editor_state.create_dialog_layout(&ob);
         let card_surface = rgb(crate::views::content_hub::apple_primitives::parse_hex_color(
             &dlg_layout.surface_hex,
             0x212121,
         ));
+        let name_empty = name_base.is_empty() && name_preedit.is_empty();
+        let search_empty = search_base.is_empty() && search_preedit.is_empty();
         let card = div()
             .id("openbot-channel-create-dialog-card")
             .relative()
@@ -3007,37 +3109,68 @@ impl Render for ChannelCreateDialogModal {
                                         MouseButton::Left,
                                         cx.listener(|this, _, window, cx| {
                                             cx.stop_propagation();
-                                            this.ime.clear_ime_state();
-                                            this.active_field = ChannelCreateInputField::Name;
+                                            if this.active_field != ChannelCreateInputField::Name {
+                                                this.ime.clear_ime_state();
+                                                this.active_field = ChannelCreateInputField::Name;
+                                            }
                                             window.focus(&this.focus_handle);
                                             cx.notify();
                                         }),
                                     )
-                                    .child(
+                                    .child(if name_empty {
                                         div()
                                             .flex_1()
                                             .min_w(px(0.0))
                                             .overflow_hidden()
                                             .whitespace_nowrap()
-                                            .text_ellipsis()
+                                            .flex()
+                                            .items_center()
                                             .text_size(px(14.0))
-                                            .text_color(if name_display.is_empty() {
-                                                ob.text_dim()
-                                            } else {
-                                                ob.text_primary()
+                                            .text_color(ob.text_dim())
+                                            .when(name_focused, |el| {
+                                                el.child(
+                                                    div()
+                                                        .w(px(1.5))
+                                                        .h(px(16.0))
+                                                        .mr(px(2.0))
+                                                        .bg(ob.text_primary()),
+                                                )
                                             })
-                                            .child(if name_display.is_empty() {
-                                                if is_zh {
-                                                    "例如：产品设计讨论组".to_string()
-                                                } else {
-                                                    "e.g. Design Sync".to_string()
-                                                }
-                                            } else if name_focused {
-                                                format!("{}|", name_display)
+                                            .child(if is_zh {
+                                                "例如：产品设计讨论组"
                                             } else {
-                                                name_display
-                                            }),
-                                    ),
+                                                "e.g. Design Sync"
+                                            })
+                                    } else {
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(14.0))
+                                            .text_color(ob.text_primary())
+                                            .when(!name_base.is_empty(), |el| el.child(name_base))
+                                            .when(!name_preedit.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .border_b_1()
+                                                        .border_color(ob.text_primary())
+                                                        .text_color(ob.text_secondary())
+                                                        .child(name_preedit),
+                                                )
+                                            })
+                                            .when(name_focused, |el| {
+                                                el.child(
+                                                    div()
+                                                        .w(px(1.5))
+                                                        .h(px(16.0))
+                                                        .ml(px(1.0))
+                                                        .bg(ob.text_primary()),
+                                                )
+                                            })
+                                    }),
                             ),
                     )
                     .child(
@@ -3087,8 +3220,10 @@ impl Render for ChannelCreateDialogModal {
                                         MouseButton::Left,
                                         cx.listener(|this, _, window, cx| {
                                             cx.stop_propagation();
-                                            this.ime.clear_ime_state();
-                                            this.active_field = ChannelCreateInputField::MemberSearch;
+                                            if this.active_field != ChannelCreateInputField::MemberSearch {
+                                                this.ime.clear_ime_state();
+                                                this.active_field = ChannelCreateInputField::MemberSearch;
+                                            }
                                             window.focus(&this.focus_handle);
                                             cx.notify();
                                         }),
@@ -3098,31 +3233,60 @@ impl Render for ChannelCreateDialogModal {
                                         14.0,
                                         ob.text_muted(),
                                     ))
-                                    .child(
+                                    .child(if search_empty {
                                         div()
                                             .flex_1()
                                             .min_w(px(0.0))
                                             .overflow_hidden()
                                             .whitespace_nowrap()
-                                            .text_ellipsis()
+                                            .flex()
+                                            .items_center()
                                             .text_size(px(13.0))
-                                            .text_color(if search_display.is_empty() {
-                                                ob.text_dim()
-                                            } else {
-                                                ob.text_primary()
+                                            .text_color(ob.text_dim())
+                                            .when(search_focused, |el| {
+                                                el.child(
+                                                    div()
+                                                        .w(px(1.5))
+                                                        .h(px(15.0))
+                                                        .mr(px(2.0))
+                                                        .bg(ob.text_primary()),
+                                                )
                                             })
-                                            .child(if search_display.is_empty() {
-                                                if is_zh {
-                                                    "搜索助手或联系人…".to_string()
-                                                } else {
-                                                    "Search agents or contacts…".to_string()
-                                                }
-                                            } else if search_focused {
-                                                format!("{}|", search_display)
+                                            .child(if is_zh {
+                                                "搜索助手或联系人…"
                                             } else {
-                                                search_display
-                                            }),
-                                    ),
+                                                "Search agents or contacts…"
+                                            })
+                                    } else {
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(13.0))
+                                            .text_color(ob.text_primary())
+                                            .when(!search_base.is_empty(), |el| el.child(search_base))
+                                            .when(!search_preedit.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .border_b_1()
+                                                        .border_color(ob.text_primary())
+                                                        .text_color(ob.text_secondary())
+                                                        .child(search_preedit),
+                                                )
+                                            })
+                                            .when(search_focused, |el| {
+                                                el.child(
+                                                    div()
+                                                        .w(px(1.5))
+                                                        .h(px(15.0))
+                                                        .ml(px(1.0))
+                                                        .bg(ob.text_primary()),
+                                                )
+                                            })
+                                    }),
                             )
                             .child(list),
                     ),
@@ -3165,16 +3329,16 @@ impl Render for ChannelCreateDialogModal {
                             .px(px(16.0))
                             .rounded(px(8.0))
                             .bg(ob.surface_light())
+                            .cursor_pointer()
                             .when(!can_submit, |el| el.opacity(0.45))
-                            .when(can_submit, |el| {
-                                el.cursor_pointer().hover(|s| s.opacity(0.88)).on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.try_submit(cx);
-                                    }),
-                                )
-                            })
+                            .when(can_submit, |el| el.hover(|s| s.opacity(0.88)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.try_submit(cx);
+                                }),
+                            )
                             .flex()
                             .items_center()
                             .text_size(px(13.0))
@@ -3189,7 +3353,7 @@ impl Render for ChannelCreateDialogModal {
             .track_focus(&self.focus_handle)
             .key_context("ChannelCreateDialogModal")
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                this.handle_key_down(event, cx);
+                this.handle_window_key_down(event, cx);
             }))
             .absolute()
             .inset_0()

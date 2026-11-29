@@ -1014,6 +1014,14 @@ pub struct ChatMemberDetail {
     pub admin_rights: u32,
     pub banned_rights: u32,
     pub joined_at_ms: i64,
+    #[serde(default)]
+    pub is_bot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_shape: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_color: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

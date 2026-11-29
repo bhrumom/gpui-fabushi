@@ -1239,6 +1239,12 @@ pub struct LocalProviderPrefsStore {
     /// Optional API key saved on built-in providers (`codex`, `claude`, `antigravity`, `opencode`, `muse`).
     #[serde(default)]
     pub provider_api_keys: BTreeMap<String, String>,
+    /// Locally active subscription ID (e.g. `codex:...`) selected on this desktop machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_subscription_id: Option<String>,
+    /// Locally active model ID (e.g. `gpt-6.2-sol`) selected on this desktop machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_model: Option<String>,
 }
 
 fn default_provider_key() -> String {
@@ -1251,6 +1257,8 @@ impl Default for LocalProviderPrefsStore {
             default_provider: default_provider_key(),
             disabled_providers: BTreeSet::new(),
             provider_api_keys: BTreeMap::new(),
+            active_subscription_id: None,
+            active_model: None,
         }
     }
 }

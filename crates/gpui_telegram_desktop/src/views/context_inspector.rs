@@ -426,8 +426,8 @@ impl ContextInspector {
             is_blocked: false,
         };
         s.members.members = vec![
-            MemberItem { id: 1, name: "Alice Smith".into(), initials: "AS".into(), color: 0x2AABEE, role: "Owner".into(), is_online: true },
-            MemberItem { id: 2, name: "Bob Builder".into(), initials: "BB".into(), color: 0x9B59B6, role: "Admin".into(), is_online: false },
+            MemberItem { id: 1, name: "Alice Smith".into(), initials: "AS".into(), color: 0x2AABEE, role: "Owner".into(), is_online: true, ..Default::default() },
+            MemberItem { id: 2, name: "Bob Builder".into(), initials: "BB".into(), color: 0x9B59B6, role: "Admin".into(), is_online: false, ..Default::default() },
         ];
         s.settings.e2ee_fingerprint = "🔐 🌟 🚀 ⚡".into();
         s.channel_boosts_current = 24;

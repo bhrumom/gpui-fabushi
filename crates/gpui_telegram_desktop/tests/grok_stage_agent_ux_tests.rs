@@ -72,6 +72,7 @@ fn make_member(user_id: u64, role: &str) -> ChatMemberItem {
         admin_rights: 0,
         permissions_bitmask: 0,
         joined_at_ms: 0,
+        ..Default::default()
     }
 }
 

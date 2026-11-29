@@ -5758,7 +5758,7 @@ pub async fn fabushi_bots_create(
         &bot.display_name,
         Some(&bot.ai_persona),
         Some(&bot.ai_persona),
-        req.preferred_model.as_deref(),
+        effective_pref_model.as_deref(),
         None,
     );
     let inst = provision_fabushi_bot_with_host(&state.db, &state.fabushi_bots, &bot);

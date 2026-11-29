@@ -193,40 +193,146 @@ impl AppShell {
                 if !fence.is_valid(shell) {
                     return;
                 }
-                if let Ok(resp) = res {
-                    let server_chat_id = resp.chat_id.max(0) as u64;
-                    let mut selected_peer: Option<DialogItemModel> = None;
-                    shell.sidebar.update(cx, |sb, sb_cx| {
-                        sb.group_chat_ids.remove(&local_dialog_id);
-                        sb.group_chat_ids.insert(server_chat_id);
-                        if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == local_dialog_id) {
-                            d.id = server_chat_id;
-                            selected_peer = Some(d.clone());
-                        }
-                        if sb.active_chat_id == Some(local_dialog_id) {
+                let lang = shell.active_lang_id().to_string();
+                match res {
+                    Ok(resp) if resp.chat_id > 0 => {
+                        let server_chat_id = resp.chat_id as u64;
+                        let final_title = if resp.title.trim().is_empty() {
+                            title.clone()
+                        } else {
+                            resp.title.trim().to_string()
+                        };
+                        let mut selected_peer: Option<DialogItemModel> = None;
+                        let mut moved_briefs = None;
+                        shell.sidebar.update(cx, |sb, sb_cx| {
+                            sb.group_chat_ids.remove(&local_dialog_id);
+                            sb.group_chat_ids.insert(server_chat_id);
+                            if let Some(briefs) = sb.group_member_briefs.remove(&local_dialog_id) {
+                                moved_briefs = Some(briefs.clone());
+                                sb.group_member_briefs.insert(server_chat_id, briefs);
+                            }
+                            if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == local_dialog_id) {
+                                d.id = server_chat_id;
+                                d.peer_name = final_title.clone();
+                                d.last_message =
+                                    tr_str(&lang, "群聊已创建", "Channel created").to_string();
+                                selected_peer = Some(d.clone());
+                            } else if let Some(d) =
+                                sb.dialogs.iter_mut().find(|d| d.id == server_chat_id)
+                            {
+                                d.peer_name = final_title.clone();
+                                selected_peer = Some(d.clone());
+                            } else {
+                                let derived = derive_initials(&final_title);
+                                let initials = if derived.is_empty() {
+                                    "G".to_string()
+                                } else {
+                                    derived
+                                };
+                                let inserted = DialogItemModel {
+                                    id: server_chat_id,
+                                    peer_name: final_title.clone(),
+                                    avatar_initials: initials,
+                                    avatar_color:
+                                        crate::views::app_shell::shell_actions::peer_avatar_color(
+                                            server_chat_id,
+                                        ),
+                                    last_message:
+                                        tr_str(&lang, "群聊已创建", "Channel created").to_string(),
+                                    timestamp: tr_str(&lang, "刚刚", "Just now").to_string(),
+                                    unread_count: 0,
+                                    is_muted: false,
+                                    is_pinned: false,
+                                    is_online: false,
+                                    typing_indicator: None,
+                                    delivery_status:
+                                        crate::views::chat_sidebar::DialogDeliveryStatus::Read,
+                                    folder: "Groups".to_string(),
+                                };
+                                selected_peer = Some(inserted.clone());
+                                sb.dialogs.insert(0, inserted);
+                            }
                             sb.active_chat_id = Some(server_chat_id);
-                        }
-                        sb_cx.notify();
-                    });
-                    if let Some(d) = selected_peer {
-                        shell.stage.update(cx, |st, st_cx| {
-                            st.set_chat(
-                                server_chat_id,
-                                &d.peer_name,
-                                "group",
-                                &d.avatar_initials,
-                                d.avatar_color,
-                            );
-                            st.is_group_chat = true;
-                            st_cx.notify();
+                            sb.recompute_folder_badges();
+                            sb_cx.notify();
                         });
-                    }
-                    let _ = shell.client.subscribe_chat(server_chat_id as i64);
-                    shell.reconcile_chat_scoped_toasts(cx);
-                    if shell.stage.read(cx).active_chat_id == Some(server_chat_id) {
+                        if let Some(d) = selected_peer {
+                            shell.stage.update(cx, |st, st_cx| {
+                                st.set_chat(
+                                    server_chat_id,
+                                    &d.peer_name,
+                                    "group",
+                                    &d.avatar_initials,
+                                    d.avatar_color,
+                                );
+                                st.is_group_chat = true;
+                                if let Some(briefs) = moved_briefs {
+                                    st.set_group_member_briefs(briefs);
+                                }
+                                st_cx.notify();
+                            });
+                        }
+                        let _ = shell.client.subscribe_chat(server_chat_id as i64);
+                        shell.reconcile_chat_scoped_toasts(cx);
+                        shell.sync_selected_chat_inspector_and_stage(server_chat_id, cx);
                         shell.load_historical_messages(server_chat_id, cx);
+                        shell.refresh_chats(cx);
+                        shell.show_chat_toast(
+                            server_chat_id,
+                            format!(
+                                "{}: {}",
+                                tr_str(&lang, "已创建群聊", "Created channel"),
+                                final_title
+                            ),
+                            2400,
+                            cx,
+                        );
+                        cx.notify();
                     }
-                    cx.notify();
+                    Ok(_) => {
+                        shell.sidebar.update(cx, |sb, sb_cx| {
+                            sb.dialogs.retain(|d| d.id != local_dialog_id);
+                            sb.group_chat_ids.remove(&local_dialog_id);
+                            sb.group_member_briefs.remove(&local_dialog_id);
+                            if sb.active_chat_id == Some(local_dialog_id) {
+                                sb.active_chat_id = sb.dialogs.first().map(|d| d.id);
+                            }
+                            sb.recompute_folder_badges();
+                            sb_cx.notify();
+                        });
+                        shell.show_non_chat_toast(
+                            tr_str(
+                                &lang,
+                                "创建群聊失败：服务器未返回有效群聊 ID",
+                                "Failed to create channel: invalid server chat ID",
+                            )
+                            .to_string(),
+                            3200,
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        shell.sidebar.update(cx, |sb, sb_cx| {
+                            sb.dialogs.retain(|d| d.id != local_dialog_id);
+                            sb.group_chat_ids.remove(&local_dialog_id);
+                            sb.group_member_briefs.remove(&local_dialog_id);
+                            if sb.active_chat_id == Some(local_dialog_id) {
+                                sb.active_chat_id = sb.dialogs.first().map(|d| d.id);
+                            }
+                            sb.recompute_folder_badges();
+                            sb_cx.notify();
+                        });
+                        shell.show_non_chat_toast(
+                            format!(
+                                "{}: {err}",
+                                tr_str(&lang, "创建群聊失败", "Failed to create channel")
+                            ),
+                            3600,
+                            cx,
+                        );
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -408,6 +514,50 @@ impl AppShell {
                                             let cid = rc.chat_id as u64;
                                             if rc.is_bot {
                                                 sb.bot_ids.insert(cid);
+                                                let has_cloud_avatar = rc
+                                                    .peer_avatar_shape
+                                                    .as_deref()
+                                                    .is_some_and(|s| !s.trim().is_empty())
+                                                    || rc
+                                                        .peer_avatar_color
+                                                        .as_deref()
+                                                        .is_some_and(|c| !c.trim().is_empty());
+                                                if has_cloud_avatar {
+                                                    let prev_exec = sb
+                                                        .bot_grok_avatars
+                                                        .get(&cid)
+                                                        .map(|v| v.execution_state.clone())
+                                                        .unwrap_or_else(|| "idle".to_string());
+                                                    let agent_id = rc
+                                                        .peer_agent_id
+                                                        .as_deref()
+                                                        .map(str::trim)
+                                                        .filter(|s| !s.is_empty())
+                                                        .map(str::to_string)
+                                                        .unwrap_or_else(|| format!("bot-{cid}"));
+                                                    let shape = rc
+                                                        .peer_avatar_shape
+                                                        .clone()
+                                                        .unwrap_or_default();
+                                                    let color = rc
+                                                        .peer_avatar_color
+                                                        .clone()
+                                                        .unwrap_or_default();
+                                                    let color_rgb =
+                                                        crate::components::avatar::parse_fabushi_hex_color(&color)
+                                                            .unwrap_or(0x3B93F0);
+                                                    sb.bot_fabushi_visuals
+                                                        .insert(cid, (shape.clone(), color_rgb));
+                                                    sb.bot_grok_avatars.insert(
+                                                        cid,
+                                                        BotGrokAvatarVisual {
+                                                            agent_id,
+                                                            shape,
+                                                            color,
+                                                            execution_state: prev_exec,
+                                                        },
+                                                    );
+                                                }
                                             }
                                             if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == cid) {
                                                 d.is_pinned = rc.is_pinned;

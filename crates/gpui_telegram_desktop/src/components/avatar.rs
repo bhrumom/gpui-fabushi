@@ -268,6 +268,124 @@ pub fn render_plush_bot_avatar(
     )
 }
 
+/// Canonical renderer for a cloud-persisted Fabushi/OpenBot bot avatar given its
+/// `(seed / agent_id, raw_shape, raw_color)` — guarantees identical silhouette and color
+/// across Sidebar, Stage Header, Create Group Modal, Global Search, Mention Popup,
+/// Group Cluster, Message Bubbles, and Inspector Member Roster.
+pub fn render_canonical_bot_avatar(
+    seed: &str,
+    raw_shape: Option<&str>,
+    raw_color: Option<&str>,
+    size_px: f32,
+    mood: openbot_contracts::avatar::AvatarMood,
+    activity: Option<openbot_contracts::avatar::AgentStepActivity>,
+    dark_scheme: bool,
+) -> Div {
+    use crate::components::bloub_avatar::{AvatarMotionMode, PlushCharacterId};
+    use openbot_contracts::avatar::{AvatarHue, BloubShape};
+
+    let clean_seed = if seed.trim().is_empty() {
+        "agent"
+    } else {
+        seed.trim()
+    };
+    let trimmed_shape = raw_shape.unwrap_or("").trim();
+    let lower_shape = trimmed_shape.to_ascii_lowercase();
+    let raw_col = raw_color.unwrap_or("").trim();
+    let hex_color =
+        parse_fabushi_hex_color(raw_col).map(|rgb_u32| format!("#{:06x}", rgb_u32 & 0xFF_FFFF));
+
+    if lower_shape == "classic" {
+        let bg_rgb = parse_fabushi_hex_color(raw_col).unwrap_or(0x8B5CF6);
+        return render_fabushi_shape_avatar("classic", bg_rgb, clean_seed, size_px);
+    }
+
+    let instance_key = format!(
+        "canonical-bot|{clean_seed}|{lower_shape}|{}|{size_px:.1}",
+        hex_color.as_deref().unwrap_or(raw_col)
+    );
+
+    if lower_shape == "bloub" || lower_shape.starts_with("bloub:") {
+        return render_openbot_bot_plush_or_flat_interactive(
+            instance_key,
+            None,
+            trimmed_shape,
+            hex_color,
+            clean_seed,
+            mood,
+            activity,
+            false,
+            AvatarMotionMode::Hover,
+            false,
+            None,
+            dark_scheme,
+            size_px,
+        );
+    }
+
+    let stripped = lower_shape
+        .strip_prefix("plush:")
+        .unwrap_or(lower_shape.as_str());
+    if let Some(character) = PlushCharacterId::parse(stripped) {
+        return render_plush_bot_avatar_interactive(
+            instance_key,
+            None,
+            clean_seed,
+            None,
+            Some(character),
+            None,
+            None,
+            size_px,
+            mood,
+            activity,
+            false,
+            AvatarMotionMode::Hover,
+            false,
+            None,
+            dark_scheme,
+        );
+    }
+
+    let bloub_shape = BloubShape::parse(stripped)
+        .or_else(|| legacy_shape_to_bloub_shape(stripped))
+        .or_else(|| legacy_shape_to_bloub_shape(trimmed_shape));
+    let fallback_hue = if hex_color.is_none() && !raw_col.is_empty() {
+        match raw_col.to_ascii_lowercase().as_str() {
+            "red" | "coral" | "crimson" => Some(AvatarHue::Red),
+            "orange" | "amber" | "peach" => Some(AvatarHue::Orange),
+            "yellow" | "gold" => Some(AvatarHue::Yellow),
+            "lime" => Some(AvatarHue::Lime),
+            "green" | "emerald" | "mint" => Some(AvatarHue::Green),
+            "cyan" | "teal" | "aqua" => Some(AvatarHue::Cyan),
+            "blue" | "sky" | "azure" => Some(AvatarHue::Blue),
+            "indigo" => Some(AvatarHue::Indigo),
+            "violet" | "purple" | "lavender" => Some(AvatarHue::Violet),
+            "magenta" | "pink" | "rose" => Some(AvatarHue::Magenta),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    render_plush_bot_avatar_interactive(
+        instance_key,
+        None,
+        clean_seed,
+        bloub_shape,
+        None,
+        fallback_hue,
+        hex_color.as_deref(),
+        size_px,
+        mood,
+        activity,
+        false,
+        AvatarMotionMode::Hover,
+        false,
+        None,
+        dark_scheme,
+    )
+}
+
 /// Renders an OpenBot 3D `PlushBot` (or flat `:flat:\d+` / custom photo) avatar through a stateful
 /// [`crate::components::bloub_avatar::AgentAvatarController`], enforcing `ACTIVITY_HOLD_MS = 1400ms`.
 pub fn render_plush_bot_avatar_with_controller(

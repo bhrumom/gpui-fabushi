@@ -939,7 +939,8 @@ impl AppShell {
                 .fabushi_bots
                 .iter()
                 .find(|fb| {
-                    (fb.bot_user_id > 0 && fb.bot_user_id as u64 == chat_id)
+                    fb.companion_chat_id == Some(chat_id as i64)
+                        || (fb.bot_user_id > 0 && fb.bot_user_id as u64 == chat_id)
                         || title_hint
                             .as_deref()
                             .is_some_and(|t| !t.trim().is_empty() && fb.display_name.eq_ignore_ascii_case(t.trim()))

@@ -10,7 +10,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use openbot_contracts::avatar::AvatarMood;
 
-use crate::components::avatar::render_plush_bot_avatar;
+use crate::components::avatar::{render_canonical_bot_avatar, render_plush_bot_avatar};
 use crate::components::ui::{
     sanitize_paste_text, utf16_len, utf16_offset_to_utf8, TextInputController,
 };
@@ -290,6 +290,115 @@ impl GlobalSearchModal {
             }
         }
     }
+
+    /// Window-level key-down handler wired to `.on_key_down` that leaves printable characters
+    /// and active CJK IME composition keys unstopped so GPUI's `NSTextInputClient` / Linux IME
+    /// routes input cleanly into `EntityInputHandler`.
+    pub fn handle_window_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        let cmd = mods.platform || mods.control;
+        let now_ms = now_wall_ms();
+
+        if cmd && !mods.shift && !mods.alt {
+            if key.eq_ignore_ascii_case("k") {
+                cx.stop_propagation();
+                self.request_close(cx);
+                return;
+            }
+            if key.eq_ignore_ascii_case("v") {
+                cx.stop_propagation();
+                self.ime.clear_ime_state();
+                if let Some(clip) = cx.read_from_clipboard() {
+                    if let Some(text) = clip.text() {
+                        self.insert_committed_text(&text, cx);
+                    }
+                }
+                return;
+            }
+        }
+
+        // While the OS IME is composing preedit text (e.g., Chinese Pinyin candidates),
+        // never stop propagation on navigation, Escape, Backspace, Enter, Space, or letters.
+        if self.ime.has_preedit() {
+            return;
+        }
+
+        if key.eq_ignore_ascii_case("escape") {
+            cx.stop_propagation();
+            self.request_close(cx);
+            return;
+        }
+        if key.eq_ignore_ascii_case("up") {
+            cx.stop_propagation();
+            self.selected_all = false;
+            self.state.move_selection(-1);
+            cx.notify();
+            return;
+        }
+        if key.eq_ignore_ascii_case("down") {
+            cx.stop_propagation();
+            self.selected_all = false;
+            self.state.move_selection(1);
+            cx.notify();
+            return;
+        }
+        if key.eq_ignore_ascii_case("tab") {
+            cx.stop_propagation();
+            self.selected_all = false;
+            self.state.cycle_tab(!mods.shift);
+            cx.notify();
+            return;
+        }
+        if key.eq_ignore_ascii_case("enter") {
+            cx.stop_propagation();
+            if let Some(item) = self.state.selected_result().cloned() {
+                self.activate_item(item, cx);
+            }
+            return;
+        }
+        if cmd && !mods.shift && !mods.alt {
+            if key.len() == 1 {
+                if let Some(ch) = key.chars().next() {
+                    if ('1'..='9').contains(&ch) {
+                        cx.stop_propagation();
+                        let digit = (ch as u8 - b'0') as usize;
+                        if let Some(item) = self.state.result_at_shortcut_digit(digit).cloned() {
+                            self.activate_item(item, cx);
+                        }
+                        return;
+                    }
+                }
+            }
+            if key.eq_ignore_ascii_case("a") {
+                cx.stop_propagation();
+                self.selected_all = !self.state.query.is_empty();
+                cx.notify();
+                return;
+            }
+            if key.eq_ignore_ascii_case("backspace") {
+                cx.stop_propagation();
+                self.selected_all = false;
+                self.state.clear_query(now_ms);
+                self.schedule_debounced_remote_search(cx);
+                cx.notify();
+                return;
+            }
+        }
+        if key.eq_ignore_ascii_case("backspace") {
+            cx.stop_propagation();
+            if self.selected_all {
+                self.selected_all = false;
+                self.state.clear_query(now_ms);
+            } else {
+                self.state.backspace_query(now_ms);
+            }
+            self.schedule_debounced_remote_search(cx);
+            cx.notify();
+            return;
+        }
+        // Printable keys and space are intentionally NOT stopped so OS IME / EntityInputHandler handles them.
+    }
 }
 
 impl EntityInputHandler for GlobalSearchModal {
@@ -372,6 +481,13 @@ impl EntityInputHandler for GlobalSearchModal {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if new_text.is_empty() {
+            self.ime.clear_ime_state();
+            let total_chars = self.state.query.chars().count();
+            self.state.set_caret_x((total_chars as f64) * 8.0, now_wall_ms());
+            cx.notify();
+            return;
+        }
         if let Some(committed) = self.ime.handle_replace_and_mark(new_text) {
             self.insert_committed_text(&committed, cx);
             self.ime.mark_ime_committed();
@@ -483,9 +599,28 @@ fn render_highlighted_text(
 fn render_result_leading_visual(
     item: &GlobalSearchResultItem,
     text_muted: Rgba,
+    is_dark: bool,
 ) -> AnyElement {
     match item.section {
         GlobalSearchSectionKind::Agents | GlobalSearchSectionKind::Messages => {
+            if let Some(raw) = item.avatar_seed.as_deref() {
+                if let Some(rest) = raw.strip_prefix("botavatar|") {
+                    let mut parts = rest.splitn(3, '|');
+                    let seed = parts.next().unwrap_or(item.id.as_str());
+                    let shape = parts.next().filter(|s| !s.trim().is_empty());
+                    let color = parts.next().filter(|s| !s.trim().is_empty());
+                    return render_canonical_bot_avatar(
+                        seed,
+                        shape,
+                        color,
+                        20.0,
+                        AvatarMood::Idle,
+                        None,
+                        is_dark,
+                    )
+                    .into_any_element();
+                }
+            }
             let seed = item.avatar_seed.as_deref().unwrap_or(item.id.as_str());
             render_plush_bot_avatar(seed, None, None, None, 20.0, AvatarMood::Idle, None)
                 .into_any_element()
@@ -656,7 +791,7 @@ impl Render for GlobalSearchModal {
                 let selected = row_vm.map_or(row_idx == selected_idx, |vm| vm.selected);
                 let kbd_enter_visible = row_vm.map_or(selected, |vm| vm.kbd_enter_visible);
                 flat_idx += 1;
-                let leading = render_result_leading_visual(&item, text_muted);
+                let leading = render_result_leading_visual(&item, text_muted, is_dark);
                 let snippet = snippet_around(&item.subtitle, &query_snapshot);
                 let title_el = render_highlighted_text(
                     &item.title,
@@ -893,7 +1028,7 @@ impl Render for GlobalSearchModal {
             .id("global-search-backdrop")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                this.handle_key_down(event, cx);
+                this.handle_window_key_down(event, cx);
             }))
             .absolute()
             .inset_0()
@@ -910,10 +1045,10 @@ impl Render for GlobalSearchModal {
                     this.request_close(cx);
                 }),
             )
-            .child(ime_canvas)
             .child(
                 div()
                     .id("global-search-dialog-card")
+                    .relative()
                     .w(px(card_w))
                     .rounded(px(16.0))
                     .bg(card_bg)
@@ -925,6 +1060,7 @@ impl Render for GlobalSearchModal {
                     .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
                     .flex()
                     .flex_col()
+                    .child(ime_canvas)
                     .child(
                         div()
                             .h(px(modal_layout.input_height_px))

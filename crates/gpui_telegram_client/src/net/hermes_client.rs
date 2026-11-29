@@ -1400,6 +1400,12 @@ pub struct HermesRichChatDto {
     #[serde(default)]
     pub peer_bio: Option<String>,
     #[serde(default)]
+    pub peer_agent_id: Option<String>,
+    #[serde(default)]
+    pub peer_avatar_shape: Option<String>,
+    #[serde(default)]
+    pub peer_avatar_color: Option<String>,
+    #[serde(default)]
     pub is_archived: bool,
     #[serde(default)]
     pub is_pinned: bool,

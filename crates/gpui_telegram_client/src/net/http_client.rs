@@ -764,7 +764,7 @@ pub struct ChatDetails {
     pub pts: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatMemberItem {
     pub user_id: u64,
     pub role: String,
@@ -776,6 +776,20 @@ pub struct ChatMemberItem {
     pub permissions_bitmask: u32,
     #[serde(default)]
     pub joined_at_ms: i64,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub first_name: Option<String>,
+    #[serde(default)]
+    pub last_name: Option<String>,
+    #[serde(default)]
+    pub is_bot: bool,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub avatar_shape: Option<String>,
+    #[serde(default)]
+    pub avatar_color: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

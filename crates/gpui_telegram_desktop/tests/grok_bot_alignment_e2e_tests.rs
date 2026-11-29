@@ -1980,6 +1980,7 @@ fn t1_f05_body(cx: &mut App) {
                 admin_rights: 0,
                 permissions_bitmask: 0,
                 joined_at_ms: 0,
+                ..Default::default()
             },
             ChatMemberItem {
                 user_id: UID_GROK,
@@ -1988,6 +1989,7 @@ fn t1_f05_body(cx: &mut App) {
                 admin_rights: 0,
                 permissions_bitmask: 0,
                 joined_at_ms: 0,
+                ..Default::default()
             },
         ],
         &[
@@ -3564,6 +3566,7 @@ fn t2_f02_body(cx: &mut App) {
                     color: 0x0A84FF,
                     role: "Owner".into(),
                     is_online: true,
+                    ..Default::default()
                 },
                 MemberItem {
                     id: UID_FABUSHI,
@@ -3572,6 +3575,7 @@ fn t2_f02_body(cx: &mut App) {
                     color: 0x8F59F9,
                     role: "AI Bot".into(),
                     is_online: true,
+                    ..Default::default()
                 },
             ],
             "https://t.me/+mix".into(),
@@ -3827,6 +3831,7 @@ fn t2_f05_body(cx: &mut App) {
             admin_rights: 0,
             permissions_bitmask: 0,
             joined_at_ms: 0,
+            ..Default::default()
         }],
         &[ContactDto {
             user_id: UID_GROK,

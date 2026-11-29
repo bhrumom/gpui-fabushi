@@ -937,7 +937,12 @@ impl OpenBotModelPickerState {
                             }
                         }
                         let def_m = if target.is_default_provider {
-                            active_model_opt.or_else(|| merged_ids.first().map(String::as_str))
+                            active_model_opt
+                                .filter(|am| {
+                                    merged_ids.is_empty()
+                                        || merged_ids.iter().any(|m| m.eq_ignore_ascii_case(am))
+                                })
+                                .or_else(|| merged_ids.first().map(String::as_str))
                         } else {
                             merged_ids.first().map(String::as_str)
                         };
@@ -971,8 +976,15 @@ impl OpenBotModelPickerState {
                     .or_else(|| sub.plan.clone())
                     .unwrap_or_else(|| sub.kind.clone()),
             };
+            let sub_matches_active_pid = sub.id == active_pid
+                || (sub.kind == "google_vertex" && active_pid == "magpie_provider:google-vertex");
             let default_m = if is_default_provider {
-                active_model_opt.or_else(|| visible_raw_models.first().map(String::as_str))
+                active_model_opt
+                    .filter(|am| {
+                        visible_raw_models.iter().any(|m| m.eq_ignore_ascii_case(am))
+                            || (visible_raw_models.is_empty() && sub_matches_active_pid)
+                    })
+                    .or_else(|| visible_raw_models.first().map(String::as_str))
             } else {
                 visible_raw_models.first().map(String::as_str)
             };
@@ -1048,11 +1060,19 @@ impl OpenBotModelPickerState {
                 && !state.needs_provider_selection
                 && (prov.is_active || prov.provider_id == active_pid);
             let default_m = if is_default_provider {
-                active_model_opt.or_else(|| {
-                    (!prov.default_model.trim().is_empty()).then_some(prov.default_model.trim())
-                })
+                active_model_opt
+                    .filter(|am| {
+                        filtered_raw_models.iter().any(|m| m.eq_ignore_ascii_case(am))
+                            || (filtered_raw_models.is_empty() && prov.provider_id == active_pid)
+                    })
+                    .or_else(|| {
+                        (!prov.default_model.trim().is_empty()).then_some(prov.default_model.trim())
+                    })
+                    .or_else(|| filtered_raw_models.first().map(String::as_str))
             } else {
-                (!prov.default_model.trim().is_empty()).then_some(prov.default_model.trim())
+                (!prov.default_model.trim().is_empty())
+                    .then_some(prov.default_model.trim())
+                    .or_else(|| filtered_raw_models.first().map(String::as_str))
             };
             let models =
                 classify_provider_models(&filtered_raw_models, default_m, current_selected_model);
@@ -1189,6 +1209,23 @@ impl OpenBotModelPickerState {
             return (canonical_provider_icon_key(&def_prov.icon_key), lbl);
         }
         ("generic", fallback_label.to_string())
+    }
+
+    /// Returns the exact default model ID shown by `resolve_trigger_display("", ...)` for the
+    /// currently synced usable providers (default provider's default model, else its first model).
+    pub fn default_model_id(&self) -> Option<String> {
+        let list = self.effective_providers();
+        let def_prov = list
+            .iter()
+            .find(|p| p.is_default_provider)
+            .or_else(|| list.first())?;
+        def_prov
+            .models
+            .iter()
+            .find(|m| m.is_default)
+            .or_else(|| def_prov.models.first())
+            .map(|m| m.id.clone())
+            .filter(|id| !id.trim().is_empty())
     }
 
     /// Returns the first model matching the current `search_query` in the active provider tab.

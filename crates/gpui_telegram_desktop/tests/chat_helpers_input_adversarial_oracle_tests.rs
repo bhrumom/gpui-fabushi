@@ -160,6 +160,7 @@ fn test_oracle_2_autocomplete_pathological_triggers() {
         username: "durov".to_string(),
         name: "Pavel Durov".to_string(),
         is_bot: false,
+        ..Default::default()
     });
     ac.hashtag_rows.push(HashtagRow {
         tag: "rustlang".to_string(),
@@ -290,6 +291,7 @@ fn test_oracle_3_keyboard_navigation_1d_and_2d_fuzz_1000_steps() {
             username: format!("user_{i:02}"),
             name: format!("User {i}"),
             is_bot: i % 3 == 0,
+            ..Default::default()
         });
     }
     ac_1d.show_filtered("@user");

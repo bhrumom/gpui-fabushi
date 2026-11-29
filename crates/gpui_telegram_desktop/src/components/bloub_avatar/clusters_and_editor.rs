@@ -2207,24 +2207,55 @@ pub fn render_channel_avatar_with_hover(
         .map(str::to_string);
     let _ = now_sec;
 
+    let resolve_brief_shape_and_seed =
+        |brief: Option<&ChannelAgentBrief>, fallback_id: &str| -> (String, Option<BloubShape>) {
+            let Some(b) = brief else {
+                return (fallback_id.to_string(), None);
+            };
+            let raw_seed = b.avatar_seed.as_deref().map(str::trim).unwrap_or("");
+            if !raw_seed.is_empty() {
+                let lower = raw_seed.to_ascii_lowercase();
+                if let Some(rest) = lower
+                    .strip_prefix("plush:")
+                    .or_else(|| lower.strip_prefix("bloub:"))
+                {
+                    if let Some((shape_tok, real_seed)) = rest.split_once('|') {
+                        let parsed = BloubShape::parse(shape_tok)
+                            .or_else(|| crate::components::avatar::legacy_shape_to_bloub_shape(shape_tok));
+                        let seed = if real_seed.trim().is_empty() {
+                            b.id.clone()
+                        } else {
+                            real_seed.trim().to_string()
+                        };
+                        return (seed, parsed);
+                    }
+                    if let Some(parsed) = BloubShape::parse(rest)
+                        .or_else(|| crate::components::avatar::legacy_shape_to_bloub_shape(rest))
+                    {
+                        return (b.id.clone(), Some(parsed));
+                    }
+                }
+                return (raw_seed.to_string(), None);
+            }
+            (fallback_id.to_string(), None)
+        };
+
     match layout {
         ChannelAvatarLayout::Row => {
             let visual_overlap = -(eval.size_px * 0.44).clamp(6.0, 16.0);
             let mut row = div().flex().items_center().h(px(eval.size_px));
             for (idx, agent_id) in eval.shown_member_ids.iter().enumerate() {
                 let brief = find_agent(agent_id);
-                let mut p = AgentAvatarProps::new(
-                    brief
-                        .and_then(|b| b.avatar_seed.clone())
-                        .unwrap_or_else(|| agent_id.clone()),
-                )
-                .with_size(eval.size_px)
-                .with_hue_and_color(
-                    brief.and_then(|b| b.avatar_hue),
-                    brief.and_then(|b| b.avatar_color.clone()),
-                )
-                .with_url(brief.and_then(|b| b.avatar_url.clone()))
-                .with_allow_hover_face(true);
+                let (resolved_seed, resolved_shape) = resolve_brief_shape_and_seed(brief, agent_id);
+                let mut p = AgentAvatarProps::new(resolved_seed)
+                    .with_size(eval.size_px)
+                    .with_hue_and_color(
+                        brief.and_then(|b| b.avatar_hue),
+                        brief.and_then(|b| b.avatar_color.clone()),
+                    )
+                    .with_shape_override(resolved_shape)
+                    .with_url(brief.and_then(|b| b.avatar_url.clone()))
+                    .with_allow_hover_face(true);
                 p.cutout_ring = ring_kind;
                 p.dark_scheme = dark_scheme;
                 let cell_key = format!(
@@ -2283,18 +2314,17 @@ pub fn render_channel_avatar_with_hover(
                     + cell_h * 0.5
                     + diag_dy;
 
-                let mut p = AgentAvatarProps::new(
-                    brief
-                        .and_then(|b| b.avatar_seed.clone())
-                        .unwrap_or_else(|| cell.agent_id.clone()),
-                )
-                .with_size(effective_face)
-                .with_hue_and_color(
-                    brief.and_then(|b| b.avatar_hue),
-                    brief.and_then(|b| b.avatar_color.clone()),
-                )
-                .with_url(brief.and_then(|b| b.avatar_url.clone()))
-                .with_allow_hover_face(true);
+                let (resolved_seed, resolved_shape) =
+                    resolve_brief_shape_and_seed(brief, &cell.agent_id);
+                let mut p = AgentAvatarProps::new(resolved_seed)
+                    .with_size(effective_face)
+                    .with_hue_and_color(
+                        brief.and_then(|b| b.avatar_hue),
+                        brief.and_then(|b| b.avatar_color.clone()),
+                    )
+                    .with_shape_override(resolved_shape)
+                    .with_url(brief.and_then(|b| b.avatar_url.clone()))
+                    .with_allow_hover_face(true);
                 p.cutout_ring = ring_kind;
                 p.dark_scheme = dark_scheme;
 

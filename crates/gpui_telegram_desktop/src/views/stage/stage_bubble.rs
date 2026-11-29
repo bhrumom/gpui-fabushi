@@ -278,6 +278,8 @@ pub struct OpenBotBubbleExtra<'a> {
     pub is_direct_human: bool,
     pub sender_hue_name: Option<&'a str>,
     pub sender_is_bot: bool,
+    /// Optional canonical cloud bot avatar spec `(agent_id_seed, avatar_shape, avatar_color)`.
+    pub sender_avatar_spec: Option<(&'a str, &'a str, &'a str)>,
     pub error_expanded: bool,
     pub steps_expanded: bool,
     pub long_expanded: bool,
@@ -833,15 +835,27 @@ pub fn render_message_row_openbot<V: 'static>(
                                             );
                                         }),
                                     )
-                                    .child(render_plush_bot_avatar(
-                                        &sender_name,
-                                        None,
-                                        None,
-                                        None,
-                                        15.0,
-                                        openbot_contracts::avatar::AvatarMood::Idle,
-                                        None,
-                                    ))
+                                    .child({
+                                        let (seed, shape, color) = extra
+                                            .sender_avatar_spec
+                                            .map(|(s, sh, c)| {
+                                                (
+                                                    if s.trim().is_empty() { sender_name.as_str() } else { s },
+                                                    (!sh.trim().is_empty()).then_some(sh),
+                                                    (!c.trim().is_empty()).then_some(c),
+                                                )
+                                            })
+                                            .unwrap_or((sender_name.as_str(), None, None));
+                                        crate::components::avatar::render_canonical_bot_avatar(
+                                            seed,
+                                            shape,
+                                            color,
+                                            15.0,
+                                            openbot_contracts::avatar::AvatarMood::Idle,
+                                            None,
+                                            palette.mode.is_dark(),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .text_size(px(11.5))
@@ -1861,30 +1875,6 @@ pub fn render_message_row_openbot<V: 'static>(
                             .justify_center()
                             .child(img(src).size_full().object_fit(ObjectFit::Cover))
                             .into_any_element()
-                    } else if is_apple && (extra.sender_is_bot || extra.sender_hue_name.is_some()) {
-                        let (_, hue, color_hex) = normalize_fabushi_plush_spec(
-                            "",
-                            extra.sender_hue_name.unwrap_or(""),
-                        );
-                        let seed = format!("sender_{}_{}", msg.sender_id, msg.sender_name);
-                        crate::components::avatar::render_plush_bot_avatar_interactive(
-                            format!("bubble-sender:{msg_id}"),
-                            Some(&sender_hover_key),
-                            &seed,
-                            None,
-                            None,
-                            hue,
-                            color_hex.as_deref(),
-                            av_size,
-                            openbot_contracts::avatar::AvatarMood::Idle,
-                            None,
-                            false,
-                            crate::components::bloub_avatar::AvatarMotionMode::Hover,
-                            false,
-                            None,
-                            palette.mode.is_dark(),
-                        )
-                        .into_any_element()
                     } else if let Some(fab) = active_fabushi_bot
                         .filter(|f| !extra.is_group_chat && !f.avatar_shape.eq_ignore_ascii_case("classic"))
                     {
@@ -1916,6 +1906,46 @@ pub fn render_message_row_openbot<V: 'static>(
                             )
                             .into_any_element()
                         }
+                    } else if is_apple
+                        && (extra.sender_avatar_spec.is_some()
+                            || extra.sender_is_bot
+                            || extra.sender_hue_name.is_some())
+                    {
+                        let (seed_owned, raw_shape, raw_color) =
+                            if let Some((s, sh, c)) = extra.sender_avatar_spec {
+                                let seed = if s.trim().is_empty() {
+                                    format!("bot-{}", msg.sender_id)
+                                } else {
+                                    s.to_string()
+                                };
+                                (seed, sh, if c.trim().is_empty() { extra.sender_hue_name.unwrap_or("") } else { c })
+                            } else {
+                                (
+                                    format!("bot-{}", msg.sender_id),
+                                    "",
+                                    extra.sender_hue_name.unwrap_or(""),
+                                )
+                            };
+                        let (shape_override, hue, color_hex) =
+                            normalize_fabushi_plush_spec(raw_shape, raw_color);
+                        crate::components::avatar::render_plush_bot_avatar_interactive(
+                            format!("bubble-sender:{msg_id}"),
+                            Some(&sender_hover_key),
+                            &seed_owned,
+                            shape_override,
+                            None,
+                            hue,
+                            color_hex.as_deref(),
+                            av_size,
+                            openbot_contracts::avatar::AvatarMood::Idle,
+                            None,
+                            false,
+                            crate::components::bloub_avatar::AvatarMotionMode::Hover,
+                            false,
+                            None,
+                            palette.mode.is_dark(),
+                        )
+                        .into_any_element()
                     } else {
                         div()
                             .w(px(av_size))

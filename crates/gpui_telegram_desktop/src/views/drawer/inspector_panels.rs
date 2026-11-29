@@ -2838,16 +2838,22 @@ pub fn render_openbot_channel_settings_root(
             || m.role.eq_ignore_ascii_case("lead")
             || m.role == "群主"
             || m.role == "主理人";
-        let is_bot_role = m.role.to_ascii_lowercase().contains("bot");
+        let is_bot_role = m.is_bot || m.role.to_ascii_lowercase().contains("bot");
         let av_el: AnyElement = if is_bot_role {
-            render_plush_bot_avatar(
-                &m.name,
-                None,
-                Some(AvatarHue::ALL[(mid as usize) % AvatarHue::ALL.len()]),
-                None,
+            let seed = m
+                .avatar_seed
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&m.name);
+            crate::components::avatar::render_canonical_bot_avatar(
+                seed,
+                m.avatar_shape.as_deref(),
+                m.avatar_color.as_deref(),
                 24.0,
                 AvatarMood::Idle,
                 None,
+                inspector.palette.mode.is_dark(),
             )
             .into_any_element()
         } else {

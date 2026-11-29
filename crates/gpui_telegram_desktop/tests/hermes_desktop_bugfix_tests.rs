@@ -1297,6 +1297,9 @@ fn dispatch_headless_hermes_bugfix_target(target: &str) -> ! {
         "stage_model_picker_live_sync_and_persistence" => HeadlessRunner::Async(Box::new(|app| {
             Box::pin(body_stage_model_picker_live_sync_and_persistence(app))
         })),
+        "v2017_cjk_ime_modals" => {
+            HeadlessRunner::Sync(body_v2017_channel_create_and_global_search_cjk_ime_input)
+        }
         other => {
             eprintln!("unknown headless hermes bugfix target: {other}");
             std::process::exit(101);
@@ -3369,4 +3372,247 @@ fn test_stage_model_picker_live_sync_and_persistence() {
         "stage_model_picker_live_sync_and_persistence",
     );
 }
+
+#[test]
+fn test_v2017_bot_avatar_consistency_and_new_bot_model_alignment() {
+    use gpui_telegram_client::net::hermes_client::{MagpieProviderDto, MagpieStateDto};
+    use gpui_telegram_client::net::http_client::ChatMemberItem;
+    use gpui_telegram_desktop::views::app_shell::shell_actions::map_chat_members_to_inspector;
+    use gpui_telegram_desktop::views::app_shell::shell_stage_actions::build_mention_candidates;
+    use gpui_telegram_desktop::views::boxes::peers::create_managed_bot_box::CreateManagedBotBoxPeers;
+    use gpui_telegram_desktop::views::drawer::InspectorAiModelCatalog;
+    use gpui_telegram_desktop::views::settings::sections::settings_ai_providers::SubscriptionAccountDto;
+    use gpui_telegram_desktop::views::stage::openbot_stage_chrome::normalize_fabushi_plush_spec;
+    use gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto;
+    use openbot_contracts::avatar::BloubShape;
+
+    // 1. Canonical cloud bot avatar normalization keeps exact plush shape + hex color across views.
+    let (shape, hue, color_hex) = normalize_fabushi_plush_spec("plush:pentagone", "#8b5cf6");
+    assert_eq!(shape, Some(BloubShape::Pentagone));
+    assert_eq!(hue, None);
+    assert_eq!(color_hex.as_deref(), Some("#8b5cf6"));
+
+    // 2. Cloud ChatMemberItem bot avatar metadata flows cleanly into Inspector MemberItem and Composer MentionRow
+    //    even on a fresh second device before fabushi_bots catalog is populated.
+    let cloud_members = vec![ChatMemberItem {
+        user_id: 880_001,
+        role: "member".to_string(),
+        username: Some("github_bot".to_string()),
+        first_name: Some("github".to_string()),
+        is_bot: true,
+        agent_id: Some("agent_github_01".to_string()),
+        avatar_shape: Some("plush:pentagone".to_string()),
+        avatar_color: Some("#8b5cf6".to_string()),
+        ..Default::default()
+    }];
+    let insp_members = map_chat_members_to_inspector(&cloud_members, &[]);
+    assert_eq!(insp_members.len(), 1);
+    assert_eq!(insp_members[0].name, "github");
+    assert!(insp_members[0].is_bot);
+    assert_eq!(insp_members[0].avatar_seed.as_deref(), Some("agent_github_01"));
+    assert_eq!(insp_members[0].avatar_shape.as_deref(), Some("plush:pentagone"));
+    assert_eq!(insp_members[0].avatar_color.as_deref(), Some("#8b5cf6"));
+
+    let mention_rows = build_mention_candidates(true, &cloud_members, &[], &[], None);
+    let bot_row = mention_rows
+        .iter()
+        .find(|(r, _)| r.user_id == 880_001)
+        .map(|(r, _)| r)
+        .expect("cloud bot member appears in @mention candidates");
+    assert!(bot_row.is_bot);
+    assert_eq!(bot_row.avatar_seed.as_deref(), Some("agent_github_01"));
+    assert_eq!(bot_row.avatar_shape.as_deref(), Some("plush:pentagone"));
+    assert_eq!(bot_row.avatar_color.as_deref(), Some("#8b5cf6"));
+
+    // 3. Stale cloud active_provider ("magpie_provider:google-vertex" / "gemini-2.5-flash")
+    //    must NEVER leak when only local ChatGPT (`codex:...` / `gpt-6.2-sol`) is usable.
+    let stale_remote_state = MagpieStateDto {
+        active_provider: "magpie_provider:google-vertex".to_string(),
+        active_model: "gemini-2.5-flash".to_string(),
+        needs_provider_selection: false,
+        providers: Vec::<MagpieProviderDto>::new(),
+        ..Default::default()
+    };
+    let local_chatgpt = vec![SubscriptionAccountDto {
+        id: "codex:dev@example.com".to_string(),
+        kind: "codex_chatgpt".to_string(),
+        label: "ChatGPT".to_string(),
+        models: vec![
+            "gpt-6.2-sol".to_string(),
+            "gpt-6.2-astra".to_string(),
+            "gpt-6.1-terra".to_string(),
+        ],
+        active: true,
+        usable: true,
+        ..Default::default()
+    }];
+
+    let catalog = InspectorAiModelCatalog::from_magpie_state(&stale_remote_state, &[], &local_chatgpt);
+    assert!(!catalog.needs_provider_selection);
+    assert_eq!(catalog.active_provider_id, "codex:dev@example.com");
+    assert_eq!(catalog.active_model, "gpt-6.2-sol");
+    assert_ne!(catalog.active_model, "gemini-2.5-flash");
+
+    // 4. Bot Studio displays GPT-6.2-Sol, selects it as default_model_id(), and submits the EXACT same model.
+    let mut creator = CreateManagedBotBoxPeers::new();
+    creator.open_fabushi_creator();
+    creator.bot_name = "github".to_string();
+    creator.sync_ai_models(catalog.clone());
+    creator.sync_magpie_catalog(&stale_remote_state, &[], &local_chatgpt);
+
+    let (icon_key, display_lbl) = creator
+        .model_picker
+        .resolve_trigger_display(&creator.preferred_model, "跟随设置默认");
+    assert_eq!(icon_key, "codex");
+    assert_eq!(display_lbl, "GPT-6.2-Sol");
+    assert_eq!(creator.effective_selected_model_id().as_deref(), Some("gpt-6.2-sol"));
+
+    creator.submit();
+    let req = creator
+        .take_submit_fabushi()
+        .expect("Fabushi bot creation payload");
+    assert_eq!(req.preferred_model.as_deref(), Some("gpt-6.2-sol"));
+
+    // 5. Opening the newly created bot in ConversationStage binds the exact submitted model.
+    let mut stage = ConversationStage::new();
+    stage.set_chat(5501, "github", "bot", "GH", 0x8B5CF6);
+    stage.set_active_fabushi_bot(Some(FabushiBotSummaryDto {
+        bot_user_id: 880_001,
+        agent_id: "agent_github_01".to_string(),
+        display_name: "github".to_string(),
+        avatar_shape: "plush:pentagone".to_string(),
+        avatar_color: "#8b5cf6".to_string(),
+        preferred_model: req.preferred_model.clone().unwrap_or_default(),
+        thinking_level: "medium".to_string(),
+        ..Default::default()
+    }));
+    stage.sync_model_picker_context(&catalog, req.preferred_model.clone(), "medium".to_string(), true, true);
+    assert_eq!(stage.active_model_label, "gpt-6.2-sol");
+    assert_eq!(stage.settings_default_model, "gpt-6.2-sol");
+}
+
+fn body_v2017_channel_create_and_global_search_cjk_ime_input(cx: &mut gpui::App) {
+    use gpui::{AppContext, KeyDownEvent, Keystroke, Modifiers};
+    use gpui_telegram_desktop::theme::{TdesktopThemeMode, TdesktopThemePalette};
+    use gpui_telegram_desktop::views::openbot::channel_editor::{
+        ChannelCreateDialogModal, ChannelCreateMemberCandidate,
+    };
+    use gpui_telegram_desktop::views::sidebar::global_search_modal::GlobalSearchModal;
+
+    let pal = TdesktopThemePalette::build(TdesktopThemeMode::Night, 0, 14, 18);
+    let candidates = vec![
+        ChannelCreateMemberCandidate {
+            id: "user-880001".to_string(),
+            user_id: Some(880_001),
+            username: Some("github_bot".to_string()),
+            name: "github".to_string(),
+            description: "GitHub bot".to_string(),
+            is_bot: true,
+            avatar_seed: Some("agent_github_01".to_string()),
+            avatar_shape: Some("plush:pentagone".to_string()),
+            avatar_hue: None,
+            avatar_color: Some("#8b5cf6".to_string()),
+            avatar_url: None,
+        },
+        ChannelCreateMemberCandidate {
+            id: "user-880002".to_string(),
+            user_id: Some(880_002),
+            username: Some("eleven_bot".to_string()),
+            name: "11".to_string(),
+            description: "Bot 11".to_string(),
+            is_bot: true,
+            avatar_seed: Some("agent_11".to_string()),
+            avatar_shape: Some("plush:trefle".to_string()),
+            avatar_hue: None,
+            avatar_color: Some("#22c55e".to_string()),
+            avatar_url: None,
+        },
+    ];
+
+    let modal = cx.new(|mcx| ChannelCreateDialogModal::new(candidates, pal, "zh-CN", mcx));
+    modal.update(cx, |m, mcx| {
+        // 1. Printable keydowns in handle_window_key_down MUST NOT directly insert raw Latin characters
+        //    (they stay unconsumed so macOS/Linux OS IME receives them and feeds EntityInputHandler).
+        let latin_c = KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: "c".to_string(),
+                key_char: Some("c".to_string()),
+            },
+            is_held: false,
+        };
+        m.handle_window_key_down(&latin_c, mcx);
+        assert!(
+            m.name.is_empty(),
+            "handle_window_key_down must not swallow/insert printable Latin keys ahead of OS IME"
+        );
+
+        // 2. While IME composition preedit is active, Escape and Backspace MUST NOT close the modal
+        //    or clear the committed text (OS IME handles them).
+        m.ime.handle_replace_and_mark("chanp");
+        assert!(m.ime.has_preedit());
+        let esc = KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: "escape".to_string(),
+                key_char: None,
+            },
+            is_held: false,
+        };
+        m.handle_window_key_down(&esc, mcx);
+        assert!(!m.pending_close, "Escape while IME composing must not close dialog");
+        assert!(m.ime.has_preedit());
+
+        // 3. Committing Chinese via EntityInputHandler path + selecting bots produces valid submission.
+        m.insert_committed_text("产品设计讨论组", mcx);
+        assert_eq!(m.name, "产品设计讨论组");
+        assert!(!m.ime.has_preedit());
+        m.toggle_member("user-880001");
+        m.toggle_member("user-880002");
+        assert!(m.can_submit());
+        m.try_submit(mcx);
+        let sub = m.take_pending_submit().expect("channel create submission");
+        assert_eq!(sub.name, "产品设计讨论组");
+        assert_eq!(sub.member_user_ids, vec![880_001, 880_002]);
+        assert!(m.take_pending_close());
+    });
+
+    // 4. GlobalSearchModal also preserves IME composition and avoids raw Latin key swallowing.
+    let gs = cx.new(|mcx| GlobalSearchModal::new(pal, "zh-CN", mcx));
+    gs.update(cx, |m, mcx| {
+        let latin_z = KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: "z".to_string(),
+                key_char: Some("z".to_string()),
+            },
+            is_held: false,
+        };
+        m.handle_window_key_down(&latin_z, mcx);
+        assert!(m.state.query.is_empty());
+
+        m.ime.handle_replace_and_mark("zhongwen");
+        let esc = KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: "escape".to_string(),
+                key_char: None,
+            },
+            is_held: false,
+        };
+        m.handle_window_key_down(&esc, mcx);
+        assert!(!m.pending_close, "Escape while IME composing must not close GlobalSearchModal");
+        m.insert_committed_text("中文搜索", mcx);
+        assert_eq!(m.state.query, "中文搜索");
+    });
+}
+
+#[test]
+fn test_v2017_channel_create_and_global_search_cjk_ime_input() {
+    spawn_headless_hermes_bugfix_test(
+        "test_v2017_channel_create_and_global_search_cjk_ime_input",
+        "v2017_cjk_ime_modals",
+    );
+}
+
 

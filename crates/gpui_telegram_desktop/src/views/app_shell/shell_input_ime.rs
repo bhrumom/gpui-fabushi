@@ -105,6 +105,10 @@ impl AppShell {
         if self.overlays.is_passcode_locked {
             return ShellInputTarget::PasscodeLock;
         }
+        // Z #15.9: Self-contained modals owning their own FocusHandle & EntityInputHandler
+        if self.channel_create_dialog.is_some() || self.global_search_modal.is_some() {
+            return ShellInputTarget::Absorbed;
+        }
         // Z #15.8: Top-Z Non-Themable Orca SecuritySurfaceModal
         if self.orca_security_modal.is_some() {
             return ShellInputTarget::OrcaSecurityModal;

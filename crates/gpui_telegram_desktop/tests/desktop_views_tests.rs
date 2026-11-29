@@ -1852,6 +1852,7 @@ fn test_group_vs_bot_vs_user_profile_branching_and_no_duplicate_bio() {
                 color: 0x2AABEE,
                 role: "Owner".to_string(),
                 is_online: true,
+                ..Default::default()
             },
             MemberItem {
                 id: 2,
@@ -1860,6 +1861,7 @@ fn test_group_vs_bot_vs_user_profile_branching_and_no_duplicate_bio() {
                 color: 0x8E44AD,
                 role: "Member".to_string(),
                 is_online: false,
+                ..Default::default()
             },
         ],
         search_query: String::new(),

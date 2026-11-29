@@ -483,38 +483,28 @@ pub fn normalize_fabushi_plush_spec(
     let trimmed_color = raw_color.trim();
     let mut hue = None;
     let mut color_hex = None;
-    if trimmed_color.starts_with('#') {
-        let lower = trimmed_color.to_ascii_lowercase();
-        if openbot_contracts::avatar::is_avatar_color(&lower) {
-            color_hex = Some(lower);
-        } else if let Some(rgb_u32) = parse_fabushi_hex_color(&lower) {
+    if !trimmed_color.is_empty() {
+        if let Some(rgb_u32) = parse_fabushi_hex_color(trimmed_color) {
             let formatted = format!("#{:06x}", rgb_u32 & 0xFF_FFFF);
             if openbot_contracts::avatar::is_avatar_color(&formatted) {
                 color_hex = Some(formatted);
             }
         }
-    } else if !trimmed_color.is_empty() {
-        let lower = trimmed_color.to_ascii_lowercase();
-        hue = match lower.as_str() {
-            "red" | "coral" | "crimson" => Some(AvatarHue::Red),
-            "orange" | "amber" | "peach" => Some(AvatarHue::Orange),
-            "yellow" | "gold" => Some(AvatarHue::Yellow),
-            "lime" => Some(AvatarHue::Lime),
-            "green" | "emerald" | "mint" => Some(AvatarHue::Green),
-            "cyan" | "teal" | "aqua" => Some(AvatarHue::Cyan),
-            "blue" | "sky" | "azure" => Some(AvatarHue::Blue),
-            "indigo" => Some(AvatarHue::Indigo),
-            "violet" | "purple" | "lavender" => Some(AvatarHue::Violet),
-            "magenta" | "pink" | "rose" => Some(AvatarHue::Magenta),
-            _ => None,
-        };
-        if hue.is_none() {
-            if let Some(rgb_u32) = parse_fabushi_hex_color(&lower) {
-                let formatted = format!("#{:06x}", rgb_u32 & 0xFF_FFFF);
-                if openbot_contracts::avatar::is_avatar_color(&formatted) {
-                    color_hex = Some(formatted);
-                }
-            }
+        if color_hex.is_none() {
+            let lower = trimmed_color.to_ascii_lowercase();
+            hue = match lower.as_str() {
+                "red" | "coral" | "crimson" => Some(AvatarHue::Red),
+                "orange" | "amber" | "peach" => Some(AvatarHue::Orange),
+                "yellow" | "gold" => Some(AvatarHue::Yellow),
+                "lime" => Some(AvatarHue::Lime),
+                "green" | "emerald" | "mint" => Some(AvatarHue::Green),
+                "cyan" | "teal" | "aqua" => Some(AvatarHue::Cyan),
+                "blue" | "sky" | "azure" => Some(AvatarHue::Blue),
+                "indigo" => Some(AvatarHue::Indigo),
+                "violet" | "purple" | "lavender" => Some(AvatarHue::Violet),
+                "magenta" | "pink" | "rose" => Some(AvatarHue::Magenta),
+                _ => None,
+            };
         }
     }
     (shape, hue, color_hex)

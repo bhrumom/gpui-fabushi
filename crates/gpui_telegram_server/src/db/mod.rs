@@ -1992,9 +1992,11 @@ impl ServerDatabase {
                 .prepare(
                     r#"
                     SELECT m.chat_id, m.user_id, u.username, u.first_name, u.last_name, u.profile_photo_file_id,
-                           m.role, m.permissions_bitmask, m.admin_title, m.admin_rights, m.banned_rights, m.joined_at_ms
+                           m.role, m.permissions_bitmask, m.admin_title, m.admin_rights, m.banned_rights, m.joined_at_ms,
+                           COALESCE(u.is_bot, 0), b.agent_id, b.avatar_shape, b.avatar_color
                     FROM chat_members m
                     LEFT JOIN users u ON u.user_id = m.user_id
+                    LEFT JOIN bots_registry b ON b.bot_user_id = m.user_id
                     WHERE m.chat_id = ?1 AND LOWER(TRIM(m.role)) NOT IN ('kicked', 'banned', 'left')
                     ORDER BY m.joined_at_ms ASC
                     "#,
@@ -2003,10 +2005,45 @@ impl ServerDatabase {
 
             let rows = stmt
                 .query_map(params![chat_id.0], |row| {
+                    let uid_i64: i64 = row.get(1)?;
+                    let username: Option<String> = row.get(2)?;
+                    let is_bot_flag = row.get::<_, i64>(12).unwrap_or(0) != 0;
+                    let raw_agent_id: Option<String> = row.get(13)?;
+                    let raw_shape: Option<String> = row.get(14)?;
+                    let raw_color: Option<String> = row.get(15)?;
+                    let is_bot = is_bot_flag
+                        || raw_agent_id.is_some()
+                        || raw_shape.is_some()
+                        || raw_color.is_some();
+                    let (agent_id, avatar_shape, avatar_color) = if is_bot {
+                        let aid = raw_agent_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                gpui_telegram_proto::miniapp_contracts::derive_safe_agent_id(
+                                    None,
+                                    username.as_deref().unwrap_or(""),
+                                    uid_i64,
+                                )
+                            });
+                        let shape = gpui_telegram_proto::miniapp_contracts::normalize_fabushi_avatar_shape(
+                            raw_shape.as_deref().unwrap_or(""),
+                            &aid,
+                        );
+                        let color = gpui_telegram_proto::miniapp_contracts::normalize_fabushi_avatar_color(
+                            raw_color.as_deref().unwrap_or(""),
+                            &aid,
+                        );
+                        (Some(aid), Some(shape), Some(color))
+                    } else {
+                        (None, None, None)
+                    };
                     Ok(ChatMemberDetail {
                         chat_id: ChatId(row.get(0)?),
-                        user_id: UserId(row.get::<_, i64>(1)? as u64),
-                        username: row.get(2)?,
+                        user_id: UserId(uid_i64 as u64),
+                        username,
                         first_name: row.get::<_, Option<String>>(3)?.unwrap_or_else(|| "User".into()),
                         last_name: row.get(4)?,
                         profile_photo_file_id: row.get(5)?,
@@ -2016,6 +2053,10 @@ impl ServerDatabase {
                         admin_rights: row.get::<_, i64>(9)? as u32,
                         banned_rights: row.get::<_, i64>(10)? as u32,
                         joined_at_ms: row.get(11)?,
+                        is_bot,
+                        agent_id,
+                        avatar_shape,
+                        avatar_color,
                     })
                 })
                 .map_db()?;

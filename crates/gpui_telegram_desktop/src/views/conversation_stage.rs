@@ -705,6 +705,8 @@ pub struct ConversationStage {
     pub permission_dock: ToolPermissionDock,
     pub group_member_tiles: Vec<(String, u32)>,
     pub bot_hues_by_user_id: HashMap<u64, String>,
+    /// Canonical cloud bot avatar specs keyed by bot `user_id`: `(agent_id_seed, avatar_shape, avatar_color)`.
+    pub bot_avatar_specs_by_user_id: HashMap<u64, (String, String, String)>,
     /// True while fetching message history for an active chat that has no cached messages yet.
     pub is_loading_history: bool,
     /// True while the initial authenticated workspace dialog list is syncing on a cold cache.
@@ -881,6 +883,7 @@ impl ConversationStage {
             permission_dock: ToolPermissionDock::new(0),
             group_member_tiles: Vec::new(),
             bot_hues_by_user_id: HashMap::new(),
+            bot_avatar_specs_by_user_id: HashMap::new(),
             is_loading_history: false,
             is_loading_workspace: false,
             loaded_history_chats: HashSet::new(),
@@ -1347,6 +1350,10 @@ impl ConversationStage {
         self.bot_hues_by_user_id = map;
     }
 
+    pub fn set_bot_avatar_specs_map(&mut self, map: HashMap<u64, (String, String, String)>) {
+        self.bot_avatar_specs_by_user_id = map;
+    }
+
     pub fn set_model_picker_state(
         &mut self,
         active_model: String,
@@ -1580,6 +1587,7 @@ impl ConversationStage {
         self.group_member_tiles.clear();
         self.group_member_briefs.clear();
         self.bot_hues_by_user_id.clear();
+        self.bot_avatar_specs_by_user_id.clear();
         self.clear_all_bot_card_drafts();
         self.is_loading_history = false;
         self.is_loading_workspace = false;
@@ -1995,7 +2003,12 @@ impl ConversationStage {
                 .bot_hues_by_user_id
                 .get(&msg.sender_id)
                 .map(String::as_str);
-            let sender_is_bot = self.bot_hues_by_user_id.contains_key(&msg.sender_id);
+            let sender_avatar_spec = self
+                .bot_avatar_specs_by_user_id
+                .get(&msg.sender_id)
+                .map(|(seed, shape, color)| (seed.as_str(), shape.as_str(), color.as_str()));
+            let sender_is_bot = self.bot_hues_by_user_id.contains_key(&msg.sender_id)
+                || sender_avatar_spec.is_some();
             let turn_steps = self
                 .message_agent_steps
                 .get(&msg.id)
@@ -2034,6 +2047,7 @@ impl ConversationStage {
                     is_direct_human,
                     sender_hue_name,
                     sender_is_bot,
+                    sender_avatar_spec,
                     error_expanded: self.expanded_error_msg_ids.contains(&msg.id),
                     steps_expanded: self.expanded_steps_msg_ids.contains(&msg.id),
                     long_expanded: self.expanded_long_msg_ids.contains(&msg.id),

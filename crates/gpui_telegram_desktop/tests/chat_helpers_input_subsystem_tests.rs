@@ -130,12 +130,14 @@ fn test_field_autocomplete_triggers_and_navigation() {
             username: "alice".to_string(),
             name: "Alice Smith".to_string(),
             is_bot: false,
+            ..Default::default()
         },
         MentionRow {
             user_id: 2,
             username: "bob".to_string(),
             name: "Bob Jones".to_string(),
             is_bot: false,
+            ..Default::default()
         },
     ];
     ac.hashtag_rows = vec![HashtagRow {

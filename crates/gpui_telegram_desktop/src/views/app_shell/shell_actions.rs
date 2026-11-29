@@ -55,21 +55,52 @@ pub fn map_chat_members_to_inspector(members: &[ChatMemberItem], contacts: &[Con
     members
         .iter()
         .map(|m| {
-            let name = contacts
-                .iter()
-                .find(|c| c.user_id == m.user_id)
-                .map(|c| {
-                    let full = format!("{} {}", c.first_name, c.last_name.as_deref().unwrap_or("")).trim().to_string();
-                    if full.is_empty() { format!("User {}", m.user_id) } else { full }
-                })
-                .unwrap_or_else(|| format!("User {}", m.user_id));
+            let contact_opt = contacts.iter().find(|c| c.user_id == m.user_id);
+            let cloud_full = format!(
+                "{} {}",
+                m.first_name.as_deref().unwrap_or(""),
+                m.last_name.as_deref().unwrap_or("")
+            )
+            .trim()
+            .to_string();
+            let name = if !cloud_full.is_empty() {
+                cloud_full
+            } else if let Some(c) = contact_opt {
+                let full = format!("{} {}", c.first_name, c.last_name.as_deref().unwrap_or(""))
+                    .trim()
+                    .to_string();
+                if full.is_empty() {
+                    m.username
+                        .as_deref()
+                        .filter(|u| !u.trim().is_empty())
+                        .map(|u| format!("@{}", u.trim().trim_start_matches('@')))
+                        .unwrap_or_else(|| format!("User {}", m.user_id))
+                } else {
+                    full
+                }
+            } else if let Some(u) = m.username.as_deref().filter(|u| !u.trim().is_empty()) {
+                format!("@{}", u.trim().trim_start_matches('@'))
+            } else {
+                format!("User {}", m.user_id)
+            };
+            let is_bot = m.is_bot
+                || contact_opt.is_some_and(|c| c.is_bot)
+                || m.role.to_ascii_lowercase().contains("bot");
             MemberItem {
                 id: m.user_id,
                 initials: derive_initials(&name),
                 name,
                 color: peer_avatar_color(m.user_id),
-                role: m.role.clone(),
+                role: if is_bot && m.role.eq_ignore_ascii_case("member") {
+                    "bot".to_string()
+                } else {
+                    m.role.clone()
+                },
                 is_online: false,
+                is_bot,
+                avatar_seed: m.agent_id.clone(),
+                avatar_shape: m.avatar_shape.clone(),
+                avatar_color: m.avatar_color.clone(),
             }
         })
         .collect()

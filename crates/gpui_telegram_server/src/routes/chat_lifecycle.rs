@@ -151,6 +151,61 @@ fn resolve_direct_peer_and_bot(
     (peer, is_bot)
 }
 
+fn resolve_bot_cloud_avatar(
+    state: &AppState,
+    peer: Option<&UserRecord>,
+    is_bot: bool,
+) -> (Option<String>, Option<String>, Option<String>) {
+    if !is_bot {
+        return (None, None, None);
+    }
+    let Some(u) = peer else {
+        return (None, None, None);
+    };
+    let buid = u.user_id.0 as i64;
+    if let Some(inst) = state.fabushi_bots.get_by_user_id(buid) {
+        let prof = inst.profile();
+        let aid = inst.agent_id.clone();
+        let shape = gpui_telegram_proto::miniapp_contracts::normalize_fabushi_avatar_shape(
+            &prof.avatar_shape,
+            &aid,
+        );
+        let color = gpui_telegram_proto::miniapp_contracts::normalize_fabushi_avatar_color(
+            &prof.avatar_color,
+            &aid,
+        );
+        return (Some(aid), Some(shape), Some(color));
+    }
+    if let Ok(Some(bot)) = state.db.get_bot_by_user_id(buid) {
+        let aid = if bot.agent_id.trim().is_empty() {
+            gpui_telegram_proto::miniapp_contracts::derive_safe_agent_id(
+                None,
+                &bot.username,
+                bot.bot_user_id,
+            )
+        } else {
+            bot.agent_id.clone()
+        };
+        let shape = gpui_telegram_proto::miniapp_contracts::normalize_fabushi_avatar_shape(
+            &bot.avatar_shape,
+            &aid,
+        );
+        let color = gpui_telegram_proto::miniapp_contracts::normalize_fabushi_avatar_color(
+            &bot.avatar_color,
+            &aid,
+        );
+        return (Some(aid), Some(shape), Some(color));
+    }
+    let aid = gpui_telegram_proto::miniapp_contracts::derive_safe_agent_id(
+        None,
+        u.username.as_deref().unwrap_or(""),
+        buid,
+    );
+    let shape = gpui_telegram_proto::miniapp_contracts::normalize_fabushi_avatar_shape("", &aid);
+    let color = gpui_telegram_proto::miniapp_contracts::normalize_fabushi_avatar_color("", &aid);
+    (Some(aid), Some(shape), Some(color))
+}
+
 pub async fn chats_list_clean(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
     crate::routes::enforce_ttl_expiry(&state).await;
     let chats = match state.db.list_user_chats(auth.user_id) {
@@ -160,6 +215,8 @@ pub async fn chats_list_clean(auth: AuthBearer, State(state): State<Arc<AppState
     let summaries: Vec<Value> = chats.into_iter().map(|c| {
         let members = state.db.get_chat_members(c.chat_id).unwrap_or_default();
         let (peer, is_bot_chat) = resolve_direct_peer_and_bot(&state, auth.user_id, &c, &members);
+        let (peer_agent_id, peer_avatar_shape, peer_avatar_color) =
+            resolve_bot_cloud_avatar(&state, peer.as_ref(), is_bot_chat);
         let (is_archived, is_pinned, is_muted, mute_until_ms) = state.db.get_user_chat_setting(auth.user_id, c.chat_id).unwrap_or((false, false, false, None));
         let rs = state.db.get_read_state(c.chat_id, auth.user_id, TopicId(0)).ok().flatten();
         let draft = state.db.get_draft(auth.user_id, c.chat_id, 0).ok().flatten();
@@ -195,6 +252,9 @@ pub async fn chats_list_clean(auth: AuthBearer, State(state): State<Arc<AppState
         obj.insert("peer_display_name".into(), json!(peer_display_name));
         obj.insert("peer_phone".into(), json!(peer_phone));
         obj.insert("peer_bio".into(), json!(peer_bio));
+        obj.insert("peer_agent_id".into(), json!(peer_agent_id));
+        obj.insert("peer_avatar_shape".into(), json!(peer_avatar_shape));
+        obj.insert("peer_avatar_color".into(), json!(peer_avatar_color));
         obj.insert("is_blocked".into(), json!(is_blocked));
         obj.insert("message_ttl_seconds".into(), json!(ttl_seconds));
         obj.insert("is_forum".into(), json!(c.is_forum));
@@ -291,7 +351,34 @@ pub async fn chats_create_strict(auth: AuthBearer, State(state): State<Arc<AppSt
                 if id.0 == gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID as u64 {
                     crate::server::ensure_default_ai_bot(&state.db);
                 }
-                if id != auth.user_id && !member_ids.contains(&id) { member_ids.push(id); }
+                if id == auth.user_id {
+                    continue;
+                }
+                let resolved_uid = if matches!(state.db.get_user(id), Ok(Some(_))) {
+                    Some(id)
+                } else if let Ok(Some(dm_chat)) = state.db.get_chat(ChatId(id.0 as i64)) {
+                    // Defensive fallback: if a client passed a 1:1/bot DM chat_id instead of peer_user_id,
+                    // resolve the peer user_id from that DM if the caller is a member.
+                    if matches!(dm_chat.chat_type, 0 | 4) {
+                        let dm_members = state.db.get_chat_members(dm_chat.chat_id).unwrap_or_default();
+                        if dm_members.contains(&auth.user_id) {
+                            dm_members
+                                .into_iter()
+                                .find(|&u| u != auth.user_id && matches!(state.db.get_user(u), Ok(Some(_))))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(valid_uid) = resolved_uid {
+                    if valid_uid != auth.user_id && !member_ids.contains(&valid_uid) {
+                        member_ids.push(valid_uid);
+                    }
+                }
             }
         }
     }
@@ -424,6 +511,8 @@ pub(crate) fn chat_detail_json(state: &AppState, user_id: UserId, chat: &ChatRec
     let members = state.db.get_chat_members(chat.chat_id).unwrap_or_default();
     let members_count = if members.is_empty() { 1 } else { members.len() };
     let (peer, is_bot) = resolve_direct_peer_and_bot(state, user_id, chat, &members);
+    let (peer_agent_id, peer_avatar_shape, peer_avatar_color) =
+        resolve_bot_cloud_avatar(state, peer.as_ref(), is_bot);
     let (is_archived, is_pinned, is_muted, mute_until_ms) = state
         .db
         .get_user_chat_setting(user_id, chat.chat_id)
@@ -447,6 +536,7 @@ pub(crate) fn chat_detail_json(state: &AppState, user_id: UserId, chat: &ChatRec
         "is_group": matches!(chat.chat_type, 1 | 2), "is_channel": chat.chat_type == 3, "is_bot": is_bot,
         "peer_user_id": peer_user_id, "peer_username": peer_username, "peer_display_name": peer_display_name,
         "peer_phone": peer_phone, "peer_bio": peer_bio,
+        "peer_agent_id": peer_agent_id, "peer_avatar_shape": peer_avatar_shape, "peer_avatar_color": peer_avatar_color,
         "is_blocked": is_blocked, "message_ttl_seconds": ttl_seconds,
         "is_archived": is_archived, "is_pinned": is_pinned, "is_muted": is_muted, "mute_until_ms": mute_until_ms,
         "pts": chat.pts, "last_message_id": chat.last_message_id.0, "last_message_date_ms": chat.last_message_date_ms,

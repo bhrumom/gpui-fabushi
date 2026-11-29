@@ -1332,4 +1332,175 @@ async fn test_hermes_usage_filters_synthetic_local_supports_365d_and_enforces_ad
     assert_eq!(alice_provs[0]["provider_id"], "claude");
 }
 
+#[tokio::test]
+async fn test_group_creation_and_cloud_bot_avatar_persistence_across_devices() {
+    let dir = TempDirGuard::new("group_create_cloud_avatar_v2017");
+    let (_state, app) = open_durable(&dir);
+
+    let (_alice_id, alice_tok) = reg(&app, "alice_v2017").await;
+
+    // 1. Create two Fabushi bots with explicit cloud avatar shapes/colors and models.
+    let (st1, bot1) = api(
+        &app,
+        Method::POST,
+        "/api/v1/fabushi-bots",
+        Some(&alice_tok),
+        Some(json!({
+            "display_name": "github",
+            "username": "github_v2017_bot",
+            "description": "GitHub assistant",
+            "avatar_shape": "plush:pentagone",
+            "avatar_color": "#8b5cf6",
+            "preferred_model": "gpt-6.2-sol",
+            "thinking_level": "medium"
+        })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::CREATED, "bot1 create failed: {bot1}");
+    let bot1_uid = bot1["bot"]["bot_user_id"].as_i64().unwrap();
+    let bot1_agent_id = bot1["bot"]["agent_id"].as_str().unwrap().to_string();
+    let bot1_dm_cid = bot1["companion_chat_id"].as_i64().unwrap();
+    assert!(bot1_uid > 0 && bot1_dm_cid > 0);
+    assert_eq!(bot1["bot"]["avatar_shape"], "plush:pentagone");
+    assert!(bot1["bot"]["avatar_color"].as_str().unwrap().eq_ignore_ascii_case("#8b5cf6"));
+    assert_eq!(bot1["bot"]["preferred_model"], "gpt-6.2-sol");
+
+    let (st2, bot2) = api(
+        &app,
+        Method::POST,
+        "/api/v1/fabushi-bots",
+        Some(&alice_tok),
+        Some(json!({
+            "display_name": "11",
+            "username": "eleven_v2017_bot",
+            "description": "Second assistant",
+            "avatar_shape": "plush:trefle",
+            "avatar_color": "#22c55e",
+            "preferred_model": "gpt-6.2-astra",
+            "thinking_level": "low"
+        })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::CREATED, "bot2 create failed: {bot2}");
+    let bot2_uid = bot2["bot"]["bot_user_id"].as_i64().unwrap();
+    let bot2_agent_id = bot2["bot"]["agent_id"].as_str().unwrap().to_string();
+    let bot2_dm_cid = bot2["companion_chat_id"].as_i64().unwrap();
+    assert!(bot2_uid > 0 && bot2_dm_cid > 0);
+
+    // 2. Fresh second-device login must receive exact same cloud bot avatar metadata on /api/v1/chats.
+    let (st_login, login_v) = api(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({
+            "username": "alice_v2017",
+            "password": "Password!1"
+        })),
+    )
+    .await;
+    assert_eq!(st_login, StatusCode::OK, "second device login failed: {login_v}");
+    let device2_tok = login_v["token"].as_str().unwrap().to_string();
+
+    let (st_chats, chats_v) = api(&app, Method::GET, "/api/v1/chats", Some(&device2_tok), None).await;
+    assert_eq!(st_chats, StatusCode::OK);
+    let chats = chats_v["chats"].as_array().unwrap();
+    let c1 = chats
+        .iter()
+        .find(|c| c["chat_id"].as_i64() == Some(bot1_dm_cid))
+        .expect("bot1 DM chat present on device 2");
+    assert_eq!(c1["is_bot"], true);
+    assert_eq!(c1["peer_user_id"], bot1_uid);
+    assert_eq!(c1["peer_agent_id"], bot1_agent_id);
+    assert_eq!(c1["peer_avatar_shape"], "plush:pentagone");
+    assert!(c1["peer_avatar_color"].as_str().unwrap().eq_ignore_ascii_case("#8b5cf6"));
+
+    let c2 = chats
+        .iter()
+        .find(|c| c["chat_id"].as_i64() == Some(bot2_dm_cid))
+        .expect("bot2 DM chat present on device 2");
+    assert_eq!(c2["peer_agent_id"], bot2_agent_id);
+    assert_eq!(c2["peer_avatar_shape"], "plush:trefle");
+    assert!(c2["peer_avatar_color"].as_str().unwrap().eq_ignore_ascii_case("#22c55e"));
+
+    // 3. Create a group chat using real bot user_ids -> 201 CREATED, members carry cloud bot avatar specs.
+    let (st_grp, grp_v) = api(
+        &app,
+        Method::POST,
+        "/api/v1/chats/create",
+        Some(&alice_tok),
+        Some(json!({
+            "title": "产品设计讨论组",
+            "member_ids": [bot1_uid, bot2_uid]
+        })),
+    )
+    .await;
+    assert_eq!(st_grp, StatusCode::CREATED, "group create failed: {grp_v}");
+    let grp_cid = grp_v["chat_id"].as_i64().unwrap();
+    assert!(grp_cid > 0);
+    assert_eq!(grp_v["title"], "产品设计讨论组");
+
+    let (st_mem, mem_v) = api(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chats/{grp_cid}/members"),
+        Some(&device2_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_mem, StatusCode::OK);
+    let members = mem_v["members"].as_array().unwrap();
+    let m1 = members
+        .iter()
+        .find(|m| m["user_id"].as_i64() == Some(bot1_uid))
+        .expect("bot1 is a member of the group");
+    assert_eq!(m1["is_bot"], true);
+    assert_eq!(m1["agent_id"], bot1_agent_id);
+    assert_eq!(m1["avatar_shape"], "plush:pentagone");
+    assert!(m1["avatar_color"].as_str().unwrap().eq_ignore_ascii_case("#8b5cf6"));
+
+    let m2 = members
+        .iter()
+        .find(|m| m["user_id"].as_i64() == Some(bot2_uid))
+        .expect("bot2 is a member of the group");
+    assert_eq!(m2["is_bot"], true);
+    assert_eq!(m2["agent_id"], bot2_agent_id);
+    assert_eq!(m2["avatar_shape"], "plush:trefle");
+    assert!(m2["avatar_color"].as_str().unwrap().eq_ignore_ascii_case("#22c55e"));
+
+    // 4. Defensive server compatibility: even if a legacy client sends DM chat_id + nonexistent ID,
+    //    POST /api/v1/chats/create resolves the peer bot_user_id and skips invalid IDs without a 500 FK error.
+    let (st_legacy, legacy_v) = api(
+        &app,
+        Method::POST,
+        "/api/v1/chats/create",
+        Some(&alice_tok),
+        Some(json!({
+            "title": "兼容群聊",
+            "member_ids": [bot1_dm_cid, 999_888_777]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_legacy,
+        StatusCode::CREATED,
+        "legacy chat_id / unknown member_id must not trigger FK 500: {legacy_v}"
+    );
+    let legacy_cid = legacy_v["chat_id"].as_i64().unwrap();
+    let (st_lmem, lmem_v) = api(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chats/{legacy_cid}/members"),
+        Some(&alice_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_lmem, StatusCode::OK);
+    let lmembers = lmem_v["members"].as_array().unwrap();
+    assert!(
+        lmembers.iter().any(|m| m["user_id"].as_i64() == Some(bot1_uid)),
+        "companion DM chat_id must resolve to real bot_user_id in chat_members: {lmembers:?}"
+    );
+}
+
 

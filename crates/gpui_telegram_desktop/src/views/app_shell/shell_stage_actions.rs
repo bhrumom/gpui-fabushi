@@ -113,19 +113,36 @@ pub fn build_mention_candidates(
                     seen_usernames.insert(effective_un.to_ascii_lowercase());
                 }
                 out.push((
-                    MentionRow::new(m.user_id, effective_un, name, true),
+                    MentionRow::new(m.user_id, effective_un, name, true).with_avatar(
+                        (!fb.agent_id.trim().is_empty()).then(|| fb.agent_id.clone()),
+                        (!fb.avatar_shape.trim().is_empty()).then(|| fb.avatar_shape.clone()),
+                        (!fb.avatar_color.trim().is_empty()).then(|| fb.avatar_color.clone()),
+                    ),
                     Some("AI Bot".to_string()),
                 ));
                 continue;
             }
 
             let contact = contacts.iter().find(|c| c.user_id == m.user_id);
-            let is_bot = contact.is_some_and(|c| c.is_bot);
-            let name = contact
-                .map(contact_display_name)
-                .unwrap_or_else(|| format!("User {}", m.user_id));
-            let uname = contact
-                .and_then(|c| c.username.as_deref())
+            let is_bot = m.is_bot || contact.is_some_and(|c| c.is_bot);
+            let cloud_full = format!(
+                "{} {}",
+                m.first_name.as_deref().unwrap_or(""),
+                m.last_name.as_deref().unwrap_or("")
+            )
+            .trim()
+            .to_string();
+            let name = if !cloud_full.is_empty() {
+                cloud_full
+            } else {
+                contact
+                    .map(contact_display_name)
+                    .unwrap_or_else(|| format!("User {}", m.user_id))
+            };
+            let uname = m
+                .username
+                .as_deref()
+                .or_else(|| contact.and_then(|c| c.username.as_deref()))
                 .map(|u| u.trim().trim_start_matches('@').to_string())
                 .filter(|u| !u.is_empty())
                 .unwrap_or_else(|| format!("user_{}", m.user_id));
@@ -139,7 +156,16 @@ pub fn build_mention_candidates(
                 }
             };
             seen_usernames.insert(uname.to_ascii_lowercase());
-            out.push((MentionRow::new(m.user_id, uname, name, is_bot), Some(role_hint)));
+            let row = if is_bot {
+                MentionRow::new(m.user_id, uname, name, true).with_avatar(
+                    m.agent_id.clone(),
+                    m.avatar_shape.clone(),
+                    m.avatar_color.clone(),
+                )
+            } else {
+                MentionRow::new(m.user_id, uname, name, false)
+            };
+            out.push((row, Some(role_hint)));
         }
     } else if let Some((uid, username, display_name, is_bot)) = active_dm_peer {
         let clean_un = username.trim().trim_start_matches('@').to_string();
@@ -151,10 +177,21 @@ pub fn build_mention_candidates(
         }
         if !clean_un.is_empty() || !display_name.trim().is_empty() {
             let role = if is_bot { "AI Bot" } else { "成员" };
-            out.push((
-                MentionRow::new(uid, clean_un, display_name, is_bot),
-                Some(role.to_string()),
-            ));
+            let fb_dm = is_bot.then(|| {
+                fabushi_bots
+                    .iter()
+                    .find(|b| uid > 0 && b.bot_user_id > 0 && b.bot_user_id as u64 == uid)
+            }).flatten();
+            let row = if let Some(fb) = fb_dm {
+                MentionRow::new(uid, clean_un, display_name, true).with_avatar(
+                    (!fb.agent_id.trim().is_empty()).then(|| fb.agent_id.clone()),
+                    (!fb.avatar_shape.trim().is_empty()).then(|| fb.avatar_shape.clone()),
+                    (!fb.avatar_color.trim().is_empty()).then(|| fb.avatar_color.clone()),
+                )
+            } else {
+                MentionRow::new(uid, clean_un, display_name, is_bot)
+            };
+            out.push((row, Some(role.to_string())));
         }
     }
 
@@ -185,7 +222,11 @@ pub fn build_mention_candidates(
                 fb.display_name.trim().to_string()
             };
             out.push((
-                MentionRow::new(uid, effective_un, name, true),
+                MentionRow::new(uid, effective_un, name, true).with_avatar(
+                    (!fb.agent_id.trim().is_empty()).then(|| fb.agent_id.clone()),
+                    (!fb.avatar_shape.trim().is_empty()).then(|| fb.avatar_shape.clone()),
+                    (!fb.avatar_color.trim().is_empty()).then(|| fb.avatar_color.clone()),
+                ),
                 Some("AI Bot".to_string()),
             ));
         }
@@ -693,6 +734,11 @@ impl AppShell {
                     admin_rights: 0,
                     permissions_bitmask: 0,
                     joined_at_ms: 0,
+                    is_bot: m.is_bot,
+                    agent_id: m.avatar_seed.clone(),
+                    avatar_shape: m.avatar_shape.clone(),
+                    avatar_color: m.avatar_color.clone(),
+                    ..Default::default()
                 })
                 .collect()
         } else {
@@ -749,13 +795,66 @@ impl AppShell {
             c_cx.notify();
         });
 
-        let bot_hues: HashMap<u64, String> = self
+        let mut bot_hues: HashMap<u64, String> = self
             .miniapps
             .fabushi_bots
             .iter()
             .filter(|b| b.bot_user_id > 0)
             .map(|b| (b.bot_user_id as u64, b.avatar_color.clone()))
             .collect();
+        let mut bot_avatar_specs: HashMap<u64, (String, String, String)> = self
+            .miniapps
+            .fabushi_bots
+            .iter()
+            .filter(|b| b.bot_user_id > 0)
+            .map(|b| {
+                let seed = if !b.agent_id.trim().is_empty() {
+                    b.agent_id.clone()
+                } else {
+                    format!("bot-{}", b.bot_user_id)
+                };
+                (
+                    b.bot_user_id as u64,
+                    (seed, b.avatar_shape.clone(), b.avatar_color.clone()),
+                )
+            })
+            .collect();
+        if let Some(ref rc) = rc_opt {
+            if rc.is_bot {
+                if let Some(pid) = rc.peer_user_id.filter(|&u| u > 0) {
+                    if let Some(col) = rc.peer_avatar_color.as_deref().filter(|c| !c.trim().is_empty()) {
+                        bot_hues.entry(pid).or_insert_with(|| col.to_string());
+                    }
+                    bot_avatar_specs.entry(pid).or_insert_with(|| {
+                        (
+                            rc.peer_agent_id
+                                .clone()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| format!("bot-{pid}")),
+                            rc.peer_avatar_shape.clone().unwrap_or_default(),
+                            rc.peer_avatar_color.clone().unwrap_or_default(),
+                        )
+                    });
+                }
+            }
+        }
+        for m in effective_members {
+            if m.is_bot && m.user_id > 0 {
+                if let Some(col) = m.avatar_color.as_deref().filter(|c| !c.trim().is_empty()) {
+                    bot_hues.entry(m.user_id).or_insert_with(|| col.to_string());
+                }
+                bot_avatar_specs.entry(m.user_id).or_insert_with(|| {
+                    (
+                        m.agent_id
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| format!("bot-{}", m.user_id)),
+                        m.avatar_shape.clone().unwrap_or_default(),
+                        m.avatar_color.clone().unwrap_or_default(),
+                    )
+                });
+            }
+        }
         let is_dark = self.theme_state.palette.mode.is_dark();
         let mut member_tiles: Vec<(String, u32)> = Vec::new();
         let mut member_briefs: Vec<crate::components::avatar::ChannelAgentBrief> = Vec::new();
@@ -768,12 +867,15 @@ impl AppShell {
                     .find(|b| b.bot_user_id > 0 && b.bot_user_id as u64 == m.user_id)
                 {
                     let init = derive_initials(&fb.display_name);
-                    let hue = if TdesktopThemePalette::is_tinted_bot_hue(&fb.avatar_color) {
-                        fb.avatar_color.as_str()
-                    } else {
-                        TdesktopThemePalette::bot_hue_name_for_id(m.user_id)
-                    };
-                    let (fill, _, _) = TdesktopThemePalette::bot_hue_colors(hue, is_dark);
+                    let fill = crate::components::avatar::parse_fabushi_hex_color(&fb.avatar_color)
+                        .unwrap_or_else(|| {
+                            let hue = if TdesktopThemePalette::is_tinted_bot_hue(&fb.avatar_color) {
+                                fb.avatar_color.as_str()
+                            } else {
+                                TdesktopThemePalette::bot_hue_name_for_id(m.user_id)
+                            };
+                            TdesktopThemePalette::bot_hue_colors(hue, is_dark).0
+                        });
                     if member_tiles.len() < 3 {
                         member_tiles.push((
                             if init.is_empty() { "B".to_string() } else { init },
@@ -785,19 +887,63 @@ impl AppShell {
                             &fb.avatar_shape,
                             &fb.avatar_color,
                         );
+                    let agent_seed = if !fb.agent_id.trim().is_empty() {
+                        fb.agent_id.clone()
+                    } else {
+                        format!("bot-{}", m.user_id)
+                    };
                     let seed_opt = shape_opt
-                        .map(|s| format!("plush:{}", s.as_str()))
-                        .or_else(|| {
-                            let raw = fb.avatar_shape.trim();
-                            (!raw.is_empty()).then(|| raw.to_string())
-                        })
-                        .or_else(|| Some(format!("bot-{}", m.user_id)));
+                        .map(|s| format!("plush:{}|{agent_seed}", s.as_str()))
+                        .or_else(|| Some(agent_seed.clone()));
                     member_briefs.push(crate::components::avatar::ChannelAgentBrief {
-                        id: if !fb.agent_id.trim().is_empty() {
-                            fb.agent_id.clone()
-                        } else {
-                            format!("bot-{}", m.user_id)
-                        },
+                        id: agent_seed,
+                        avatar_seed: seed_opt,
+                        avatar_hue: ob_hue,
+                        avatar_color: ob_color,
+                        avatar_url: None,
+                    });
+                } else if m.is_bot {
+                    let cloud_name = format!(
+                        "{} {}",
+                        m.first_name.as_deref().unwrap_or(""),
+                        m.last_name.as_deref().unwrap_or("")
+                    )
+                    .trim()
+                    .to_string();
+                    let init = derive_initials(&cloud_name);
+                    let raw_shape = m.avatar_shape.as_deref().unwrap_or("");
+                    let raw_color = m.avatar_color.as_deref().unwrap_or("");
+                    let fill = crate::components::avatar::parse_fabushi_hex_color(raw_color)
+                        .unwrap_or_else(|| {
+                            TdesktopThemePalette::bot_hue_colors(
+                                TdesktopThemePalette::bot_hue_name_for_id(m.user_id),
+                                is_dark,
+                            )
+                            .0
+                        });
+                    if member_tiles.len() < 3 {
+                        member_tiles.push((
+                            if init.is_empty() { "B".to_string() } else { init },
+                            fill,
+                        ));
+                    }
+                    let (shape_opt, ob_hue, ob_color) =
+                        crate::views::stage::openbot_stage_chrome::normalize_fabushi_plush_spec(
+                            raw_shape,
+                            raw_color,
+                        );
+                    let agent_seed = m
+                        .agent_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("bot-{}", m.user_id));
+                    let seed_opt = shape_opt
+                        .map(|s| format!("plush:{}|{agent_seed}", s.as_str()))
+                        .or_else(|| Some(agent_seed.clone()));
+                    member_briefs.push(crate::components::avatar::ChannelAgentBrief {
+                        id: agent_seed,
                         avatar_seed: seed_opt,
                         avatar_hue: ob_hue,
                         avatar_color: ob_color,
@@ -856,6 +1002,7 @@ impl AppShell {
         }
         self.stage.update(cx, |st, st_cx| {
             st.set_bot_hues_map(bot_hues);
+            st.set_bot_avatar_specs_map(bot_avatar_specs);
             if st.active_chat_id == Some(chat_id) {
                 if !member_tiles.is_empty() {
                     st.set_group_member_tiles(member_tiles);

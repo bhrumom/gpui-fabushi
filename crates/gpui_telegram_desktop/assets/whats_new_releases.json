@@ -1,5 +1,50 @@
 [
   {
+    "version": "2.0.21",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.21",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全链路云端同步智能体头像参数（形状、颜色与唯一标识）：服务端 `/api/v1/chats`、`/api/v1/chats/{id}` 与 `/api/v1/chats/{id}/members` 统一返回持久化云端 Bot 头像元数据，多设备新登录首帧即可保持完全一致的头像外观。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复新建群聊弹窗与全局搜索弹窗无法输入中文的问题：改为 IME 友好的按键透传策略，不再在 `.on_key_down` 阶段拦截可打印字符或中文拼音候选状态下的控制键，并在主窗口路由层与 Esc 关闭逻辑中完整保护输入法组合态，支持 macOS/Linux/Windows 中文输入法候选框定位与组合上屏。",
+            "彻底修复点击「创建群聊」无反应且群聊未创建的问题：修正成员候选列表将 DM `chat_id` 误作 `user_id` 传入导致服务端 SQLite 外键报错的缺陷，服务端新增成员 ID 校验与旧客户端 DM 会话兼容解析；桌面端提交后立即乐观插入并切换至新群聊，成功时平滑晋升服务端 ID 并刷新同步，失败时自动回滚并弹出明确错误提示。",
+            "彻底统一所有界面的智能体头像颜色与形状：新增规范化云端头像渲染器，修复新建群聊成员列表、全局搜索、群聊组合头像、右侧成员面板、输入框 @ 提及弹层及群聊消息气泡与左侧会话列表头像不一致的问题。",
+            "彻底修复新建智能体显示模型与实际所选模型不一致的问题：清理并按本机已校验可用服务商自动对齐远端过时的云端活跃模型（不再残留已移除的 `gemini-2.5-flash`），修复 Bot Studio 展示默认模型与提交 `preferred_model` / 弹层单选框不一致，以及创建后打开会话未立即绑定新 Bot 偏好模型的问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "End-to-end cloud persistence for bot avatar appearance (`agent_id`, `avatar_shape`, `avatar_color`): `/api/v1/chats`, `/api/v1/chats/{id}`, and `/api/v1/chats/{id}/members` now return canonical cloud bot avatar metadata so freshly logged-in devices render identical bot avatars on frame 0."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed Chinese / CJK IME input failing in the New Channel dialog and Global Search palette by stopping `.on_key_down` from consuming printable characters or active composition control keys, isolating AppShell's key/IME routing while modals are open, and anchoring the IME candidate bounds directly to each modal card.",
+            "Fixed clicking Create in New Channel doing nothing and failing to create group chats: resolved real bot `user_id`s instead of DM `chat_id`s (preventing SQLite FK errors), added defensive server-side member validation/fallback, and added optimistic sidebar/stage group creation with server ID promotion, refresh, and explicit error rollback toasts.",
+            "Fixed bot avatar shape & color mismatches across New Channel candidates, Global Search, group cluster avatars, Inspector member roster, composer @mention popups, and message bubbles so every surface renders the exact cloud-persisted avatar.",
+            "Fixed newly created bots displaying a mismatched stale model (e.g. `gemini-2.5-flash` while only ChatGPT is configured): sanitized stripped cloud active providers, reconciled local verified subscriptions/models across refreshes and restarts, prevented cross-provider default model injection in the model picker, persisted Bot Studio's displayed model on creation, and bound the new bot immediately on open."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.0.20",
     "date": "2026-11-29",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.20",

@@ -29,12 +29,15 @@ pub enum AutocompleteChooseMethod {
     ByClick,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MentionRow {
     pub user_id: u64,
     pub username: String,
     pub name: String,
     pub is_bot: bool,
+    pub avatar_seed: Option<String>,
+    pub avatar_shape: Option<String>,
+    pub avatar_color: Option<String>,
 }
 
 impl MentionRow {
@@ -49,7 +52,22 @@ impl MentionRow {
             username: username.into(),
             name: name.into(),
             is_bot,
+            avatar_seed: None,
+            avatar_shape: None,
+            avatar_color: None,
         }
+    }
+
+    pub fn with_avatar(
+        mut self,
+        seed: Option<String>,
+        shape: Option<String>,
+        color: Option<String>,
+    ) -> Self {
+        self.avatar_seed = seed;
+        self.avatar_shape = shape;
+        self.avatar_color = color;
+        self
     }
 
     pub fn is_everyone(&self) -> bool {

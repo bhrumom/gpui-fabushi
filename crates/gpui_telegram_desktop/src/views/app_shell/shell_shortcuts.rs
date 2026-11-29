@@ -728,6 +728,12 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.channel_create_dialog.is_some() || self.global_search_modal.is_some() {
+            // Self-contained modal entities own their own FocusHandle, EntityInputHandler,
+            // and key-down listener; never intercept or stop propagation here so macOS/Linux
+            // CJK IME receives printable keys and composition control keys unobstructed.
+            return;
+        }
         if self.try_route_interactive_pty_key(event, cx) {
             cx.stop_propagation();
             return;

@@ -257,11 +257,15 @@ impl AppShell {
         let cached_local_subs = self.magpie_local.cached_dtos(
             cached_magpie.as_ref().map(|s| s.active_provider.as_str()),
         );
+        let vis_snap = self.magpie_local.model_visibility.clone();
+        let prefs_snap = self.magpie_local.provider_prefs.clone();
         if let Some(ref existing) = self.miniapps.create_bot_box {
             existing.update(cx, |b, _| {
                 b.set_palette(pal);
                 b.set_language(lang);
                 b.set_detected_coding_providers(detected, Some(device_id));
+                b.model_picker
+                    .sync_visibility_and_prefs(&vis_snap, &prefs_snap);
                 b.sync_ai_models(ai_catalog);
                 if let Some(ref st) = cached_magpie {
                     b.sync_magpie_catalog(st, &cached_server_subs, &cached_local_subs);
@@ -274,6 +278,8 @@ impl AppShell {
             b.set_palette(pal);
             b.set_language(lang);
             b.set_detected_coding_providers(detected, Some(device_id));
+            b.model_picker
+                .sync_visibility_and_prefs(&vis_snap, &prefs_snap);
             b.sync_ai_models(ai_catalog);
             if let Some(ref st) = cached_magpie {
                 b.sync_magpie_catalog(st, &cached_server_subs, &cached_local_subs);
@@ -522,6 +528,7 @@ impl AppShell {
                                         true,
                                         cx,
                                     );
+                                    shell.sync_fabushi_bots_to_views(cx);
                                     shell.finish_compose_isolation_for_switched_chat(cid, cx);
                                     shell.show_chat_toast(cid, toast_msg, 2800, cx);
                                 } else {
@@ -598,6 +605,7 @@ impl AppShell {
                                         true,
                                         cx,
                                     );
+                                    shell.sync_fabushi_bots_to_views(cx);
                                     shell.finish_compose_isolation_for_switched_chat(cid, cx);
                                     shell.show_chat_toast(cid, toast_msg, 2800, cx);
                                 } else {
@@ -696,6 +704,7 @@ impl AppShell {
                                         true,
                                         cx,
                                     );
+                                    shell.sync_fabushi_bots_to_views(cx);
                                     shell.finish_compose_isolation_for_switched_chat(cid as u64, cx);
                                     shell.show_chat_toast(cid as u64, toast_msg, 2600, cx);
                                 } else {

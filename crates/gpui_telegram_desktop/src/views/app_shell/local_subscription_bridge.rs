@@ -103,6 +103,10 @@ pub struct ShellMagpieLocalState {
     pub active_legacy_subscription_id: Option<String>,
     /// Currently active model override for the legacy-synced subscription.
     pub active_legacy_model: Option<String>,
+    /// Currently active verified local subscription ID (authoritative when connected to a remote server).
+    pub active_local_provider_id: Option<String>,
+    /// Currently active model selected for the verified local subscription.
+    pub active_local_model: Option<String>,
     /// Currently running interactive browser/CLI re-authentication session, if any.
     pub reauth_in_progress: Option<ActiveProviderReauth>,
     /// Generation counter for interactive re-authentication sessions.
@@ -156,6 +160,8 @@ impl ShellMagpieLocalState {
         self.legacy_keepalive_generation = self.legacy_keepalive_generation.wrapping_add(1);
         self.active_legacy_subscription_id = None;
         self.active_legacy_model = None;
+        self.active_local_provider_id = None;
+        self.active_local_model = None;
         self.refreshing_provider_ids.clear();
     }
 
@@ -924,7 +930,7 @@ async fn sync_local_subscriptions_to_server_inner(
             })
             .collect();
         check_pinned_epoch(pinned, token)?;
-        let state = client.hermes.magpie_state(token).await.ok();
+        let mut state = client.hermes.magpie_state(token).await.ok();
         let (act_id, act_label, act_model) = if auto_activate {
             usable_items
                 .first()
@@ -944,6 +950,22 @@ async fn sync_local_subscriptions_to_server_inner(
         } else {
             (None, None, None)
         };
+        if let Some(ref pid) = act_id {
+            let st = state.get_or_insert_with(MagpieStateDto::default);
+            let has_usable_custom_active = !st.active_provider.trim().is_empty()
+                && st.providers.iter().any(|p| {
+                    !p.is_subscription
+                        && p.provider_id == st.active_provider
+                        && p.is_selectable()
+                });
+            if !has_usable_custom_active {
+                st.active_provider = pid.clone();
+                if let Some(ref m) = act_model {
+                    st.active_model = m.clone();
+                }
+                st.needs_provider_selection = false;
+            }
+        }
         return Ok(LocalSubscriptionSyncOutcome {
             state,
             local_items: usable_items,
@@ -1246,11 +1268,19 @@ async fn activate_subscription_with_local_fallback_inner(
                 .or_else(|| matched.account.default_model.clone())
                 .or_else(|| matched.available_models.first().cloned())
                 .unwrap_or_default();
-            let state = client.hermes.magpie_state(token).await.ok();
+            let mut state = client
+                .hermes
+                .magpie_state(token)
+                .await
+                .ok()
+                .unwrap_or_default();
+            state.active_provider = matched.account.id.clone();
+            state.active_model = chosen_model.clone();
+            state.needs_provider_selection = false;
             return Ok(SubscriptionActivationOutcome {
                 active_provider_id: matched.account.id,
                 active_model: chosen_model,
-                state,
+                state: Some(state),
                 used_legacy_fallback: false,
             });
         }

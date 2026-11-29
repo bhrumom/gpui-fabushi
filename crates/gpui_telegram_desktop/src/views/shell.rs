@@ -5028,12 +5028,18 @@ impl Render for AppShell {
                         cx.stop_propagation();
                         return;
                     }
-                    if this.channel_create_dialog.is_some() {
+                    if let Some(ref cc) = this.channel_create_dialog {
+                        if cc.read(cx).ime.has_preedit() {
+                            return;
+                        }
                         this.close_channel_create_dialog(cx);
                         cx.stop_propagation();
                         return;
                     }
-                    if this.global_search_modal.is_some() {
+                    if let Some(ref gs) = this.global_search_modal {
+                        if gs.read(cx).ime.has_preedit() {
+                            return;
+                        }
                         this.close_global_search_palette(cx);
                         cx.stop_propagation();
                         return;
@@ -5702,11 +5708,70 @@ impl AppShell {
         }
     }
 
+    /// Resolves canonical cloud bot avatar metadata `(agent_id_seed, avatar_shape, avatar_color)`
+    /// for a bot chat or bot user ID across `fabushi_bots`, `sidebar.bot_grok_avatars`, and
+    /// `session_sync.rich_chats_by_id`.
+    pub(crate) fn resolve_bot_avatar_spec(
+        &self,
+        chat_id: u64,
+        peer_user_id: Option<u64>,
+        sb: &ChatSidebar,
+    ) -> Option<(String, String, String)> {
+        if let Some(fb) = self.miniapps.fabushi_bots.iter().find(|fb| {
+            fb.companion_chat_id == Some(chat_id as i64)
+                || peer_user_id.is_some_and(|uid| uid > 0 && fb.bot_user_id == uid as i64)
+                || (fb.bot_user_id > 0 && fb.bot_user_id as u64 == chat_id)
+        }) {
+            let seed = if !fb.agent_id.trim().is_empty() {
+                fb.agent_id.clone()
+            } else if fb.bot_user_id > 0 {
+                format!("bot-{}", fb.bot_user_id)
+            } else {
+                format!("bot-{chat_id}")
+            };
+            return Some((seed, fb.avatar_shape.clone(), fb.avatar_color.clone()));
+        }
+        if let Some(gv) = sb.bot_grok_avatars.get(&chat_id) {
+            let seed = if !gv.agent_id.trim().is_empty() {
+                gv.agent_id.clone()
+            } else {
+                format!("bot-{chat_id}")
+            };
+            return Some((seed, gv.shape.clone(), gv.color.clone()));
+        }
+        if let Some(rc) = self.session_sync.rich_chats_by_id.get(&chat_id) {
+            if rc.is_bot
+                && (rc.peer_avatar_shape.is_some()
+                    || rc.peer_avatar_color.is_some()
+                    || rc.peer_agent_id.is_some())
+            {
+                let seed = rc
+                    .peer_agent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("bot-{chat_id}"));
+                return Some((
+                    seed,
+                    rc.peer_avatar_shape.clone().unwrap_or_default(),
+                    rc.peer_avatar_color.clone().unwrap_or_default(),
+                ));
+            }
+        }
+        None
+    }
+
+    fn encode_global_search_bot_avatar(seed: &str, shape: &str, color: &str) -> String {
+        format!("botavatar|{seed}|{shape}|{color}")
+    }
+
     /// Collects live Fabushi bots + Telegram contacts for `ChannelCreateDialogModal`.
     pub fn collect_channel_create_candidates(&self, cx: &App) -> Vec<ChannelCreateMemberCandidate> {
         let sb = self.sidebar.read(cx);
         let mut out = Vec::new();
-        let mut seen_ids = std::collections::HashSet::new();
+        let mut seen_keys = std::collections::HashSet::new();
+        let mut seen_user_ids = std::collections::HashSet::new();
         for d in &sb.dialogs {
             let is_group = sb.group_chat_ids.contains(&d.id)
                 || sb.channel_chat_ids.contains(&d.id)
@@ -5715,35 +5780,166 @@ impl AppShell {
             if is_group || sb.saved_messages_id == Some(d.id) {
                 continue;
             }
-            let is_bot = sb.bot_ids.contains(&d.id) || d.folder == "Bots";
-            let key = format!("peer-{}", d.id);
-            if !seen_ids.insert(key.clone()) {
+            let rc_opt = self.session_sync.rich_chats_by_id.get(&d.id);
+            let is_bot = sb.bot_ids.contains(&d.id)
+                || d.folder == "Bots"
+                || rc_opt.is_some_and(|rc| rc.is_bot);
+            let fb_match = self.miniapps.fabushi_bots.iter().find(|fb| {
+                fb.companion_chat_id == Some(d.id as i64)
+                    || rc_opt
+                        .and_then(|rc| rc.peer_user_id)
+                        .is_some_and(|uid| uid > 0 && fb.bot_user_id == uid as i64)
+                    || (fb.bot_user_id > 0 && fb.bot_user_id as u64 == d.id)
+            });
+
+            // Resolve the real server `user_id` — NEVER fall back to DM `chat_id` (`d.id`),
+            // which would trigger a SQLite FK error on `chat_members.user_id`.
+            let user_id = fb_match
+                .and_then(|fb| (fb.bot_user_id > 0).then_some(fb.bot_user_id as u64))
+                .or_else(|| rc_opt.and_then(|rc| rc.peer_user_id.filter(|&u| u > 0)))
+                .or_else(|| {
+                    self.session_sync
+                        .chat_peer_user_ids
+                        .get(&d.id)
+                        .copied()
+                        .filter(|&u| u > 0)
+                });
+            let uname = fb_match
+                .map(|fb| fb.username.trim().trim_start_matches('@').to_string())
+                .filter(|u| !u.is_empty())
+                .or_else(|| {
+                    rc_opt.and_then(|rc| {
+                        rc.peer_username
+                            .as_deref()
+                            .or(rc.username.as_deref())
+                            .map(|u| u.trim().trim_start_matches('@').to_string())
+                            .filter(|u| !u.is_empty())
+                    })
+                });
+            let key = user_id
+                .map(|uid| format!("user-{uid}"))
+                .unwrap_or_else(|| format!("peer-{}", d.id));
+            if !seen_keys.insert(key.clone()) {
                 continue;
             }
-            let uname = self
-                .session_sync
-                .rich_chats_by_id
-                .get(&d.id)
-                .and_then(|rc| rc.peer_username.clone().or_else(|| rc.username.clone()));
-            let user_id = self
-                .session_sync
-                .rich_chats_by_id
-                .get(&d.id)
-                .and_then(|rc| rc.peer_user_id.map(|u| u as u64))
-                .or(Some(d.id));
+            if let Some(uid) = user_id {
+                seen_user_ids.insert(uid);
+            }
+            let (avatar_seed, avatar_shape, avatar_color) = if is_bot {
+                if let Some((seed, shape, color)) =
+                    self.resolve_bot_avatar_spec(d.id, user_id, &sb)
+                {
+                    (
+                        Some(seed),
+                        (!shape.trim().is_empty()).then_some(shape),
+                        (!color.trim().is_empty()).then_some(color),
+                    )
+                } else {
+                    (Some(format!("bot-{}", d.id)), None, None)
+                }
+            } else {
+                (None, None, None)
+            };
+            let description = fb_match
+                .map(|fb| fb.description.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| d.last_message.clone());
             out.push(ChannelCreateMemberCandidate {
                 id: key,
                 user_id,
                 username: uname,
                 name: d.peer_name.clone(),
-                description: d.last_message.clone(),
+                description,
                 is_bot,
-                avatar_seed: Some(format!("bot-{}", d.id)),
+                avatar_seed,
+                avatar_shape,
+                avatar_hue: None,
+                avatar_color,
+                avatar_url: None,
+            });
+        }
+
+        // Include any cloud Fabushi bots not yet materialized in the sidebar dialog list.
+        for fb in &self.miniapps.fabushi_bots {
+            if fb.bot_user_id <= 0 {
+                continue;
+            }
+            let uid = fb.bot_user_id as u64;
+            if !seen_user_ids.insert(uid) {
+                continue;
+            }
+            let key = format!("user-{uid}");
+            if !seen_keys.insert(key.clone()) {
+                continue;
+            }
+            let seed = if !fb.agent_id.trim().is_empty() {
+                fb.agent_id.clone()
+            } else {
+                format!("bot-{uid}")
+            };
+            let uname = fb.username.trim().trim_start_matches('@').to_string();
+            out.push(ChannelCreateMemberCandidate {
+                id: key,
+                user_id: Some(uid),
+                username: (!uname.is_empty()).then_some(uname),
+                name: if fb.display_name.trim().is_empty() {
+                    fb.agent_id.clone()
+                } else {
+                    fb.display_name.clone()
+                },
+                description: fb.description.clone(),
+                is_bot: true,
+                avatar_seed: Some(seed),
+                avatar_shape: (!fb.avatar_shape.trim().is_empty())
+                    .then(|| fb.avatar_shape.clone()),
+                avatar_hue: None,
+                avatar_color: (!fb.avatar_color.trim().is_empty())
+                    .then(|| fb.avatar_color.clone()),
+                avatar_url: None,
+            });
+        }
+
+        // Include synced contacts not yet present in dialogs.
+        for c in &self.session_sync.contacts_list {
+            if c.user_id == 0 || Some(c.user_id) == self.session_sync.user_id {
+                continue;
+            }
+            if !seen_user_ids.insert(c.user_id) {
+                continue;
+            }
+            let key = format!("user-{}", c.user_id);
+            if !seen_keys.insert(key.clone()) {
+                continue;
+            }
+            let full_name = format!("{} {}", c.first_name, c.last_name.as_deref().unwrap_or(""))
+                .trim()
+                .to_string();
+            let name = if !full_name.is_empty() {
+                full_name
+            } else if let Some(ref u) = c.username {
+                format!("@{u}")
+            } else {
+                format!("User {}", c.user_id)
+            };
+            out.push(ChannelCreateMemberCandidate {
+                id: key,
+                user_id: Some(c.user_id),
+                username: c
+                    .username
+                    .as_deref()
+                    .map(|u| u.trim().trim_start_matches('@').to_string())
+                    .filter(|u| !u.is_empty()),
+                name,
+                description: c.username.as_deref().map(|u| format!("@{u}")).unwrap_or_default(),
+                is_bot: c.is_bot,
+                avatar_seed: c.is_bot.then(|| format!("bot-{}", c.user_id)),
+                avatar_shape: None,
                 avatar_hue: None,
                 avatar_color: None,
                 avatar_url: None,
             });
         }
+
         out.sort_by(|a, b| b.is_bot.cmp(&a.is_bot).then_with(|| a.name.cmp(&b.name)));
         out
     }
@@ -5795,6 +5991,89 @@ impl AppShell {
                     .map(|d| d.as_millis() as u64 % 99_999_999)
                     .unwrap_or(1),
             );
+        let lang = self.active_lang_id().to_string();
+        let initials = {
+            let derived = derive_initials(&sub.name);
+            if derived.is_empty() {
+                "G".to_string()
+            } else {
+                derived
+            }
+        };
+        let av_color = crate::views::app_shell::shell_actions::peer_avatar_color(local_id);
+
+        // Build immediate group cluster avatar briefs from selected bots' canonical cloud specs
+        // so the sidebar row and stage header match on Frame 0 before the server round-trip finishes.
+        let mut initial_briefs: Vec<crate::components::avatar::ChannelAgentBrief> = Vec::new();
+        for &uid in &sub.member_user_ids {
+            if let Some(fb) = self
+                .miniapps
+                .fabushi_bots
+                .iter()
+                .find(|b| b.bot_user_id > 0 && b.bot_user_id as u64 == uid)
+            {
+                let (shape_opt, ob_hue, ob_color) =
+                    crate::views::stage::openbot_stage_chrome::normalize_fabushi_plush_spec(
+                        &fb.avatar_shape,
+                        &fb.avatar_color,
+                    );
+                let agent_seed = if !fb.agent_id.trim().is_empty() {
+                    fb.agent_id.clone()
+                } else {
+                    format!("bot-{uid}")
+                };
+                let seed_opt = shape_opt
+                    .map(|s| format!("plush:{}|{agent_seed}", s.as_str()))
+                    .or_else(|| Some(agent_seed.clone()));
+                initial_briefs.push(crate::components::avatar::ChannelAgentBrief {
+                    id: agent_seed,
+                    avatar_seed: seed_opt,
+                    avatar_hue: ob_hue,
+                    avatar_color: ob_color,
+                    avatar_url: None,
+                });
+            }
+        }
+        let briefs_for_stage = initial_briefs.clone();
+
+        // Optimistically insert and select the new group dialog so the UI responds immediately
+        // and `dispatch_create_group` can promote `local_id -> server_chat_id` seamlessly.
+        let optimistic_dialog = DialogItemModel {
+            id: local_id,
+            peer_name: sub.name.clone(),
+            avatar_initials: initials.clone(),
+            avatar_color: av_color,
+            last_message: tr_str(&lang, "正在创建群聊…", "Creating channel…").to_string(),
+            timestamp: tr_str(&lang, "刚刚", "Just now").to_string(),
+            unread_count: 0,
+            is_muted: false,
+            is_pinned: false,
+            is_online: false,
+            typing_indicator: None,
+            delivery_status: DialogDeliveryStatus::Sending,
+            folder: "Groups".to_string(),
+        };
+        self.active_panel = ActiveWorkspacePanel::Chats;
+        self.sidebar.update(cx, |sb, sb_cx| {
+            sb.dialogs.retain(|d| d.id != local_id);
+            sb.dialogs.insert(0, optimistic_dialog);
+            sb.group_chat_ids.insert(local_id);
+            if !initial_briefs.is_empty() {
+                sb.group_member_briefs.insert(local_id, initial_briefs);
+            }
+            sb.active_chat_id = Some(local_id);
+            sb.recompute_folder_badges();
+            sb_cx.notify();
+        });
+        self.stage.update(cx, |st, st_cx| {
+            st.set_chat(local_id, &sub.name, "group", &initials, av_color);
+            st.is_group_chat = true;
+            if !briefs_for_stage.is_empty() {
+                st.set_group_member_briefs(briefs_for_stage);
+            }
+            st_cx.notify();
+        });
+
         let req = PendingCreateGroupRequest {
             local_dialog_id: local_id,
             title: sub.name.clone(),
@@ -5804,16 +6083,22 @@ impl AppShell {
         };
         if self.is_authenticated && self.session_sync.session_token.is_some() {
             self.dispatch_create_group(req, cx);
+            self.show_toast(
+                format!(
+                    "{}: {}",
+                    tr_str(&lang, "正在创建群聊", "Creating channel"),
+                    sub.name
+                ),
+                2000,
+                cx,
+            );
+        } else {
+            self.show_toast(
+                tr_str(&lang, "请先登录后再创建群聊", "Sign in to create a channel").to_string(),
+                2600,
+                cx,
+            );
         }
-        self.show_toast(
-            format!(
-                "{}: {}",
-                tr_str(self.active_lang_id(), "正在创建群聊", "Creating channel"),
-                sub.name
-            ),
-            2000,
-            cx,
-        );
     }
 
     fn sync_sidebar_nav_flags(&mut self, cx: &mut Context<Self>) {
@@ -5850,34 +6135,45 @@ impl AppShell {
         let mut out = Vec::new();
 
         // 1 & 2: Agents & Channels from live sidebar dialogs
-        let (dialogs, bot_ids, group_ids, channel_ids) = {
-            let sb = self.sidebar.read(cx);
-            (
-                sb.dialogs.clone(),
-                sb.bot_ids.clone(),
-                sb.group_chat_ids.clone(),
-                sb.channel_chat_ids.clone(),
-            )
-        };
+        let sb = self.sidebar.read(cx);
         let mut dialog_names = std::collections::HashMap::new();
-        for d in &dialogs {
+        let mut dialog_avatar_tokens = std::collections::HashMap::new();
+        for d in &sb.dialogs {
             dialog_names.insert(d.id, d.peer_name.clone());
-            let is_channel = channel_ids.contains(&d.id) || d.folder == "Channels";
+            let is_channel = sb.channel_chat_ids.contains(&d.id) || d.folder == "Channels";
             let is_group = !is_channel
-                && (group_ids.contains(&d.id) || d.folder == "Groups" || d.folder == "Work");
-            let is_bot = !is_channel && !is_group && (bot_ids.contains(&d.id) || d.folder == "Bots");
+                && (sb.group_chat_ids.contains(&d.id)
+                    || d.folder == "Groups"
+                    || d.folder == "Work");
+            let is_bot = !is_channel && !is_group && (sb.bot_ids.contains(&d.id) || d.folder == "Bots");
             let section = if is_bot {
                 GlobalSearchSectionKind::Agents
             } else {
                 GlobalSearchSectionKind::Channels
             };
+            let peer_uid = self
+                .session_sync
+                .rich_chats_by_id
+                .get(&d.id)
+                .and_then(|rc| rc.peer_user_id)
+                .or_else(|| self.session_sync.chat_peer_user_ids.get(&d.id).copied());
+            let avatar_seed = if is_bot {
+                self.resolve_bot_avatar_spec(d.id, peer_uid, &sb)
+                    .map(|(seed, shape, color)| {
+                        Self::encode_global_search_bot_avatar(&seed, &shape, &color)
+                    })
+                    .unwrap_or_else(|| format!("bot-{}", d.id))
+            } else {
+                format!("bot-{}", d.id)
+            };
+            dialog_avatar_tokens.insert(d.id, avatar_seed.clone());
             out.push(GlobalSearchResultItem {
                 id: format!("chat:{}:{}", d.id, if is_bot { "1" } else { "0" }),
                 section,
                 title: d.peer_name.clone(),
                 subtitle: d.last_message.clone(),
                 badge: (!d.timestamp.is_empty()).then(|| d.timestamp.clone()),
-                avatar_seed: Some(format!("bot-{}", d.id)),
+                avatar_seed: Some(avatar_seed),
                 shortcut_hint: None,
             });
         }
@@ -5891,6 +6187,10 @@ impl AppShell {
                 .get(&cid)
                 .cloned()
                 .unwrap_or_else(|| format!("Chat #{cid}"));
+            let msg_avatar = dialog_avatar_tokens
+                .get(&cid)
+                .cloned()
+                .unwrap_or_else(|| format!("bot-{cid}"));
             for m in history.iter().rev().take(12) {
                 match &m.content {
                     MessageContent::Text { text, .. } => {
@@ -5906,7 +6206,7 @@ impl AppShell {
                                 title: peer.clone(),
                                 subtitle: trimmed.to_string(),
                                 badge: (!m.timestamp.is_empty()).then(|| m.timestamp.clone()),
-                                avatar_seed: Some(format!("bot-{cid}")),
+                                avatar_seed: Some(msg_avatar.clone()),
                                 shortcut_hint: None,
                             });
                         }

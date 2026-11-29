@@ -515,6 +515,17 @@ impl CreateManagedBotBoxPeers {
         }
     }
 
+    /// Returns the explicit model chosen by the user, or the exact default model displayed by
+    /// the synced `OpenBotModelPickerState` trigger row so created bots match what the user saw.
+    pub fn effective_selected_model_id(&self) -> Option<String> {
+        let trimmed = self.preferred_model.trim();
+        if !trimmed.is_empty() {
+            Some(trimmed.to_string())
+        } else {
+            self.model_picker.default_model_id()
+        }
+    }
+
     pub fn set_credentials(&mut self, name: &str, username: &str, token: &str) {
         self.bot_name = name.trim().to_string();
         self.bot_username = username.trim().to_string();
@@ -1038,6 +1049,7 @@ impl CreateManagedBotBoxPeers {
             if self.is_valid() {
                 self.is_submitting = true;
                 let (av_shape, av_color) = self.effective_avatar_choice();
+                let effective_model = self.effective_selected_model_id();
                 self.pending_submit_fabushi = Some(CreateFabushiBotRequest {
                     display_name: self.bot_name.trim().to_string(),
                     username: opt_str(&self.bot_username),
@@ -1046,7 +1058,7 @@ impl CreateManagedBotBoxPeers {
                     title: String::new(),
                     avatar_shape: av_shape,
                     avatar_color: av_color,
-                    preferred_model: opt_str(&self.preferred_model),
+                    preferred_model: effective_model,
                     thinking_level: Some(self.thinking_level.clone()),
                     approval_mode: Some(self.approval_mode.clone()),
                     toolset_preset: Some("full".to_string()),
@@ -2563,10 +2575,13 @@ impl Render for CreateManagedBotBoxPeers {
         });
 
         let floating_model_picker = (is_fabushi && self.model_picker_open).then(|| {
+            let effective_picker_model = self
+                .effective_selected_model_id()
+                .unwrap_or_default();
             let card = render_openbot_provider_model_picker_card(
                 "studio-model",
                 &self.model_picker,
-                &self.preferred_model,
+                &effective_picker_model,
                 &self.thinking_level,
                 &pal,
                 lang,

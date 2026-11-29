@@ -10,7 +10,11 @@ use super::entities::{parse_rich_blocks, push_sanitized_no_breaks, RichBlock, Ri
 use super::openbot_stage_chrome::{
     openbot_stage_icon, render_openbot_reference_chip, OpenBotStageIcon,
 };
+use super::selectable_text::{
+    merge_selection_highlight, RichTextSelectionContext, SelectableTextElement,
+};
 use std::ops::Range;
+use std::rc::Rc;
 
 #[derive(Debug, Clone)]
 pub enum RichTextAction {
@@ -36,6 +40,37 @@ pub fn render_rich_message_body<V: 'static>(
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, RichTextAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
+    render_rich_message_body_with_selection(
+        msg_id,
+        text,
+        explicit_entities,
+        revealed_spoilers,
+        expanded_quotes,
+        copied_code_msg,
+        palette,
+        lang_id,
+        is_outgoing,
+        None,
+        cx,
+        on_action,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_rich_message_body_with_selection<V: 'static>(
+    msg_id: u64,
+    text: &str,
+    explicit_entities: &[RichEntity],
+    revealed_spoilers: &HashSet<(u64, usize)>,
+    expanded_quotes: &HashSet<(u64, usize)>,
+    copied_code_msg: Option<u64>,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    is_outgoing: bool,
+    selection: Option<&RichTextSelectionContext>,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, RichTextAction, &mut Context<V>) + Clone + 'static,
+) -> AnyElement {
     let is_apple_out = palette.is_apple_style() && is_outgoing;
     let blocks = parse_rich_blocks(text, explicit_entities);
     let font_px = palette.scaled_px(palette.font_size_px as f32);
@@ -52,9 +87,11 @@ pub fn render_rich_message_body<V: 'static>(
                     font_px,
                     body_line_h,
                     None,
+                    "\n",
                     revealed_spoilers,
                     palette,
                     is_apple_out,
+                    selection,
                     cx,
                     on_action.clone(),
                 ));
@@ -82,9 +119,11 @@ pub fn render_rich_message_body<V: 'static>(
                             h_px,
                             h_line_h,
                             Some(FontWeight::BOLD),
+                            "\n",
                             revealed_spoilers,
                             palette,
                             is_apple_out,
+                            selection,
                             cx,
                             on_action.clone(),
                         )),
@@ -137,9 +176,11 @@ pub fn render_rich_message_body<V: 'static>(
                                 font_px,
                                 body_line_h,
                                 None,
+                                "\n",
                                 revealed_spoilers,
                                 palette,
                                 is_apple_out,
+                                selection,
                                 cx,
                                 on_action.clone(),
                             )),
@@ -148,6 +189,7 @@ pub fn render_rich_message_body<V: 'static>(
             }
             RichBlock::PreCode { language, code } => {
                 let code_copy = code.clone();
+                let normalized_code = code.replace("\r\n", "\n").replace('\r', "\n");
                 let act = on_action.clone();
                 let is_copied = copied_code_msg == Some(msg_id);
                 let is_apple = palette.is_apple_style();
@@ -277,7 +319,15 @@ pub fn render_rich_message_body<V: 'static>(
                                 .text_size(px(code_font))
                                 .line_height(px(code_font + 5.5))
                                 .text_color(code_text_fg)
-                                .child(code),
+                                .child(render_selectable_plain_text(
+                                    SharedString::from(format!(
+                                        "rich-code-{}-{}",
+                                        msg_id, block_idx
+                                    )),
+                                    normalized_code,
+                                    "\n",
+                                    selection,
+                                )),
                         ),
                 );
             }
@@ -303,15 +353,18 @@ pub fn render_rich_message_body<V: 'static>(
                             q_font,
                             q_line_h,
                             None,
+                            "\n",
                             revealed_spoilers,
                             palette,
                             is_apple_out,
+                            selection,
                             cx,
                             on_action.clone(),
                         ));
                     }
                 }
                 let act = on_action.clone();
+                let act_chevron = on_action.clone();
                 let quote_bg = if is_apple_out {
                     TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.16)
                 } else if palette.is_apple_style() {
@@ -344,7 +397,7 @@ pub fn render_rich_message_body<V: 'static>(
                         .bg(quote_bg)
                         .border_l_2()
                         .border_color(rgb(quote_bar_fg))
-                        .when(can_collapse, |el| {
+                        .when(can_collapse && selection.is_none(), |el| {
                             el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
                                 act(this, RichTextAction::ToggleBlockquote(msg_id, block_id), cx);
                             }))
@@ -352,11 +405,34 @@ pub fn render_rich_message_body<V: 'static>(
                         .child(quote_col)
                         .when(can_collapse, |el| {
                             el.child(
-                                div().pl(px(6.0)).pt(px(2.0)).flex_shrink_0().child(tg_icon(
-                                    if is_expanded { IconName::ChevronDown } else { IconName::ChevronRight },
-                                    13.0,
-                                    quote_bar_fg,
-                                )),
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "quote-toggle-{}-{}",
+                                        msg_id, block_id
+                                    )))
+                                    .pl(px(6.0))
+                                    .pt(px(2.0))
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        act_chevron(
+                                            this,
+                                            RichTextAction::ToggleBlockquote(msg_id, block_id),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(tg_icon(
+                                        if is_expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        },
+                                        13.0,
+                                        quote_bar_fg,
+                                    )),
                             )
                         }),
                 );
@@ -396,9 +472,11 @@ pub fn render_rich_message_body<V: 'static>(
                                 cell_font,
                                 cell_lh,
                                 Some(FontWeight::SEMIBOLD),
+                                if c_idx == 0 { "\n" } else { "\t" },
                                 revealed_spoilers,
                                 palette,
                                 is_apple_out,
+                                selection,
                                 cx,
                                 on_action.clone(),
                             )),
@@ -435,9 +513,11 @@ pub fn render_rich_message_body<V: 'static>(
                                     cell_font,
                                     cell_lh,
                                     None,
+                                    if c_idx == 0 { "\n" } else { "\t" },
                                     revealed_spoilers,
                                     palette,
                                     is_apple_out,
+                                    selection,
                                     cx,
                                     on_action.clone(),
                                 )),
@@ -538,9 +618,11 @@ fn render_inline_segments<V: 'static>(
     font_px: f32,
     line_height_px: f32,
     default_weight: Option<FontWeight>,
+    prefix_sep: &'static str,
     revealed_spoilers: &HashSet<(u64, usize)>,
     palette: &TdesktopThemePalette,
     is_apple_out: bool,
+    selection: Option<&RichTextSelectionContext>,
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, RichTextAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
@@ -562,6 +644,7 @@ fn render_inline_segments<V: 'static>(
             if let Some((kind, id, label)) = seg.flags.reference_chip.clone() {
                 if !run_buf.is_empty() {
                     let flush = std::mem::take(&mut run_buf);
+                    let chunk_sep = if chunk_idx == 0 { prefix_sep } else { " " };
                     row = row.child(render_inline_text_run(
                         msg_id,
                         block_key + chunk_idx,
@@ -569,9 +652,11 @@ fn render_inline_segments<V: 'static>(
                         font_px,
                         line_height_px,
                         default_weight,
+                        chunk_sep,
                         revealed_spoilers,
                         palette,
                         is_apple_out,
+                        selection,
                         cx,
                         on_action.clone(),
                     ));
@@ -635,6 +720,7 @@ fn render_inline_segments<V: 'static>(
             }
         }
         if !run_buf.is_empty() {
+            let chunk_sep = if chunk_idx == 0 { prefix_sep } else { " " };
             row = row.child(render_inline_text_run(
                 msg_id,
                 block_key + chunk_idx,
@@ -642,9 +728,11 @@ fn render_inline_segments<V: 'static>(
                 font_px,
                 line_height_px,
                 default_weight,
+                chunk_sep,
                 revealed_spoilers,
                 palette,
                 is_apple_out,
+                selection,
                 cx,
                 on_action,
             ));
@@ -659,12 +747,56 @@ fn render_inline_segments<V: 'static>(
         font_px,
         line_height_px,
         default_weight,
+        prefix_sep,
         revealed_spoilers,
         palette,
         is_apple_out,
+        selection,
         cx,
         on_action,
     )
+}
+
+/// Renders a plain (possibly multi-line) text string as selectable when `selection` is provided.
+pub fn render_selectable_plain_text(
+    element_id: SharedString,
+    text: String,
+    prefix_sep: &'static str,
+    selection: Option<&RichTextSelectionContext>,
+) -> AnyElement {
+    let Some(sel_ctx) = selection else {
+        return div().w_full().min_w(px(0.0)).child(text).into_any_element();
+    };
+    if text.is_empty() {
+        return div().w_full().min_w(px(0.0)).into_any_element();
+    }
+    let run_index = sel_ctx.alloc_run_index();
+    let sel_range = sel_ctx.byte_range_for_run(run_index, text.len());
+    let highlights = merge_selection_highlight(&text, Vec::new(), sel_range, sel_ctx.selection_bg);
+    let raw_text = SharedString::from(text);
+    let styled = if highlights.is_empty() {
+        StyledText::new(raw_text.clone())
+    } else {
+        StyledText::new(raw_text.clone()).with_highlights(highlights)
+    };
+    let bounds_cell = sel_ctx.register_run(
+        run_index,
+        raw_text.clone(),
+        prefix_sep,
+        styled.layout().clone(),
+    );
+    SelectableTextElement::new(
+        element_id,
+        styled,
+        raw_text,
+        sel_ctx.msg_id,
+        run_index,
+        bounds_cell,
+        Vec::new(),
+        None,
+        sel_ctx.on_mouse_down.clone(),
+    )
+    .into_any_element()
 }
 
 /// Extracts all rendered `ReferenceChip` pills parsed from a sent message text using the exact
@@ -714,9 +846,11 @@ fn render_inline_text_run<V: 'static>(
     font_px: f32,
     line_height_px: f32,
     default_weight: Option<FontWeight>,
+    prefix_sep: &'static str,
     revealed_spoilers: &HashSet<(u64, usize)>,
     palette: &TdesktopThemePalette,
     is_apple_out: bool,
+    selection: Option<&RichTextSelectionContext>,
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, RichTextAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
@@ -882,12 +1016,6 @@ fn render_inline_text_run<V: 'static>(
         return div().w_full().h(px(6.0)).flex_shrink_0().into_any_element();
     }
 
-    let styled = if highlights.is_empty() {
-        StyledText::new(SharedString::from(full_text))
-    } else {
-        StyledText::new(SharedString::from(full_text)).with_highlights(highlights)
-    };
-
     let mut wrapper = div()
         .w_full()
         .min_w(px(0.0))
@@ -895,6 +1023,57 @@ fn render_inline_text_run<V: 'static>(
         .line_height(px(line_height_px))
         .text_color(rgb(base_fg_hex))
         .when_some(default_weight, |el, w| el.font_weight(w));
+
+    if let Some(sel_ctx) = selection {
+        let run_index = sel_ctx.alloc_run_index();
+        let sel_range = sel_ctx.byte_range_for_run(run_index, full_text.len());
+        let merged_highlights =
+            merge_selection_highlight(&full_text, highlights, sel_range, sel_ctx.selection_bg);
+        let raw_text = SharedString::from(full_text);
+        let styled = if merged_highlights.is_empty() {
+            StyledText::new(raw_text.clone())
+        } else {
+            StyledText::new(raw_text.clone()).with_highlights(merged_highlights)
+        };
+        let bounds_cell = sel_ctx.register_run(
+            run_index,
+            raw_text.clone(),
+            prefix_sep,
+            styled.layout().clone(),
+        );
+        let on_click_range: Option<Rc<dyn Fn(usize, &mut Window, &mut App)>> =
+            if clickable_ranges.is_empty() {
+                None
+            } else {
+                let weak = cx.weak_entity();
+                let act = on_action;
+                Some(Rc::new(move |range_ix, _window, app_cx| {
+                    if let Some(action) = clickable_actions.get(range_ix).cloned() {
+                        let _ = weak.update(app_cx, |this, view_cx| {
+                            act(this, action, view_cx);
+                        });
+                    }
+                }))
+            };
+        let selectable = SelectableTextElement::new(
+            SharedString::from(format!("rich-txt-{}-{}", msg_id, block_key)),
+            styled,
+            raw_text,
+            sel_ctx.msg_id,
+            run_index,
+            bounds_cell,
+            clickable_ranges,
+            on_click_range,
+            sel_ctx.on_mouse_down.clone(),
+        );
+        return wrapper.child(selectable).into_any_element();
+    }
+
+    let styled = if highlights.is_empty() {
+        StyledText::new(SharedString::from(full_text))
+    } else {
+        StyledText::new(SharedString::from(full_text)).with_highlights(highlights)
+    };
 
     if clickable_ranges.is_empty() {
         wrapper = wrapper.child(styled);

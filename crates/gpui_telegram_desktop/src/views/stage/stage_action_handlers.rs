@@ -113,6 +113,14 @@ impl ConversationStage {
 
     pub(crate) fn handle_stage_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
+        if (ks.modifiers.platform || ks.modifiers.control)
+            && !ks.modifiers.shift
+            && ks.key.eq_ignore_ascii_case("c")
+            && self.copy_selected_message_text_to_clipboard(cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         if ks.modifiers.platform && ks.key == "f" && self.active_chat_id.is_some() {
             self.focus_search();
             cx.notify();
@@ -140,6 +148,8 @@ impl ConversationStage {
                 self.search_open = false;
                 self.search_query.clear();
                 self.search_match_ids.clear();
+            } else if self.clear_text_selection() {
+                // Cleared active partial message text selection.
             } else if self.select_mode_active || !self.selected_message_ids.is_empty() {
                 self.select_mode_active = false;
                 self.selected_message_ids.clear();
@@ -289,6 +299,7 @@ impl ConversationStage {
                 self.more_menu_open = false;
                 self.ttl_submenu_open = false;
                 self.select_mode_active = true;
+                self.clear_text_selection();
             }
             TopBarUiAction::ClearSelection => {
                 self.select_mode_active = false;
@@ -736,6 +747,7 @@ impl ConversationStage {
     fn has_any_direct_hover(&self) -> bool {
         self.hovered_message_id.is_some()
             || self.hovered_gutter_id.is_some()
+            || self.hovered_action_row_id.is_some()
             || self.hovered_reaction_bar_id.is_some()
             || self.hovered_reaction_bridge_id.is_some()
             || self.reaction_picker_msg_id.is_some()
@@ -826,6 +838,30 @@ impl ConversationStage {
                     Some(false)
                 }
             }
+            BubbleUiAction::SetActionRowHover(msg_id, hovered) => {
+                let prev_qs = self.quick_strip_msg_id;
+                if *hovered {
+                    let keep_strip =
+                        self.reaction_overlay_mode(*msg_id) == Some(ReactionOverlayMode::QuickStrip);
+                    self.clear_hover_grace();
+                    if !keep_strip {
+                        self.quick_strip_msg_id = None;
+                    }
+                }
+                let next = if *hovered {
+                    Some(*msg_id)
+                } else if self.hovered_action_row_id == Some(*msg_id) {
+                    None
+                } else {
+                    self.hovered_action_row_id
+                };
+                if self.hovered_action_row_id != next || self.quick_strip_msg_id != prev_qs {
+                    self.hovered_action_row_id = next;
+                    Some(true)
+                } else {
+                    Some(false)
+                }
+            }
             BubbleUiAction::SetReactionBarHover(msg_id, hovered) => {
                 let prev_qs = self.quick_strip_msg_id;
                 if *hovered {
@@ -878,6 +914,7 @@ impl ConversationStage {
         let hover_leave_candidate = match &action {
             BubbleUiAction::SetBubbleHover(mid, false)
             | BubbleUiAction::SetBubbleGutterHover(mid, false)
+            | BubbleUiAction::SetActionRowHover(mid, false)
             | BubbleUiAction::SetReactionBarHover(mid, false)
             | BubbleUiAction::SetReactionBridgeHover(mid, false) => {
                 self.reaction_overlay_mode(*mid).map(|mode| (*mid, mode))
@@ -927,12 +964,18 @@ impl ConversationStage {
             | BubbleUiAction::SetHover(..)
             | BubbleUiAction::SetBubbleHover(..)
             | BubbleUiAction::SetBubbleGutterHover(..)
+            | BubbleUiAction::SetActionRowHover(..)
             | BubbleUiAction::SetReactionBarHover(..)
             | BubbleUiAction::SetReactionBridgeHover(..) => unreachable!(),
+            BubbleUiAction::StartBubbleTextSelection(msg_id, pos, shift_held) => {
+                self.start_bubble_text_selection_at(msg_id, pos, shift_held, cx);
+                return;
+            }
             BubbleUiAction::ToggleSelect(msg_id) => {
                 self.reaction_picker_msg_id = None;
                 self.quick_strip_msg_id = None;
                 self.clear_hover_grace();
+                self.clear_text_selection();
                 self.toggle_select_message(msg_id);
             }
             BubbleUiAction::OpenContextMenu(msg_id, pos) => {
@@ -1147,7 +1190,10 @@ impl ConversationStage {
                 self.row_height_cache.mark_dirty();
             }
             BubbleUiAction::CopyMessageText(msg_id) => {
-                if let Some(t) = self.copy_message_text(msg_id) {
+                if let Some(t) = self
+                    .selected_text_for_message(msg_id)
+                    .or_else(|| self.copy_message_text(msg_id))
+                {
                     cx.write_to_clipboard(ClipboardItem::new_string(t));
                     let msg = tr_key_or(&self.lang_id, "lng_copied_to_clipboard", "Copied to clipboard").to_string();
                     self.show_toast_banner(msg, cx);
@@ -1294,6 +1340,16 @@ impl ConversationStage {
                     self.pending_pin_toggle = Some((msg_id, will_pin));
                 }
             }
+            ContextMenuAction::CopySelectedText(msg_id) => {
+                if let Some(t) = self
+                    .selected_text_for_message(msg_id)
+                    .or_else(|| self.selected_text_for_copy())
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(t));
+                    let msg = tr_key_or(&self.lang_id, "lng_copied_to_clipboard", "Copied to clipboard").to_string();
+                    self.show_toast_banner(msg, cx);
+                }
+            }
             ContextMenuAction::CopyText(msg_id) => {
                 if let Some(t) = self.copy_message_text(msg_id) {
                     cx.write_to_clipboard(ClipboardItem::new_string(t));
@@ -1317,7 +1373,10 @@ impl ConversationStage {
                 }
                 self.pending_translate_message_id = Some(msg_id);
             }
-            ContextMenuAction::Select(msg_id) => self.toggle_select_message(msg_id),
+            ContextMenuAction::Select(msg_id) => {
+                self.clear_text_selection();
+                self.toggle_select_message(msg_id);
+            }
             ContextMenuAction::Delete(msg_id) => {
                 let is_local = self
                     .messages
@@ -1437,6 +1496,7 @@ impl ConversationStage {
             .get(&menu.message_id)
             .map(|m| m.show_translation)
             .unwrap_or(false);
+        let has_selected_text = self.selected_text_for_message(menu.message_id).is_some();
         let chosen_emojis: Vec<String> = self
             .messages
             .iter()
@@ -1458,6 +1518,7 @@ impl ConversationStage {
             menu.is_pinned,
             can_edit,
             is_translated,
+            has_selected_text,
             self.context_menu_reactions_expanded,
             &chosen_emojis,
             &self.palette,

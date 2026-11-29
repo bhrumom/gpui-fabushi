@@ -8,8 +8,9 @@ use crate::i18n::tr_key_or;
 use crate::theme::{tg_icon, IconName, TdesktopThemePalette};
 use super::cards::models::{AlbumItem, MediaType};
 use super::entities::RichEntity;
-use super::entities_render::{render_rich_message_body, RichTextAction};
+use super::entities_render::{render_rich_message_body_with_selection, RichTextAction};
 use super::rich_meta::{format_file_size, resolve_image_source};
+use super::selectable_text::RichTextSelectionContext;
 
 #[derive(Debug, Clone)]
 pub enum MediaCardAction {
@@ -37,6 +38,7 @@ pub fn resample_waveform_100(samples: &[u8]) -> [u8; 100] {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_media_bubble_card<V: 'static>(
     msg_id: u64,
     media_type: MediaType,
@@ -56,6 +58,7 @@ pub fn render_media_bubble_card<V: 'static>(
     palette: &TdesktopThemePalette,
     lang_id: &str,
     is_outgoing: bool,
+    text_selection: Option<&RichTextSelectionContext>,
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, MediaCardAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
@@ -198,7 +201,7 @@ pub fn render_media_bubble_card<V: 'static>(
         .child(media_box)
         .when_some(caption.filter(|c| !c.trim().is_empty()), |el, cap| {
             let act_rt = on_action.clone();
-            let body = render_rich_message_body(
+            let body = render_rich_message_body_with_selection(
                 msg_id,
                 cap,
                 explicit_entities,
@@ -208,6 +211,7 @@ pub fn render_media_bubble_card<V: 'static>(
                 palette,
                 lang_id,
                 is_outgoing,
+                text_selection,
                 cx,
                 move |this, r_act, cx| act_rt(this, MediaCardAction::RichText(r_act), cx),
             );
@@ -220,6 +224,7 @@ pub fn render_media_bubble_card<V: 'static>(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_album_mosaic_card<V: 'static>(
     msg_id: u64,
     items: &[AlbumItem],
@@ -231,6 +236,7 @@ pub fn render_album_mosaic_card<V: 'static>(
     palette: &TdesktopThemePalette,
     lang_id: &str,
     is_outgoing: bool,
+    text_selection: Option<&RichTextSelectionContext>,
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, MediaCardAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
@@ -366,7 +372,7 @@ pub fn render_album_mosaic_card<V: 'static>(
         .child(grid_wrapped)
         .when_some(caption.filter(|c| !c.trim().is_empty()), |el, cap| {
             let act_rt = on_action.clone();
-            let body = render_rich_message_body(
+            let body = render_rich_message_body_with_selection(
                 msg_id,
                 cap,
                 explicit_entities,
@@ -376,6 +382,7 @@ pub fn render_album_mosaic_card<V: 'static>(
                 palette,
                 lang_id,
                 is_outgoing,
+                text_selection,
                 cx,
                 move |this, r_act, cx| act_rt(this, MediaCardAction::RichText(r_act), cx),
             );

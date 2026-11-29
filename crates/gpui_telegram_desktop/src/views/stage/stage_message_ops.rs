@@ -9,7 +9,7 @@ use crate::views::stage::cards::*;
 use crate::views::stage::history_view_highlight_manager::ChatPaintHighlight;
 use crate::views::stage::rich_meta::MessageRichMeta;
 use crate::views::stage::stage_bubble::{
-    render_message_row_1to1, BotAssistRenderContext, BubbleGroupLayout,
+    render_message_row_openbot, BotAssistRenderContext, BubbleGroupLayout, OpenBotBubbleExtra,
 };
 use crate::views::stage::stage_context_menu::{
     should_open_selector_below, ReactionOverlayLayout, ReactionOverlayMode,
@@ -118,12 +118,15 @@ impl ConversationStage {
         self.search_match_cursor = 0;
         self.hovered_message_id = None;
         self.hovered_gutter_id = None;
+        self.hovered_action_row_id = None;
         self.hovered_reaction_bar_id = None;
         self.hovered_reaction_bridge_id = None;
         self.quick_strip_msg_id = None;
         self.hover_grace = None;
         self.hover_grace_generation = self.hover_grace_generation.wrapping_add(1);
         self.reaction_picker_msg_id = None;
+        self.clear_text_selection();
+        self.measured_text_runs.borrow_mut().clear();
         self.transcript_bounds_probe.set(None);
         self.bubble_widths_probe.borrow_mut().clear();
         self.bubble_bounds_probe.borrow_mut().clear();
@@ -448,6 +451,9 @@ impl ConversationStage {
         if self.hovered_gutter_id == Some(local_id) {
             self.hovered_gutter_id = Some(server_id);
         }
+        if self.hovered_action_row_id == Some(local_id) {
+            self.hovered_action_row_id = Some(server_id);
+        }
         if self.hovered_reaction_bar_id == Some(local_id) {
             self.hovered_reaction_bar_id = Some(server_id);
         }
@@ -464,6 +470,17 @@ impl ConversationStage {
         }
         if self.reaction_picker_msg_id == Some(local_id) {
             self.reaction_picker_msg_id = Some(server_id);
+        }
+        if let Some(ref mut sel) = self.text_selection {
+            if sel.msg_id == local_id {
+                sel.msg_id = server_id;
+            }
+        }
+        {
+            let mut runs = self.measured_text_runs.borrow_mut();
+            if let Some(r) = runs.remove(&local_id) {
+                runs.insert(server_id, r);
+            }
         }
         {
             let mut widths = self.bubble_widths_probe.borrow_mut();
@@ -679,6 +696,7 @@ impl ConversationStage {
         }
         let directly_hovering = self.hovered_message_id == Some(msg_id)
             || self.hovered_gutter_id == Some(msg_id)
+            || self.hovered_action_row_id == Some(msg_id)
             || self.hovered_reaction_bar_id == Some(msg_id)
             || self.hovered_reaction_bridge_id == Some(msg_id);
         if self.reaction_picker_msg_id == Some(msg_id) {
@@ -690,6 +708,7 @@ impl ConversationStage {
             Some(ReactionOverlayMode::QuickStrip)
         } else if self.hovered_message_id == Some(msg_id)
             || self.hovered_gutter_id == Some(msg_id)
+            || self.hovered_action_row_id == Some(msg_id)
         {
             Some(ReactionOverlayMode::CornerButton)
         } else if let Some((grace_id, grace_mode)) = self.hover_grace {
@@ -789,6 +808,9 @@ impl ConversationStage {
         if self.hovered_gutter_id == Some(msg_id) {
             self.hovered_gutter_id = None;
         }
+        if self.hovered_action_row_id == Some(msg_id) {
+            self.hovered_action_row_id = None;
+        }
         if self.hovered_reaction_bar_id == Some(msg_id) {
             self.hovered_reaction_bar_id = None;
         }
@@ -805,6 +827,10 @@ impl ConversationStage {
             self.hover_grace = None;
             self.hover_grace_generation = self.hover_grace_generation.wrapping_add(1);
         }
+        if self.text_selection.as_ref().is_some_and(|s| s.msg_id == msg_id) {
+            self.clear_text_selection();
+        }
+        self.measured_text_runs.borrow_mut().remove(&msg_id);
         self.bubble_widths_probe.borrow_mut().remove(&msg_id);
         self.bubble_bounds_probe.borrow_mut().remove(&msg_id);
         self.row_heights_probe.borrow_mut().remove(&msg_id);
@@ -1010,7 +1036,10 @@ impl ConversationStage {
                 None
             };
 
-            message_rows.push(render_message_row_1to1(
+            let text_selection_ctx = (!has_any_selection)
+                .then(|| self.build_text_selection_context(msg.id, is_outgoing, &self.palette, cx));
+
+            message_rows.push(render_message_row_openbot(
                 msg,
                 meta,
                 self.active_fabushi_bot.as_ref(),
@@ -1018,6 +1047,8 @@ impl ConversationStage {
                 stage_w,
                 selected_set.contains(&msg.id),
                 has_any_selection,
+                false,
+                self.is_message_row_hovered(msg.id),
                 overlay_mode,
                 reaction_overlay_layout,
                 Some(self.bubble_widths_probe.clone()),
@@ -1035,6 +1066,10 @@ impl ConversationStage {
                     active_field: self.active_bot_card_field.as_ref(),
                     ime_preedit: self.bot_assist_ime_preedit.as_deref(),
                 }),
+                OpenBotBubbleExtra {
+                    text_selection: text_selection_ctx.as_ref(),
+                    ..OpenBotBubbleExtra::default()
+                },
                 &self.palette,
                 &self.lang_id,
                 window,

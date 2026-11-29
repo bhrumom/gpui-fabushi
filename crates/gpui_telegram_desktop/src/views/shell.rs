@@ -5089,7 +5089,7 @@ impl Render for AppShell {
                         }
                     }
                     let closed_stage_pop = this.stage.update(cx, |st, scx| {
-                        let c = st.close_openbot_popovers();
+                        let c = st.close_openbot_popovers() || st.clear_text_selection();
                         if c {
                             scx.notify();
                         }

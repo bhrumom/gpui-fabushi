@@ -28,6 +28,7 @@ pub enum ContextMenuAction {
     Reply(u64),
     Edit(u64),
     TogglePin(u64),
+    CopySelectedText(u64),
     CopyText(u64),
     Forward(u64),
     Translate(u64),
@@ -570,6 +571,7 @@ pub fn render_message_context_menu<V: 'static>(
     is_pinned: bool,
     can_edit: bool,
     is_translated: bool,
+    has_selected_text: bool,
     reactions_expanded: bool,
     chosen_emojis: &[String],
     palette: &TdesktopThemePalette,
@@ -581,7 +583,8 @@ pub fn render_message_context_menu<V: 'static>(
     let act_bg_right = on_action.clone();
     let act_react = on_action.clone();
     let menu_w = if reactions_expanded { 286.0 } else { 248.0 };
-    let est_menu_h = if reactions_expanded { 468.0 } else { 320.0 };
+    let est_menu_h = if reactions_expanded { 468.0 } else { 320.0 }
+        + if has_selected_text { 34.0 } else { 0.0 };
     let stage_w = stage_size
         .map(|s| f32::from(s.width))
         .filter(|&w| w > 10.0)
@@ -802,6 +805,18 @@ pub fn render_message_context_menu<V: 'static>(
                 move |this, cx| a(this, ContextMenuAction::TogglePin(msg_id), cx)
             },
         ))
+        .when(has_selected_text, |el| {
+            let a = on_action.clone();
+            el.child(ctx_menu_item(
+                "ctx-copy-selected",
+                IconName::Copy,
+                crate::i18n::tr_str(lang_id, "复制选中内容", "Copy Selected Text"),
+                false,
+                palette,
+                cx,
+                move |this, cx| a(this, ContextMenuAction::CopySelectedText(msg_id), cx),
+            ))
+        })
         .child(ctx_menu_item("ctx-copy", IconName::Copy, tr_key_or(lang_id, "lng_context_copy_text", "Copy Text"), false, palette, cx, {
             let a = on_action.clone();
             move |this, cx| a(this, ContextMenuAction::CopyText(msg_id), cx)

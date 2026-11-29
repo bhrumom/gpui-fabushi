@@ -662,6 +662,8 @@ impl CanonicalComposer {
                 "c" => {
                     if let Some(sel) = self.editor.selected_text(&self.ime_machine) {
                         cx.write_to_clipboard(ClipboardItem::new_string(sel.to_string()));
+                    } else {
+                        return;
                     }
                 }
                 "x" => {

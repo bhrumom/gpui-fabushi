@@ -1,5 +1,44 @@
 [
   {
+    "version": "2.0.22",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.22",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "聊天消息支持自由拖选部分文本内容：支持在普通文本、Markdown 标题/段落/列表/行内代码/代码块/引用/表格、媒体说明文字及译文内跨段精准划选，支持双击选词（中英文）、三击选段、`⌘C`/`Ctrl+C` 复制、右键「复制选中内容」、点击消息复制按钮仅复制选中片段，以及 `Esc` 或点击空白处取消选中。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复鼠标悬浮在消息气泡上时底部操作栏（复制、回复、表情回应、置顶、更多）在鼠标向下移动时立刻消失的问题：现已打通气泡与操作栏之间的连续悬浮热区并消除间隙，移至任意操作按钮时保持稳定常显且可顺畅点击。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Added partial text selection inside chat messages: drag-select across plain text, Markdown headings/paragraphs/lists/inline code/code blocks/quotes/tables, media captions, and translations; supports double-click word selection (CJK & Latin), triple-click paragraph selection, `⌘C`/`Ctrl+C` copy, right-click \"Copy Selected Text\", partial-aware message Copy button, and `Esc`/outside click dismissal."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed the hover message action bar (Copy, Reply, React, Pin, More) disappearing immediately when moving the pointer downward from the message bubble: unified the hover hit region across the bubble stack and eliminated the vertical gap so all action buttons remain stable and clickable."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.0.21",
     "date": "2026-11-29",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.21",

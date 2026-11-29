@@ -33,13 +33,16 @@ use super::document_contact_cards::{
     render_contact_card, render_document_card, render_webpage_preview_card,
 };
 use super::entities::{parse_rich_blocks, push_sanitized_no_breaks, RichBlock, StyledSegment};
-use super::entities_render::{render_rich_message_body, RichTextAction};
+use super::entities_render::{
+    render_rich_message_body_with_selection, render_selectable_plain_text, RichTextAction,
+};
 use super::history_element::{MSG_MAX_WIDTH, MSG_MIN_WIDTH, MSG_PHOTO_SIZE, MSG_PHOTO_SKIP};
 use super::openbot_stage_chrome::{
     normalize_fabushi_plush_spec, openbot_stage_icon, OpenBotStageIcon,
 };
 use super::reactions::button::{sort_reaction_pills, ReactionKey, ReactionPill};
 use super::rich_meta::{format_view_count, resolve_image_source, MessageRichMeta};
+use super::selectable_text::RichTextSelectionContext;
 use super::stage_context_menu::{
     render_hover_reaction_overlay, ContextMenuAction, ReactionOverlayLayout, ReactionOverlayMode,
 };
@@ -240,8 +243,10 @@ pub enum BubbleUiAction {
     SetHover(Option<u64>),
     SetBubbleHover(u64, bool),
     SetBubbleGutterHover(u64, bool),
+    SetActionRowHover(u64, bool),
     SetReactionBarHover(u64, bool),
     SetReactionBridgeHover(u64, bool),
+    StartBubbleTextSelection(u64, Point<Pixels>, bool),
     Media(MediaCardAction),
     Interactive(InteractiveCardAction),
     Context(ContextMenuAction),
@@ -284,6 +289,7 @@ pub struct OpenBotBubbleExtra<'a> {
     pub steps_expanded: bool,
     pub long_expanded: bool,
     pub turn_steps: &'a [AgentStepEntry],
+    pub text_selection: Option<&'a RichTextSelectionContext>,
 }
 
 /// Parsed provider / tool / raw JSON error payload rendered as a collapsible OpenBot failed step.
@@ -1001,6 +1007,7 @@ pub fn render_message_row_openbot<V: 'static>(
             expanded_quotes,
             copied_code_msg,
             bot_assist,
+            extra.text_selection,
             palette,
             lang_id,
             cx,
@@ -1124,6 +1131,17 @@ pub fn render_message_row_openbot<V: 'static>(
             } else if ev.click_count == 2 {
                 cx.stop_propagation();
                 act_dbl(this, BubbleUiAction::ToggleReaction(msg_id, "❤️".to_string()), cx);
+            } else if ev.click_count == 1 {
+                cx.stop_propagation();
+                act_dbl(
+                    this,
+                    BubbleUiAction::StartBubbleTextSelection(
+                        msg_id,
+                        ev.position,
+                        ev.modifiers.shift,
+                    ),
+                    cx,
+                );
             }
         }))
         .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -1497,7 +1515,9 @@ pub fn render_message_row_openbot<V: 'static>(
 
     let bubble_element: AnyElement = bubble.into_any_element();
 
+    let act_stack_hover = on_action.clone();
     let mut stack = div()
+        .id(SharedString::from(format!("bubble-stack-{}", msg_id)))
         .flex()
         .flex_col()
         .flex_shrink_0()
@@ -1509,7 +1529,12 @@ pub fn render_message_row_openbot<V: 'static>(
             el.min_w(px(0.0)).max_w(px(eff_max_w))
         })
         .when(is_outgoing, |el| el.items_end().ml(px(if is_apple { 28.0 } else { 56.0 })))
-        .when(!is_outgoing, |el| el.items_start().mr(px(if is_apple { 28.0 } else { 56.0 })));
+        .when(!is_outgoing, |el| el.items_start().mr(px(if is_apple { 28.0 } else { 56.0 })))
+        .when(!has_any_selection, |el| {
+            el.on_hover(cx.listener(move |this, hovered, _, cx| {
+                act_stack_hover(this, BubbleUiAction::SetActionRowHover(msg_id, *hovered), cx);
+            }))
+        });
 
     if is_apple
         && !is_outgoing
@@ -1639,8 +1664,8 @@ pub fn render_message_row_openbot<V: 'static>(
 
             let mut action_row = div()
                 .id(SharedString::from(format!("message-action-row-{}", msg_id)))
-                .mt(px(3.0))
-                .min_h(px(24.0))
+                .pt(px(3.0))
+                .min_h(px(27.0))
                 .px(px(2.0))
                 .flex()
                 .items_center()
@@ -2101,6 +2126,7 @@ fn render_bubble_inner_content_ext<V: 'static>(
     expanded_quotes: &HashSet<(u64, usize)>,
     copied_code_msg: Option<u64>,
     bot_assist: Option<BotAssistRenderContext<'_>>,
+    text_selection: Option<&RichTextSelectionContext>,
     palette: &TdesktopThemePalette,
     lang_id: &str,
     cx: &mut Context<V>,
@@ -2119,9 +2145,9 @@ fn render_bubble_inner_content_ext<V: 'static>(
         if let MessageContent::Text { text, .. } = &msg.content {
             if !text.is_empty() && text != &doc.file_name {
                 let a_rt = on_action.clone();
-                col = col.child(render_rich_message_body(
+                col = col.child(render_rich_message_body_with_selection(
                     msg_id, text, explicit_entities, revealed_spoilers, expanded_quotes,
-                    copied_code_msg, palette, lang_id, is_outgoing, cx,
+                    copied_code_msg, palette, lang_id, is_outgoing, text_selection, cx,
                     move |this, r, cx| a_rt(this, BubbleUiAction::RichText(r), cx),
                 ));
             }
@@ -2150,11 +2176,13 @@ fn render_bubble_inner_content_ext<V: 'static>(
                 .unwrap_or(text.as_str());
             let show_more_avail = preview.as_ref().is_some_and(|p| p.show_more_available);
             let is_collapsed = preview.as_ref().is_some_and(|p| p.collapsed);
-            let mut col = div().flex().flex_col().w_full().min_w(px(0.0)).gap(px(4.0)).child(render_rich_message_body(
-                msg_id, display_text, explicit_entities, revealed_spoilers, expanded_quotes,
-                copied_code_msg, palette, lang_id, is_outgoing, cx,
-                move |this, r, cx| a_rt(this, BubbleUiAction::RichText(r), cx),
-            ));
+            let mut col = div().flex().flex_col().w_full().min_w(px(0.0)).gap(px(4.0)).child(
+                render_rich_message_body_with_selection(
+                    msg_id, display_text, explicit_entities, revealed_spoilers, expanded_quotes,
+                    copied_code_msg, palette, lang_id, is_outgoing, text_selection, cx,
+                    move |this, r, cx| a_rt(this, BubbleUiAction::RichText(r), cx),
+                ),
+            );
             if show_more_avail {
                 let ob = palette.openbot_palette();
                 let a_long = on_action.clone();
@@ -2211,7 +2239,12 @@ fn render_bubble_inner_content_ext<V: 'static>(
                                 } else {
                                     palette.accent
                                 }))
-                                .child(format!("🌐 {}", tr_txt)),
+                                .child(render_selectable_plain_text(
+                                    SharedString::from(format!("rich-tr-{}", msg_id)),
+                                    format!("🌐 {}", tr_txt),
+                                    "\n",
+                                    text_selection,
+                                )),
                         );
                     }
                 }
@@ -2237,7 +2270,7 @@ fn render_bubble_inner_content_ext<V: 'static>(
                 msg_id, *media_type, url, local_path, *width, *height, *duration_secs,
                 *file_size_bytes, caption.as_deref(), *is_streaming, is_spoiler,
                 revealed_spoilers, expanded_quotes, copied_code_msg, explicit_entities,
-                palette, lang_id, is_outgoing, cx,
+                palette, lang_id, is_outgoing, text_selection, cx,
                 move |this, ma, cx| a_m(this, BubbleUiAction::Media(ma), cx),
             )
         }
@@ -2245,7 +2278,7 @@ fn render_bubble_inner_content_ext<V: 'static>(
             let a_m = on_action.clone();
             render_album_mosaic_card(
                 msg_id, items, caption.as_deref(), revealed_spoilers, expanded_quotes,
-                copied_code_msg, explicit_entities, palette, lang_id, is_outgoing, cx,
+                copied_code_msg, explicit_entities, palette, lang_id, is_outgoing, text_selection, cx,
                 move |this, ma, cx| a_m(this, BubbleUiAction::Media(ma), cx),
             )
         }

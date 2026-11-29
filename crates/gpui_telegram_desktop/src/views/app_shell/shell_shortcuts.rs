@@ -367,6 +367,31 @@ impl AppShell {
                 }
                 return true;
             }
+            "c" if !is_shift
+                && self.active_panel == ActiveWorkspacePanel::Chats
+                && !self.has_blocking_modal_or_fullscreen_overlay_for_shortcuts(cx) =>
+            {
+                let composer_sel = {
+                    let cmp = self.composer.read(cx);
+                    if cmp.is_input_focused {
+                        cmp.editor
+                            .selected_text(&cmp.ime_machine)
+                            .map(str::to_string)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(sel) = composer_sel {
+                    cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                    return true;
+                }
+                let copied_stage = self
+                    .stage
+                    .update(cx, |st, scx| st.copy_selected_message_text_to_clipboard(scx));
+                if copied_stage {
+                    return true;
+                }
+            }
             "a" if publish_modal_ime_active || content_hub_ime_active => {
                 if publish_modal_ime_active {
                     self.content_hub.update(cx, |h, hcx| {

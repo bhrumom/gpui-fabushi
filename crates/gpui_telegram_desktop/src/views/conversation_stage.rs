@@ -46,6 +46,11 @@ use crate::views::stage::openbot_stage_chrome::{
 };
 use crate::views::stage::pinned_bar::PinnedTracker;
 use crate::views::stage::rich_meta::MessageRichMeta;
+use crate::views::stage::selectable_text::{
+    hit_test_message_runs, word_range_at, MeasuredTextRun, MessageTextCursor,
+    MessageTextSelection, PendingRichTextClick, RichTextSelectionContext,
+    SelectableTextMouseDown, TextSelectionDragObserver,
+};
 use crate::views::stage::stage_bubble::{
     render_message_row_openbot, render_openbot_agent_step_list, BotAssistRenderContext,
     BubbleGroupLayout, OpenBotBubbleExtra,
@@ -675,12 +680,17 @@ pub struct ConversationStage {
     pub search_match_cursor: usize,
     pub hovered_message_id: Option<u64>,
     pub hovered_gutter_id: Option<u64>,
+    pub hovered_action_row_id: Option<u64>,
     pub hovered_reaction_bar_id: Option<u64>,
     pub hovered_reaction_bridge_id: Option<u64>,
     pub quick_strip_msg_id: Option<u64>,
     pub hover_grace: Option<(u64, ReactionOverlayMode)>,
     pub hover_grace_generation: u64,
     pub reaction_picker_msg_id: Option<u64>,
+    pub text_selection: Option<MessageTextSelection>,
+    pub text_selection_dragging_flag: Rc<Cell<bool>>,
+    pub measured_text_runs: Rc<RefCell<HashMap<u64, Vec<MeasuredTextRun>>>>,
+    pub(crate) pending_rich_text_click: Option<PendingRichTextClick>,
     pub revealed_spoilers: HashSet<(u64, usize)>,
     pub expanded_quotes: HashSet<(u64, usize)>,
     pub copied_code_msg: Option<u64>,
@@ -853,12 +863,17 @@ impl ConversationStage {
             search_match_cursor: 0,
             hovered_message_id: None,
             hovered_gutter_id: None,
+            hovered_action_row_id: None,
             hovered_reaction_bar_id: None,
             hovered_reaction_bridge_id: None,
             quick_strip_msg_id: None,
             hover_grace: None,
             hover_grace_generation: 0,
             reaction_picker_msg_id: None,
+            text_selection: None,
+            text_selection_dragging_flag: Rc::new(Cell::new(false)),
+            measured_text_runs: Rc::new(RefCell::new(HashMap::new())),
+            pending_rich_text_click: None,
             revealed_spoilers: HashSet::new(),
             expanded_quotes: HashSet::new(),
             copied_code_msg: None,
@@ -994,6 +1009,16 @@ impl ConversationStage {
         if self.active_thread_id == next_thread_id {
             return;
         }
+        self.hovered_message_id = None;
+        self.hovered_gutter_id = None;
+        self.hovered_action_row_id = None;
+        self.hovered_reaction_bar_id = None;
+        self.hovered_reaction_bridge_id = None;
+        self.quick_strip_msg_id = None;
+        self.hover_grace = None;
+        self.hover_grace_generation = self.hover_grace_generation.wrapping_add(1);
+        self.clear_text_selection();
+        self.measured_text_runs.borrow_mut().clear();
         if let Some(cid) = self.active_chat_id {
             if let Some(prev_tid) = self.active_thread_id.clone() {
                 self.thread_messages
@@ -1844,12 +1869,15 @@ impl ConversationStage {
         self.context_menu_reactions_expanded = false;
         self.hovered_message_id = None;
         self.hovered_gutter_id = None;
+        self.hovered_action_row_id = None;
         self.hovered_reaction_bar_id = None;
         self.hovered_reaction_bridge_id = None;
         self.quick_strip_msg_id = None;
         self.hover_grace = None;
         self.hover_grace_generation = self.hover_grace_generation.wrapping_add(1);
         self.reaction_picker_msg_id = None;
+        self.clear_text_selection();
+        self.measured_text_runs.borrow_mut().clear();
         self.bubble_widths_probe.borrow_mut().clear();
         self.bubble_bounds_probe.borrow_mut().clear();
         self.row_heights_probe.borrow_mut().clear();
@@ -1925,6 +1953,330 @@ impl ConversationStage {
             self.scroll_to_bottom();
         }
     }
+    /// Returns `true` when the message row (bubble, gutter, action bar stack, reaction overlay,
+    /// picker, or hover-grace window) should display its hover quick actions.
+    pub fn is_message_row_hovered(&self, msg_id: u64) -> bool {
+        if !self.selected_message_ids.is_empty() || self.select_mode_active {
+            return false;
+        }
+        self.hovered_message_id == Some(msg_id)
+            || self.hovered_gutter_id == Some(msg_id)
+            || self.hovered_action_row_id == Some(msg_id)
+            || self.hovered_reaction_bar_id == Some(msg_id)
+            || self.hovered_reaction_bridge_id == Some(msg_id)
+            || self.reaction_picker_msg_id == Some(msg_id)
+            || self.hover_grace.is_some_and(|(gid, _)| gid == msg_id)
+    }
+
+    /// Returns `true` if there is a non-empty partial text selection active in any message.
+    pub fn has_text_selection(&self) -> bool {
+        self.text_selection
+            .as_ref()
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    /// Returns the currently selected partial text across any message, if non-empty.
+    pub fn selected_text_for_copy(&self) -> Option<String> {
+        self.text_selection.as_ref().and_then(|s| s.selected_text())
+    }
+
+    /// Returns the currently selected partial text if it belongs to `msg_id`.
+    pub fn selected_text_for_message(&self, msg_id: u64) -> Option<String> {
+        self.text_selection
+            .as_ref()
+            .filter(|s| s.msg_id == msg_id)
+            .and_then(|s| s.selected_text())
+    }
+
+    /// Clears any active partial message text selection and returns `true` if anything changed.
+    pub fn clear_text_selection(&mut self) -> bool {
+        let had = self.text_selection.take().is_some()
+            || self.pending_rich_text_click.take().is_some();
+        self.text_selection_dragging_flag.set(false);
+        had
+    }
+
+    /// Copies the currently selected partial message text to clipboard and shows a toast banner.
+    pub fn copy_selected_message_text_to_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(selected) = self.selected_text_for_copy() {
+            cx.write_to_clipboard(ClipboardItem::new_string(selected));
+            let toast = crate::i18n::tr_key_or(
+                &self.lang_id,
+                "lng_copied_to_clipboard",
+                "Copied to clipboard",
+            )
+            .to_string();
+            self.show_toast_banner(toast, cx);
+            return true;
+        }
+        false
+    }
+
+    fn snapshot_measured_runs(
+        &self,
+        msg_id: u64,
+    ) -> Vec<crate::views::stage::selectable_text::SelectableTextRunSnapshot> {
+        let guard = self.measured_text_runs.borrow();
+        let Some(runs) = guard.get(&msg_id) else {
+            return Vec::new();
+        };
+        let mut snaps: Vec<_> = runs.iter().map(MeasuredTextRun::snapshot).collect();
+        snaps.sort_by_key(|s| s.run_index);
+        snaps
+    }
+
+    pub(crate) fn build_text_selection_context(
+        &self,
+        msg_id: u64,
+        is_outgoing: bool,
+        palette: &TdesktopThemePalette,
+        cx: &mut Context<Self>,
+    ) -> RichTextSelectionContext {
+        let selection_bg = if palette.is_apple_style() && is_outgoing {
+            Hsla::from(TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.34))
+        } else if palette.mode.is_dark() {
+            Hsla::from(TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.42))
+        } else {
+            Hsla::from(TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.26))
+        };
+        let weak = cx.weak_entity();
+        let on_mouse_down: Rc<dyn Fn(SelectableTextMouseDown, &mut Window, &mut App)> =
+            Rc::new(move |ev, _window, app| {
+                let _ = weak.update(app, |this, view_cx| {
+                    this.handle_selectable_text_mouse_down(ev, view_cx);
+                });
+            });
+        RichTextSelectionContext::new(
+            msg_id,
+            self.text_selection.clone(),
+            self.measured_text_runs.clone(),
+            selection_bg,
+            on_mouse_down,
+        )
+    }
+
+    pub(crate) fn handle_selectable_text_mouse_down(
+        &mut self,
+        ev: SelectableTextMouseDown,
+        cx: &mut Context<Self>,
+    ) {
+        if self.select_mode_active || !self.selected_message_ids.is_empty() {
+            return;
+        }
+        self.reaction_picker_msg_id = None;
+        self.active_context_menu = None;
+        self.context_menu_reactions_expanded = false;
+
+        let snaps = self.snapshot_measured_runs(ev.msg_id);
+        let run_text = snaps
+            .iter()
+            .find(|r| r.run_index == ev.run_index)
+            .map(|r| r.text.as_str())
+            .unwrap_or("");
+
+        if ev.click_count >= 3 {
+            self.pending_rich_text_click = None;
+            self.text_selection_dragging_flag.set(false);
+            self.text_selection = Some(MessageTextSelection {
+                msg_id: ev.msg_id,
+                anchor: MessageTextCursor {
+                    run_index: ev.run_index,
+                    byte_offset: 0,
+                },
+                head: MessageTextCursor {
+                    run_index: ev.run_index,
+                    byte_offset: run_text.len(),
+                },
+                is_dragging: false,
+                runs: snaps,
+            });
+            cx.notify();
+            return;
+        }
+
+        if ev.click_count == 2 {
+            self.pending_rich_text_click = None;
+            self.text_selection_dragging_flag.set(false);
+            let range = word_range_at(run_text, ev.byte_offset);
+            self.text_selection = Some(MessageTextSelection {
+                msg_id: ev.msg_id,
+                anchor: MessageTextCursor {
+                    run_index: ev.run_index,
+                    byte_offset: range.start,
+                },
+                head: MessageTextCursor {
+                    run_index: ev.run_index,
+                    byte_offset: range.end,
+                },
+                is_dragging: false,
+                runs: snaps,
+            });
+            cx.notify();
+            return;
+        }
+
+        let cursor = MessageTextCursor {
+            run_index: ev.run_index,
+            byte_offset: ev.byte_offset,
+        };
+        let anchor = if ev.shift_held {
+            self.text_selection
+                .as_ref()
+                .filter(|s| s.msg_id == ev.msg_id)
+                .map(|s| s.anchor)
+                .unwrap_or(cursor)
+        } else {
+            cursor
+        };
+        self.pending_rich_text_click = ev.pending_click.map(|action| PendingRichTextClick {
+            msg_id: ev.msg_id,
+            position: ev.position,
+            action,
+        });
+        self.text_selection = Some(MessageTextSelection {
+            msg_id: ev.msg_id,
+            anchor,
+            head: cursor,
+            is_dragging: true,
+            runs: snaps,
+        });
+        self.text_selection_dragging_flag.set(true);
+        cx.notify();
+    }
+
+    pub(crate) fn start_bubble_text_selection_at(
+        &mut self,
+        msg_id: u64,
+        position: Point<Pixels>,
+        shift_held: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.select_mode_active || !self.selected_message_ids.is_empty() {
+            return;
+        }
+        self.reaction_picker_msg_id = None;
+        self.active_context_menu = None;
+        self.context_menu_reactions_expanded = false;
+        self.pending_rich_text_click = None;
+
+        let hit = {
+            let guard = self.measured_text_runs.borrow();
+            guard
+                .get(&msg_id)
+                .and_then(|runs| hit_test_message_runs(runs, position))
+        };
+        let Some(cursor) = hit else {
+            if self.clear_text_selection() {
+                cx.notify();
+            }
+            return;
+        };
+        let snaps = self.snapshot_measured_runs(msg_id);
+        let anchor = if shift_held {
+            self.text_selection
+                .as_ref()
+                .filter(|s| s.msg_id == msg_id)
+                .map(|s| s.anchor)
+                .unwrap_or(cursor)
+        } else {
+            cursor
+        };
+        self.text_selection = Some(MessageTextSelection {
+            msg_id,
+            anchor,
+            head: cursor,
+            is_dragging: true,
+            runs: snaps,
+        });
+        self.text_selection_dragging_flag.set(true);
+        cx.notify();
+    }
+
+    pub(crate) fn handle_text_selection_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(msg_id) = self
+            .text_selection
+            .as_ref()
+            .filter(|s| s.is_dragging)
+            .map(|s| s.msg_id)
+        else {
+            self.text_selection_dragging_flag.set(false);
+            return;
+        };
+
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.text_selection_dragging_flag.set(false);
+            if let Some(sel) = self.text_selection.as_mut() {
+                sel.is_dragging = false;
+                if sel.is_empty() {
+                    self.text_selection = None;
+                }
+            }
+            self.pending_rich_text_click = None;
+            cx.notify();
+            return;
+        }
+
+        let new_head = {
+            let guard = self.measured_text_runs.borrow();
+            guard
+                .get(&msg_id)
+                .and_then(|runs| hit_test_message_runs(runs, event.position))
+        };
+        let Some(new_head) = new_head else {
+            return;
+        };
+        let snaps = self.snapshot_measured_runs(msg_id);
+        if let Some(sel) = self.text_selection.as_mut() {
+            let changed = sel.head != new_head;
+            sel.head = new_head;
+            if !snaps.is_empty() {
+                sel.runs = snaps;
+            }
+            if !sel.is_empty() {
+                self.pending_rich_text_click = None;
+            }
+            if changed {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn finish_text_selection_mouse_up(
+        &mut self,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Option<Rc<dyn Fn(&mut Window, &mut App)>> {
+        self.text_selection_dragging_flag.set(false);
+        let pending_click = self.pending_rich_text_click.take();
+
+        let is_empty = if let Some(sel) = self.text_selection.as_mut() {
+            sel.is_dragging = false;
+            sel.is_empty()
+        } else {
+            true
+        };
+
+        if is_empty {
+            self.text_selection = None;
+            cx.notify();
+            if let Some(click) = pending_click {
+                let dx = f32::from(position.x) - f32::from(click.position.x);
+                let dy = f32::from(position.y) - f32::from(click.position.y);
+                if (dx * dx + dy * dy).sqrt() <= 6.0 {
+                    return Some(click.action);
+                }
+            }
+            return None;
+        }
+
+        cx.notify();
+        None
+    }
+
     fn build_visible_message_rows_apple(
         &self,
         start_idx: usize,
@@ -1997,8 +2349,9 @@ impl ConversationStage {
                 None
             };
             let is_last_outgoing = last_outgoing_id == Some(msg.id);
-            let is_row_hovered =
-                self.hovered_message_id == Some(msg.id) || self.hovered_gutter_id == Some(msg.id);
+            let is_row_hovered = self.is_message_row_hovered(msg.id);
+            let text_selection_ctx = (!has_any_selection)
+                .then(|| self.build_text_selection_context(msg.id, is_outgoing, &row_palette, cx));
             let sender_hue_name = self
                 .bot_hues_by_user_id
                 .get(&msg.sender_id)
@@ -2052,6 +2405,7 @@ impl ConversationStage {
                     steps_expanded: self.expanded_steps_msg_ids.contains(&msg.id),
                     long_expanded: self.expanded_long_msg_ids.contains(&msg.id),
                     turn_steps,
+                    text_selection: text_selection_ctx.as_ref(),
                 },
                 &row_palette,
                 &self.lang_id,
@@ -2317,6 +2671,7 @@ impl Render for ConversationStage {
         let can_block_peer = !is_group_chat && !self.is_saved_messages;
         let is_apple = self.palette.is_apple_style();
         let stage_w = self.effective_stage_width();
+        self.measured_text_runs.borrow_mut().clear();
         let message_rows = if is_apple {
             self.build_visible_message_rows_apple(
                 start_idx,
@@ -2362,6 +2717,27 @@ impl Render for ConversationStage {
 
         let bounds_probe_cell = self.stage_bounds_probe.clone();
         let transcript_probe_cell = self.transcript_bounds_probe.clone();
+        let drag_weak_move = cx.weak_entity();
+        let drag_weak_up = cx.weak_entity();
+        let selection_drag_observer = TextSelectionDragObserver::new(
+            self.text_selection_dragging_flag.clone(),
+            Rc::new(move |ev: &MouseMoveEvent, _window, app| {
+                let _ = drag_weak_move.update(app, |this, view_cx| {
+                    this.handle_text_selection_mouse_move(ev, view_cx);
+                });
+            }),
+            Rc::new(move |ev: &MouseUpEvent, window, app| {
+                let deferred_click = drag_weak_up
+                    .update(app, |this, view_cx| {
+                        this.finish_text_selection_mouse_up(ev.position, view_cx)
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(click_cb) = deferred_click {
+                    click_cb(window, app);
+                }
+            }),
+        );
         let mut root = div()
             .id("conversation-stage-root")
             .track_focus(&focus)
@@ -2372,8 +2748,15 @@ impl Render for ConversationStage {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    let mut changed = false;
                     if this.reaction_picker_msg_id.is_some() {
                         this.reaction_picker_msg_id = None;
+                        changed = true;
+                    }
+                    if this.clear_text_selection() {
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 }),
@@ -2404,6 +2787,7 @@ impl Render for ConversationStage {
             .bg(rgb(if is_apple { self.palette.stage_bg } else { self.palette.history_bg }))
             .flex()
             .flex_col()
+            .child(selection_drag_observer)
             .child(
                 canvas(
                     move |bounds, _window, _cx| {
@@ -2654,14 +3038,21 @@ impl Render for ConversationStage {
                     .size_full()
                     .px(px(12.0))
                     .pt(px(if is_apple && !self.compact_floating_overlay { 104.0 } else { 14.0 }))
-                    .pb(px(if is_apple { 24.0 } else { 46.0 }))
+                    .pb(px(if is_apple { 34.0 } else { 46.0 }))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll_handle)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
+                            let mut changed = false;
                             if this.reaction_picker_msg_id.is_some() {
                                 this.reaction_picker_msg_id = None;
+                                changed = true;
+                            }
+                            if this.clear_text_selection() {
+                                changed = true;
+                            }
+                            if changed {
                                 cx.notify();
                             }
                         }),

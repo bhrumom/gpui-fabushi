@@ -270,3 +270,234 @@ fn right_sidebar_new_tab_custom_tabs_and_fullscreen_three_state_bot_dock() {
     assert!(!sp.state.maximized);
     assert_eq!(sp.full_view_bot_dock_mode, FullViewBotDockMode::ComposerBar);
 }
+
+#[test]
+fn hover_action_bar_persists_when_moving_mouse_from_bubble_to_action_row() {
+    use gpui_telegram_desktop::views::stage::stage_bars::TopBarUiAction;
+    use gpui_telegram_desktop::views::stage::stage_bubble::BubbleUiAction;
+    use gpui_telegram_desktop::views::stage::stage_context_menu::ReactionOverlayMode;
+
+    let mut stage = ConversationStage::new();
+    stage.set_chat(10, "Muse Bot", "online", "MB", 0x0A84FF);
+    stage.add_message(sample_text_msg(101, false, "First reply"));
+    stage.add_message(sample_text_msg(102, true, "Second msg"));
+
+    // Hovering bubble also hovers its enclosing stack (#bubble-stack-101).
+    stage.apply_reaction_ui_action(&BubbleUiAction::SetActionRowHover(101, true));
+    stage.apply_reaction_ui_action(&BubbleUiAction::SetBubbleHover(101, true));
+    assert!(stage.is_message_row_hovered(101));
+    assert!(!stage.is_message_row_hovered(102));
+
+    // Moving cursor down off the bubble onto the Reply/Copy action bar leaves the bubble
+    // while remaining inside #bubble-stack-101: action row MUST stay visible!
+    stage.apply_reaction_ui_action(&BubbleUiAction::SetBubbleHover(101, false));
+    assert_eq!(stage.hovered_message_id, None);
+    assert_eq!(stage.hovered_action_row_id, Some(101));
+    assert!(
+        stage.is_message_row_hovered(101),
+        "moving cursor down onto action row must not hide reply/copy buttons"
+    );
+    assert!(stage.is_reaction_overlay_visible(101));
+
+    // Remapping local optimistic message ID preserves action-row hover cleanly.
+    stage.remap_message_id(101, 501);
+    assert_eq!(stage.hovered_action_row_id, Some(501));
+    assert!(stage.is_message_row_hovered(501));
+
+    // Leaving stack clears direct hover; grace period still keeps hover alive until cleared.
+    stage.apply_reaction_ui_action(&BubbleUiAction::SetActionRowHover(501, false));
+    assert!(!stage.is_message_row_hovered(501));
+    stage.hover_grace = Some((501, ReactionOverlayMode::CornerButton));
+    assert!(stage.is_message_row_hovered(501));
+
+    // Moving to another message immediately transfers hover and cancels old grace.
+    stage.apply_reaction_ui_action(&BubbleUiAction::SetActionRowHover(102, true));
+    stage.apply_reaction_ui_action(&BubbleUiAction::SetBubbleHover(102, true));
+    assert!(!stage.is_message_row_hovered(501));
+    assert!(stage.is_message_row_hovered(102));
+
+    // Entering multi-select mode hides hover action rows cleanly.
+    stage.apply_topbar_action(TopBarUiAction::EnterSelectMode);
+    assert!(!stage.is_message_row_hovered(102));
+
+    // Deleting the hovered message cleans up hovered_action_row_id.
+    stage.apply_topbar_action(TopBarUiAction::ClearSelection);
+    stage.delete_message(102);
+    assert_eq!(stage.hovered_action_row_id, None);
+}
+
+#[test]
+fn partial_message_text_selection_lifecycle_multiblock_remap_and_cleanup() {
+    use gpui_telegram_desktop::views::stage::selectable_text::{
+        MessageTextCursor, MessageTextSelection, SelectableTextRunSnapshot,
+    };
+    use gpui_telegram_desktop::views::stage::stage_bars::TopBarUiAction;
+
+    let mut stage = ConversationStage::new();
+    stage.set_chat(10, "Muse Bot", "online", "MB", 0x0A84FF);
+    stage.add_message(sample_text_msg(
+        10,
+        false,
+        "操作执行步骤：\n1. 内置浏览器导航：https://mp.weixin.qq.com/\n2. 自动化交互",
+    ));
+    stage.add_message(sample_text_msg(11, true, "好的"));
+
+    let runs = vec![
+        SelectableTextRunSnapshot {
+            run_index: 0,
+            text: "操作执行步骤：".to_string(),
+            prefix_sep: "",
+        },
+        SelectableTextRunSnapshot {
+            run_index: 1,
+            text: "内置浏览器导航：https://mp.weixin.qq.com/".to_string(),
+            prefix_sep: "\n",
+        },
+        SelectableTextRunSnapshot {
+            run_index: 2,
+            text: "自动化交互".to_string(),
+            prefix_sep: "\n",
+        },
+    ];
+    let url_start = runs[1].text.find("https://").unwrap();
+    let url_end = runs[1].text.len();
+
+    // Partial selection of just the URL within run 1
+    stage.text_selection = Some(MessageTextSelection {
+        msg_id: 10,
+        anchor: MessageTextCursor {
+            run_index: 1,
+            byte_offset: url_start,
+        },
+        head: MessageTextCursor {
+            run_index: 1,
+            byte_offset: url_end,
+        },
+        is_dragging: false,
+        runs: runs.clone(),
+    });
+    assert!(stage.has_text_selection());
+    assert_eq!(
+        stage.selected_text_for_copy().as_deref(),
+        Some("https://mp.weixin.qq.com/")
+    );
+    assert_eq!(
+        stage.selected_text_for_message(10).as_deref(),
+        Some("https://mp.weixin.qq.com/")
+    );
+    assert_eq!(stage.selected_text_for_message(11), None);
+
+    // Multi-block backward selection from run 2 up into run 0
+    stage.text_selection = Some(MessageTextSelection {
+        msg_id: 10,
+        anchor: MessageTextCursor {
+            run_index: 2,
+            byte_offset: "自动化".len(),
+        },
+        head: MessageTextCursor {
+            run_index: 0,
+            byte_offset: "操作".len(),
+        },
+        is_dragging: false,
+        runs: runs.clone(),
+    });
+    assert_eq!(
+        stage.selected_text_for_message(10).as_deref(),
+        Some("执行步骤：\n内置浏览器导航：https://mp.weixin.qq.com/\n自动化")
+    );
+
+    // Server ID promotion preserves active selection cleanly
+    stage.remap_message_id(10, 910);
+    assert_eq!(stage.selected_text_for_message(10), None);
+    assert_eq!(
+        stage.selected_text_for_message(910).as_deref(),
+        Some("执行步骤：\n内置浏览器导航：https://mp.weixin.qq.com/\n自动化")
+    );
+
+    // Entering multi-message select mode clears partial text selection
+    stage.apply_topbar_action(TopBarUiAction::EnterSelectMode);
+    assert!(!stage.has_text_selection());
+    stage.apply_topbar_action(TopBarUiAction::ClearSelection);
+
+    // Switching side-chat thread clears partial text selection
+    stage.text_selection = Some(MessageTextSelection {
+        msg_id: 910,
+        anchor: MessageTextCursor {
+            run_index: 0,
+            byte_offset: 0,
+        },
+        head: MessageTextCursor {
+            run_index: 0,
+            byte_offset: "操作".len(),
+        },
+        is_dragging: false,
+        runs: runs.clone(),
+    });
+    assert!(stage.has_text_selection());
+    stage.append_and_focus_thread_tab("旁聊 #1");
+    assert!(!stage.has_text_selection());
+
+    // Deleting the selected message clears partial text selection
+    stage.select_thread_with_messages(None);
+    stage.text_selection = Some(MessageTextSelection {
+        msg_id: 11,
+        anchor: MessageTextCursor {
+            run_index: 0,
+            byte_offset: 0,
+        },
+        head: MessageTextCursor {
+            run_index: 0,
+            byte_offset: "好".len(),
+        },
+        is_dragging: false,
+        runs: vec![SelectableTextRunSnapshot {
+            run_index: 0,
+            text: "好的".to_string(),
+            prefix_sep: "",
+        }],
+    });
+    assert_eq!(stage.selected_text_for_message(11).as_deref(), Some("好"));
+    stage.delete_message(11);
+    assert!(!stage.has_text_selection());
+}
+
+#[test]
+fn selectable_text_word_ranges_and_non_overlapping_highlight_merging() {
+    use gpui::{FontWeight, HighlightStyle, Hsla, rgba};
+    use gpui_telegram_desktop::views::stage::selectable_text::{
+        merge_selection_highlight, word_range_at,
+    };
+
+    let text = "已全程使用 (Obscura) 完成!";
+    let ob_pos = text.find("Obscura").unwrap() + 2;
+    assert_eq!(&text[word_range_at(text, ob_pos)], "Obscura");
+
+    let cjk_pos = "已全".len();
+    assert_eq!(&text[word_range_at(text, cjk_pos)], "已全程使用");
+
+    let r = word_range_at(text, 1);
+    assert!(text.is_char_boundary(r.start) && text.is_char_boundary(r.end));
+    assert_eq!(&text[r], "已全程使用");
+
+    let sample = "Hello bold world!";
+    let mut bold = HighlightStyle::default();
+    bold.font_weight = Some(FontWeight::BOLD);
+    let sel_bg = Hsla::from(rgba(0x0A84FF48));
+
+    let merged = merge_selection_highlight(sample, vec![(6..10, bold)], Some(3..13), sel_bg);
+    assert_eq!(merged.len(), 3);
+    assert_eq!(merged[0].0, 3..6);
+    assert_eq!(merged[0].1.font_weight, None);
+    assert_eq!(merged[0].1.background_color, Some(sel_bg));
+    assert_eq!(merged[1].0, 6..10);
+    assert_eq!(merged[1].1.font_weight, Some(FontWeight::BOLD));
+    assert_eq!(merged[1].1.background_color, Some(sel_bg));
+    assert_eq!(merged[2].0, 10..13);
+    assert_eq!(merged[2].1.font_weight, None);
+    assert_eq!(merged[2].1.background_color, Some(sel_bg));
+    for pair in merged.windows(2) {
+        assert!(pair[0].0.end <= pair[1].0.start);
+    }
+}
+
+

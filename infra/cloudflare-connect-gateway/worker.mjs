@@ -8,10 +8,20 @@
  *   with X-Forwarded-Proto=https & X-Forwarded-Host=connect.ombhrum.com and manual redirect preservation.
  */
 
-const ORIGIN_BASE = "http://34.46.77.133:8080";
+const ORIGIN_BASE = "http://133.77.46.34.bc.googleusercontent.com:8080";
 const PUBLIC_HOST = "connect.ombhrum.com";
 const PUBLIC_BASE = `https://${PUBLIC_HOST}`;
 const DESKTOP_LOOPBACK_CALLBACK = "http://127.0.0.1:28417/mcp-auth";
+
+const CANONICAL_OAUTH_CONFIG = {
+  githubClientId: "Iv23liL2h8S0YhSRlDgh",
+  githubAppSlug: "fabushi-ai",
+  slackOauthEnabled: false,
+  discordOauthEnabled: false,
+  telegramBotUsername: null,
+  mcpClientMetadataUrl: `${PUBLIC_BASE}/oauth/mcp-client.json`,
+  publicBaseUrl: PUBLIC_BASE,
+};
 
 const CANONICAL_CIMD_DOCUMENT = {
   client_id: `${PUBLIC_BASE}/oauth/mcp-client.json`,
@@ -119,6 +129,19 @@ export default {
     }
 
     const upstream = await fetch(targetUrl, init);
+    if (
+      pathname === "/api/v1/marketplace/oauth/config" &&
+      request.method === "GET" &&
+      upstream.status === 404
+    ) {
+      return new Response(JSON.stringify(CANONICAL_OAUTH_CONFIG), {
+        status: 200,
+        headers: corsHeaders({
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+        }),
+      });
+    }
     const respHeaders = new Headers(upstream.headers);
     if (!respHeaders.has("access-control-allow-origin")) {
       respHeaders.set("access-control-allow-origin", "*");

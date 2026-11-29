@@ -52,14 +52,15 @@ jobs:
           cd infra/cloudflare-connect-gateway
           npx --yes wrangler@4 deploy
 
-          for i in $(seq 1 18); do
+          for i in $(seq 1 24); do
             if cimd="$(curl -fsS --max-time 10 "https://connect.ombhrum.com/oauth/mcp-client.json" 2>/dev/null)"; then
               echo "LIVE HTTPS CIMD OK on attempt ${i}:"
               echo "${cimd}"
               jq -e '.client_name == "Fabushi"' <<< "${cimd}" >/dev/null
+              status_json="$(curl -fsS --max-time 10 "https://connect.ombhrum.com/api/v1/status")"
               echo "--- LIVE HTTPS /api/v1/status ---"
-              curl -fsS --max-time 10 "https://connect.ombhrum.com/api/v1/status" || true
-              echo ""
+              echo "${status_json}"
+              jq -e '.status == "healthy"' <<< "${status_json}" >/dev/null
               exit 0
             fi
             sleep 5

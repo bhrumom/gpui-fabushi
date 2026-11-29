@@ -77,10 +77,24 @@ fn sanitize_hostname_candidate(raw: &str) -> Option<String> {
 }
 
 /// Detects the current host's hostname cleanly via macOS `scutil`, `gethostname`, or env fallback,
-/// rejecting raw IP strings as hostnames.
+/// rejecting raw IP strings as hostnames. Cached for 5 minutes in production to avoid repeated
+/// `scutil` subprocess forks from background heartbeats.
 pub fn detect_local_hostname() -> String {
     #[cfg(target_os = "macos")]
     if std::env::var_os("GPUI_OFFLINE_TEST").is_none() && !cfg!(test) {
+        use std::sync::OnceLock;
+        use std::time::{Duration, Instant};
+        static HOSTNAME_CACHE: OnceLock<parking_lot::Mutex<Option<(Instant, String)>>> =
+            OnceLock::new();
+        let cache = HOSTNAME_CACHE.get_or_init(|| parking_lot::Mutex::new(None));
+        {
+            let guard = cache.lock();
+            if let Some((ts, ref cached)) = *guard {
+                if ts.elapsed() < Duration::from_secs(300) && !cached.is_empty() {
+                    return cached.clone();
+                }
+            }
+        }
         for key in ["ComputerName", "LocalHostName"] {
             if let Ok(output) = std::process::Command::new("scutil")
                 .args(["--get", key])
@@ -89,6 +103,7 @@ pub fn detect_local_hostname() -> String {
                 if output.status.success() {
                     if let Ok(raw) = std::str::from_utf8(&output.stdout) {
                         if let Some(clean) = sanitize_hostname_candidate(raw) {
+                            *cache.lock() = Some((Instant::now(), clean.clone()));
                             return clean;
                         }
                     }

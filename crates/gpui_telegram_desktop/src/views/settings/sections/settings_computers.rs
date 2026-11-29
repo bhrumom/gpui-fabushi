@@ -340,45 +340,53 @@ impl SettingsComputersSections {
             request_permissions_refresh(true);
         }
 
-        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| loop {
-            app.background_executor()
-                .timer(Duration::from_millis(450))
-                .await;
-            let keep = weak
-                .update(app, |this, cx| {
-                    let before_snap = cached_permissions_snapshot();
-                    let perm_ui_visible = this.permission_modal_open
-                        || (this.page == SettingsComputersPage::Overview
-                            && this.overview_tab == SettingsComputersTab::MyDevices);
-                    if perm_ui_visible || before_snap.hud_visible {
-                        if before_snap.any_missing() || before_snap.hud_visible {
-                            request_permissions_refresh(false);
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let mut next_delay = Duration::from_millis(450);
+            loop {
+                app.background_executor().timer(next_delay).await;
+                let delay_opt = weak
+                    .update(app, |this, cx| {
+                        let before_snap = cached_permissions_snapshot();
+                        let perm_ui_visible = this.permission_modal_open
+                            || (this.page == SettingsComputersPage::Overview
+                                && this.overview_tab == SettingsComputersTab::MyDevices);
+                        let needs_fast_poll =
+                            (perm_ui_visible && before_snap.any_missing()) || before_snap.hud_visible;
+                        if perm_ui_visible || before_snap.hud_visible {
+                            if before_snap.any_missing() || before_snap.hud_visible {
+                                request_permissions_refresh(false);
+                            }
+                            let snap = cached_permissions_snapshot();
+                            let perm_gen = permissions_snapshot_generation();
+                            if perm_gen != this.last_perm_gen
+                                || snap.screen_state != this.last_perm_screen_state
+                                || snap.accessibility_granted != this.last_perm_ax_active
+                                || snap.hud_visible != this.last_perm_hud_visible
+                                || snap.stale_screen_suspected != this.last_perm_stale_screen
+                                || snap.stale_ax_suspected != this.last_perm_stale_ax
+                                || snap.last_drag_seq != this.last_perm_drag_seq
+                            {
+                                this.last_perm_gen = perm_gen;
+                                this.last_perm_screen_state = snap.screen_state;
+                                this.last_perm_ax_active = snap.accessibility_granted;
+                                this.last_perm_hud_visible = snap.hud_visible;
+                                this.last_perm_stale_screen = snap.stale_screen_suspected;
+                                this.last_perm_stale_ax = snap.stale_ax_suspected;
+                                this.last_perm_drag_seq = snap.last_drag_seq;
+                                cx.notify();
+                            }
                         }
-                        let snap = cached_permissions_snapshot();
-                        let perm_gen = permissions_snapshot_generation();
-                        if perm_gen != this.last_perm_gen
-                            || snap.screen_state != this.last_perm_screen_state
-                            || snap.accessibility_granted != this.last_perm_ax_active
-                            || snap.hud_visible != this.last_perm_hud_visible
-                            || snap.stale_screen_suspected != this.last_perm_stale_screen
-                            || snap.stale_ax_suspected != this.last_perm_stale_ax
-                            || snap.last_drag_seq != this.last_perm_drag_seq
-                        {
-                            this.last_perm_gen = perm_gen;
-                            this.last_perm_screen_state = snap.screen_state;
-                            this.last_perm_ax_active = snap.accessibility_granted;
-                            this.last_perm_hud_visible = snap.hud_visible;
-                            this.last_perm_stale_screen = snap.stale_screen_suspected;
-                            this.last_perm_stale_ax = snap.stale_ax_suspected;
-                            this.last_perm_drag_seq = snap.last_drag_seq;
-                            cx.notify();
+                        if needs_fast_poll {
+                            Duration::from_millis(450)
+                        } else {
+                            Duration::from_secs(10)
                         }
-                    }
-                    true
-                })
-                .unwrap_or(false);
-            if !keep {
-                break;
+                    })
+                    .ok();
+                let Some(d) = delay_opt else {
+                    break;
+                };
+                next_delay = d;
             }
         })
         .detach();

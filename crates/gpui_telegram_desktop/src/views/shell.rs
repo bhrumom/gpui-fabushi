@@ -1253,6 +1253,12 @@ impl AppShell {
         self.orca_ide_workspace = None;
         self.orca_jump_palette = None;
         self.orca_security_modal = None;
+        if let Some(orch) = self.bot_browser.orchestrator.clone() {
+            let rt = self.client.runtime().clone();
+            rt.spawn(async move {
+                let _ = orch.close_all_sessions().await;
+            });
+        }
         self.bot_browser.reset_on_logout();
         self.bot_fusion.reset_for_account_boundary();
         self.global_search_modal = None;

@@ -816,6 +816,7 @@ pub struct LocalSideTerminalHandle {
     pub output_buf: Arc<std::sync::Mutex<Vec<u8>>>,
     pub exit_code: Arc<std::sync::Mutex<Option<i32>>>,
     pub dirty: Arc<std::sync::atomic::AtomicBool>,
+    pub wake_notify: Arc<tokio::sync::Notify>,
     pub last_cols: u16,
     pub last_rows: u16,
 }
@@ -825,6 +826,13 @@ impl LocalSideTerminalHandle {
         if let Some(pty) = self.pty.take() {
             let _ = pty.kill();
         }
+        self.wake_notify.notify_one();
+    }
+}
+
+impl Drop for LocalSideTerminalHandle {
+    fn drop(&mut self) {
+        self.wake_notify.notify_one();
     }
 }
 
@@ -4700,9 +4708,11 @@ impl AppShell {
         let output_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
         let exit_code = Arc::new(std::sync::Mutex::new(None::<i32>));
         let dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wake_notify = Arc::new(tokio::sync::Notify::new());
 
         let out_cb_buf = Arc::clone(&output_buf);
         let out_cb_dirty = Arc::clone(&dirty);
+        let out_cb_notify = Arc::clone(&wake_notify);
         let on_output: fabushi_remote_engine::terminal::pty_os::OutputCallback =
             Arc::new(move |chunk: &[u8]| {
                 if let Ok(mut buf) = out_cb_buf.lock() {
@@ -4713,16 +4723,19 @@ impl AppShell {
                     }
                 }
                 out_cb_dirty.store(true, std::sync::atomic::Ordering::Release);
+                out_cb_notify.notify_one();
             });
 
         let exit_cb_code = Arc::clone(&exit_code);
         let exit_cb_dirty = Arc::clone(&dirty);
+        let exit_cb_notify = Arc::clone(&wake_notify);
         let on_exit: fabushi_remote_engine::terminal::pty_os::ExitCallback =
             Arc::new(move |code: Option<i32>| {
                 if let Ok(mut ec) = exit_cb_code.lock() {
                     *ec = Some(code.unwrap_or(0));
                 }
                 exit_cb_dirty.store(true, std::sync::atomic::Ordering::Release);
+                exit_cb_notify.notify_one();
             });
 
         let pty = match fabushi_remote_engine::terminal::pty_os::SpawnedPty::spawn(
@@ -4749,6 +4762,14 @@ impl AppShell {
         };
 
         let is_spawned = pty.is_some();
+        let tab_id_obs = tab_id.to_string();
+        cx.observe(&view, move |shell, term, cx| {
+            if !term.read(cx).pending_actions.is_empty() {
+                let _ = shell.poll_side_panel_pty_terminal(&tab_id_obs, cx);
+            }
+        })
+        .detach();
+
         self.bot_fusion.side_terminal_sessions.insert(
             tab_id.to_string(),
             LocalSideTerminalHandle {
@@ -4760,6 +4781,7 @@ impl AppShell {
                 output_buf,
                 exit_code,
                 dirty,
+                wake_notify: Arc::clone(&wake_notify),
                 last_cols: cols,
                 last_rows: rows,
             },
@@ -4767,19 +4789,25 @@ impl AppShell {
 
         if is_spawned {
             let tab_id_owned = tab_id.to_string();
+            let wake_rx = Arc::clone(&wake_notify);
             cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                loop {
+                // Drain any immediate output or pending actions emitted right after spawn.
+                let mut keep_polling = weak
+                    .update(app, |shell, cx| {
+                        shell.poll_side_panel_pty_terminal(&tab_id_owned, cx)
+                    })
+                    .unwrap_or(false);
+                while keep_polling {
+                    wake_rx.notified().await;
+                    // Coalesce bursty stdout chunks into ~60fps batches while using 0 wakeups when idle.
                     app.background_executor()
-                        .timer(std::time::Duration::from_millis(25))
+                        .timer(std::time::Duration::from_millis(16))
                         .await;
-                    let keep_polling = weak
+                    keep_polling = weak
                         .update(app, |shell, cx| {
                             shell.poll_side_panel_pty_terminal(&tab_id_owned, cx)
                         })
                         .unwrap_or(false);
-                    if !keep_polling {
-                        break;
-                    }
                 }
             })
             .detach();

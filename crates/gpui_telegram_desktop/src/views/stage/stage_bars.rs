@@ -3243,7 +3243,7 @@ pub fn render_muse_apple_stage_header<V: 'static>(
             mood,
             activity,
             is_thinking,
-            crate::components::bloub_avatar::AvatarMotionMode::Always,
+            crate::components::bloub_avatar::AvatarMotionMode::Hover,
             true,
             is_dark,
         )

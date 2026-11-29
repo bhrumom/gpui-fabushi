@@ -102,6 +102,9 @@ impl TrayMacMac {
     }
 
     pub fn update_appearance(&mut self, is_dark: bool) -> Result<()> {
+        if self.is_dark_appearance == is_dark {
+            return Ok(());
+        }
         self.is_dark_appearance = is_dark;
         if self.has_icon {
             self.sync_native_tray();
@@ -110,6 +113,9 @@ impl TrayMacMac {
     }
 
     pub fn set_unread_count(&mut self, count: u32) -> Result<()> {
+        if self.unread_count == count {
+            return Ok(());
+        }
         self.unread_count = count;
         if self.has_icon {
             self.sync_native_tray();
@@ -272,7 +278,15 @@ impl TrayMacMac {
         }
     }
 
-    /// Updates online/controlled/assist telemetry and refreshes native macOS status bar item + menu.
+    /// Returns a process-wide notifier woken whenever a native macOS tray menu item is clicked.
+    pub fn action_notify() -> std::sync::Arc<tokio::sync::Notify> {
+        static NOTIFY: std::sync::OnceLock<std::sync::Arc<tokio::sync::Notify>> =
+            std::sync::OnceLock::new();
+        std::sync::Arc::clone(NOTIFY.get_or_init(|| std::sync::Arc::new(tokio::sync::Notify::new())))
+    }
+
+    /// Updates online/controlled/assist telemetry and refreshes native macOS status bar item + menu
+    /// only when state actually changed (or menu has not yet been populated).
     #[allow(clippy::too_many_arguments)]
     pub fn set_remote_control_status(
         &mut self,
@@ -284,11 +298,23 @@ impl TrayMacMac {
         assist_code: Option<String>,
         lang: &str,
     ) {
+        let assist_id = assist_id.into();
+        if !self.actions.is_empty()
+            && self.is_online == is_online
+            && self.controlled_count == controlled_count
+            && self.controlled_by_ai == controlled_by_ai
+            && self.allow_remote_control == allow_remote_control
+            && self.assist_id == assist_id
+            && self.assist_code == assist_code
+            && self.language_id == lang
+        {
+            return;
+        }
         self.is_online = is_online;
         self.controlled_count = controlled_count;
         self.controlled_by_ai = controlled_by_ai;
         self.allow_remote_control = allow_remote_control;
-        self.assist_id = assist_id.into();
+        self.assist_id = assist_id;
         self.assist_code = assist_code;
         self.configure_fabushi_remote_menu(lang);
     }
@@ -443,6 +469,8 @@ mod mac_native {
             if let Some(id) = action_id {
                 let mut q = PENDING_ACTIONS.lock();
                 q.get_or_insert_with(VecDeque::new).push_back(id);
+                drop(q);
+                super::TrayMacMac::action_notify().notify_one();
             }
         }
     }
@@ -723,5 +751,51 @@ mod tests {
         assert!(tray.poll_native_action().is_none());
         tray.destroy_icon().unwrap();
         assert!(!tray.has_icon);
+    }
+
+    #[std::prelude::v1::test]
+    fn test_tray_mac_diff_guard_and_action_notify() {
+        let mut tray = TrayMacMac::new();
+        tray.set_remote_control_status(
+            true,
+            0,
+            false,
+            true,
+            "123456789",
+            Some("ABCD1234".to_string()),
+            "zh-CN",
+        );
+        let initial_actions = tray.actions.clone();
+        assert!(!initial_actions.is_empty());
+
+        // Calling with identical state is a no-op (keeps exact actions without rebuilding menu).
+        tray.set_remote_control_status(
+            true,
+            0,
+            false,
+            true,
+            "123456789",
+            Some("ABCD1234".to_string()),
+            "zh-CN",
+        );
+        assert_eq!(tray.actions, initial_actions);
+
+        // Changing controlled_count updates menu labels immediately.
+        tray.set_remote_control_status(
+            true,
+            2,
+            true,
+            true,
+            "123456789",
+            Some("ABCD1234".to_string()),
+            "zh-CN",
+        );
+        assert_ne!(tray.actions, initial_actions);
+        assert_eq!(tray.controlled_count, 2);
+
+        // action_notify returns the singleton process-wide notifier.
+        let n1 = TrayMacMac::action_notify();
+        let n2 = TrayMacMac::action_notify();
+        assert!(std::sync::Arc::ptr_eq(&n1, &n2));
     }
 }

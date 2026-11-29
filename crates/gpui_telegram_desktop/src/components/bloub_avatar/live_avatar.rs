@@ -13,13 +13,14 @@
 //!   explicit `Window::drop_image` retirement and zero-CPU static caching when idle
 //! - Live 60fps `Working3Balls` hopping plush felt badge (`960ms` cycle, `0/130/260ms` stagger)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    Bounds, Corners, DispatchPhase, Div, HitboxBehavior, MouseMoveEvent, ObjectFit, ParentElement,
-    Pixels, RenderImage, Styled, StyledImage, Window, canvas, div, fill, img, point, px, rgb, size,
+    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, Corners, DispatchPhase, Div,
+    HitboxBehavior, MouseMoveEvent, ObjectFit, ParentElement, Pixels, RenderImage, Styled,
+    StyledImage, Window, canvas, div, fill, img, point, px, rgb, size,
 };
 use openbot_contracts::avatar::{
     AvatarMood, AvatarStyle, BloubExpression, BloubShape, PlushState, bloub_avatar_profile,
@@ -41,13 +42,52 @@ use super::silhouettes::{
     DEFAULT_PAPER, Silhouette, VIEW_BOX, bloub_shape_radii, silhouette_gpui_path,
 };
 
-/// Duration after hover-leave or state/expression change during which the live avatar
-/// continues animating at 60fps so smooth morphs, shakes, and decor exits complete cleanly.
+/// Duration after hover-leave, pointer-move, or state/expression change during which the live
+/// avatar continues animating so smooth morphs, shakes, and decor exits complete cleanly before
+/// settling to 0 FPS.
 const MORPH_SETTLE_SEC: f64 = 0.85;
 const MAX_LIVE_AVATAR_INSTANCES: usize = 512;
 const STALE_LIVE_AVATAR_TTL_SEC: f64 = 60.0;
 
 static AVATAR_CLOCK_EPOCH: OnceLock<Instant> = OnceLock::new();
+static THROTTLED_WINDOW_TICKS: OnceLock<Mutex<HashSet<AnyWindowHandle>>> = OnceLock::new();
+
+/// Schedules at most one delayed `window.request_animation_frame()` per window at `target_fps`,
+/// avoiding 120Hz ProMotion full-window redraws and immediately halting ticks when unfocused.
+pub(crate) fn schedule_throttled_window_frame(window: &Window, cx: &mut App, target_fps: u32) {
+    if !window.is_window_active() && !window.is_window_hovered() {
+        return;
+    }
+    let win_handle = window.window_handle();
+    let fps = target_fps.clamp(1, AVATAR_FPS);
+    let interval_ms = (1000 / u64::from(fps)).max(33);
+    let scheduled = THROTTLED_WINDOW_TICKS.get_or_init(|| Mutex::new(HashSet::new()));
+    {
+        let mut guard = scheduled.lock();
+        if !guard.insert(win_handle) {
+            return;
+        }
+    }
+    cx.spawn(async move |app: &mut AsyncApp| {
+        app.background_executor()
+            .timer(Duration::from_millis(interval_ms))
+            .await;
+        if let Some(set) = THROTTLED_WINDOW_TICKS.get() {
+            set.lock().remove(&win_handle);
+        }
+        let _ = app.update_window(win_handle, |_, win, _| {
+            if win.is_window_active() || win.is_window_hovered() {
+                win.request_animation_frame();
+            }
+        });
+    })
+    .detach();
+}
+
+#[inline]
+fn pointer_gaze_anim_active(follow_pointer: bool, last_pointer_move_sec: f64, now_sec: f64) -> bool {
+    follow_pointer && last_pointer_move_sec.is_finite() && (now_sec - last_pointer_move_sec) <= MORPH_SETTLE_SEC
+}
 
 #[inline]
 fn clock_epoch() -> Instant {
@@ -110,6 +150,7 @@ struct LiveAvatarRuntime {
     flat: Option<BloubBotEngine>,
     direct_hovered: bool,
     pointer_gaze: Option<(f64, f64)>,
+    last_pointer_move_sec: f64,
     last_state: Option<PlushState>,
     last_expression: Option<BloubExpression>,
     last_shape: Option<BloubShape>,
@@ -118,6 +159,8 @@ struct LiveAvatarRuntime {
     morph_settle_until_sec: f64,
     last_frame_sec: f64,
     last_seen_sec: f64,
+    /// Pixel dimension of `current_image` so settled pointer-gaze frames can be reused at 0% CPU.
+    current_image_pixels: u32,
     /// Dynamic animated frame painted in the current/most recent frame (owned by this runtime,
     /// NEVER a shared static cache entry).
     current_image: Option<Arc<RenderImage>>,
@@ -135,6 +178,7 @@ impl LiveAvatarRuntime {
             flat: None,
             direct_hovered: false,
             pointer_gaze: None,
+            last_pointer_move_sec: f64::NEG_INFINITY,
             last_state: None,
             last_expression: None,
             last_shape: None,
@@ -143,6 +187,7 @@ impl LiveAvatarRuntime {
             morph_settle_until_sec: 0.0,
             last_frame_sec: f64::NEG_INFINITY,
             last_seen_sec: now_sec,
+            current_image_pixels: 0,
             current_image: None,
             retired_image: None,
         }
@@ -155,6 +200,7 @@ impl LiveAvatarRuntime {
         if let Some(img) = self.current_image.take() {
             out.push(img);
         }
+        self.current_image_pixels = 0;
     }
 }
 
@@ -581,9 +627,9 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |_, _, window, _| {
+                    move |_, _, window, cx| {
                         if should_tick {
-                            window.request_animation_frame();
+                            schedule_throttled_window_frame(window, cx, BACKGROUND_AVATAR_FPS);
                         }
                     },
                 )
@@ -601,7 +647,7 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
         .child(
             canvas(
                 move |bounds, window, _cx| window.insert_hitbox(bounds, HitboxBehavior::Normal),
-                move |bounds, hitbox, window, _cx| {
+                move |bounds, hitbox, window, cx| {
                     let now_sec = avatar_clock_sec();
                     let now_ms = avatar_clock_ms();
                     let view_id = window.current_view();
@@ -647,7 +693,11 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                         None => true,
                                     };
                                     if changed_gaze {
+                                        let move_now = avatar_clock_sec();
                                         rt.pointer_gaze = Some((nx, ny));
+                                        rt.last_pointer_move_sec = move_now;
+                                        rt.morph_settle_until_sec =
+                                            rt.morph_settle_until_sec.max(move_now + MORPH_SETTLE_SEC);
                                         needs_notify = true;
                                     }
                                 }
@@ -670,17 +720,13 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
 
                     // Step controller and prepare frame state under lock.
                     let mut to_drop: Vec<Arc<RenderImage>> = Vec::new();
-                    let should_request_frame;
+                    let mut requested_fps: Option<u32> = None;
 
-                    // Resolve effective props for live painting.
+                    // Pause live animation whenever the window is neither active nor hovered
+                    // so background Fabushi consumes 0% GPU/CPU.
                     let mut live_props = spec_arc.props.clone();
-                    if !live_props.follow_pointer && live_props.motion.is_static() {
-                        // Keep busy working & hover reactive while window is on screen.
-                        live_props.document_focused = spec_arc.props.document_focused;
-                    } else if live_props.follow_pointer || !live_props.motion.is_static() {
-                        live_props.document_focused =
-                            spec_arc.props.document_focused && window_focused;
-                    }
+                    live_props.document_focused =
+                        spec_arc.props.document_focused && window_focused;
 
                     enum PaintPlan {
                         CustomImage {
@@ -721,17 +767,31 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                         if !window_hovered {
                             rt.direct_hovered = false;
                         }
+                        if !window_focused {
+                            rt.pointer_gaze = None;
+                        }
                         let interacting = rt.direct_hovered || group_hovered;
 
+                        // Keep pointer-gaze reactive while the cursor is moving, then settle
+                        // cleanly to 0 FPS once the pointer has been stationary for MORPH_SETTLE_SEC.
+                        let pointer_anim_active = pointer_gaze_anim_active(
+                            live_props.follow_pointer && window_focused,
+                            rt.last_pointer_move_sec,
+                            now_sec,
+                        );
+                        let mut resolve_props = live_props.clone();
+                        resolve_props.follow_pointer = pointer_anim_active;
+
                         let (resolved, interacting_changed) =
-                            step_runtime_controller(rt, &live_props, interacting, now_ms);
+                            step_runtime_controller(rt, &resolve_props, interacting, now_ms);
 
                         if resolved.uses_custom_image
                             && let Some(url) = resolved.active_url.as_deref()
                             && let Some(img_arc) = cached_custom_url_render_image(url)
                         {
-                            let breathe_active =
-                                resolved.breathe_amount > 0.0 && !live_props.reduced_motion;
+                            let breathe_active = resolved.breathe_amount > 0.0
+                                && !live_props.reduced_motion
+                                && window_focused;
                             let breathe_scale = if breathe_active {
                                 let wave = ((std::f64::consts::TAU * now_sec)
                                     / AVATAR_BREATHE_PERIOD_SEC)
@@ -740,7 +800,9 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                             } else {
                                 1.0
                             };
-                            should_request_frame = breathe_active;
+                            if breathe_active {
+                                requested_fps = Some(BACKGROUND_AVATAR_FPS);
+                            }
                             let disp = base_size * breathe_scale;
                             let inset = (base_size - disp) * 0.5;
                             PaintPlan::CustomImage {
@@ -787,15 +849,24 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                     changed = true;
                                 }
                             }
-                            if changed && !live_props.reduced_motion {
+                            if changed && !live_props.reduced_motion && window_focused {
                                 rt.morph_settle_until_sec =
                                     rt.morph_settle_until_sec.max(now_sec + MORPH_SETTLE_SEC);
                             }
                             let settling = !live_props.reduced_motion
+                                && window_focused
                                 && now_sec < rt.morph_settle_until_sec;
-                            let is_animating =
-                                !live_props.reduced_motion && (resolved.animated || settling);
-                            should_request_frame = is_animating;
+                            let is_animating = !live_props.reduced_motion
+                                && window_focused
+                                && (resolved.animated || settling);
+                            if is_animating {
+                                let fps = if settling || interacting || pointer_anim_active {
+                                    AVATAR_FPS
+                                } else {
+                                    resolved.fps.max(BACKGROUND_AVATAR_FPS)
+                                };
+                                requested_fps = Some(fps);
+                            }
                             let breathe_scale =
                                 if resolved.breathe_amount > 0.0 && is_animating {
                                     let wave = ((std::f64::consts::TAU * now_sec)
@@ -831,9 +902,10 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                 base_size,
                                 window_focused,
                             );
-                            let is_animating =
-                                !live_props.reduced_motion && (resolved.animated || settling);
-                            should_request_frame = is_animating;
+                            let settling = settling && window_focused;
+                            let is_animating = !live_props.reduced_motion
+                                && window_focused
+                                && (resolved.animated || settling);
 
                             let breathe_scale =
                                 if resolved.breathe_amount > 0.0 && is_animating {
@@ -855,14 +927,38 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                         resolved.frozen_at.unwrap_or(0.0),
                                         true,
                                     );
-                                    let static_img =
-                                        cached_static_plush_render_image(&sample, target_pixels);
-                                    if let Some(old) = rt.retired_image.take() {
-                                        to_drop.push(old);
-                                    }
-                                    if let Some(prev) = rt.current_image.take() {
-                                        rt.retired_image = Some(prev);
-                                    }
+                                    let static_img = if live_props.follow_pointer
+                                        && window_focused
+                                        && rt.pointer_gaze.is_some()
+                                    {
+                                        // Preserve the settled gaze frame at 0% CPU without resetting
+                                        // eyes back to center or re-compositing on static repaints.
+                                        if !changed
+                                            && rt.current_image_pixels == target_pixels
+                                            && let Some(ref cached) = rt.current_image
+                                        {
+                                            cached.clone()
+                                        } else {
+                                            let rgba = composite_plush_rgba(&sample, target_pixels);
+                                            let fresh = rgba_to_gpui_render_image(rgba);
+                                            if let Some(old) = rt.retired_image.take() {
+                                                to_drop.push(old);
+                                            }
+                                            rt.retired_image =
+                                                rt.current_image.replace(fresh.clone());
+                                            rt.current_image_pixels = target_pixels;
+                                            fresh
+                                        }
+                                    } else {
+                                        if let Some(old) = rt.retired_image.take() {
+                                            to_drop.push(old);
+                                        }
+                                        if let Some(prev) = rt.current_image.take() {
+                                            rt.retired_image = Some(prev);
+                                        }
+                                        rt.current_image_pixels = 0;
+                                        cached_static_plush_render_image(&sample, target_pixels)
+                                    };
                                     let plush_left = (base_size - plush_px) * 0.5;
                                     let plush_top =
                                         (base_size - plush_px) * 0.5 + optical_offset_y;
@@ -879,15 +975,17 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                 } else {
                                     let target_fps = if settling
                                         || interacting
-                                        || live_props.follow_pointer
+                                        || pointer_anim_active
                                         || !live_props.motion.is_static()
                                     {
                                         AVATAR_FPS
                                     } else {
                                         resolved.fps.max(BACKGROUND_AVATAR_FPS)
                                     };
+                                    requested_fps = Some(target_fps);
                                     let min_dt = 1.0 / f64::from(target_fps.max(1));
                                     let need_fresh = rt.current_image.is_none()
+                                        || rt.current_image_pixels != target_pixels
                                         || changed
                                         || (now_sec - rt.last_frame_sec) >= min_dt * 0.85;
                                     let anim_t = now_sec + resolved.initial_phase;
@@ -899,6 +997,7 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                             to_drop.push(old);
                                         }
                                         rt.retired_image = rt.current_image.replace(fresh.clone());
+                                        rt.current_image_pixels = target_pixels;
                                         rt.last_frame_sec = now_sec;
                                         fresh
                                     } else {
@@ -1010,8 +1109,8 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                         PaintPlan::Empty => {}
                     }
 
-                    if should_request_frame {
-                        window.request_animation_frame();
+                    if let Some(fps) = requested_fps {
+                        schedule_throttled_window_frame(window, cx, fps);
                     }
                 },
             )
@@ -1020,7 +1119,7 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
         )
 }
 
-/// Renders the live 60fps OpenBot `30×16px` 3-ball hopping plush working badge
+/// Renders the live OpenBot `30×16px` 3-ball hopping plush working badge
 /// (`sidebar-working-badge.css`: `960ms` cycle, `0/130/260ms` stagger, `-1.75px` hop).
 pub fn render_live_working_balls_badge(
     dark_scheme: bool,
@@ -1040,8 +1139,9 @@ pub fn render_live_working_balls_badge(
         .child(
             canvas(
                 |_, _, _| {},
-                move |bounds, _, window, _cx| {
-                    let now_ms = if reduced_motion {
+                move |bounds, _, window, cx| {
+                    let window_focused = window.is_window_active() || window.is_window_hovered();
+                    let now_ms = if reduced_motion || !window_focused {
                         0
                     } else {
                         avatar_clock_ms().max(1)
@@ -1074,8 +1174,8 @@ pub fn render_live_working_balls_badge(
                         }
                     }
 
-                    if !reduced_motion {
-                        window.request_animation_frame();
+                    if !reduced_motion && window_focused {
+                        schedule_throttled_window_frame(window, cx, BACKGROUND_AVATAR_FPS);
                     }
                 },
             )
@@ -1230,5 +1330,24 @@ mod tests {
         let rm_rep = step_live_avatar_for_test(&rm_spec, Some(true), 90.0, 90_000);
         assert!(!rm_rep.is_animating);
         assert_eq!(rm_rep.resolved.fps, 0);
+    }
+
+    #[test]
+    fn live_avatar_pointer_gaze_settles_to_zero_fps_and_caps_active_fps() {
+        assert!(AVATAR_FPS <= 30, "active avatar FPS should be capped <= 30 for energy efficiency");
+        assert!(
+            BACKGROUND_AVATAR_FPS <= 20,
+            "background avatar FPS should be capped <= 20 for energy efficiency"
+        );
+        // Pointer gaze stays active only within MORPH_SETTLE_SEC of the latest pointer move.
+        assert!(!pointer_gaze_anim_active(false, 10.0, 10.1));
+        assert!(!pointer_gaze_anim_active(true, f64::NEG_INFINITY, 10.0));
+        assert!(pointer_gaze_anim_active(true, 10.0, 10.2));
+        assert!(pointer_gaze_anim_active(true, 10.0, 10.0 + MORPH_SETTLE_SEC));
+        assert!(!pointer_gaze_anim_active(
+            true,
+            10.0,
+            10.0 + MORPH_SETTLE_SEC + 0.05
+        ));
     }
 }

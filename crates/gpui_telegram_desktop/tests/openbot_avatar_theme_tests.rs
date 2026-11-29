@@ -1180,3 +1180,44 @@ fn m1_ui_f04_page_rail_width_pins_persistence_and_more_menu_highlight() {
     rail.set_narrow_hidden(false);
     assert!((rail.effective_width() - 52.0).abs() < f32::EPSILON);
 }
+
+#[test]
+fn energy_avatar_and_backdrop_frame_caps_and_idle_zero_fps_regression() {
+    use gpui_telegram_desktop::components::bloub_avatar::{
+        AVATAR_FPS, AgentAvatarProps, BACKGROUND_AVATAR_FPS, LiveAvatarSpec,
+        step_live_avatar_for_test,
+    };
+    use gpui_telegram_desktop::theme::openbot_palette::BACKDROP_FRAME_MS;
+    use openbot_contracts::avatar::AvatarMood;
+
+    assert!(AVATAR_FPS <= 30, "AVATAR_FPS must be capped <= 30");
+    assert!(
+        BACKGROUND_AVATAR_FPS <= 20,
+        "BACKGROUND_AVATAR_FPS must be capped <= 20"
+    );
+    assert!(
+        BACKDROP_FRAME_MS >= 100,
+        "BACKDROP_FRAME_MS must be >= 100ms (<= 10 FPS)"
+    );
+
+    let mut props = AgentAvatarProps::new("energy-idle-bot")
+        .with_size(50.0)
+        .with_allow_hover_face(true);
+    props.mood = AvatarMood::Idle;
+    let spec = LiveAvatarSpec::new("energy-test-idle", props);
+
+    // Idle default must render at 0 FPS with no continuous animation loop.
+    let idle = step_live_avatar_for_test(&spec, Some(false), 100.0, 100_000);
+    assert!(!idle.is_animating);
+    assert_eq!(idle.resolved.fps, 0);
+
+    // Hover activates animation capped at AVATAR_FPS, then cleanly settles back to 0 FPS.
+    let hovered = step_live_avatar_for_test(&spec, Some(true), 100.1, 100_100);
+    assert!(hovered.is_animating);
+    assert_eq!(hovered.resolved.fps, AVATAR_FPS);
+
+    let _leave = step_live_avatar_for_test(&spec, Some(false), 100.2, 100_200);
+    let settled = step_live_avatar_for_test(&spec, Some(false), 102.0, 102_000);
+    assert!(!settled.is_animating);
+}
+

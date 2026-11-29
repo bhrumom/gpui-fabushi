@@ -500,7 +500,7 @@ pub fn render_openbot_agent_empty_state(
         openbot_contracts::avatar::AvatarMood::Idle,
         None,
         false,
-        crate::components::bloub_avatar::AvatarMotionMode::Always,
+        crate::components::bloub_avatar::AvatarMotionMode::Hover,
         false,
         palette.mode.is_dark(),
     );

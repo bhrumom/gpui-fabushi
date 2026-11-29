@@ -779,3 +779,79 @@ fn t5_29_desktop_local_ipc_concurrent_exec_preserves_cli_session_and_override_ep
 
     hub.finish_ephemeral_session(&cli_sid);
 }
+
+#[test]
+fn test_tray_diff_guards_and_action_notifiers_avoid_redundant_rebuilds() {
+    use gpui_telegram_desktop::platform::mac::tray_mac::TrayMacMac;
+    use gpui_telegram_desktop::platform::win::tray_win::TrayWinWin;
+
+    let mut mac_tray = TrayMacMac::new();
+    mac_tray.set_remote_control_status(
+        true,
+        0,
+        false,
+        true,
+        "123456789",
+        Some("PASS1234".to_string()),
+        "zh-CN",
+    );
+    let mac_actions_v1 = mac_tray.actions.clone();
+    assert!(!mac_actions_v1.is_empty());
+
+    // Identical status update is a no-op.
+    mac_tray.set_remote_control_status(
+        true,
+        0,
+        false,
+        true,
+        "123456789",
+        Some("PASS1234".to_string()),
+        "zh-CN",
+    );
+    assert_eq!(mac_tray.actions, mac_actions_v1);
+
+    // State change rebuilds menu immediately.
+    mac_tray.set_remote_control_status(
+        true,
+        1,
+        true,
+        true,
+        "123456789",
+        Some("PASS1234".to_string()),
+        "zh-CN",
+    );
+    assert_ne!(mac_tray.actions, mac_actions_v1);
+    assert_eq!(mac_tray.controlled_count, 1);
+    assert!(std::sync::Arc::ptr_eq(
+        &TrayMacMac::action_notify(),
+        &TrayMacMac::action_notify()
+    ));
+
+    let mut win_tray = TrayWinWin::new();
+    win_tray.set_remote_control_status(
+        true,
+        0,
+        false,
+        true,
+        "987654321",
+        Some("WIN12345".to_string()),
+        "en",
+    );
+    let win_actions_v1 = win_tray.actions.clone();
+    assert!(!win_actions_v1.is_empty());
+    win_tray.set_remote_control_status(
+        true,
+        0,
+        false,
+        true,
+        "987654321",
+        Some("WIN12345".to_string()),
+        "en",
+    );
+    assert_eq!(win_tray.actions, win_actions_v1);
+    assert!(std::sync::Arc::ptr_eq(
+        &TrayWinWin::action_notify(),
+        &TrayWinWin::action_notify()
+    ));
+}
+

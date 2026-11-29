@@ -593,12 +593,40 @@ impl AppShell {
             return;
         }
         self.remote_host.hub_events_started = true;
-        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            let mut last_count = 0usize;
+        let (wake_tx, mut wake_rx) = futures::channel::mpsc::unbounded::<()>();
+        let mut hub_rx = shared_remote_engine().hub.subscribe_events();
+        let mac_notify = crate::platform::mac::tray_mac::TrayMacMac::action_notify();
+        let win_notify = crate::platform::win::tray_win::TrayWinWin::action_notify();
+        self.client.runtime().spawn(async move {
             loop {
-                app.background_executor()
-                    .timer(Duration::from_millis(350))
-                    .await;
+                tokio::select! {
+                    ev = hub_rx.recv() => {
+                        match ev {
+                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                if wake_tx.unbounded_send(()).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                    _ = mac_notify.notified() => {
+                        if wake_tx.unbounded_send(()).is_err() {
+                            break;
+                        }
+                    }
+                    _ = win_notify.notified() => {
+                        if wake_tx.unbounded_send(()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            use futures::StreamExt;
+            let mut last_count = 0usize;
+            while wake_rx.next().await.is_some() {
                 let keep = weak
                     .update(app, |shell, cx| {
                         while let Some(act) = shell.remote_host.tray_mac.poll_native_action() {
@@ -754,17 +782,40 @@ impl AppShell {
             }
 
             let mut tick_count: u64 = 0;
+            let mut last_heartbeat_at = std::time::Instant::now();
             loop {
-                app.background_executor()
-                    .timer(Duration::from_millis(2000))
-                    .await;
+                let poll_delay = weak
+                    .update(app, |shell, _cx| {
+                        if !shell.computer_fence_matches(&fence) {
+                            return None;
+                        }
+                        let active_remote_ui = shell.overlays.computer_overlay.is_some()
+                            || shell.active_panel == ActiveWorkspacePanel::Settings
+                            || !shell.computers.active_sessions.is_empty()
+                            || !shell.computers.pending_approvals.is_empty()
+                            || !shared_remote_engine().hub.list_sessions().is_empty();
+                        if active_remote_ui {
+                            Some(Duration::from_secs(3))
+                        } else {
+                            Some(Duration::from_secs(15))
+                        }
+                    })
+                    .ok()
+                    .flatten();
+                let Some(delay) = poll_delay else {
+                    break;
+                };
+                app.background_executor().timer(delay).await;
                 tick_count = tick_count.wrapping_add(1);
 
                 if !fence.preflight_ui(&weak, app).await {
                     break;
                 }
 
-                let do_heartbeat = tick_count % 10 == 0;
+                let do_heartbeat = last_heartbeat_at.elapsed() >= Duration::from_secs(60);
+                if do_heartbeat {
+                    last_heartbeat_at = std::time::Instant::now();
+                }
                 let poll_client = fence.client().clone();
                 let poll_token = fence.token().to_string();
                 let poll_epoch = fence.client_epoch();
@@ -819,6 +870,12 @@ impl AppShell {
                         if !shell.computer_fence_matches(&fence) {
                             return false;
                         }
+                        let prev_computers = shell.computers.computers.clone();
+                        let prev_host_id = shell.computers.current_host_node_id.clone();
+                        let prev_approvals = shell.computers.pending_approvals.clone();
+                        let prev_tailnet = shell.computers.tailnet_status.clone();
+                        let prev_sessions = shell.computers.active_sessions.clone();
+
                         if let Ok(list) = list_res {
                             shell.apply_computer_list_response(list);
                         }
@@ -832,8 +889,16 @@ impl AppShell {
                             shell.computers.active_sessions = sr.sessions;
                         }
                         shell.merge_pending_approvals(tailnet_waiting);
-                        shell.sync_computers_to_views(cx);
-                        cx.notify();
+
+                        let state_changed = shell.computers.computers != prev_computers
+                            || shell.computers.current_host_node_id != prev_host_id
+                            || shell.computers.pending_approvals != prev_approvals
+                            || shell.computers.tailnet_status != prev_tailnet
+                            || shell.computers.active_sessions != prev_sessions;
+                        if state_changed {
+                            shell.sync_computers_to_views(cx);
+                            cx.notify();
+                        }
                         true
                     })
                     .unwrap_or(false);

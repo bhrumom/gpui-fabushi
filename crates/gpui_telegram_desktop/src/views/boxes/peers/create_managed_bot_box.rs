@@ -1144,7 +1144,7 @@ impl CreateManagedBotBoxPeers {
                     AvatarMood::Idle
                 })
                 .with_hue_and_color(None, Some(active_hex.clone()))
-                .with_motion(crate::components::bloub_avatar::AvatarMotionMode::Always)
+                .with_motion(crate::components::bloub_avatar::AvatarMotionMode::Hover)
                 .with_follow_pointer(true)
                 .with_allow_hover_face(true);
             props.shape_override = Some(active_shape);

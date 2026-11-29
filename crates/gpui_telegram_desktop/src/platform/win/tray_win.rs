@@ -249,6 +249,12 @@ impl TrayWinWin {
         );
     }
 
+    pub fn action_notify() -> std::sync::Arc<tokio::sync::Notify> {
+        static NOTIFY: std::sync::OnceLock<std::sync::Arc<tokio::sync::Notify>> =
+            std::sync::OnceLock::new();
+        std::sync::Arc::clone(NOTIFY.get_or_init(|| std::sync::Arc::new(tokio::sync::Notify::new())))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn set_remote_control_status(
         &mut self,
@@ -260,11 +266,23 @@ impl TrayWinWin {
         assist_code: Option<String>,
         lang: &str,
     ) {
+        let assist_id = assist_id.into();
+        if !self.actions.is_empty()
+            && self.is_online == is_online
+            && self.controlled_count == controlled_count
+            && self.controlled_by_ai == controlled_by_ai
+            && self.allow_remote_control == allow_remote_control
+            && self.assist_id == assist_id
+            && self.assist_code == assist_code
+            && self.language_id == lang
+        {
+            return;
+        }
         self.is_online = is_online;
         self.controlled_count = controlled_count;
         self.controlled_by_ai = controlled_by_ai;
         self.allow_remote_control = allow_remote_control;
-        self.assist_id = assist_id.into();
+        self.assist_id = assist_id;
         self.assist_code = assist_code;
         self.configure_fabushi_remote_menu(lang);
         let _ = self.tray_icon_tool_tip();

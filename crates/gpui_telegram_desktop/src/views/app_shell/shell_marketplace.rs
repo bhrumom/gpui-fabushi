@@ -114,7 +114,7 @@ fn is_local_loopback_url(url: &str) -> bool {
 fn build_probe_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
-        .user_agent(concat!("fabushi-openbot/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("fabushi/", env!("CARGO_PKG_VERSION")))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }
@@ -1574,8 +1574,97 @@ impl AppShell {
                 }
             }
 
-            // Fallback to local MCP probe (for local/custom STDIO or offline sessions).
+            // Fallback to local verification / MCP probe (for native connectors, local STDIO, or offline sessions).
             if let (Some(rt), Some(sid)) = (rt_opt, linked_server_id) {
+                if app_id == "connector:github" {
+                    let rt_bg = Arc::clone(&rt);
+                    let sid_bg = sid.clone();
+                    let gh_res = tokio_rt
+                        .spawn(async move {
+                            let existing_rec = rt_bg.marketplace().get_connected_app("connector:github");
+                            let saved_meta = existing_rec
+                                .as_ref()
+                                .map(|r| r.metadata.clone())
+                                .unwrap_or_default();
+                            let token = rt_bg
+                                .mcp()
+                                .get_server(&sid_bg)
+                                .ok()
+                                .flatten()
+                                .and_then(|srv| {
+                                    srv.headers
+                                        .into_iter()
+                                        .find(|h| h.key.eq_ignore_ascii_case("Authorization"))
+                                        .map(|h| {
+                                            h.value
+                                                .strip_prefix("Bearer ")
+                                                .or_else(|| h.value.strip_prefix("bearer "))
+                                                .unwrap_or(&h.value)
+                                                .trim()
+                                                .to_string()
+                                        })
+                                })
+                                .filter(|t| !t.is_empty());
+                            let Some(tok) = token else {
+                                return Err(openbot_runtime::OpenBotRuntimeError::Unauthorized(
+                                    "GitHub 访问令牌缺失，请点击「切换账号」重新授权。".to_string(),
+                                ));
+                            };
+                            let http = build_probe_http_client();
+                            rt_bg
+                                .marketplace()
+                                .connect_native_connector_verified(
+                                    rt_bg.mcp(),
+                                    &http,
+                                    "github",
+                                    "",
+                                    Some(&tok),
+                                    saved_meta,
+                                )
+                                .await
+                        })
+                        .await;
+                    let _ = weak.update(app, |shell, cx| {
+                        match gh_res {
+                            Ok(Ok(rec)) => {
+                                let repo_count: usize = rec
+                                    .metadata
+                                    .get("github_repo_count")
+                                    .and_then(|s| s.parse::<usize>().ok())
+                                    .unwrap_or(0);
+                                let msg = if lang.starts_with("zh") {
+                                    format!("已刷新 GitHub 授权状态（可访问 {repo_count} 个仓库）")
+                                } else {
+                                    format!("Refreshed GitHub access ({repo_count} repositories)")
+                                };
+                                shell.sync_marketplace_runtime_state(cx);
+                                shell.content_hub.update(cx, |h, hcx| {
+                                    h.marketplace.probing_app_id = None;
+                                    h.marketplace.error_banner = None;
+                                    h.marketplace.notice_banner = Some(msg);
+                                    hcx.notify();
+                                });
+                            }
+                            Ok(Err(e)) => {
+                                shell.content_hub.update(cx, |h, hcx| {
+                                    h.marketplace.probing_app_id = None;
+                                    h.marketplace.error_banner = Some(e.to_string());
+                                    hcx.notify();
+                                });
+                            }
+                            Err(e) => {
+                                shell.content_hub.update(cx, |h, hcx| {
+                                    h.marketplace.probing_app_id = None;
+                                    h.marketplace.error_banner = Some(e.to_string());
+                                    hcx.notify();
+                                });
+                            }
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+
                 let rt_bg = Arc::clone(&rt);
                 let probe_res = tokio_rt
                     .spawn(async move { rt_bg.mcp().probe_server(&sid).await })

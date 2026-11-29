@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.0.19",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.19",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "GitHub 连接器全面切换为自有官方应用 Fabushi AI（@bhrumom / fabushi-ai），GitHub 登录授权页与仓库安装页均使用 Fabushi 自有品牌与配置。",
+            "全面清理市场连接器中的外部品牌分享链接、请求头与向导文案，统一为 Fabushi 自有服务标识。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复首次通过 GitHub Device Flow 完成授权后，因本地 SQLite 尚不存在预置 Server 记录而报错「MCP server openbot-github gone」的问题，同时加固所有原生连接器与 MCP 插件在旧服务器 ID 失效后的自动重建逻辑。",
+            "修复 GitHub 已连接详情页中「管理授权 ↗」链接参数错误，并补齐本地 GitHub 仓库列表实时刷新能力。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "Switched the GitHub connector to our own official Fabushi AI GitHub App (@bhrumom / fabushi-ai) across Device Flow sign-in and repository installation pages.",
+            "Standardized marketplace share links, User-Agent headers, and connector wizard copy to Fabushi branding."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed 'MCP server openbot-github gone' failure on first-time GitHub Device Flow connection and hardened stale mcp_server_id recovery for all native connectors and MCP plugins.",
+            "Fixed the 'Manage on GitHub' revoke link parameter on the connected GitHub detail page and added local fallback refresh for GitHub installation repositories."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.0.18",
     "date": "2026-11-29",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.18",

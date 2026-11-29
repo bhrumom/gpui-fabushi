@@ -49,7 +49,7 @@ use crate::server::{AppState, AuthBearer};
 fn build_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
-        .user_agent(concat!("Fabushi-OpenBot/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Fabushi/", env!("CARGO_PKG_VERSION")))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }

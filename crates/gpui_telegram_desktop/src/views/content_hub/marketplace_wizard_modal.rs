@@ -1556,8 +1556,8 @@ pub fn render_connector_wizard_modal(
                                         } else {
                                             tr_str(
                                                 lang,
-                                                "点击下方一键跳转 Slack 官方页面，自动预填全部 15 项 OpenBot 权限创建应用并授权工作区。",
-                                                "Launch Slack's official App Manifest page pre-filled with all 15 OpenBot scopes to authorize your workspace.",
+                                                "点击下方一键跳转 Slack 官方页面，自动预填全部 15 项 Fabushi 助手权限创建应用并授权工作区。",
+                                                "Launch Slack's official App Manifest page pre-filled with all 15 Fabushi scopes to authorize your workspace.",
                                             )
                                         }),
                                 ),
@@ -2804,8 +2804,8 @@ pub fn render_connector_wizard_modal(
                                 .text_color(ob.text_muted())
                                 .child(tr_str(
                                     lang,
-                                    "与 OpenBot 一致，无需付费 X API 即可直接为助手开启 X 内容起草、搜索与日常协作能力。",
-                                    "Just like OpenBot, enable X assistant workflows with zero paid API key required.",
+                                    "无需付费 X API 即可直接为 Fabushi 助手开启 X 内容起草、搜索与日常协作能力。",
+                                    "Enable X assistant workflows for Fabushi with zero paid API key required.",
                                 )),
                         ),
                 )

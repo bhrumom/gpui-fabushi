@@ -453,7 +453,7 @@ pub async fn verify_native_connector(
             let resp = http
                 .get(&url)
                 .header("Authorization", &auth_header)
-                .header("User-Agent", "Fabushi-OpenBot (https://github.com/bhrumom/gpui-telegram, 1.0)")
+                .header("User-Agent", "Fabushi (https://github.com/bhrumom/gpui-telegram, 1.0)")
                 .send()
                 .await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&format!("Discord API unreachable: {e}"))))?;
@@ -501,7 +501,7 @@ pub async fn verify_native_connector(
             let resp = http
                 .get(&url)
                 .bearer_auth(token)
-                .header("User-Agent", "Fabushi-OpenBot")
+                .header("User-Agent", "Fabushi")
                 .header("Accept", "application/vnd.github+json")
                 .send()
                 .await
@@ -549,13 +549,13 @@ pub async fn verify_native_connector(
             })
         }
         "x" => {
-            // 1:1 OpenBot X Connector mode (`MarketplaceXAppPage.tsx`): links the dedicated X
-            // assistant agent without requiring a paid X API v2 Bearer Token.
+            // Native X Connector mode: links the dedicated X assistant agent without requiring
+            // a paid X API v2 Bearer Token.
             if metadata.get("mode").map(String::as_str) == Some("agent_assistant")
                 && credential.map(str::trim).unwrap_or("").is_empty()
             {
                 let label = if account_label.trim().is_empty() {
-                    "@openbot_ · X 助手".to_string()
+                    "Fabushi · X 助手".to_string()
                 } else {
                     account_label.trim().to_string()
                 };
@@ -943,14 +943,14 @@ pub async fn execute_native_connector_tool(
         }
         ("github", "github_get_user") => {
             let base = api_base(metadata, "https://api.github.com");
-            let resp = http.get(format!("{base}/user")).bearer_auth(credential).header("User-Agent", "Fabushi-OpenBot").send().await
+            let resp = http.get(format!("{base}/user")).bearer_auth(credential).header("User-Agent", "Fabushi").send().await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
             resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
         }
         ("github", "github_list_repos") => {
             let base = api_base(metadata, "https://api.github.com");
             let per_page = args.get("per_page").and_then(JsonValue::as_u64).unwrap_or(30).clamp(1, 100);
-            let resp = http.get(format!("{base}/user/repos?per_page={per_page}&sort=updated")).bearer_auth(credential).header("User-Agent", "Fabushi-OpenBot").send().await
+            let resp = http.get(format!("{base}/user/repos?per_page={per_page}&sort=updated")).bearer_auth(credential).header("User-Agent", "Fabushi").send().await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
             resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
         }
@@ -959,7 +959,7 @@ pub async fn execute_native_connector_tool(
             let owner = args.get("owner").and_then(JsonValue::as_str).ok_or_else(|| OpenBotRuntimeError::Validation("owner is required".into()))?;
             let repo = args.get("repo").and_then(JsonValue::as_str).ok_or_else(|| OpenBotRuntimeError::Validation("repo is required".into()))?;
             let state = args.get("state").and_then(JsonValue::as_str).unwrap_or("open");
-            let resp = http.get(format!("{base}/repos/{owner}/{repo}/issues?state={state}")).bearer_auth(credential).header("User-Agent", "Fabushi-OpenBot").send().await
+            let resp = http.get(format!("{base}/repos/{owner}/{repo}/issues?state={state}")).bearer_auth(credential).header("User-Agent", "Fabushi").send().await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
             resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
         }
@@ -969,14 +969,14 @@ pub async fn execute_native_connector_tool(
             let repo = args.get("repo").and_then(JsonValue::as_str).ok_or_else(|| OpenBotRuntimeError::Validation("repo is required".into()))?;
             let title = args.get("title").and_then(JsonValue::as_str).ok_or_else(|| OpenBotRuntimeError::Validation("title is required".into()))?;
             let body = args.get("body").and_then(JsonValue::as_str).unwrap_or("");
-            let resp = http.post(format!("{base}/repos/{owner}/{repo}/issues")).bearer_auth(credential).header("User-Agent", "Fabushi-OpenBot").json(&json!({ "title": title, "body": body })).send().await
+            let resp = http.post(format!("{base}/repos/{owner}/{repo}/issues")).bearer_auth(credential).header("User-Agent", "Fabushi").json(&json!({ "title": title, "body": body })).send().await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
             resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
         }
         ("github", "github_search_code") => {
             let base = api_base(metadata, "https://api.github.com");
             let q = args.get("q").and_then(JsonValue::as_str).ok_or_else(|| OpenBotRuntimeError::Validation("q is required".into()))?;
-            let resp = http.get(format!("{base}/search/code")).query(&[("q", q)]).bearer_auth(credential).header("User-Agent", "Fabushi-OpenBot").send().await
+            let resp = http.get(format!("{base}/search/code")).query(&[("q", q)]).bearer_auth(credential).header("User-Agent", "Fabushi").send().await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
             resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
         }
@@ -1062,11 +1062,13 @@ pub async fn execute_native_connector_tool(
 // 1:1 OpenBot Native Redirect / Device-Flow / CLI Auth Drivers
 // ============================================================================
 
-/// Default OpenBot GitHub App client ID (Device Flow enabled, public non-secret identifier).
+/// Default Fabushi AI GitHub App client ID (owned by `@bhrumom`, App ID `5974932`, Device Flow
+/// enabled, public non-secret identifier).
 /// Operators may override with `FABUSHI_GITHUB_CLIENT_ID` / `OPENBOT_GITHUB_CLIENT_ID`.
-pub const DEFAULT_GITHUB_DEVICE_CLIENT_ID: &str = "Iv23lik5pzHz70cb0RUL";
-/// Default GitHub App slug used for "Choose repositories" (`https://github.com/apps/{slug}/installations/new`).
-pub const DEFAULT_GITHUB_APP_SLUG: &str = "openbotgit";
+pub const DEFAULT_GITHUB_DEVICE_CLIENT_ID: &str = "Iv23liL2h8S0YhSRlDgh";
+/// Default Fabushi AI GitHub App slug used for "Choose repositories"
+/// (`https://github.com/apps/fabushi-ai/installations/new`).
+pub const DEFAULT_GITHUB_APP_SLUG: &str = "fabushi-ai";
 
 pub const GITHUB_DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
 pub const GITHUB_ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
@@ -1196,7 +1198,7 @@ pub async fn request_github_device_code_at(
     let resp = http
         .post(device_code_url)
         .header("Accept", "application/json")
-        .header("User-Agent", "Fabushi-OpenBot")
+        .header("User-Agent", "Fabushi")
         .form(&[("client_id", cid)])
         .send()
         .await
@@ -1313,7 +1315,7 @@ pub async fn poll_github_device_token_at(
         let resp = match http
             .post(access_token_url)
             .header("Accept", "application/json")
-            .header("User-Agent", "Fabushi-OpenBot")
+            .header("User-Agent", "Fabushi")
             .form(&[
                 ("client_id", client_id),
                 ("device_code", device.device_code.as_str()),
@@ -1404,7 +1406,7 @@ pub async fn fetch_github_repositories_from_base(
     if let Ok(resp) = http
         .get(format!("{base}/user/installations?per_page=50"))
         .bearer_auth(token)
-        .header("User-Agent", "Fabushi-OpenBot")
+        .header("User-Agent", "Fabushi")
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
@@ -1419,7 +1421,7 @@ pub async fn fetch_github_repositories_from_base(
                                     "{base}/user/installations/{inst_id}/repositories?per_page=100"
                                 ))
                                 .bearer_auth(token)
-                                .header("User-Agent", "Fabushi-OpenBot")
+                                .header("User-Agent", "Fabushi")
                                 .header("Accept", "application/vnd.github+json")
                                 .send()
                                 .await
@@ -1460,7 +1462,7 @@ pub async fn fetch_github_repositories_from_base(
         if let Ok(resp) = http
             .get(format!("{base}/user/repos?per_page=100&sort=updated"))
             .bearer_auth(token)
-            .header("User-Agent", "Fabushi-OpenBot")
+            .header("User-Agent", "Fabushi")
             .header("Accept", "application/vnd.github+json")
             .send()
             .await
@@ -1503,7 +1505,7 @@ pub fn build_slack_app_manifest_url(callback_redirect_url: Option<&str>) -> Stri
     let manifest = json!({
         "display_information": {
             "name": "Fabushi Assistant",
-            "description": "Connect Slack channels and DMs to your Fabushi OpenBot assistants.",
+            "description": "Connect Slack channels and DMs to your Fabushi assistants.",
             "background_color": "#4A154B"
         },
         "features": {
@@ -1823,9 +1825,15 @@ mod openbot_connector_redirect_tests {
         let tg_grp = build_telegram_link_url("FabushiBot", "fb_1234", true);
         assert_eq!(tg_grp, "https://t.me/FabushiBot?startgroup=fb_1234");
 
+        assert_eq!(DEFAULT_GITHUB_DEVICE_CLIENT_ID, "Iv23liL2h8S0YhSRlDgh");
+        assert_eq!(DEFAULT_GITHUB_APP_SLUG, "fabushi-ai");
         assert_eq!(
-            github_app_install_url("openbotgit"),
-            "https://github.com/apps/openbotgit/installations/new"
+            github_app_install_url(""),
+            "https://github.com/apps/fabushi-ai/installations/new"
+        );
+        assert_eq!(
+            github_app_revoke_url(DEFAULT_GITHUB_DEVICE_CLIENT_ID),
+            "https://github.com/settings/connections/applications/Iv23liL2h8S0YhSRlDgh"
         );
     }
 

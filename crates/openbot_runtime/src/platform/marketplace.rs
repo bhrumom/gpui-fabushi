@@ -552,6 +552,7 @@ impl MarketplaceService {
         let existing_server_id = self
             .get_connected_app(&plugin.id)
             .and_then(|rec| rec.mcp_server_id)
+            .and_then(|id| mcp.get_server(&id).ok().flatten().map(|s| s.id))
             .or_else(|| {
                 mcp.get_server(&plugin.server_name)
                     .ok()
@@ -681,26 +682,31 @@ impl MarketplaceService {
         }
         metadata.insert("connector_id".to_string(), conn.connector_id.clone());
 
+        let server_name = if conn.connector_id == "github" {
+            GITHUB_CONNECTOR_MCP_SERVER_NAME.to_string()
+        } else {
+            format!("connector-{}", conn.connector_id)
+        };
+
         let existing_server_id = self
             .get_connected_app(&conn.id)
             .and_then(|r| r.mcp_server_id)
+            .and_then(|id| mcp.get_server(&id).ok().flatten().map(|s| s.id))
             .or_else(|| {
                 if conn.connector_id == "github" {
-                    Some(GITHUB_CONNECTOR_MCP_SERVER_ID.to_string())
+                    mcp.get_server(GITHUB_CONNECTOR_MCP_SERVER_ID)
+                        .ok()
+                        .flatten()
+                        .or_else(|| mcp.get_server(&server_name).ok().flatten())
+                        .map(|s| s.id)
                 } else {
-                    mcp.get_server(&format!("connector-{}", conn.connector_id))
+                    mcp.get_server(&server_name)
                         .ok()
                         .flatten()
                         .or_else(|| mcp.get_server(&conn.connector_id).ok().flatten())
                         .map(|s| s.id)
                 }
             });
-
-        let server_name = if conn.connector_id == "github" {
-            GITHUB_CONNECTOR_MCP_SERVER_NAME.to_string()
-        } else {
-            format!("connector-{}", conn.connector_id)
-        };
         let real_endpoint = native_connector_real_endpoint(&conn.connector_id).to_string();
 
         let (transport, command, url, mut env_pairs, mut headers) =
@@ -1315,5 +1321,65 @@ mod tests {
         );
         assert!(!reloaded.is_app_connected("plugin:aave"));
         assert_eq!(mcp.list_servers().expect("list").len(), 2);
+    }
+
+    #[test]
+    fn connect_github_first_time_reconnect_and_stale_mcp_server_recovery_never_errors_gone() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = OpenBotDatabase::open(tmp.path().join("openbot.db")).expect("db");
+        let mcp = McpGateway::open(db, tmp.path()).expect("mcp");
+        let market = MarketplaceService::open(tmp.path()).expect("market");
+
+        // Regression: previously first-time GitHub connect unconditionally passed
+        // `id: Some("openbot-github")` before the row existed, causing
+        // `StorageError::NotFound("MCP server openbot-github gone")`.
+        let mut meta = BTreeMap::new();
+        meta.insert("auth_method".to_string(), "github_device_flow".to_string());
+        meta.insert("github_login".to_string(), "bhrum".to_string());
+
+        let first = market
+            .connect_native_connector(&mcp, "github", "@bhrum", Some("ghu_test_token_1"), meta.clone())
+            .expect("first-time GitHub connect must succeed without 'MCP server openbot-github gone'");
+        assert_eq!(first.app_id, "connector:github");
+        assert_eq!(first.account_label.as_deref(), Some("@bhrum"));
+        let first_server_id = first
+            .mcp_server_id
+            .clone()
+            .expect("github connection should persist mcp_server_id");
+        assert!(mcp.get_server(&first_server_id).expect("get").is_some());
+
+        // Reconnect / switch account updates the same MCP server cleanly without name conflict.
+        let second = market
+            .connect_native_connector(&mcp, "github", "@bhrum2", Some("ghu_test_token_2"), meta.clone())
+            .expect("reconnecting GitHub must update existing MCP server cleanly");
+        assert_eq!(second.mcp_server_id.as_deref(), Some(first_server_id.as_str()));
+
+        // Simulate stale `mcp_server_id`: delete the MCP server row directly while leaving
+        // `connector:github` in `openbot-connectors-v1.json`. Reconnect must recreate cleanly!
+        assert!(mcp.remove_server(&first_server_id).expect("remove server"));
+        assert!(mcp.get_server(&first_server_id).expect("gone").is_none());
+        let recovered = market
+            .connect_native_connector(&mcp, "github", "@bhrum3", Some("ghu_test_token_3"), meta)
+            .expect("reconnecting after stale/deleted MCP server must recreate instead of failing 'gone'");
+        let recovered_id = recovered.mcp_server_id.expect("recovered server id");
+        assert!(mcp.get_server(&recovered_id).expect("recreated").is_some());
+
+        // Same stale-id recovery for plugins (`connect_plugin_via_mcp`).
+        let (aave_rec, aave_srv) = market
+            .connect_plugin_via_mcp(&mcp, "aave", &BTreeMap::new(), None)
+            .expect("connect aave");
+        assert!(mcp.remove_server(&aave_srv.id).expect("remove aave mcp"));
+        let (aave_rec2, aave_srv2) = market
+            .connect_plugin_via_mcp(&mcp, "aave", &BTreeMap::new(), None)
+            .expect("reconnecting plugin after stale MCP server id must succeed");
+        assert_eq!(aave_rec2.app_id, aave_rec.app_id);
+        assert!(mcp.get_server(&aave_srv2.id).expect("recreated aave").is_some());
+
+        // Disconnect + fresh reconnect cycle for GitHub succeeds.
+        assert!(market.disconnect_app_via_mcp(&mcp, "connector:github").expect("disconnect"));
+        let fresh_again = market
+            .connect_native_connector(&mcp, "github", "@bhrum4", Some("ghu_test_token_4"), BTreeMap::new())
+            .expect("fresh reconnect after disconnect must succeed");
+        assert_eq!(fresh_again.status, "connected");
     }
 }

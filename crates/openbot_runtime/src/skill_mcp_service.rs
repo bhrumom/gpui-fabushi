@@ -1529,7 +1529,7 @@ impl McpGateway {
             || trimmed_name.eq_ignore_ascii_case(OPENBOT_COMPUTER_USE_NAME)
         {
             return Err(OpenBotRuntimeError::Validation(format!(
-                "OpenBot already uses the reserved built-in MCP server name '{trimmed_name}'."
+                "Fabushi already uses the reserved built-in MCP server name '{trimmed_name}'."
             )));
         }
 

@@ -1192,14 +1192,14 @@ fn render_app_detail_page(
         .child(pill_text);
 
     let share_url = match &app {
-        MarketplaceAppEntry::Connector(c) => format!("https://openbot.app/apps/{}", c.slug),
-        MarketplaceAppEntry::Plugin(p) => format!("https://openbot.app/apps/{}", p.slug),
+        MarketplaceAppEntry::Connector(c) => format!("fabushi://marketplace/apps/{}", c.slug),
+        MarketplaceAppEntry::Plugin(p) => format!("fabushi://marketplace/apps/{}", p.slug),
         MarketplaceAppEntry::Published(a) => a
             .website_url
             .clone()
             .or_else(|| a.url.clone())
-            .unwrap_or_else(|| format!("openbot://marketplace/{}", a.slug)),
-        MarketplaceAppEntry::Custom(s) => format!("openbot://mcp/{}", s.id),
+            .unwrap_or_else(|| format!("fabushi://marketplace/apps/{}", a.slug)),
+        MarketplaceAppEntry::Custom(s) => format!("fabushi://mcp/{}", s.id),
     };
 
     // Hero header
@@ -2038,8 +2038,9 @@ fn render_native_connector_setup_card(
                     .to_string()
             });
         let app_slug = ws.marketplace.github_app_slug();
+        let client_id = ws.marketplace.github_client_id();
         let install_url = github_app_install_url(&app_slug);
-        let revoke_url = github_app_revoke_url(&app_slug);
+        let revoke_url = github_app_revoke_url(&client_id);
         let all_repos = ws.marketplace.github_repos_for_connected();
         let filter_q = ws.marketplace.github_repo_filter.text.trim().to_lowercase();
         let filtered_repos: Vec<_> = all_repos
@@ -2435,7 +2436,7 @@ fn render_native_connector_setup_card(
             tr_str(lang, "启用 X 助手连接", "Enable X Assistant"),
             tr_str(
                 lang,
-                "像 OpenBot 一样无需付费 API Key 即可为助手开启 X 内容协作与动态管理，也支持可选接入 X API v2。",
+                "无需付费 API Key 即可为 Fabushi 助手开启 X 内容协作与动态管理，也支持可选接入 X API v2。",
                 "Enable X assistant workflows with zero API key friction, or optionally link an X API v2 Bearer token.",
             ),
             tr_str(lang, "连接 X", "Connect X"),

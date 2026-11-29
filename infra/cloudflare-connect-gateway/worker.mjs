@@ -11,6 +11,9 @@
  * - Proxies GitHub / Slack / Discord / Telegram OAuth broker endpoints, marketplace APIs, and health routes.
  */
 
+import { OAUTH_UI_CLIENT_JS } from "./oauth_ui_bundle.mjs";
+import { upgradeLegacyOAuthHtml } from "./oauth_ui.mjs";
+
 export const ORIGIN_BASE = "http://133.77.46.34.bc.googleusercontent.com:8080";
 export const DEFAULT_PUBLIC_HOST = "connect.ombhrum.com";
 export const ALLOWED_PUBLIC_HOSTS = new Set(["connect.ombhrum.com", "mcp.ombhrum.com"]);
@@ -223,6 +226,21 @@ export async function handleRequest(request, fetchImpl = fetch, originBase = ORI
     );
   }
 
+  // Self-contained Split-Key V2 Argon2id + QR SVG + Desktop OAuth UI script (zero external CDN).
+  if (
+    pathname === "/oauth/assets/oauth-ui.js" &&
+    (request.method === "GET" || request.method === "HEAD")
+  ) {
+    return new Response(request.method === "HEAD" ? null : OAUTH_UI_CLIENT_JS, {
+      status: 200,
+      headers: {
+        "content-type": "application/javascript; charset=utf-8",
+        "cache-control": "public, max-age=3600",
+        "x-content-type-options": "nosniff",
+      },
+    });
+  }
+
   // Serve OAuth 2.1 CIMD document via upstream when available, falling back to canonical JSON.
   if (pathname === "/oauth/mcp-client.json" && request.method === "GET") {
     try {
@@ -425,7 +443,7 @@ export async function handleRequest(request, fetchImpl = fetch, originBase = ORI
     }
     const ct = (respHeaders.get("content-type") || "").toLowerCase();
     if (ct.includes("text/html")) {
-      const html = upgradeHttpOriginRefs(await upstream.text(), publicHost);
+      const html = upgradeLegacyOAuthHtml(await upstream.text(), publicHost);
       respHeaders.delete("content-length");
       return new Response(html, {
         status: upstream.status,
@@ -472,7 +490,7 @@ export async function handleRequest(request, fetchImpl = fetch, originBase = ORI
     }
     const ct = (respHeaders.get("content-type") || "").toLowerCase();
     if (ct.includes("text/html")) {
-      const html = upgradeHttpOriginRefs(await upstream.text(), publicHost);
+      const html = upgradeLegacyOAuthHtml(await upstream.text(), publicHost);
       respHeaders.delete("content-length");
       return new Response(html, {
         status: upstream.status,

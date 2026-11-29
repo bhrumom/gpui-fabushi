@@ -1961,6 +1961,10 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
             get(routes::mcp_oauth::oauth_authorization_server_metadata),
         )
         .route("/oauth/register", post(routes::mcp_oauth::oauth_register))
+        .route(
+            "/oauth/assets/oauth-ui.js",
+            get(routes::mcp_oauth::oauth_ui_js_asset),
+        )
         .route("/oauth/authorize", get(routes::mcp_oauth::oauth_authorize_get))
         .route(
             "/oauth/authorize/login",

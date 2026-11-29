@@ -2080,3 +2080,171 @@ async fn mcp_oauth_chatgpt_compat_cloudflare_proto_rfc9207_basic_auth_and_2026_p
     assert_eq!(notif_st, StatusCode::ACCEPTED);
 }
 
+#[tokio::test]
+async fn mcp_oauth_split_key_v2_login_and_desktop_ui_assets() {
+    let h = TestServerHarness::new();
+
+    // 1. Register a Split-Key V2 user (auth_version == 2), just like Fabushi Desktop does.
+    let salt_b64 = bot_browser::e2ee_sync::generate_split_key_salt_b64();
+    let kdf = bot_browser::e2ee_sync::Argon2KdfParams::fast_for_tests();
+    let bundle = bot_browser::e2ee_sync::derive_split_key("123", &salt_b64, &kdf)
+        .expect("derive split key");
+    let verifier_b64 = bundle.auth_verifier_b64.to_string();
+
+    let (reg_u_st, _, reg_u_val) = h
+        .json_req(
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            Some(json!({
+                "username": "123",
+                "first_name": "123",
+                "auth_version": 2,
+                "auth_salt_b64": salt_b64,
+                "auth_verifier_b64": verifier_b64,
+                "kdf_params": {
+                    "m_cost_kib": kdf.m_cost_kib,
+                    "t_cost": kdf.t_cost,
+                    "p_cost": kdf.p_cost,
+                }
+            })),
+        )
+        .await;
+    assert_eq!(reg_u_st, StatusCode::CREATED, "register v2 user failed: {reg_u_val}");
+
+    // 2. Verify /oauth/assets/oauth-ui.js is served properly
+    let (js_st, js_hdrs, js_bytes) = h
+        .req(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/oauth/assets/oauth-ui.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(js_st, StatusCode::OK);
+    assert!(
+        js_hdrs
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("application/javascript")
+    );
+    let js_text = String::from_utf8_lossy(&js_bytes);
+    assert!(js_text.contains("deriveSplitKeyVerifierB64"));
+    assert!(js_text.contains("renderQrSvg"));
+
+    // 3. Register an OAuth client and open /oauth/authorize
+    let redirect_uri = "https://chatgpt.com/connector_platform_oauth_redirect";
+    let (dcr_st, _, dcr_val) = h
+        .json_req(
+            Method::POST,
+            "/oauth/register",
+            None,
+            Some(json!({
+                "client_name": "ChatGPT",
+                "redirect_uris": [redirect_uri],
+                "token_endpoint_auth_method": "none"
+            })),
+        )
+        .await;
+    assert_eq!(dcr_st, StatusCode::CREATED);
+    let cid = dcr_val["client_id"].as_str().unwrap().to_string();
+    let challenge = pkce_challenge("split_key_v2_oauth_pkce_verifier_0123456789_abcdef");
+
+    let h_ref = &h;
+    let cid_ref = cid.as_str();
+    let challenge_ref = challenge.as_str();
+    let start_tx = || async move {
+        let auth_url = format!(
+            "/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&code_challenge={}&code_challenge_method=S256&scope=devices%3Aread&state=st_v2&resource={}",
+            urlencoding_component(cid_ref),
+            urlencoding_component(redirect_uri),
+            urlencoding_component(challenge_ref),
+            urlencoding_component("http://127.0.0.1:8443/mcp"),
+        );
+        let (st, hdrs, bytes) = h_ref
+            .req(Request::builder().method(Method::GET).uri(&auth_url).body(Body::empty()).unwrap())
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        let html = String::from_utf8_lossy(&bytes).into_owned();
+        assert!(html.contains(r#"data-fabushi-oauth-ui="v2""#));
+        assert!(html.contains(r#"id="fb-oauth-root""#));
+        assert!(html.contains(r#"data-fb-tab="alipay""#));
+        assert!(html.contains(r#"src="/oauth/assets/oauth-ui.js""#));
+        let cookie = extract_cookie_pair(&hdrs, "fbmcp_oauth_sess").expect("cookie");
+        let tx_id = extract_hidden_input(&html, "tx_id").expect("tx_id");
+        let csrf = extract_hidden_input(&html, "csrf_token").expect("csrf_token");
+        (cookie, tx_id, csrf)
+    };
+
+    // 3a. Wrong password rejected with 401
+    let (cookie_bad, tx_bad, csrf_bad) = start_tx().await;
+    let bad_form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("tx_id", &tx_bad)
+        .append_pair("csrf_token", &csrf_bad)
+        .append_pair("username", "123")
+        .append_pair("password", "wrong-password")
+        .finish();
+    let (bad_st, _, _) = h
+        .req(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/oauth/authorize/login")
+                .header(header::COOKIE, &cookie_bad)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(bad_form))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(bad_st, StatusCode::UNAUTHORIZED);
+
+    // 3b. Client-derived Split-Key V2 verifier (zero-knowledge browser path) succeeds with 200 Consent!
+    let (cookie_v2, tx_v2, csrf_v2) = start_tx().await;
+    let v2_form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("tx_id", &tx_v2)
+        .append_pair("csrf_token", &csrf_v2)
+        .append_pair("username", "123")
+        .append_pair("password", &verifier_b64)
+        .append_pair("auth_verifier_b64", &verifier_b64)
+        .finish();
+    let (v2_st, _, v2_bytes) = h
+        .req(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/oauth/authorize/login")
+                .header(header::COOKIE, &cookie_v2)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(v2_form))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(v2_st, StatusCode::OK, "Split-Key V2 verifier OAuth login should succeed");
+    let consent_html = String::from_utf8_lossy(&v2_bytes);
+    assert!(consent_html.contains(r#"data-fabushi-oauth-ui="v2""#));
+    assert!(consent_html.contains(r#"action="/oauth/authorize/approve""#));
+
+    // 3c. Non-JS plaintext password fallback also derives Split-Key V2 server-side and succeeds!
+    let (cookie_raw, tx_raw, csrf_raw) = start_tx().await;
+    let raw_form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("tx_id", &tx_raw)
+        .append_pair("csrf_token", &csrf_raw)
+        .append_pair("username", "123")
+        .append_pair("password", "123")
+        .finish();
+    let (raw_st, _, raw_bytes) = h
+        .req(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/oauth/authorize/login")
+                .header(header::COOKIE, &cookie_raw)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(raw_form))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(raw_st, StatusCode::OK, "Split-Key V2 raw password fallback should succeed");
+    assert!(String::from_utf8_lossy(&raw_bytes).contains(r#"action="/oauth/authorize/approve""#));
+}
+
+

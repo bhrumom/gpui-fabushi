@@ -30,6 +30,11 @@ on:
       - ".github/workflows/deploy-backend.yml"
   workflow_dispatch:
     inputs:
+      preflight_only:
+        description: "Test the deployment identity and VM connection without restarting services"
+        required: false
+        default: true
+        type: boolean
       verify_live_routes:
         description: "Run live post-deploy verification against Cloud VM & https://connect.ombhrum.com"
         required: false
@@ -55,6 +60,7 @@ env:
 jobs:
   build-and-deploy-backend:
     name: Build & Deploy gpui_telegram_server (Ubuntu 22.04 -> Cloud VM)
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.GPUI_BACKEND_AUTODEPLOY == 'true')
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -101,25 +107,27 @@ jobs:
         env:
           SSH_HOST: ${{ secrets.BACKEND_SSH_HOST }}
           SSH_KEY: ${{ secrets.BACKEND_SSH_PRIVATE_KEY }}
-          GCP_WIF: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          GCP_SA: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          GCP_WIF: ${{ vars.GPUI_BACKEND_WIF_PROVIDER || secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_SA: ${{ vars.GPUI_BACKEND_DEPLOY_SERVICE_ACCOUNT || secrets.GCP_SERVICE_ACCOUNT }}
+          PREFLIGHT_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.preflight_only }}
         run: |
-          if [ -n "${SSH_HOST:-}" ] && [ -n "${SSH_KEY:-}" ]; then
-            echo "mode=ssh" >> "$GITHUB_OUTPUT"
-          elif [ -n "${GCP_WIF:-}" ] && [ -n "${GCP_SA:-}" ]; then
+          set -euo pipefail
+          if [ -n "${GCP_WIF:-}" ] && [ -n "${GCP_SA:-}" ]; then
             echo "mode=gcp" >> "$GITHUB_OUTPUT"
+          elif [ -n "${SSH_HOST:-}" ] && [ -n "${SSH_KEY:-}" ] && [ "$PREFLIGHT_ONLY" != true ]; then
+            echo "mode=ssh" >> "$GITHUB_OUTPUT"
           else
-            echo "mode=none" >> "$GITHUB_OUTPUT"
+            echo "::error::No eligible VM deployment transport is configured"
+            exit 1
           fi
 
       - name: Authenticate to Google Cloud via Workload Identity Federation
         if: steps.deploy_mode.outputs.mode == 'gcp'
         id: gcp_auth
-        continue-on-error: true
         uses: google-github-actions/auth@v2
         with:
-          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          workload_identity_provider: ${{ vars.GPUI_BACKEND_WIF_PROVIDER || secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GPUI_BACKEND_DEPLOY_SERVICE_ACCOUNT || secrets.GCP_SERVICE_ACCOUNT }}
 
       - name: Set up Google Cloud SDK
         if: steps.deploy_mode.outputs.mode == 'gcp' && steps.gcp_auth.outcome == 'success'
@@ -130,52 +138,64 @@ jobs:
         env:
           DEPLOY_PATH: ${{ secrets.BACKEND_DEPLOY_PATH }}
           SERVICE_NAME: ${{ secrets.BACKEND_SERVICE_NAME }}
+          VM_HOST_KEY: ${{ vars.GPUI_BACKEND_VM_HOST_KEY }}
+          PREFLIGHT_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.preflight_only }}
+          VERIFY_LIVE: ${{ github.event_name != 'workflow_dispatch' || inputs.verify_live_routes }}
         run: |
           set -euo pipefail
           REMOTE_DIR="${DEPLOY_PATH:-/opt/fabushi/gpui-server}"
           SVC="${SERVICE_NAME:-gpui-telegram-server}"
           TARGET_IP="34.46.77.133"
 
-          VM_PROJECT=""
-          VM_NAME=""
-          VM_ZONE=""
-
-          # Locate the GCE VM owning external IP 34.46.77.133 across accessible projects
-          projects="$(gcloud projects list --format='value(projectId)' 2>/dev/null || true)"
-          default_proj="$(gcloud config get-value project 2>/dev/null || true)"
-          for proj in ${default_proj} ${projects}; do
-            [ -z "${proj}" ] && continue
-            found="$(gcloud compute instances list \
-              --project="${proj}" \
-              --filter="networkInterfaces.accessConfigs.natIP=${TARGET_IP}" \
-              --format="value(name,zone.basename())" 2>/dev/null | head -n 1 || true)"
-            if [ -n "${found}" ]; then
-              VM_PROJECT="${proj}"
-              VM_NAME="$(awk '{print $1}' <<< "${found}")"
-              VM_ZONE="$(awk '{print $2}' <<< "${found}")"
-              break
-            fi
-          done
-
-          if [ -z "${VM_NAME}" ] || [ -z "${VM_ZONE}" ]; then
-            echo "::warning::Could not locate GCE instance owning ${TARGET_IP} with current GCP_SERVICE_ACCOUNT permissions."
+          VM_PROJECT="project-07a836a9-9c7f-46b5-82b"
+          VM_NAME="fabushi-backend-vm"
+          VM_ZONE="us-central1-a"
+          VM_ID="7022586829828452918"
+          expected_version="$(cargo metadata --no-deps --format-version=1 | jq -er '.packages[] | select(.name == "gpui_telegram_server") | .version')"
+          observed="$(gcloud compute instances describe "$VM_NAME" --project="$VM_PROJECT" --zone="$VM_ZONE" --format=json)"
+          jq -e --arg id "$VM_ID" --arg ip "$TARGET_IP" '(.id | tostring) == $id and .status == "RUNNING" and any(.networkInterfaces[].accessConfigs[]?; .natIP == $ip)' <<< "$observed" >/dev/null
+          [[ "$VM_HOST_KEY" =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+$ ]]
+          ssh_dir="$(mktemp -d "$RUNNER_TEMP/gpui-gce.XXXXXX")"
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s %s\n' "compute.$VM_ID" "$VM_HOST_KEY" > "$HOME/.ssh/google_compute_known_hosts"
+          chmod 600 "$HOME/.ssh/google_compute_known_hosts"
+          gce_flags=(--project="$VM_PROJECT" --zone="$VM_ZONE" --quiet
+            --ssh-key-file="$ssh_dir/key" --ssh-key-expire-after=10m --strict-host-key-checking=yes)
+          dest="ubuntu@$VM_NAME"
+          if [ "$PREFLIGHT_ONLY" = true ]; then
+            gcloud compute ssh "$dest" "${gce_flags[@]}" --command 'sudo -n true && systemctl is-active gpui-telegram-server && curl -fsS http://127.0.0.1:8080/health >/dev/null'
+            echo "Scoped VM preflight passed; services were not restarted"
             exit 0
           fi
-          echo "Found Cloud VM ${VM_NAME} in zone ${VM_ZONE} (project ${VM_PROJECT})."
 
-          gcloud compute scp --project="${VM_PROJECT}" --zone="${VM_ZONE}" --quiet \
+          stage="$(gcloud compute ssh "$dest" "${gce_flags[@]}" --command 'mktemp -d /tmp/gpui-release.XXXXXXXX')"
+          [[ "$stage" =~ ^/tmp/gpui-release\.[A-Za-z0-9]+$ ]]
+          gcloud compute scp "${gce_flags[@]}" \
             target/release/gpui_telegram_server \
             target/release/fabushi_miniapp_server \
             target/release/publish_fabushi_miniapp \
-            "${VM_NAME}:/tmp/"
-
-          gcloud compute ssh --project="${VM_PROJECT}" --zone="${VM_ZONE}" --quiet "${VM_NAME}" --command "bash -s" <<EOF
+            "$dest:$stage/"
+          gcloud compute ssh "$dest" "${gce_flags[@]}" --command "bash -s" <<EOF
           set -euo pipefail
           sudo mkdir -p "${REMOTE_DIR}/target/release" /opt/fabushi/data /opt/fabushi/logs
+          backup="\$(sudo mktemp -d /opt/fabushi/gpui-release-backup.XXXXXXXX)"
           for bin_name in gpui_telegram_server fabushi_miniapp_server publish_fabushi_miniapp; do
-            sudo mv "/tmp/\${bin_name}" "${REMOTE_DIR}/target/release/\${bin_name}"
-            sudo chmod 755 "${REMOTE_DIR}/target/release/\${bin_name}"
+            test -s "${stage}/\${bin_name}"
+            if sudo test -f "${REMOTE_DIR}/target/release/\${bin_name}"; then
+              sudo cp -a "${REMOTE_DIR}/target/release/\${bin_name}" "\$backup/"
+            fi
           done
+          if sudo test -f "${REMOTE_DIR}/.env"; then
+            sudo cp -a "${REMOTE_DIR}/.env" "\$backup/"
+          fi
+          for bin_name in gpui_telegram_server fabushi_miniapp_server publish_fabushi_miniapp; do
+            sudo install -m 0755 "${stage}/\${bin_name}" "${REMOTE_DIR}/target/release/\${bin_name}.deploy-new"
+            sudo mv -f "${REMOTE_DIR}/target/release/\${bin_name}.deploy-new" "${REMOTE_DIR}/target/release/\${bin_name}"
+          done
+          rm -rf -- "${stage}"
+          echo "Previous binaries and environment retained at \$backup"
 
           sudo python3 - "${REMOTE_DIR}/.env" <<'PYEOF'
           import os, sys
@@ -250,11 +270,15 @@ jobs:
               print(f"[env-check] {check_key}={state}")
           PYEOF
 
-          sudo chown -R ubuntu:ubuntu "${REMOTE_DIR}" /opt/fabushi/data /opt/fabushi/logs || true
+          sudo chown ubuntu:ubuntu "${REMOTE_DIR}/.env"
+          for name in gpui_telegram_server fabushi_miniapp_server publish_fabushi_miniapp; do
+            sudo chown ubuntu:ubuntu "${REMOTE_DIR}/target/release/\$name"
+          done
           sudo systemctl daemon-reload
           sudo systemctl restart "${SVC}"
           if sudo systemctl list-unit-files | grep -q "^fabushi-miniapp-server.service"; then
-            sudo systemctl restart fabushi-miniapp-server || true
+            sudo systemctl restart fabushi-miniapp-server
+            sudo systemctl is-active --quiet fabushi-miniapp-server
           fi
 
           for i in \$(seq 1 15); do
@@ -271,6 +295,24 @@ jobs:
           sudo journalctl -u "${SVC}" -n 50 --no-pager
           exit 1
           EOF
+          if [ "$VERIFY_LIVE" = true ]; then
+            matched=false
+            for attempt in $(seq 1 12); do
+              if curl -fsS --max-time 10 -H 'Cache-Control: no-cache' "https://connect.ombhrum.com/api/v1/status?deploy=${GITHUB_SHA}" |
+                  jq -e --arg version "$expected_version" '.status == "healthy" and .version == $version' >/dev/null; then
+                matched=true
+                break
+              fi
+              sleep 3
+            done
+            if [ "$matched" != true ]; then
+              echo "::error::Public backend did not report expected version $expected_version"
+              exit 1
+            fi
+            curl -fsS --max-time 10 https://connect.ombhrum.com/oauth/mcp-client.json |
+              jq -e '.client_name == "Fabushi"' >/dev/null
+            echo "Verified public backend version $expected_version"
+          fi
 
       - name: Configure SSH Credentials from GitHub Secrets
         if: steps.deploy_mode.outputs.mode == 'ssh'

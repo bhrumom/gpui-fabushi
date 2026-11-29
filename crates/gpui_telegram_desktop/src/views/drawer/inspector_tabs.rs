@@ -484,6 +484,8 @@ pub enum OpenBotInspectorAction {
     OpenBuiltInBrowser {
         session_id: Option<String>,
     },
+    /// Dismisses the right-edge floating profile card with the avatar return-to-center animation.
+    CloseFloatingProfileCard,
     NotifyStatus(String),
 }
 

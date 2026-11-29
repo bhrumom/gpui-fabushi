@@ -1936,8 +1936,26 @@ impl AppShell {
             });
             return true;
         }
+        if self.inspector.read(cx).avatar_editor_open {
+            self.clear_all_ime_preedits(cx);
+            self.inspector.update(cx, |insp, icx| {
+                insp.close_bot_identity_avatar_editor();
+                icx.notify();
+            });
+            return true;
+        }
         if self.stage.read(cx).profile_popover_open {
-            self.set_floating_profile_card_open(false, cx);
+            let navigated_back = self.inspector.update(cx, |insp, icx| {
+                if insp.navigate_back_subpage() {
+                    icx.notify();
+                    true
+                } else {
+                    false
+                }
+            });
+            if !navigated_back {
+                self.set_floating_profile_card_open(false, cx);
+            }
             return true;
         }
         if self.stage.read(cx).model_picker_open {
@@ -1986,7 +2004,17 @@ impl AppShell {
         }
         if self.inspector.read(cx).is_open {
             if self.inspector.read(cx).floating_card_mode {
-                self.set_floating_profile_card_open(false, cx);
+                let navigated_back = self.inspector.update(cx, |insp, icx| {
+                    if insp.navigate_back_subpage() {
+                        icx.notify();
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !navigated_back {
+                    self.set_floating_profile_card_open(false, cx);
+                }
             } else {
                 self.set_inspector_open(false, cx);
             }

@@ -269,6 +269,10 @@ pub struct ContextInspector {
     pub floating_card_mode: bool,
     pub bot_profile_card_tab: u8,
     pub bot_identity_editing: bool,
+    /// True while pointer hovers over the profile hero avatar so the edit pencil badge appears only on hover.
+    pub hero_avatar_hovered: bool,
+    /// Temporarily hides the card's stationary hero avatar during the opening avatar-flight animation.
+    pub floating_hero_avatar_hidden: bool,
     /// Live synchronized snapshot of the built-in `BrowserWorkspace` shown in Bot Profile (`bot资料页`).
     pub synced_browser: crate::views::drawer::inspector_tabs::SyncedBrowserProfileSnapshot,
 }
@@ -379,6 +383,8 @@ impl ContextInspector {
             floating_card_mode: false,
             bot_profile_card_tab: 0,
             bot_identity_editing: false,
+            hero_avatar_hovered: false,
+            floating_hero_avatar_hidden: false,
             synced_browser:
                 crate::views::drawer::inspector_tabs::SyncedBrowserProfileSnapshot::default(),
         }
@@ -495,6 +501,8 @@ impl ContextInspector {
         self.avatar_editor_open = false;
         self.bot_profile_card_tab = 0;
         self.bot_identity_editing = false;
+        self.hero_avatar_hovered = false;
+        self.floating_hero_avatar_hidden = false;
         self.add_member_picker_open = false;
         self.add_member_search_focused = false;
         self.add_member_query.clear();
@@ -672,6 +680,58 @@ impl ContextInspector {
         self.openbot_text_input
             .as_ref()
             .and_then(|c| c.read(cx).ime_preedit.clone())
+    }
+
+    /// Opens the Dot-style centered Bot Avatar & Name edit modal and focuses the Name pill input.
+    pub fn open_bot_identity_avatar_editor(&mut self, cx: &mut Context<Self>) {
+        if self.bot_draft_name.trim().is_empty() {
+            if let Some(ref fab) = self.active_fabushi_bot {
+                if !fab.display_name.trim().is_empty() {
+                    self.bot_draft_name = fab.display_name.clone();
+                } else {
+                    self.bot_draft_name = self.profile.name.clone();
+                }
+            } else {
+                self.bot_draft_name = self.profile.name.clone();
+            }
+        }
+        if self.bot_draft_title.trim().is_empty() {
+            if let Some(ref fab) = self.active_fabushi_bot {
+                self.bot_draft_title = fab.title.clone();
+            }
+        }
+        if self.bot_draft_description.trim().is_empty() {
+            if let Some(ref fab) = self.active_fabushi_bot {
+                if !fab.description.trim().is_empty() {
+                    self.bot_draft_description = fab.description.clone();
+                } else {
+                    self.bot_draft_description = self.profile.bio.clone();
+                }
+            } else {
+                self.bot_draft_description = self.profile.bio.clone();
+            }
+        }
+        self.bot_autosave.save_error = None;
+        self.avatar_editor_open = true;
+        self.bot_identity_editing = true;
+        self.hero_avatar_hovered = false;
+        self.focus_openbot_text_field(OpenBotInspectorTextField::BotName, cx);
+    }
+
+    /// Closes the Dot-style Bot Avatar & Name edit modal without dismissing the profile panel.
+    pub fn close_bot_identity_avatar_editor(&mut self) {
+        self.avatar_editor_open = false;
+        self.bot_identity_editing = false;
+        if matches!(
+            self.openbot_text_focus,
+            Some(
+                OpenBotInspectorTextField::BotName
+                    | OpenBotInspectorTextField::BotTitle
+                    | OpenBotInspectorTextField::BotDescription
+            )
+        ) {
+            self.openbot_text_focus = None;
+        }
     }
 
     /// Commits edited Bot identity fields (`name`, `title`, `description`) via `PatchFabushiBot`.
@@ -1147,6 +1207,9 @@ impl ContextInspector {
         self.is_open = false;
         self.floating_card_mode = false;
         self.bot_identity_editing = false;
+        self.avatar_editor_open = false;
+        self.hero_avatar_hovered = false;
+        self.floating_hero_avatar_hidden = false;
         self.pending_leave_chat = false;
         self.clear_copied_feedback();
     }
@@ -1651,7 +1714,10 @@ impl ContextInspector {
                         }
                         OpenBotInspectorTextField::BotName
                         | OpenBotInspectorTextField::BotTitle => {
-                            self.commit_bot_identity_draft();
+                            if self.commit_bot_identity_draft() && self.avatar_editor_open {
+                                self.avatar_editor_open = false;
+                                self.bot_identity_editing = false;
+                            }
                         }
                         OpenBotInspectorTextField::BotBackupModelDraft => {
                             self.add_bot_backup_model_from_draft();
@@ -2099,14 +2165,26 @@ impl Render for ContextInspector {
                 }
             };
 
+            let is_dark = pal.mode.is_dark();
+            let floating_bg = if is_dark {
+                rgb(0x1C1C1E).into()
+            } else {
+                rgb(0xFFFFFF).into()
+            };
+            let close_hover_bg = if is_dark {
+                Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.09 }
+            } else {
+                Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.06 }
+            };
             return div()
                 .id("openbot-embedded-settings-root")
+                .relative()
                 .w_full()
                 .flex_1()
                 .min_w(px(0.0))
                 .min_h(px(0.0))
                 .h_full()
-                .bg(if is_floating { ob.bg_canvas() } else { ob.bg_canvas() })
+                .bg(if is_floating { floating_bg } else { ob.bg_canvas() })
                 .flex()
                 .flex_col()
                 .when(in_subpage, |col| {
@@ -2114,9 +2192,9 @@ impl Render for ContextInspector {
                     col.child(
                         div()
                             .id("openbot-settings-subpage-header")
-                            .h(px(39.0))
+                            .h(px(44.0))
                             .flex_shrink_0()
-                            .px(px(10.0))
+                            .px(px(12.0))
                             .border_b_1()
                             .border_color(ob.border_hairline())
                             .flex()
@@ -2127,9 +2205,9 @@ impl Render for ContextInspector {
                                     .id("inspector-breadcrumb-root")
                                     .cursor_pointer()
                                     .h(px(28.0))
-                                    .px(px(6.0))
-                                    .rounded(px(6.0))
-                                    .hover(|s| s.bg(ob.hover()))
+                                    .px(px(7.0))
+                                    .rounded(px(8.0))
+                                    .hover(move |s| s.bg(close_hover_bg))
                                     .flex()
                                     .items_center()
                                     .gap(px(4.0))
@@ -2138,6 +2216,7 @@ impl Render for ContextInspector {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
                                             this.navigate_back_subpage();
                                             cx.notify();
                                         }),
@@ -2151,13 +2230,42 @@ impl Render for ContextInspector {
                             )
                             .child(
                                 div()
-                                    .text_size(px(14.0))
+                                    .text_size(px(13.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(ob.text_primary())
                                     .truncate()
                                     .child(title),
                             )
-                            .child(div().w(px(48.0))),
+                            .child(if is_floating {
+                                div()
+                                    .id("floating-profile-subpage-close-btn")
+                                    .cursor_pointer()
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded_full()
+                                    .hover(move |s| s.bg(close_hover_bg))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.pending_openbot_action = Some(
+                                                OpenBotInspectorAction::CloseFloatingProfileCard,
+                                            );
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(crate::views::stage::openbot_stage_chrome::openbot_stage_icon(
+                                        crate::views::stage::openbot_stage_chrome::OpenBotStageIcon::Close,
+                                        14.0,
+                                        ob.text_muted(),
+                                    ))
+                                    .into_any_element()
+                            } else {
+                                div().w(px(48.0)).into_any_element()
+                            }),
                     )
                 })
                 .child(
@@ -2165,12 +2273,49 @@ impl Render for ContextInspector {
                         .id("inspector-tab-scroll")
                         .flex_1()
                         .min_h(px(0.0))
-                        .px(px(if is_floating { 14.0 } else { 15.0 }))
-                        .pt(px(if is_floating { 12.0 } else { 16.0 }))
-                        .pb(px(if is_floating { 18.0 } else { 28.0 }))
+                        .px(px(if is_floating { 16.0 } else { 15.0 }))
+                        .pt(px(if is_floating && !in_subpage {
+                            22.0
+                        } else if is_floating {
+                            14.0
+                        } else {
+                            16.0
+                        }))
+                        .pb(px(if is_floating { 22.0 } else { 28.0 }))
                         .overflow_y_scroll()
                         .child(body),
                 )
+                .when(is_floating && !in_subpage, |el| {
+                    el.child(
+                        div()
+                            .id("floating-profile-close-btn")
+                            .cursor_pointer()
+                            .absolute()
+                            .top(px(12.0))
+                            .right(px(12.0))
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded_full()
+                            .hover(move |s| s.bg(close_hover_bg))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.pending_openbot_action =
+                                        Some(OpenBotInspectorAction::CloseFloatingProfileCard);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(crate::views::stage::openbot_stage_chrome::openbot_stage_icon(
+                                crate::views::stage::openbot_stage_chrome::OpenBotStageIcon::Close,
+                                15.0,
+                                ob.text_muted(),
+                            )),
+                    )
+                })
                 .into_any_element();
         }
 

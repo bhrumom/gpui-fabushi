@@ -1344,7 +1344,7 @@ impl AppShell {
         self.sync_stage_channel_activity_for_chat(chat_id, cx);
         self.client.local_store.set_last_active_chat_id(Some(chat_id));
         if prev_chat_id != Some(chat_id) {
-            self.set_floating_profile_card_open(false, cx);
+            self.cancel_floating_profile_card_immediately(cx);
             let _ = self.client.subscribe_chat(chat_id as i64);
             if let Some(prev) = prev_chat_id {
                 if self.window_runtime.controller.clear_toasts_for_chat(prev) {

@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.0.26",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.26",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新贴边式助手资料页与共享头像飞行动画：点击聊天页顶部居中的 Bot 头像后，头像不再重复显示，而是以平滑缓动缩放动画从聊天页正中飞入贴靠右侧边缘的资料页顶部；点击资料页外部空白处、右上角关闭按钮或按 `Esc` 时，资料页优雅收起且 Bot 头像流畅飞回顶部居中位置。",
+            "Dot 风格悬浮编辑笔与独立头像/名称编辑弹窗：在助手资料页内，仅当鼠标悬停在 Bot 头像上时右下角浮现圆形编辑笔按钮，点击即弹出居中编辑弹窗，支持实时 88px 头像预览、带蓝色聚焦环的名称输入框、头衔与简介编辑、5 列圆角方形造型网格（含上传自定义图片）、表情眼神与主题色板选择，保存后立即同步更新聊天顶栏、侧边栏会话列表与资料页。",
+            "重构 Bot 资料页信息架构（OpenBot 内容与逻辑 × Muse 三栏分类布局 × Dot 极简视觉）：彻底移除资料页中的内置浏览器预览卡片；采用 Muse 三图标分段标签（自动化与动态 / 权限与安全 / 人设与记忆），完整集成 OpenBot 定时任务、近期步骤与工作流、远程电脑、用量、应用连接器、权限级别分段切换与提权二次确认守卫（仅工作区 / 先询问 / 完全访问）、Computer Use 与本地脚本开关、助手与备用模型、文件夹权限、高级与会话清理，以及 Muse 双列渐变卡（人设与指令 / 记忆）、技能与 MCP、数据表和文件媒体。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Edge-docked Bot Profile Panel with shared-element avatar flight animation: clicking the centered Bot avatar smoothly animates and scales it (`50px -> 76px`) from top-center of the chat stage into a right-edge docked profile panel with zero duplicate avatars; clicking outside, pressing `×`, or pressing `Esc` dismisses the panel and animates the avatar smoothly back to top-center.",
+            "Dot-style hover-only edit pencil & centered Bot Avatar/Name edit modal: hovering the Bot avatar inside the profile panel reveals the bottom-right edit pencil badge; clicking opens a centered Dot-style modal with an 88px live preview, focused pill Name input, Title/Description fields, 5-column rounded-square shape picker (with custom photo upload), eyes & color palettes, and instant cross-view propagation upon saving.",
+            "Redesigned Bot Profile combining OpenBot logic, Muse 3-tab categorization, and Dot visual craft (built-in browser preview removed): organized across three Muse icon tabs (Routines & Activity / Permissions & Model / Identity, Persona & Memory) featuring inline OpenBot routines, workflows, usage, devices, apps, 3-level Permissions (`Workspace` / `Ask first` / `Full`) with widening confirmation guard, Computer Use & Local Scripts toggles, Agent & Backup Models, Folders, Advanced/Session controls, Muse 2-column gradient Persona & Memory cards, Skills & MCP, Data Tables, and Shared Media."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.0.25",
     "date": "2026-11-29",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.25",

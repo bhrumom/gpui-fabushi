@@ -2232,22 +2232,23 @@ pub fn render_openbot_channel_settings_root(
         name: name.clone(),
         hue: inspector.channel_icon_hue,
     });
+    let hero_sz = if inspector.floating_card_mode { 76.0 } else { ch_layout.avatar_px };
     let channel_avatar_el: AnyElement = if let Some(ref custom) = inspector
         .channel_custom_image
         .as_ref()
         .or(inspector.profile.avatar_path.as_ref())
     {
         div()
-            .w(px(ch_layout.avatar_px))
-            .h(px(ch_layout.avatar_px))
+            .w(px(hero_sz))
+            .h(px(hero_sz))
             .rounded(px(20.0))
             .overflow_hidden()
             .border_1()
             .border_color(ob.border_hairline())
             .child(
                 img((*custom).clone())
-                    .w(px(62.0))
-                    .h(px(62.0))
+                    .w(px(hero_sz))
+                    .h(px(hero_sz))
                     .object_fit(ObjectFit::Cover),
             )
             .into_any_element()
@@ -2259,7 +2260,7 @@ pub fn render_openbot_channel_settings_root(
             channel_icon_opt.as_ref(),
             None,
             false,
-            62.0,
+            hero_sz,
             None,
             is_dark,
             0.0,
@@ -2269,7 +2270,7 @@ pub fn render_openbot_channel_settings_root(
 
     let hero = div()
         .w_full()
-        .pt(px(4.0))
+        .pt(px(if inspector.floating_card_mode { 0.0 } else { 4.0 }))
         .pb(px(4.0))
         .flex()
         .flex_col()
@@ -2277,8 +2278,9 @@ pub fn render_openbot_channel_settings_root(
         .child(
             div()
                 .relative()
-                .w(px(62.0))
-                .h(px(62.0))
+                .w(px(hero_sz))
+                .h(px(hero_sz))
+                .when(inspector.floating_hero_avatar_hidden, |el| el.opacity(0.0))
                 .child(channel_avatar_el)
                 .when(!read_only, |wrap| {
                     wrap.child(
@@ -3664,18 +3666,19 @@ pub fn render_openbot_contact_profile_root(
     let layout = build_contact_profile_layout(model, &inspector.members, pal, lang);
     let copied_prefix = tr_str(lang, "已复制", "Copied").to_string();
 
+    let hero_sz = if inspector.floating_card_mode { 76.0 } else { contact_layout.avatar_px };
     let avatar_el: AnyElement = if let Some(ref path) = model.avatar_path {
         div()
-            .w(px(contact_layout.avatar_px))
-            .h(px(contact_layout.avatar_px))
+            .w(px(hero_sz))
+            .h(px(hero_sz))
             .rounded_full()
             .overflow_hidden()
             .border_1()
             .border_color(ob.border_hairline())
             .child(
                 img(path.clone())
-                    .w(px(contact_layout.avatar_px))
-                    .h(px(contact_layout.avatar_px))
+                    .w(px(hero_sz))
+                    .h(px(hero_sz))
                     .object_fit(ObjectFit::Cover),
             )
             .into_any_element()
@@ -3686,8 +3689,8 @@ pub fn render_openbot_contact_profile_root(
             model.avatar_initials.clone()
         };
         div()
-            .w(px(contact_layout.avatar_px))
-            .h(px(contact_layout.avatar_px))
+            .w(px(hero_sz))
+            .h(px(hero_sz))
             .rounded_full()
             .bg(rgb(if model.avatar_color != 0 {
                 model.avatar_color
@@ -3697,7 +3700,7 @@ pub fn render_openbot_contact_profile_root(
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(22.0))
+            .text_size(px(if inspector.floating_card_mode { 26.0 } else { 22.0 }))
             .font_weight(FontWeight::BOLD)
             .text_color(rgb(0xFFFFFF))
             .child(init)
@@ -3719,13 +3722,19 @@ pub fn render_openbot_contact_profile_root(
 
     let hero = div()
         .w_full()
-        .pt(px(6.0))
+        .pt(px(if inspector.floating_card_mode { 0.0 } else { 6.0 }))
         .pb(px(4.0))
         .flex()
         .flex_col()
         .items_center()
         .gap(px(6.0))
-        .child(avatar_el)
+        .child(
+            div()
+                .w(px(hero_sz))
+                .h(px(hero_sz))
+                .when(inspector.floating_hero_avatar_hidden, |el| el.opacity(0.0))
+                .child(avatar_el),
+        )
         .child(
             div()
                 .text_size(px(16.0))

@@ -771,6 +771,8 @@ pub struct ConversationStage {
     pub side_chats_search_query: String,
     pub side_chats_search_focused: bool,
     pub profile_popover_open: bool,
+    /// Keeps the centered stage header avatar hidden while the avatar is flying to/from the edge-docked profile panel.
+    pub profile_avatar_transition_hidden: bool,
     pub compact_floating_overlay: bool,
     pub draft_side_chat: bool,
     pub chat_thread_tabs: HashMap<u64, Vec<(String, String)>>,
@@ -949,6 +951,7 @@ impl ConversationStage {
             side_chats_search_query: String::new(),
             side_chats_search_focused: false,
             profile_popover_open: false,
+            profile_avatar_transition_hidden: false,
             compact_floating_overlay: false,
             draft_side_chat: false,
             chat_thread_tabs: HashMap::new(),
@@ -1693,6 +1696,7 @@ impl ConversationStage {
         self.side_chats_search_query.clear();
         self.side_chats_search_focused = false;
         self.profile_popover_open = false;
+        self.profile_avatar_transition_hidden = false;
         self.compact_floating_overlay = false;
         self.chat_thread_tabs.clear();
         self.thread_messages.clear();
@@ -1959,6 +1963,7 @@ impl ConversationStage {
         self.side_chats_popover_open = false;
         self.side_chats_search_focused = false;
         self.profile_popover_open = false;
+        self.profile_avatar_transition_hidden = false;
         self.scroll_rail_hovered = false;
         self.scroll_rail_hovered_turn_idx = None;
         self.search_open = false;
@@ -3655,6 +3660,8 @@ impl Render for ConversationStage {
                         side_chats_count: self.thread_tabs.len(),
                         side_chats_open: self.side_chats_popover_open,
                         profile_popover_open: self.profile_popover_open,
+                        hide_center_avatar: self.profile_popover_open
+                            || self.profile_avatar_transition_hidden,
                         show_side_chats_btn: true,
                     };
                     el.child(render_muse_apple_stage_header(

@@ -4066,6 +4066,7 @@ fn mock_post_dto(post_id: &str, author_id: &str, bookmarked: bool, folder: Optio
 struct DelayedBookmarkRaceServerState {
     bookmark_delay_ms: Arc<std::sync::atomic::AtomicU64>,
     lists_delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    f3_lists_response: Arc<MockRequestGate>,
     saved_returns_post: Arc<std::sync::atomic::AtomicBool>,
     lists_received: Arc<std::sync::atomic::AtomicUsize>,
     bookmark_completed: Arc<std::sync::atomic::AtomicUsize>,
@@ -4083,6 +4084,7 @@ fn spawn_delayed_bookmark_race_server(
     let state = DelayedBookmarkRaceServerState {
         bookmark_delay_ms: Arc::new(AtomicU64::new(0)),
         lists_delay_ms: Arc::new(AtomicU64::new(0)),
+        f3_lists_response: Arc::new(MockRequestGate::default()),
         saved_returns_post: Arc::new(AtomicBool::new(false)),
         lists_received: Arc::new(AtomicUsize::new(0)),
         bookmark_completed: Arc::new(AtomicUsize::new(0)),
@@ -4090,6 +4092,7 @@ fn spawn_delayed_bookmark_race_server(
     };
     let bmark_delay = Arc::clone(&state.bookmark_delay_ms);
     let lists_delay = Arc::clone(&state.lists_delay_ms);
+    let f3_lists_response = Arc::clone(&state.f3_lists_response);
     let saved_ret = Arc::clone(&state.saved_returns_post);
     let lists_rx = Arc::clone(&state.lists_received);
     let bmark_done = Arc::clone(&state.bookmark_completed);
@@ -4109,6 +4112,7 @@ fn spawn_delayed_bookmark_race_server(
             let owner_actor = owner_actor.clone();
             let bmark_delay = Arc::clone(&bmark_delay);
             let lists_delay = Arc::clone(&lists_delay);
+            let f3_lists_response = Arc::clone(&f3_lists_response);
             let saved_ret = Arc::clone(&saved_ret);
             let lists_rx = Arc::clone(&lists_rx);
             let bmark_done = Arc::clone(&bmark_done);
@@ -4234,6 +4238,7 @@ fn spawn_delayed_bookmark_race_server(
                         lists_rx.fetch_add(1, Ordering::SeqCst);
                         tokio::time::sleep(Duration::from_millis(delay)).await;
                     }
+                    f3_lists_response.hold_if_armed().await;
                     lists_done.fetch_add(1, Ordering::SeqCst);
                     ("200 OK", serde_json::to_string(&CommunityListsResponse::default()).unwrap())
                 } else if path == "/api/v1/community/notifications" {
@@ -4784,24 +4789,25 @@ async fn body_f20_bookmarks_single_flight_and_navigate_race_stress(mut app: Asyn
     });
 
     // F3 (Reverse Order 2 — Remove):
-    // GET /feed?tab=saved returns [online_pid] immediately (0ms), remove commits in 25ms
-    // while GET /lists sleeps 220ms -> online_pid MUST NOT be resurrected!
+    // Return the stale saved feed while holding the list response until removal settles.
     srv.saved_returns_post.store(true, Ordering::SeqCst);
-    srv.bookmark_delay_ms.store(25, Ordering::SeqCst);
-    srv.lists_delay_ms.store(220, Ordering::SeqCst);
-    let lists_rx_f3 = srv.lists_received.load(Ordering::SeqCst);
+    srv.bookmark_delay_ms.store(0, Ordering::SeqCst);
+    srv.lists_delay_ms.store(0, Ordering::SeqCst);
+    srv.f3_lists_response.arm();
+    let bookmark_done_f3 = srv.bookmark_completed.load(Ordering::SeqCst);
     let lists_done_f3 = srv.lists_completed.load(Ordering::SeqCst);
     let _ = ocw.update(&mut app, |w, cx| w.load_saved_posts(cx));
     assert!(
         pump_until(&mut app, Duration::from_secs(4), |_| {
-            srv.lists_received.load(Ordering::SeqCst) > lists_rx_f3
+            srv.f3_lists_response.reached()
         })
         .await
     );
     let _ = ocw.update(&mut app, |w, cx| w.remove_bookmark_from_saved(online_pid.clone(), cx));
     assert!(
         pump_until(&mut app, Duration::from_secs(4), |cx| {
-            ocw.read(cx).state.bookmark_in_flight.is_empty()
+            srv.bookmark_completed.load(Ordering::SeqCst) > bookmark_done_f3
+                && ocw.read(cx).state.bookmark_in_flight.is_empty()
         })
         .await
     );
@@ -4809,6 +4815,7 @@ async fn body_f20_bookmarks_single_flight_and_navigate_race_stress(mut app: Asyn
         assert!(w.state.saved_loading, "F3 Reverse Order 2: remove must settle while saved_loading");
         assert!(w.state.bookmark_recent_overrides.contains_key(&online_pid));
     });
+    srv.f3_lists_response.release();
     assert!(
         pump_until(&mut app, Duration::from_secs(4), |cx| {
             srv.lists_completed.load(Ordering::SeqCst) > lists_done_f3
@@ -16548,11 +16555,11 @@ fn test_m5_r11_identity_switch_seq_decoupling_and_cross_route_deletes() {
     run_in_headless_subprocess("test_m5_r11_identity_switch_seq_decoupling_and_cross_route_deletes");
 }
 
-// One-shot gates for writes and captured stale responses in T11-01/T11-06a.
+// One-shot gates for ordering requests and responses in race fixtures.
 #[derive(Default)]
-struct R11Gate(std::sync::atomic::AtomicU8);
+struct MockRequestGate(std::sync::atomic::AtomicU8);
 
-impl R11Gate {
+impl MockRequestGate {
     const IDLE: u8 = 0;
     const ARMED: u8 = 1;
     const HELD: u8 = 2;
@@ -16580,7 +16587,7 @@ impl R11Gate {
                 }
             })
             .await
-            .expect("R11 request gate was not released");
+            .expect("mock request gate was not released");
         }
     }
 }
@@ -16632,10 +16639,10 @@ struct R11MockState {
 
     // Deterministic delay knobs & atomic counters
     identities_get_received: std::sync::atomic::AtomicUsize,
-    t11_profile_write: R11Gate,
-    t11_profile_stale_response: R11Gate,
-    t11_comment_delete: R11Gate,
-    t11_detail_stale_response: R11Gate,
+    t11_profile_write: MockRequestGate,
+    t11_profile_stale_response: MockRequestGate,
+    t11_comment_delete: MockRequestGate,
+    t11_detail_stale_response: MockRequestGate,
     actor_patch_pre_delays_by_name: std::sync::Mutex<std::collections::HashMap<String, u64>>,
     actor_patch_received: std::sync::atomic::AtomicUsize,
     actor_patch_completed: std::sync::atomic::AtomicUsize,
@@ -16966,10 +16973,10 @@ fn spawn_r11_server(
         deleted_comments: std::sync::Mutex::new(std::collections::HashSet::new()),
         comment_updated_ts: AtomicI64::new(1_750_000_000_000),
         identities_get_received: AtomicUsize::new(0),
-        t11_profile_write: R11Gate::default(),
-        t11_profile_stale_response: R11Gate::default(),
-        t11_comment_delete: R11Gate::default(),
-        t11_detail_stale_response: R11Gate::default(),
+        t11_profile_write: MockRequestGate::default(),
+        t11_profile_stale_response: MockRequestGate::default(),
+        t11_comment_delete: MockRequestGate::default(),
+        t11_detail_stale_response: MockRequestGate::default(),
         actor_patch_pre_delays_by_name: std::sync::Mutex::new(std::collections::HashMap::new()),
         actor_patch_received: AtomicUsize::new(0),
         actor_patch_completed: AtomicUsize::new(0),

@@ -1165,6 +1165,24 @@ pub fn extract_jwt_exp_ms(jwt: &str) -> Option<i64> {
         .map(|sec| sec.saturating_mul(1_000))
 }
 
+fn extract_codex_jwt_email(claims: &Value) -> Option<String> {
+    non_empty_str(claims.get("email"))
+        .or_else(|| {
+            non_empty_str(
+                claims
+                    .get("https://api.openai.com/profile")
+                    .and_then(|p| p.get("email")),
+            )
+        })
+        .or_else(|| {
+            non_empty_str(
+                claims
+                    .get("https://api.openai.com/auth")
+                    .and_then(|a| a.get("email")),
+            )
+        })
+}
+
 fn scan_codex_dir(dir: &Path, now_ms: i64) -> Option<SubscriptionAccount> {
     let auth_path = dir.join("auth.json");
     let config_path = dir.join("config.toml");
@@ -1196,13 +1214,25 @@ fn scan_codex_dir(dir: &Path, now_ms: i64) -> Option<SubscriptionAccount> {
             email = non_empty_str(val.get("email"))
                 .or_else(|| non_empty_str(tokens.and_then(|t| t.get("email"))));
 
-            for cand in [access_token.as_deref(), id_token.as_deref()]
+            // Prefer access_token `exp` (what actually expires for API calls), falling back to id_token.
+            if let Some(at) = access_token.as_deref() {
+                if let Some(claims) = decode_jwt_payload(at) {
+                    expires_at_ms = claims
+                        .get("exp")
+                        .and_then(Value::as_i64)
+                        .map(|sec| sec.saturating_mul(1_000));
+                }
+            }
+
+            // Inspect id_token first (OIDC standard carries `email`), then access_token
+            // (`https://api.openai.com/profile.email` and `https://api.openai.com/auth.*`).
+            for cand in [id_token.as_deref(), access_token.as_deref()]
                 .into_iter()
                 .flatten()
             {
                 if let Some(claims) = decode_jwt_payload(cand) {
                     if email.is_none() {
-                        email = non_empty_str(claims.get("email"));
+                        email = extract_codex_jwt_email(&claims);
                     }
                     if expires_at_ms.is_none() {
                         expires_at_ms = claims
@@ -1289,44 +1319,414 @@ fn scan_codex_dir(dir: &Path, now_ms: i64) -> Option<SubscriptionAccount> {
     })
 }
 
-pub fn scan_claude_dirs(home: &Path, now_ms: i64, out: &mut Vec<SubscriptionAccount>) {
-    // 1. Scan settings.json in ~/.claude/settings.json
-    let settings_path = home.join(".claude").join("settings.json");
+fn sha256_hex_prefix_8(input: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = String::with_capacity(8);
+    for b in &digest[..4] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Decodes a macOS Keychain secret payload returned by `security find-generic-password -w`,
+/// which may be plain JSON or hex-encoded UTF-8 JSON (matching OpenBot `claude-stored-sign-in.ts`).
+pub fn decode_claude_keychain_secret_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && trimmed.len() % 2 == 0
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        let mut bytes = Vec::with_capacity(trimmed.len() / 2);
+        let mut ok = true;
+        for chunk in trimmed.as_bytes().chunks_exact(2) {
+            if let Ok(s) = std::str::from_utf8(chunk) {
+                if let Ok(val) = u8::from_str_radix(s, 16) {
+                    bytes.push(val);
+                    continue;
+                }
+            }
+            ok = false;
+            break;
+        }
+        if ok {
+            if let Ok(decoded) = String::from_utf8(bytes) {
+                let d_trim = decoded.trim();
+                if d_trim.starts_with('{') {
+                    return d_trim.to_string();
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn run_command_with_timeout(
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn claude_keychain_account_name() -> String {
+    let raw = std::env::var("USER").unwrap_or_default();
+    let trimmed = raw.trim();
+    if !trimmed.is_empty()
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        trimmed.to_string()
+    } else {
+        "claude-code-user".to_string()
+    }
+}
+
+/// Reads Claude Code's macOS Keychain credential entry (`Claude Code-credentials` or
+/// `Claude Code-credentials-<sha256(config_dir)[..8]>`), matching OpenBot `claude-stored-sign-in.ts`.
+#[cfg(target_os = "macos")]
+fn read_claude_macos_keychain_credentials(
+    config_dir: &Path,
+    is_custom_config_dir: bool,
+) -> Option<String> {
+    if cfg!(test)
+        || std::env::var_os("GPUI_OFFLINE_TEST").is_some()
+        || std::env::var_os("GPUI_DISABLE_KEYCHAIN_SCAN").is_some()
+    {
+        return None;
+    }
+    let service = if is_custom_config_dir {
+        let dir_str = config_dir.to_string_lossy();
+        format!("Claude Code-credentials-{}", sha256_hex_prefix_8(&dir_str))
+    } else {
+        "Claude Code-credentials".to_string()
+    };
+    let account = claude_keychain_account_name();
+    let timeout = std::time::Duration::from_millis(2500);
+    if let Some(out) = run_command_with_timeout(
+        "/usr/bin/security",
+        &["find-generic-password", "-a", &account, "-w", "-s", &service],
+        &[],
+        timeout,
+    ) {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let decoded = decode_claude_keychain_secret_text(&text);
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+    // Fallback without `-a` in case Keychain entry was saved under a different account label.
+    if let Some(out) = run_command_with_timeout(
+        "/usr/bin/security",
+        &["find-generic-password", "-w", "-s", &service],
+        &[],
+        timeout,
+    ) {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let decoded = decode_claude_keychain_secret_text(&text);
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_claude_macos_keychain_credentials(
+    _config_dir: &Path,
+    _is_custom_config_dir: bool,
+) -> Option<String> {
+    let _ = sha256_hex_prefix_8;
+    None
+}
+
+fn read_claude_oauth_account_meta(
+    config_dir: &Path,
+    is_custom_config_dir: bool,
+    home: &Path,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let candidates = if is_custom_config_dir {
+        vec![config_dir.join(".config.json"), config_dir.join(".claude.json")]
+    } else {
+        vec![config_dir.join(".config.json"), home.join(".claude.json")]
+    };
+    for path in candidates {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if let Some(oa) = val.get("oauthAccount") {
+            let email = non_empty_str(oa.get("emailAddress"))
+                .or_else(|| non_empty_str(oa.get("email")));
+            let org_id = non_empty_str(oa.get("organizationUuid"));
+            let org_name = non_empty_str(oa.get("organizationName"));
+            if email.is_some() || org_id.is_some() || org_name.is_some() {
+                return (email, org_id, org_name);
+            }
+        }
+    }
+    (None, None, None)
+}
+
+fn scan_claude_config_dir(
+    config_dir: &Path,
+    is_custom_config_dir: bool,
+    home: &Path,
+    profile_name: &str,
+    id_override: Option<&str>,
+    now_ms: i64,
+    out: &mut Vec<SubscriptionAccount>,
+) {
+    // 1. Check `<config_dir>/settings.json` (ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY,
+    //    CLAUDE_CODE_OAUTH_TOKEN, or apiKeyHelper — matching OpenBot `claude-stored-sign-in.ts`).
+    let settings_path = config_dir.join("settings.json");
     if let Ok(raw) = std::fs::read_to_string(&settings_path) {
         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
             let env_obj = val.get("env");
-            let token = non_empty_str(env_obj.and_then(|e| e.get("ANTHROPIC_AUTH_TOKEN")));
-            if let Some(tok) = token {
+            let token = non_empty_str(env_obj.and_then(|e| e.get("ANTHROPIC_AUTH_TOKEN")))
+                .or_else(|| non_empty_str(env_obj.and_then(|e| e.get("ANTHROPIC_API_KEY"))))
+                .or_else(|| non_empty_str(env_obj.and_then(|e| e.get("CLAUDE_CODE_OAUTH_TOKEN"))));
+            let has_api_key_helper = non_empty_str(val.get("apiKeyHelper")).is_some();
+            if token.is_some() || has_api_key_helper {
                 let base_url = non_empty_str(env_obj.and_then(|e| e.get("ANTHROPIC_BASE_URL")))
                     .or_else(|| Some("https://api.anthropic.com/v1".to_string()));
                 let model = non_empty_str(val.get("model"))
-                    .or_else(|| Some("claude-sonnet-4-20250514".to_string()));
+                    .or_else(|| Some("claude-sonnet-4-6".to_string()));
+                let mut headers = BTreeMap::new();
+                if has_api_key_helper && token.is_none() {
+                    headers.insert("x-claude-auth-source".to_string(), "api_key_helper".to_string());
+                } else {
+                    headers.insert("x-claude-auth-source".to_string(), "settings_env".to_string());
+                }
+                let id = id_override
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        if profile_name == "default" {
+                            "claude_code:settings".to_string()
+                        } else {
+                            format!("claude_code:{profile_name}:settings")
+                        }
+                    });
                 out.push(SubscriptionAccount {
-                    id: "claude_code:settings".to_string(),
+                    id,
                     kind: SubscriptionKind::ClaudeCode,
                     label: "Claude Code (Settings)".to_string(),
                     email: None,
                     account_id: None,
-                    plan: Some("settings_env".to_string()),
+                    plan: Some(if has_api_key_helper && token.is_none() {
+                        "api_key_helper".to_string()
+                    } else {
+                        "settings_env".to_string()
+                    }),
                     active: true,
                     base_url,
                     protocol: ProtocolKind::AnthropicMessages,
                     default_model: model,
                     source_path: settings_path.display().to_string(),
                     expires_at_ms: None,
-                    access_token: Some(tok),
-                    headers: BTreeMap::new(),
+                    access_token: token,
+                    headers,
                 });
             }
         }
     }
 
-    // 2. Scan profile directories (.credentials.json)
-    let mut dirs = Vec::new();
-    let default_claude = home.join(".claude");
-    if default_claude.is_dir() {
-        dirs.push(("default".to_string(), default_claude));
+    // 2. Read stored OAuth credentials from macOS Keychain (first) or `<config_dir>/.credentials.json`
+    //    and combine with `<config_dir>/.config.json` / `~/.claude.json` `oauthAccount.emailAddress`.
+    let cred_path = config_dir.join(".credentials.json");
+    let (cred_raw, auth_source, source_path_str) =
+        if let Some(kc_raw) = read_claude_macos_keychain_credentials(config_dir, is_custom_config_dir) {
+            (
+                Some(kc_raw),
+                "keychain",
+                format!("keychain:Claude Code-credentials:{}", config_dir.display()),
+            )
+        } else if let Ok(file_raw) = std::fs::read_to_string(&cred_path) {
+            (
+                Some(file_raw),
+                "credentials_file",
+                cred_path.display().to_string(),
+            )
+        } else {
+            (None, "none", cred_path.display().to_string())
+        };
+
+    let Some(raw) = cred_raw else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    let oauth = val.get("claudeAiOauth").unwrap_or(&val);
+    let access_token = non_empty_str(oauth.get("accessToken"))
+        .or_else(|| non_empty_str(val.get("accessToken")));
+    let refresh_token = non_empty_str(oauth.get("refreshToken"))
+        .or_else(|| non_empty_str(val.get("refreshToken")));
+    if access_token.is_none() && refresh_token.is_none() {
+        return;
     }
+    let expires_at_ms = oauth.get("expiresAt").and_then(Value::as_i64);
+    let refresh_expires_at_ms = oauth.get("refreshTokenExpiresAt").and_then(Value::as_i64);
+    let plan = non_empty_str(oauth.get("subscriptionType"))
+        .or_else(|| non_empty_str(oauth.get("rateLimitTier")));
+    let (meta_email, meta_org_id, _meta_org_name) =
+        read_claude_oauth_account_meta(config_dir, is_custom_config_dir, home);
+    let email = meta_email
+        .or_else(|| non_empty_str(val.get("oauthAccount").and_then(|o| o.get("emailAddress"))))
+        .or_else(|| non_empty_str(oauth.get("email")));
+
+    let has_valid_refresh = refresh_token.is_some()
+        && refresh_expires_at_ms.is_none_or(|exp| exp > now_ms);
+    let has_valid_access = access_token.is_some()
+        && expires_at_ms.is_none_or(|exp| exp > now_ms);
+    // 1:1 OpenBot: a valid refreshToken keeps the Claude session active even when accessToken expired.
+    let active = has_valid_refresh || has_valid_access;
+
+    let mut headers = BTreeMap::new();
+    headers.insert("x-claude-auth-source".to_string(), auth_source.to_string());
+    if has_valid_refresh {
+        headers.insert("x-claude-has-refresh-token".to_string(), "true".to_string());
+    }
+
+    let label = match (profile_name, &email, &plan) {
+        ("default", Some(em), _) => format!("Claude Code ({em})"),
+        ("default", None, Some(pl)) => format!("Claude Code ({pl})"),
+        ("default", None, None) => "Claude Code".to_string(),
+        (_, Some(em), _) => format!("Claude Code ({em})"),
+        (p, None, _) => format!("Claude Code · {p}"),
+    };
+
+    let id = id_override
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("claude_code:{profile_name}"));
+
+    out.push(SubscriptionAccount {
+        id,
+        kind: SubscriptionKind::ClaudeCode,
+        label,
+        email,
+        account_id: meta_org_id,
+        plan,
+        active,
+        base_url: Some("https://api.anthropic.com/v1".to_string()),
+        protocol: ProtocolKind::AnthropicMessages,
+        default_model: Some("claude-sonnet-4-6".to_string()),
+        source_path: source_path_str,
+        expires_at_ms,
+        access_token,
+        headers,
+    });
+}
+
+/// Probes Claude Code sign-in state via `<claude_bin> auth status --json` (1:1 OpenBot fallback
+/// when Keychain / `.credentials.json` didn't directly expose credentials).
+pub fn probe_claude_cli_auth_status(
+    claude_bin: &Path,
+    config_dir: Option<&Path>,
+) -> Option<SubscriptionAccount> {
+    if cfg!(test) || std::env::var_os("GPUI_OFFLINE_TEST").is_some() {
+        return None;
+    }
+    let prog = claude_bin.to_string_lossy().to_string();
+    let mut env_owned: Vec<(String, String)> = Vec::new();
+    if let Some(dir) = config_dir {
+        env_owned.push(("CLAUDE_CONFIG_DIR".to_string(), dir.to_string_lossy().to_string()));
+    }
+    let env_refs: Vec<(&str, &str)> = env_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let out = run_command_with_timeout(
+        &prog,
+        &["auth", "status", "--json"],
+        &env_refs,
+        std::time::Duration::from_millis(3500),
+    )?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let val: Value = serde_json::from_str(raw.trim()).ok()?;
+    if !val.get("loggedIn").and_then(Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let email = non_empty_str(val.get("email"));
+    let org_id = non_empty_str(val.get("orgId"));
+    let plan = non_empty_str(val.get("subscriptionType"))
+        .or_else(|| non_empty_str(val.get("authMethod")));
+    let label = match (&email, &plan) {
+        (Some(em), _) => format!("Claude Code ({em})"),
+        (None, Some(pl)) => format!("Claude Code ({pl})"),
+        (None, None) => "Claude Code".to_string(),
+    };
+    let mut headers = BTreeMap::new();
+    headers.insert("x-claude-auth-source".to_string(), "cli_auth_status".to_string());
+    headers.insert("x-claude-cli-verified".to_string(), "true".to_string());
+    Some(SubscriptionAccount {
+        id: "claude_code:default".to_string(),
+        kind: SubscriptionKind::ClaudeCode,
+        label,
+        email,
+        account_id: org_id,
+        plan,
+        active: true,
+        base_url: Some("https://api.anthropic.com/v1".to_string()),
+        protocol: ProtocolKind::AnthropicMessages,
+        default_model: Some("claude-sonnet-4-6".to_string()),
+        source_path: format!("cli:{}", claude_bin.display()),
+        expires_at_ms: None,
+        access_token: None,
+        headers,
+    })
+}
+
+pub fn scan_claude_dirs(home: &Path, now_ms: i64, out: &mut Vec<SubscriptionAccount>) {
+    // 1. Always scan default `~/.claude` (even if `~/.claude` dir is absent, macOS Keychain + `~/.claude.json`
+    //    may hold active Claude Code sign-in credentials!).
+    let default_claude = home.join(".claude");
+    scan_claude_config_dir(&default_claude, false, home, "default", None, now_ms, out);
+
+    // 2. Scan extra sibling profile directories (`~/.claude-*`, `~/.claude_*`)
     if let Ok(entries) = std::fs::read_dir(home) {
         let mut extras: Vec<(String, PathBuf)> = entries
             .filter_map(Result::ok)
@@ -1346,55 +1746,9 @@ pub fn scan_claude_dirs(home: &Path, now_ms: i64, out: &mut Vec<SubscriptionAcco
             })
             .collect();
         extras.sort_by(|a, b| a.0.cmp(&b.0));
-        dirs.extend(extras);
-    }
-
-    for (profile_name, dir) in dirs {
-        let cred_path = dir.join(".credentials.json");
-        let Ok(raw) = std::fs::read_to_string(&cred_path) else {
-            continue;
-        };
-        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        let oauth = val.get("claudeAiOauth").unwrap_or(&val);
-        let access_token = non_empty_str(oauth.get("accessToken"))
-            .or_else(|| non_empty_str(val.get("accessToken")));
-        let refresh_token = non_empty_str(oauth.get("refreshToken"));
-        if access_token.is_none() && refresh_token.is_none() {
-            continue;
+        for (profile_name, dir) in extras {
+            scan_claude_config_dir(&dir, true, home, &profile_name, None, now_ms, out);
         }
-        let expires_at_ms = oauth.get("expiresAt").and_then(Value::as_i64);
-        let plan = non_empty_str(oauth.get("subscriptionType"))
-            .or_else(|| non_empty_str(oauth.get("rateLimitTier")));
-        let email = non_empty_str(val.get("oauthAccount").and_then(|o| o.get("emailAddress")))
-            .or_else(|| non_empty_str(oauth.get("email")));
-        let active = access_token.is_some()
-            && (expires_at_ms.is_none_or(|exp| exp > now_ms) || refresh_token.is_some());
-
-        let label = match (&profile_name, &email, &plan) {
-            (p, Some(em), _) if p == "default" => format!("Claude Code ({em})"),
-            (p, _, Some(pl)) if p == "default" => format!("Claude Code ({pl})"),
-            (p, _, _) if p == "default" => "Claude Code".to_string(),
-            (p, _, _) => format!("Claude Code · {p}"),
-        };
-
-        out.push(SubscriptionAccount {
-            id: format!("claude_code:{profile_name}"),
-            kind: SubscriptionKind::ClaudeCode,
-            label,
-            email,
-            account_id: None,
-            plan,
-            active,
-            base_url: Some("https://api.anthropic.com/v1".to_string()),
-            protocol: ProtocolKind::AnthropicMessages,
-            default_model: Some("claude-sonnet-4-20250514".to_string()),
-            source_path: cred_path.display().to_string(),
-            expires_at_ms,
-            access_token,
-            headers: BTreeMap::new(),
-        });
     }
 }
 
@@ -1896,10 +2250,29 @@ fn dedup_syncable_items(items: Vec<ClientSubscriptionSyncItem>) -> Vec<ClientSub
                         .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
                     let same_acct = existing.account.account_id.is_some()
                         && existing.account.account_id == item.account.account_id;
+                    let both_no_email =
+                        existing.account.email.is_none() && item.account.email.is_none();
                     (same_email && same_acct)
                         || (same_email
                             && (existing.account.account_id.is_none()
                                 || item.account.account_id.is_none()))
+                        || (both_no_email && same_acct)
+                }
+                SubscriptionKind::ClaudeCode => {
+                    let same_id = existing.account.id == item.account.id;
+                    let same_source = !existing.account.source_path.is_empty()
+                        && existing.account.source_path == item.account.source_path;
+                    let same_email = existing
+                        .account
+                        .email
+                        .as_deref()
+                        .zip(item.account.email.as_deref())
+                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+                    let both_isolated_or_cross = existing.account.id.starts_with("claude_acct:")
+                        || item.account.id.starts_with("claude_acct:");
+                    same_id
+                        || same_source
+                        || (same_email && (!both_isolated_or_cross || existing.account.account_id == item.account.account_id))
                 }
                 SubscriptionKind::GeminiCodeAssist => existing
                     .account
@@ -2355,14 +2728,28 @@ fn scan_isolated_provider_accounts(
             .collect();
         dirs.sort();
         for dir in dirs.into_iter().take(19) {
+            let Some(slot) = dir.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let acct_id = format!("claude_acct:{slot}");
             let mut slot_accs = Vec::new();
-            scan_claude_dirs(&dir, now_ms, &mut slot_accs);
-            if let Some(slot) = dir.file_name().and_then(|s| s.to_str()) {
-                for mut acc in slot_accs {
-                    acc.id = format!("claude_acct:{slot}");
-                    if acc.active {
-                        out.push(acc);
-                    }
+            // When `CLAUDE_CONFIG_DIR=<slot_dir>`, Claude writes `.credentials.json` / `.claude.json`
+            // / `settings.json` directly into `<slot_dir>` (and macOS Keychain suffixed with sha256(dir)[..8]).
+            scan_claude_config_dir(&dir, true, &dir, slot, Some(&acct_id), now_ms, &mut slot_accs);
+            if slot_accs.is_empty() && dir.join(".claude").is_dir() {
+                scan_claude_config_dir(
+                    &dir.join(".claude"),
+                    true,
+                    &dir,
+                    slot,
+                    Some(&acct_id),
+                    now_ms,
+                    &mut slot_accs,
+                );
+            }
+            for acc in slot_accs {
+                if acc.active {
+                    out.push(acc);
                 }
             }
         }
@@ -2384,6 +2771,134 @@ fn scan_isolated_provider_accounts(
                 if acc.active {
                     out.push(acc);
                 }
+            }
+        }
+    }
+
+    for folder in ["antigravity", "gemini"] {
+        let root = accounts_root.join(folder);
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            for dir in dirs.into_iter().take(19) {
+                let Some(slot) = dir.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if let Some(mut acc) =
+                    scan_antigravity_dir(&dir).or_else(|| scan_gemini_dir(&dir, now_ms))
+                {
+                    acc.id = format!("{folder}_acct:{slot}");
+                    if acc.active {
+                        out.push(acc);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Scans OpenBot's own native `provider-accounts` store (`openbot-provider-accounts-v1.json` +
+/// `provider-accounts/<a16hex>/`) in read-only mode so additional accounts added in OpenBot on
+/// this computer are seamlessly discovered as well.
+fn scan_external_openbot_provider_accounts(
+    home: &Path,
+    now_ms: i64,
+    out: &mut Vec<SubscriptionAccount>,
+) {
+    let mut candidate_roots: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        candidate_roots.push(
+            home.join("Library")
+                .join("Application Support")
+                .join("OpenBot"),
+        );
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|s| !s.is_empty()) {
+            candidate_roots.push(PathBuf::from(appdata).join("OpenBot"));
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        candidate_roots.push(home.join(".config").join("OpenBot"));
+        candidate_roots.push(home.join(".local").join("share").join("OpenBot"));
+    }
+
+    for ob_root in candidate_roots {
+        let index_path = ob_root.join("openbot-provider-accounts-v1.json");
+        let accounts_dir = ob_root.join("provider-accounts");
+        let Ok(raw) = std::fs::read_to_string(&index_path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(entries) = val.get("accounts").and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in entries.iter().take(64) {
+            let Some(acct_id) = non_empty_str(entry.get("id")) else {
+                continue;
+            };
+            let Some(provider) = non_empty_str(entry.get("provider")) else {
+                continue;
+            };
+            let slot_dir = accounts_dir.join(&acct_id);
+            if !slot_dir.is_dir() {
+                continue;
+            }
+            match provider.as_str() {
+                "codex" => {
+                    if let Some(mut acc) = scan_codex_dir(&slot_dir, now_ms) {
+                        acc.id = format!("codex_acct:openbot_{acct_id}");
+                        if acc.active {
+                            out.push(acc);
+                        }
+                    }
+                }
+                "claude" => {
+                    let id = format!("claude_acct:openbot_{acct_id}");
+                    let mut slot_accs = Vec::new();
+                    scan_claude_config_dir(
+                        &slot_dir,
+                        true,
+                        &slot_dir,
+                        &acct_id,
+                        Some(&id),
+                        now_ms,
+                        &mut slot_accs,
+                    );
+                    for acc in slot_accs {
+                        if acc.active {
+                            out.push(acc);
+                        }
+                    }
+                }
+                "grok" => {
+                    if let Some(mut acc) = scan_grok_dir(&slot_dir) {
+                        acc.id = format!("grok_acct:openbot_{acct_id}");
+                        if acc.active {
+                            out.push(acc);
+                        }
+                    }
+                }
+                "antigravity" => {
+                    if let Some(mut acc) = scan_antigravity_dir(&slot_dir)
+                        .or_else(|| scan_gemini_dir(&slot_dir, now_ms))
+                    {
+                        acc.id = format!("antigravity_acct:openbot_{acct_id}");
+                        if acc.active {
+                            out.push(acc);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -2416,7 +2931,7 @@ pub fn discover_openbot_native_local_accounts_in_home(
         accounts.push(codex_acc);
     }
 
-    // 2. Claude Code (~/.claude/.credentials.json & non-loopback settings.json)
+    // 2. Claude Code (macOS Keychain + ~/.claude/.credentials.json + ~/.claude.json + settings.json)
     scan_claude_dirs(home, now_ms, &mut accounts);
 
     // 3. Grok (~/.grok)
@@ -2441,6 +2956,9 @@ pub fn discover_openbot_native_local_accounts_in_home(
     if let Some(root) = accounts_root {
         scan_isolated_provider_accounts(root, now_ms, &mut accounts);
     }
+
+    // 7. Read-only reuse of OpenBot's own native multi-account store when present on this computer
+    scan_external_openbot_provider_accounts(home, now_ms, &mut accounts);
 
     // Drop inactive accounts, local loopback proxy wrappers, and local proxy model aliases.
     accounts.retain(|acc| {
@@ -3079,6 +3597,133 @@ http_headers = { "x-openai-actor-authorization" = "magpie" }
         assert!(multi_items
             .iter()
             .any(|i| i.account.account_id.as_deref() == Some("acct_work_2")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn codex_profile_email_and_claude_openbot_discovery_work() {
+        let tmp = std::env::temp_dir().join(format!(
+            "magpie_claude_codex_openbot_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Codex auth.json where email lives inside `https://api.openai.com/profile.email`
+        let future_exp = Utc::now().timestamp() + 3600;
+        let hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
+        let access_payload = URL_SAFE_NO_PAD.encode(
+            serde_json::json!({
+                "exp": future_exp,
+                "https://api.openai.com/profile": { "email": "bhrumom@gmail.com" },
+                "https://api.openai.com/auth": {
+                    "chatgpt_account_id": "db161389-0e6c-43b5-bf63-b30ef002d70b",
+                    "chatgpt_plan_type": "team"
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let access_jwt = format!("{hdr}.{access_payload}.sig");
+        let codex_dir = tmp.join(".codex");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::write(
+            codex_dir.join("auth.json"),
+            serde_json::json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "access_token": access_jwt,
+                    "refresh_token": "rt_team_1",
+                    "account_id": "db161389-0e6c-43b5-bf63-b30ef002d70b"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 2. Claude default profile: email in ~/.claude.json, expired accessToken but valid refreshToken
+        std::fs::write(
+            tmp.join(".claude.json"),
+            serde_json::json!({
+                "oauthAccount": {
+                    "emailAddress": "claude-main@example.com",
+                    "organizationUuid": "org_123"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let claude_dir = tmp.join(".claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(
+            claude_dir.join(".credentials.json"),
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "sk-ant-oat01-expired",
+                    "refreshToken": "sk-ant-ort01-still-valid",
+                    "expiresAt": 1000,
+                    "subscriptionType": "max"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 3. Claude isolated multi-account slot directly under `<accounts_root>/claude/a0123456789abcdef/`
+        let accounts_root = tmp.join("provider-accounts");
+        let claude_slot = accounts_root.join("claude").join("a0123456789abcdef");
+        std::fs::create_dir_all(&claude_slot).unwrap();
+        std::fs::write(
+            claude_slot.join(".claude.json"),
+            serde_json::json!({
+                "oauthAccount": { "emailAddress": "claude-work@example.com" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            claude_slot.join(".credentials.json"),
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "refreshToken": "sk-ant-ort01-work",
+                    "subscriptionType": "pro"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let items = discover_openbot_native_local_accounts_in_home(&tmp, None, Some(&accounts_root));
+        let codex = items
+            .iter()
+            .find(|i| i.account.kind == SubscriptionKind::CodexChatGpt)
+            .expect("codex account discovered");
+        assert_eq!(codex.account.email.as_deref(), Some("bhrumom@gmail.com"));
+        assert_eq!(
+            codex.account.account_id.as_deref(),
+            Some("db161389-0e6c-43b5-bf63-b30ef002d70b")
+        );
+
+        let claudes: Vec<_> = items
+            .iter()
+            .filter(|i| i.account.kind == SubscriptionKind::ClaudeCode)
+            .collect();
+        assert_eq!(
+            claudes.len(),
+            2,
+            "expected default + isolated Claude accounts, got {:?}",
+            claudes.iter().map(|c| (&c.account.id, &c.account.email)).collect::<Vec<_>>()
+        );
+        assert!(claudes.iter().any(|c| c.account.email.as_deref() == Some("claude-main@example.com") && c.account.active));
+        assert!(claudes.iter().any(|c| c.account.id == "claude_acct:a0123456789abcdef" && c.account.email.as_deref() == Some("claude-work@example.com")));
+
+        // 4. Verify macOS Keychain hex-encoded JSON decoding
+        let sample_json = r#"{"claudeAiOauth":{"refreshToken":"rt_abc"}}"#;
+        let hex_encoded: String = sample_json.bytes().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(decode_claude_keychain_secret_text(&hex_encoded), sample_json);
+        assert_eq!(decode_claude_keychain_secret_text(sample_json), sample_json);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

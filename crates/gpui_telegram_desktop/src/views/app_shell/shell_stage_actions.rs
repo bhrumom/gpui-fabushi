@@ -94,6 +94,10 @@ pub fn build_mention_candidates(
             if m.user_id == 0 || !seen_ids.insert(m.user_id) {
                 continue;
             }
+            let is_lead = m
+                .admin_title
+                .as_deref()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("lead"));
             if let Some(fb) = fabushi_bots
                 .iter()
                 .find(|b| b.bot_user_id > 0 && b.bot_user_id as u64 == m.user_id)
@@ -112,13 +116,18 @@ pub fn build_mention_candidates(
                 if !effective_un.is_empty() {
                     seen_usernames.insert(effective_un.to_ascii_lowercase());
                 }
+                let role_hint = if is_lead {
+                    "主理人 · AI Bot".to_string()
+                } else {
+                    "AI Bot".to_string()
+                };
                 out.push((
                     MentionRow::new(m.user_id, effective_un, name, true).with_avatar(
                         (!fb.agent_id.trim().is_empty()).then(|| fb.agent_id.clone()),
                         (!fb.avatar_shape.trim().is_empty()).then(|| fb.avatar_shape.clone()),
                         (!fb.avatar_color.trim().is_empty()).then(|| fb.avatar_color.clone()),
                     ),
-                    Some("AI Bot".to_string()),
+                    Some(role_hint),
                 ));
                 continue;
             }
@@ -147,7 +156,11 @@ pub fn build_mention_candidates(
                 .filter(|u| !u.is_empty())
                 .unwrap_or_else(|| format!("user_{}", m.user_id));
             let role_hint = if is_bot {
-                "AI Bot".to_string()
+                if is_lead {
+                    "主理人 · AI Bot".to_string()
+                } else {
+                    "AI Bot".to_string()
+                }
             } else {
                 match m.role.trim().to_ascii_lowercase().as_str() {
                     "owner" | "creator" => "群主".to_string(),
@@ -1328,9 +1341,10 @@ impl AppShell {
         if !selected {
             return;
         }
+        self.sync_stage_channel_activity_for_chat(chat_id, cx);
         self.client.local_store.set_last_active_chat_id(Some(chat_id));
         if prev_chat_id != Some(chat_id) {
-            self.set_floating_profile_card_open(false, cx);
+            self.cancel_floating_profile_card_immediately(cx);
             let _ = self.client.subscribe_chat(chat_id as i64);
             if let Some(prev) = prev_chat_id {
                 if self.window_runtime.controller.clear_toasts_for_chat(prev) {
@@ -1539,6 +1553,30 @@ impl AppShell {
                     if let Some(pid) = rc.peer_user_id.filter(|&pid| pid > 0) {
                         shell.session_sync.chat_peer_user_ids.insert(chat_id, pid);
                     }
+                    if let Some(lead_uid) = rc.lead_user_id.filter(|&u| u > 0) {
+                        shell
+                            .session_sync
+                            .channel_lead_by_chat
+                            .insert(chat_id, lead_uid);
+                        shell
+                            .bot_browser
+                            .group_orchestrator
+                            .configs
+                            .entry(chat_id)
+                            .or_default()
+                            .lead_user_id = Some(lead_uid);
+                    }
+                    if let Some(about) = rc.about.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        let cfg = shell
+                            .bot_browser
+                            .group_orchestrator
+                            .configs
+                            .entry(chat_id)
+                            .or_default();
+                        if cfg.instructions.trim().is_empty() {
+                            cfg.instructions = about.to_string();
+                        }
+                    }
                     if rc.is_bot {
                         shell.sidebar.update(cx, |sb, _| { sb.bot_ids.insert(chat_id); });
                     }
@@ -1564,6 +1602,46 @@ impl AppShell {
                             st_cx.notify();
                         }
                     });
+                }
+                if let Some(about) = details
+                    .as_ref()
+                    .and_then(|d| d.about.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let cfg = shell
+                        .bot_browser
+                        .group_orchestrator
+                        .configs
+                        .entry(chat_id)
+                        .or_default();
+                    if cfg.instructions.trim().is_empty() {
+                        cfg.instructions = about.to_string();
+                    }
+                }
+                if let Some(ref mems) = members {
+                    shell
+                        .session_sync
+                        .chat_members_by_chat
+                        .insert(chat_id, mems.clone());
+                    if let Some(lead_uid) = mems.iter().find_map(|m| {
+                        m.admin_title
+                            .as_deref()
+                            .is_some_and(|t| t.trim().eq_ignore_ascii_case("lead"))
+                            .then_some(m.user_id)
+                    }) {
+                        shell
+                            .session_sync
+                            .channel_lead_by_chat
+                            .insert(chat_id, lead_uid);
+                        shell
+                            .bot_browser
+                            .group_orchestrator
+                            .configs
+                            .entry(chat_id)
+                            .or_default()
+                            .lead_user_id = Some(lead_uid);
+                    }
                 }
                 let is_active_chat = shell.stage.read(cx).active_chat_id == Some(chat_id);
                 if is_active_chat {
@@ -1713,7 +1791,9 @@ impl AppShell {
                                             TdesktopThemePalette::bot_hue_name_for_id(item.id)
                                         };
                                         item.color = TdesktopThemePalette::bot_hue_colors(hue, is_dark).0;
-                                        item.role = "AI Bot".to_string();
+                                        if !item.role.eq_ignore_ascii_case("Lead") {
+                                            item.role = "AI Bot".to_string();
+                                        }
                                         item.is_online = true;
                                     }
                                 }

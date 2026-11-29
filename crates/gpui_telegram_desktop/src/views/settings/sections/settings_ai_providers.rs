@@ -21,6 +21,8 @@ fn default_sub_usable() -> bool {
 pub struct SubscriptionAccountDto {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
     pub kind: String,
     pub label: String,
@@ -42,6 +44,7 @@ impl Default for SubscriptionAccountDto {
     fn default() -> Self {
         Self {
             id: String::new(),
+            email: None,
             account_id: None,
             kind: String::new(),
             label: String::new(),
@@ -65,6 +68,59 @@ impl SubscriptionAccountDto {
                 .map(str::trim)
                 .unwrap_or("")
                 .is_empty()
+    }
+
+    /// Returns the account's sign-in email when available (preferring `email`, falling back to
+    /// email-shaped `account_id`, email suffix on `id`, or parenthesized email in `label`).
+    pub fn display_email(&self) -> Option<&str> {
+        if let Some(em) = self
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.contains('@'))
+        {
+            return Some(em);
+        }
+        if let Some(acct) = self
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.contains('@'))
+        {
+            return Some(acct);
+        }
+        if let Some((_, suffix)) = self.id.split_once(':') {
+            let trimmed = suffix.trim();
+            if trimmed.contains('@') {
+                return Some(trimmed);
+            }
+        }
+        if let Some(start) = self.label.find('(') {
+            if let Some(end) = self.label[start + 1..].find(')') {
+                let inner = &self.label[start + 1..start + 1 + end];
+                for seg in inner.split('·') {
+                    let trimmed = seg.trim();
+                    if trimmed.contains('@') {
+                        return Some(trimmed);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns `true` when this account lives in an app-managed isolated multi-account slot
+    /// (`codex_acct:*`, `claude_acct:*`, `grok_acct:*`, `antigravity_acct:*`, `gemini_acct:*`)
+    /// that can be removed directly from the Providers UI.
+    pub fn is_removable_isolated_account(&self) -> bool {
+        let Some((prefix, slot)) = self.id.split_once(':') else {
+            return false;
+        };
+        matches!(
+            prefix,
+            "codex_acct" | "claude_acct" | "grok_acct" | "antigravity_acct" | "gemini_acct"
+        ) && !slot.is_empty()
+            && !slot.starts_with("openbot_")
     }
 }
 
@@ -127,7 +183,8 @@ pub fn sub_dto_to_account_dto(s: &MagpieSubscriptionDto) -> SubscriptionAccountD
     let usable = s.is_selectable();
     SubscriptionAccountDto {
         id: s.id.clone(),
-        account_id: s.account_id.clone().or_else(|| s.email.clone()),
+        email: s.email.clone(),
+        account_id: s.account_id.clone(),
         kind: s.kind.clone(),
         label: s.label.clone(),
         plan: s.plan.clone(),
@@ -267,6 +324,10 @@ pub enum SettingsAiProvidersEvent {
     },
     AddProviderAccount {
         provider_id: String,
+    },
+    RemoveProviderAccount {
+        provider_id: String,
+        account_id: String,
     },
     SaveBuiltInProviderApiKey {
         provider_id: String,
@@ -2816,7 +2877,7 @@ impl SettingsAiProvidersSections {
     }
 
     /// Returns all verified usable subscription accounts mapped to a canonical OpenBot built-in provider ID.
-    pub(crate) fn builtin_accounts_for(&self, builtin_id: &str) -> Vec<SubscriptionAccountDto> {
+    pub fn builtin_accounts_for(&self, builtin_id: &str) -> Vec<SubscriptionAccountDto> {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for sub in self.effective_subscriptions() {
@@ -2882,7 +2943,7 @@ impl SettingsAiProvidersSections {
     }
 
     /// Returns `true` if a built-in provider currently has an active local connection or API key.
-    pub(crate) fn is_builtin_connected(&self, def: &OpenBotBuiltInProviderDef) -> bool {
+    pub fn is_builtin_connected(&self, def: &OpenBotBuiltInProviderDef) -> bool {
         if !self.provider_prefs.is_enabled(def.id) {
             return false;
         }
@@ -2890,6 +2951,11 @@ impl SettingsAiProvidersSections {
             return true;
         }
         if self.provider_prefs.has_api_key(def.id) {
+            return true;
+        }
+        // 1:1 OpenBot: OpenCode includes free models (`opencode/big-pickle`, etc.) and is
+        // immediately connected ("在这台电脑上可用") once its runtime CLI is installed.
+        if def.id == "opencode" && self.builtin_runtime_probe(def).is_ready() {
             return true;
         }
         if def.id == "hermes" && self.draft_allow_local_fallback {
@@ -2924,7 +2990,7 @@ impl SettingsAiProvidersSections {
         }
     }
 
-    fn builtin_row_summary(&self, def: &OpenBotBuiltInProviderDef, lang: &str) -> String {
+    pub fn builtin_row_summary(&self, def: &OpenBotBuiltInProviderDef, lang: &str) -> String {
         let is_zh = lang.starts_with("zh");
         if !self.provider_prefs.is_enabled(def.id) {
             return tr_str(lang, "已关闭", "Off").to_string();
@@ -2955,18 +3021,13 @@ impl SettingsAiProvidersSections {
             };
         }
         if let Some(first) = accounts.first() {
-            if let Some(email) = first
-                .account_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| s.contains('@'))
-            {
+            if let Some(email) = first.display_email() {
                 return email.to_string();
             }
-            if let Some(plan) = first.plan.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                return plan.to_string();
-            }
-            return tr_str(lang, "已连接", "Connected").to_string();
+            return tr_str(lang, "在这台电脑上可用", "Available on this computer").to_string();
+        }
+        if def.id == "opencode" && probe.is_ready() {
+            return tr_str(lang, "在这台电脑上可用", "Available on this computer").to_string();
         }
         if self.provider_prefs.has_api_key(def.id) {
             return tr_str(lang, "API 密钥", "API key").to_string();
@@ -3083,6 +3144,8 @@ impl SettingsAiProvidersSections {
                 || summary.to_ascii_lowercase().contains(&q)
                 || accounts.iter().any(|a| {
                     a.label.to_ascii_lowercase().contains(&q)
+                        || a.display_email()
+                            .is_some_and(|e| e.to_ascii_lowercase().contains(&q))
                         || a.account_id
                             .as_deref()
                             .is_some_and(|e| e.to_ascii_lowercase().contains(&q))
@@ -4162,21 +4225,35 @@ impl SettingsAiProvidersSections {
                     let acct_id_act = acct.id.clone();
                     let acct_id_ref = acct.id.clone();
                     let acct_id_reauth = acct.id.clone();
+                    let acct_id_remove = acct.id.clone();
+                    let pid_remove = def.id.to_string();
                     let acct_kind = acct.kind.clone();
+                    let is_removable = acct.is_removable_isolated_account();
                     let title = acct
-                        .account_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&acct.label)
-                        .to_string();
+                        .display_email()
+                        .map(str::to_string)
+                        .or_else(|| {
+                            let lbl = acct.label.trim();
+                            (!lbl.is_empty()).then(|| lbl.to_string())
+                        })
+                        .or_else(|| {
+                            acct.account_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| def.display_name.to_string());
                     let sub_lbl = acct
                         .plan
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
-                        .unwrap_or_else(|| tr_str(lang, "本机有效凭证", "Active on this device").to_string());
+                        .unwrap_or_else(|| {
+                            tr_str(lang, "在这台电脑上可用", "Available on this computer")
+                                .to_string()
+                        });
                     let is_act = acct.active;
                     let is_ref = self.refreshing_provider_ids.contains(&acct.id);
 
@@ -4333,6 +4410,92 @@ impl SettingsAiProvidersSections {
                                                 }),
                                             )
                                             .child(tr_str(lang, "重新登录", "Re-login")),
+                                    )
+                                    .when(is_removable, |row| {
+                                        row.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "openbot-acct-remove-{idx}"
+                                                )))
+                                                .cursor_pointer()
+                                                .h(px(28.0))
+                                                .px(px(9.0))
+                                                .rounded(px(7.0))
+                                                .bg(danger_bg)
+                                                .border_1()
+                                                .border_color(danger_border)
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(pal.danger))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.pending_event = Some(
+                                                            SettingsAiProvidersEvent::RemoveProviderAccount {
+                                                                provider_id: pid_remove.clone(),
+                                                                account_id: acct_id_remove.clone(),
+                                                            },
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(tr_str(lang, "移除", "Remove")),
+                                        )
+                                    }),
+                            ),
+                    );
+                }
+
+                if is_reauthing {
+                    let reauth_msg = self
+                        .reauth_status_message
+                        .clone()
+                        .unwrap_or_else(|| {
+                            tr_str(
+                                lang,
+                                "正在浏览器中完成登录，请稍候…",
+                                "Completing sign-in in your browser…",
+                            )
+                            .to_string()
+                        });
+                    accts_card = accts_card.child(
+                        div()
+                            .id("openbot-acct-reauth-progress-row")
+                            .w_full()
+                            .min_h(px(44.0))
+                            .px(px(16.0))
+                            .py(px(9.0))
+                            .border_t_1()
+                            .border_color(border_hairline)
+                            .bg(TdesktopThemePalette::rgba_with_alpha(0x007CF7, 0.08))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .w(px(7.0))
+                                            .h(px(7.0))
+                                            .rounded_full()
+                                            .bg(openbot_blue)
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(text_pri)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(reauth_msg),
                                     ),
                             ),
                     );
@@ -4369,7 +4532,34 @@ impl SettingsAiProvidersSections {
                                             }),
                                     ),
                             )
-                            .when(def.supports_oauth_accounts && count < 20, |row| {
+                            .when(is_reauthing, |row| {
+                                row.child(
+                                    div()
+                                        .id("openbot-cancel-add-account-btn")
+                                        .cursor_pointer()
+                                        .h(px(30.0))
+                                        .px(px(11.0))
+                                        .rounded(px(8.0))
+                                        .bg(bg_control)
+                                        .border_1()
+                                        .border_color(border_strong)
+                                        .hover(move |s| s.bg(bg_control_hover))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(text_pri)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.trigger_cancel_reauthenticate();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "取消登录", "Cancel sign-in")),
+                                )
+                            })
+                            .when(!is_reauthing && def.supports_oauth_accounts && count < 20, |row| {
                                 row.child(
                                     div()
                                         .id("openbot-add-provider-account-btn")
@@ -8108,5 +8298,149 @@ mod tests {
         view.sync_provider_prefs(prefs);
         assert_eq!(view.provider_prefs.default_provider, "claude");
         assert!(!view.provider_prefs.is_enabled("grok"));
+    }
+
+    #[std::prelude::v1::test]
+    fn openbot_provider_discovery_email_opencode_and_multi_account_alignment() {
+        use crate::views::settings::sections::openbot_providers_catalog::{
+            builtin_provider_def, canonical_builtin_provider_id,
+        };
+        use openbot_runtime::{ProviderRuntimeProbeState, RuntimeInstallPhase};
+
+        // 1. Canonical provider mapping includes isolated multi-account prefixes
+        assert_eq!(
+            canonical_builtin_provider_id("codex_acct:a1b2c3d4e5f60708"),
+            Some("codex")
+        );
+        assert_eq!(
+            canonical_builtin_provider_id("claude_acct:a1b2c3d4e5f60708"),
+            Some("claude")
+        );
+        assert_eq!(
+            canonical_builtin_provider_id("grok_acct:a1b2c3d4e5f60708"),
+            Some("grok")
+        );
+        assert_eq!(
+            canonical_builtin_provider_id("antigravity_acct:a1b2c3d4e5f60708"),
+            Some("antigravity")
+        );
+        assert_eq!(
+            canonical_builtin_provider_id("gemini_acct:a1b2c3d4e5f60708"),
+            Some("antigravity")
+        );
+
+        let pal = TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x5288C1, 14, 12);
+        let mut view = SettingsAiProvidersSections::new_live(pal, "zh-CN");
+
+        // 2. ChatGPT with workspace UUID in account_id + email in `email` must display email,
+        //    NOT the UUID or plan ("team").
+        let chatgpt_primary = SubscriptionAccountDto {
+            id: "codex:db161389-24cc-422f-9768-4f6fb962e001".to_string(),
+            email: Some("bhrumom@gmail.com".to_string()),
+            account_id: Some("db161389-24cc-422f-9768-4f6fb962e001".to_string()),
+            kind: "codex_chatgpt".to_string(),
+            label: "Codex (bhrumom@gmail.com · team)".to_string(),
+            plan: Some("team".to_string()),
+            models: vec!["gpt-5.4".to_string()],
+            active: true,
+            usable: true,
+            ..Default::default()
+        };
+        assert_eq!(chatgpt_primary.display_email(), Some("bhrumom@gmail.com"));
+        assert!(!chatgpt_primary.is_removable_isolated_account());
+
+        let claude_no_email = SubscriptionAccountDto {
+            id: "claude_code:keychain".to_string(),
+            email: None,
+            account_id: None,
+            kind: "claude_code".to_string(),
+            label: "Claude Code".to_string(),
+            plan: Some("max".to_string()),
+            models: vec!["claude-sonnet-4-6".to_string()],
+            active: false,
+            usable: true,
+            ..Default::default()
+        };
+        assert_eq!(claude_no_email.display_email(), None);
+
+        view.sync_local_subscriptions(vec![chatgpt_primary.clone(), claude_no_email]);
+
+        // 3. OpenCode becomes connected ("在这台电脑上可用") when its runtime probe is Ready
+        let mut probes = std::collections::BTreeMap::new();
+        probes.insert(
+            "opencode".to_string(),
+            ProviderRuntimeProbeState {
+                provider_id: "opencode".to_string(),
+                requires_download: true,
+                phase: RuntimeInstallPhase::Ready,
+                installed_version: Some("1.2.0".to_string()),
+                locked_version: Some("1.2.0".to_string()),
+                available_version: Some("1.3.0".to_string()),
+                has_update: true,
+                executable_path: Some(std::path::PathBuf::from("/usr/local/bin/opencode")),
+                is_managed_copy: false,
+                managed_size_bytes: 0,
+                download_bytes: 0,
+                progress_percent: 100,
+                downloaded_bytes: 0,
+                error: None,
+            },
+        );
+        view.sync_runtime_probes(probes);
+
+        let codex_def = builtin_provider_def("codex").unwrap();
+        let claude_def = builtin_provider_def("claude").unwrap();
+        let opencode_def = builtin_provider_def("opencode").unwrap();
+        let cline_def = builtin_provider_def("cline").unwrap();
+
+        assert!(view.is_builtin_connected(codex_def));
+        assert!(view.is_builtin_connected(claude_def));
+        assert!(view.is_builtin_connected(opencode_def));
+        assert!(!view.is_builtin_connected(cline_def));
+
+        assert_eq!(
+            view.builtin_row_summary(codex_def, "zh-CN"),
+            "bhrumom@gmail.com"
+        );
+        assert_eq!(
+            view.builtin_row_summary(claude_def, "zh-CN"),
+            "在这台电脑上可用"
+        );
+        assert_eq!(
+            view.builtin_row_summary(opencode_def, "zh-CN"),
+            "在这台电脑上可用"
+        );
+
+        // 4. Adding a second isolated ChatGPT account updates summary to "2 个账号"
+        //    and marks only the isolated slot removable (not external OpenBot mirror or default).
+        let chatgpt_second = SubscriptionAccountDto {
+            id: "codex_acct:a1b2c3d4e5f60708".to_string(),
+            email: Some("rickloveharry@gmail.com".to_string()),
+            account_id: Some("7ad129d0-1111-2222-3333-444455556666".to_string()),
+            kind: "codex_chatgpt".to_string(),
+            label: "Codex (rickloveharry@gmail.com · plus)".to_string(),
+            plan: Some("plus".to_string()),
+            models: vec!["gpt-5.4".to_string()],
+            active: false,
+            usable: true,
+            ..Default::default()
+        };
+        let chatgpt_external_openbot = SubscriptionAccountDto {
+            id: "codex_acct:openbot_acc_1".to_string(),
+            email: Some("mirror@example.com".to_string()),
+            kind: "codex_chatgpt".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            chatgpt_second.display_email(),
+            Some("rickloveharry@gmail.com")
+        );
+        assert!(chatgpt_second.is_removable_isolated_account());
+        assert!(!chatgpt_external_openbot.is_removable_isolated_account());
+
+        view.sync_local_subscriptions(vec![chatgpt_primary, chatgpt_second]);
+        assert_eq!(view.builtin_accounts_for("codex").len(), 2);
+        assert_eq!(view.builtin_row_summary(codex_def, "zh-CN"), "2 个账号");
+        assert_eq!(view.builtin_row_summary(codex_def, "en"), "2 accounts");
     }
 }

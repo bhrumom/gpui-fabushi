@@ -854,6 +854,233 @@ pub struct ShellBotFusionState {
     pub side_panel: OpenBotRightSidePanelState,
     /// Live local OS PTY terminal sessions keyed by custom workspace tab ID.
     pub side_terminal_sessions: HashMap<String, LocalSideTerminalHandle>,
+    /// Shared avatar-flight & right-edge profile panel open/close transition state.
+    pub profile_card_motion: ProfileCardMotionState,
+}
+
+/// Duration (ms) for avatar flying from chat header center to right-edge profile panel.
+pub const PROFILE_OPEN_ANIM_MS: u64 = 280;
+/// Duration (ms) for avatar flying back from right-edge profile panel to chat header center.
+pub const PROFILE_CLOSE_ANIM_MS: u64 = 250;
+/// Target width (px) of the right-edge docked profile panel.
+pub const PROFILE_CARD_DEFAULT_WIDTH_PX: f32 = 348.0;
+/// Outer edge inset (px) between the right-edge profile panel and chat pane boundary.
+pub const PROFILE_CARD_EDGE_INSET_PX: f32 = 10.0;
+/// Avatar diameter (px) when resting at top-center of the chat stage header.
+pub const PROFILE_HEADER_AVATAR_PX: f32 = 50.0;
+/// Avatar top offset (px) when resting at top-center of the chat stage header.
+pub const PROFILE_HEADER_AVATAR_TOP_Y: f32 = 8.0;
+/// Hero avatar diameter (px) when resting inside the edge-docked profile panel.
+pub const PROFILE_HERO_AVATAR_PX: f32 = 76.0;
+/// Top padding (px) inside the profile card above the hero avatar.
+pub const PROFILE_HERO_AVATAR_TOP_OFFSET_IN_CARD: f32 = 22.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProfileCardMotionPhase {
+    #[default]
+    Closed,
+    Opening,
+    Open,
+    Closing,
+}
+
+/// Snapshot of the active peer/bot avatar rendered during the shared-element flight animation.
+#[derive(Debug, Clone)]
+pub struct ProfileAvatarSnapshot {
+    pub chat_id: u64,
+    pub title: String,
+    pub initials: String,
+    pub avatar_url: Option<String>,
+    pub active_fabushi_bot: Option<FabushiBotSummaryDto>,
+    pub is_bot: bool,
+    pub is_group: bool,
+    pub group_member_tiles: Vec<(String, u32)>,
+    pub group_member_briefs: Vec<crate::components::bloub_avatar::ChannelAgentBrief>,
+    pub bot_activity_state: String,
+    pub custom_photo: Option<String>,
+    pub style_flat: bool,
+    pub expression: openbot_contracts::avatar::BloubExpression,
+    pub avatar_color: u32,
+}
+
+/// Per-frame interpolated geometry for the flying avatar and right-edge docked profile panel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProfileMotionFrame {
+    pub phase: ProfileCardMotionPhase,
+    /// `0.0` = center stage header, `1.0` = right-edge profile panel hero.
+    pub eased_progress: f32,
+    pub card_width_px: f32,
+    pub edge_inset_px: f32,
+    pub avatar_center_x: f32,
+    pub avatar_top_y: f32,
+    pub avatar_size_px: f32,
+    pub card_slide_x: f32,
+    pub card_opacity: f32,
+    pub show_flying_avatar: bool,
+    pub hide_stage_header_avatar: bool,
+    pub hide_card_hero_avatar: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProfileCardMotionState {
+    pub phase: ProfileCardMotionPhase,
+    pub started_at: Option<std::time::Instant>,
+    pub start_progress: f32,
+    pub generation: u64,
+    pub avatar_snapshot: Option<ProfileAvatarSnapshot>,
+}
+
+impl ProfileCardMotionState {
+    #[inline]
+    pub fn cubic_ease_out(t: f32) -> f32 {
+        let clamped = t.clamp(0.0, 1.0);
+        let inv = 1.0 - clamped;
+        1.0 - inv * inv * inv
+    }
+
+    pub fn is_animating(&self) -> bool {
+        matches!(
+            self.phase,
+            ProfileCardMotionPhase::Opening | ProfileCardMotionPhase::Closing
+        )
+    }
+
+    pub fn eased_progress_at(&self, now: std::time::Instant) -> f32 {
+        match self.phase {
+            ProfileCardMotionPhase::Closed => 0.0,
+            ProfileCardMotionPhase::Open => 1.0,
+            ProfileCardMotionPhase::Opening => {
+                let elapsed_ms = self
+                    .started_at
+                    .map(|t| now.saturating_duration_since(t).as_secs_f32() * 1000.0)
+                    .unwrap_or(PROFILE_OPEN_ANIM_MS as f32);
+                let e = Self::cubic_ease_out(elapsed_ms / PROFILE_OPEN_ANIM_MS as f32);
+                (self.start_progress + (1.0 - self.start_progress) * e).clamp(0.0, 1.0)
+            }
+            ProfileCardMotionPhase::Closing => {
+                let elapsed_ms = self
+                    .started_at
+                    .map(|t| now.saturating_duration_since(t).as_secs_f32() * 1000.0)
+                    .unwrap_or(PROFILE_CLOSE_ANIM_MS as f32);
+                let e = Self::cubic_ease_out(elapsed_ms / PROFILE_CLOSE_ANIM_MS as f32);
+                (self.start_progress * (1.0 - e)).clamp(0.0, 1.0)
+            }
+        }
+    }
+
+    pub fn begin_open(&mut self, snapshot: ProfileAvatarSnapshot, now: std::time::Instant) -> u64 {
+        let current = self.eased_progress_at(now);
+        self.start_progress = if self.phase == ProfileCardMotionPhase::Closing {
+            current
+        } else {
+            0.0
+        };
+        self.phase = ProfileCardMotionPhase::Opening;
+        self.started_at = Some(now);
+        self.avatar_snapshot = Some(snapshot);
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.generation
+    }
+
+    pub fn begin_close(
+        &mut self,
+        snapshot: Option<ProfileAvatarSnapshot>,
+        now: std::time::Instant,
+    ) -> Option<u64> {
+        if self.phase == ProfileCardMotionPhase::Closed {
+            return None;
+        }
+        let current = self.eased_progress_at(now);
+        self.start_progress = if current <= 0.01 { 1.0 } else { current };
+        self.phase = ProfileCardMotionPhase::Closing;
+        self.started_at = Some(now);
+        if snapshot.is_some() {
+            self.avatar_snapshot = snapshot;
+        }
+        self.generation = self.generation.wrapping_add(1).max(1);
+        Some(self.generation)
+    }
+
+    /// Advances `Opening -> Open` or `Closing -> Closed` once the transition duration has elapsed.
+    /// Returns `true` if the phase settled into a terminal state.
+    pub fn finish_if_due(&mut self, now: std::time::Instant) -> bool {
+        match self.phase {
+            ProfileCardMotionPhase::Opening => {
+                let elapsed_ms = self
+                    .started_at
+                    .map(|t| now.saturating_duration_since(t).as_secs_f32() * 1000.0)
+                    .unwrap_or(PROFILE_OPEN_ANIM_MS as f32);
+                if elapsed_ms >= PROFILE_OPEN_ANIM_MS as f32 {
+                    self.phase = ProfileCardMotionPhase::Open;
+                    self.started_at = None;
+                    self.start_progress = 1.0;
+                    return true;
+                }
+                false
+            }
+            ProfileCardMotionPhase::Closing => {
+                let elapsed_ms = self
+                    .started_at
+                    .map(|t| now.saturating_duration_since(t).as_secs_f32() * 1000.0)
+                    .unwrap_or(PROFILE_CLOSE_ANIM_MS as f32);
+                if elapsed_ms >= PROFILE_CLOSE_ANIM_MS as f32 {
+                    self.phase = ProfileCardMotionPhase::Closed;
+                    self.started_at = None;
+                    self.start_progress = 0.0;
+                    self.avatar_snapshot = None;
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        self.phase = ProfileCardMotionPhase::Closed;
+        self.started_at = None;
+        self.start_progress = 0.0;
+        self.avatar_snapshot = None;
+        self.generation = self.generation.wrapping_add(1).max(1);
+    }
+
+    /// Computes exact interpolated frame coordinates inside `#app-shell-chat-column` of width `stage_w`.
+    pub fn compute_frame(&self, stage_w: f32, now: std::time::Instant) -> ProfileMotionFrame {
+        let safe_w = if stage_w.is_finite() && stage_w > 200.0 {
+            stage_w
+        } else {
+            680.0
+        };
+        let edge_inset = PROFILE_CARD_EDGE_INSET_PX;
+        let card_w = PROFILE_CARD_DEFAULT_WIDTH_PX.min((safe_w - edge_inset * 2.0).max(280.0));
+        let start_center_x = safe_w * 0.5;
+        let end_center_x = (safe_w - edge_inset - card_w * 0.5).max(card_w * 0.5);
+        let start_top_y = PROFILE_HEADER_AVATAR_TOP_Y;
+        let end_top_y = edge_inset + PROFILE_HERO_AVATAR_TOP_OFFSET_IN_CARD;
+        let p = self.eased_progress_at(now);
+
+        let avatar_center_x = start_center_x + (end_center_x - start_center_x) * p;
+        let avatar_top_y = start_top_y + (end_top_y - start_top_y) * p;
+        let avatar_size_px =
+            PROFILE_HEADER_AVATAR_PX + (PROFILE_HERO_AVATAR_PX - PROFILE_HEADER_AVATAR_PX) * p;
+        let card_slide_x = (1.0 - p) * 38.0;
+        let card_opacity = p.clamp(0.0, 1.0);
+
+        ProfileMotionFrame {
+            phase: self.phase,
+            eased_progress: p,
+            card_width_px: card_w,
+            edge_inset_px: edge_inset,
+            avatar_center_x,
+            avatar_top_y,
+            avatar_size_px,
+            card_slide_x,
+            card_opacity,
+            show_flying_avatar: self.is_animating(),
+            hide_stage_header_avatar: self.phase != ProfileCardMotionPhase::Closed,
+            hide_card_hero_avatar: self.phase == ProfileCardMotionPhase::Opening,
+        }
+    }
 }
 
 impl ShellBotFusionState {
@@ -882,6 +1109,7 @@ impl ShellBotFusionState {
         self.composer_notice = None;
         self.open_waits_count = 0;
         self.side_panel.reset_ui();
+        self.profile_card_motion.cancel();
     }
 
     /// Full account-boundary reset: drops the local OpenBot runtime, agent map,
@@ -2666,10 +2894,7 @@ impl AppShell {
                 cx,
                 |this, task_id, cx| {
                     if this.bot_fusion.stopped_tasks.begin_resume(&task_id) {
-                        this.bot_fusion
-                            .stopped_tasks
-                            .items
-                            .retain(|t| t.task_id != task_id);
+                        this.resume_stopped_group_task(&task_id, None, cx);
                         this.bot_fusion.stopped_tasks.finish_resume(&task_id);
                         cx.notify();
                     }
@@ -2685,10 +2910,7 @@ impl AppShell {
                     let mut resumed_any = false;
                     for tid in ids {
                         if this.bot_fusion.stopped_tasks.begin_resume(&tid) {
-                            this.bot_fusion
-                                .stopped_tasks
-                                .items
-                                .retain(|t| t.task_id != tid);
+                            this.resume_stopped_group_task(&tid, None, cx);
                             this.bot_fusion.stopped_tasks.finish_resume(&tid);
                             resumed_any = true;
                         }
@@ -2699,10 +2921,7 @@ impl AppShell {
                 },
                 |this, task_id, cx| {
                     this.bot_fusion.stopped_tasks.finish_resume(&task_id);
-                    this.bot_fusion
-                        .stopped_tasks
-                        .items
-                        .retain(|t| t.task_id != task_id);
+                    this.cancel_stopped_group_task(&task_id, cx);
                     cx.notify();
                 },
             ) {
@@ -3861,13 +4080,122 @@ impl AppShell {
         self.bot_fusion.side_panel.state.open
     }
 
-    /// Opens or closes the Muse-style floating Assistant / Peer Profile card beneath the centered avatar
-    /// without opening or hijacking the right sidebar workspace.
+    /// Captures the active peer/bot avatar metadata for the shared-element open/close flight animation.
+    pub fn capture_profile_avatar_snapshot(&self, cx: &App) -> Option<ProfileAvatarSnapshot> {
+        let st = self.stage.read(cx);
+        let chat_id = st.active_chat_id?;
+        let insp = self.inspector.read(cx);
+        let custom_photo = insp
+            .bot_avatar_custom_photo
+            .clone()
+            .or_else(|| insp.profile.avatar_path.clone());
+        let fab = insp
+            .active_fabushi_bot
+            .clone()
+            .or_else(|| st.active_fabushi_bot.clone());
+        Some(ProfileAvatarSnapshot {
+            chat_id,
+            title: st.chat_title.clone(),
+            initials: st.chat_avatar_initials.clone(),
+            avatar_url: st.chat_avatar_url.clone(),
+            active_fabushi_bot: fab,
+            is_bot: insp.profile.is_bot || st.is_bot_chat || st.active_fabushi_bot.is_some(),
+            is_group: st.is_effective_group_chat(),
+            group_member_tiles: st.group_member_tiles.clone(),
+            group_member_briefs: st.group_member_briefs.clone(),
+            bot_activity_state: st.bot_activity_state.clone(),
+            custom_photo,
+            style_flat: insp.bot_avatar_style_flat,
+            expression: insp.bot_avatar_expression,
+            avatar_color: if insp.profile.avatar_color != 0 {
+                insp.profile.avatar_color
+            } else {
+                st.chat_avatar_color
+            },
+        })
+    }
+
+    /// Immediately cancels any active floating profile panel & avatar-flight animation (e.g. on chat switch).
+    pub fn cancel_floating_profile_card_immediately(&mut self, cx: &mut Context<Self>) {
+        self.bot_fusion.profile_card_motion.cancel();
+        self.stage.update(cx, |st, scx| {
+            if st.profile_popover_open || st.profile_avatar_transition_hidden {
+                st.profile_popover_open = false;
+                st.profile_avatar_transition_hidden = false;
+                scx.notify();
+            }
+        });
+        self.inspector.update(cx, |insp, icx| {
+            if insp.floating_card_mode || insp.floating_hero_avatar_hidden {
+                insp.close_openbot_popovers();
+                insp.blur_bot_input();
+                insp.close();
+                icx.notify();
+            }
+        });
+        cx.notify();
+    }
+
+    fn spawn_profile_card_motion_ticker(&self, generation: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            loop {
+                app.background_executor()
+                    .timer(std::time::Duration::from_millis(16))
+                    .await;
+                let keep_going = weak
+                    .update(app, |shell, cx| {
+                        if shell.bot_fusion.profile_card_motion.generation != generation {
+                            return false;
+                        }
+                        let settled = shell
+                            .bot_fusion
+                            .profile_card_motion
+                            .finish_if_due(std::time::Instant::now());
+                        if settled {
+                            match shell.bot_fusion.profile_card_motion.phase {
+                                ProfileCardMotionPhase::Open => {
+                                    shell.inspector.update(cx, |insp, icx| {
+                                        if insp.floating_hero_avatar_hidden {
+                                            insp.floating_hero_avatar_hidden = false;
+                                            icx.notify();
+                                        }
+                                    });
+                                }
+                                ProfileCardMotionPhase::Closed => {
+                                    shell.stage.update(cx, |st, scx| {
+                                        if st.profile_avatar_transition_hidden {
+                                            st.profile_avatar_transition_hidden = false;
+                                            scx.notify();
+                                        }
+                                    });
+                                }
+                                _ => {}
+                            }
+                            cx.notify();
+                            return false;
+                        }
+                        cx.notify();
+                        shell.bot_fusion.profile_card_motion.is_animating()
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Opens or closes the right-edge docked Assistant / Peer Profile panel with a smooth
+    /// shared-element avatar movement animation (center header <-> right-edge profile panel).
     pub fn set_floating_profile_card_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
         if open {
             self.blur_side_terminals(cx);
             self.sync_bot_published_creations_to_inspector(cx);
             self.sync_side_browser_pane_from_workspace(cx);
+            let snapshot = self.capture_profile_avatar_snapshot(cx);
+            let animate = snapshot.is_some();
             self.inspector.update(cx, |insp, icx| {
                 insp.floating_card_mode = true;
                 insp.embedded_in_side_panel = false;
@@ -3877,10 +4205,13 @@ impl AppShell {
                 insp.openbot_subpage = None;
                 insp.bot_identity_editing = false;
                 insp.avatar_editor_open = false;
+                insp.hero_avatar_hovered = false;
+                insp.floating_hero_avatar_hidden = animate;
                 icx.notify();
             });
             self.stage.update(cx, |st, scx| {
                 st.profile_popover_open = true;
+                st.profile_avatar_transition_hidden = true;
                 st.side_chats_popover_open = false;
                 st.model_picker_open = false;
                 st.pinned_popover_open = false;
@@ -3891,23 +4222,215 @@ impl AppShell {
                 c.model_picker_open = false;
                 ccx.notify();
             });
+            if let Some(snap) = snapshot {
+                let gen_id = self.bot_fusion.profile_card_motion.begin_open(snap, now);
+                self.spawn_profile_card_motion_ticker(gen_id, cx);
+            } else {
+                self.bot_fusion.profile_card_motion.phase = ProfileCardMotionPhase::Open;
+                self.bot_fusion.profile_card_motion.start_progress = 1.0;
+            }
         } else {
-            self.stage.update(cx, |st, scx| {
-                if st.profile_popover_open {
-                    st.profile_popover_open = false;
-                    scx.notify();
-                }
-            });
+            let was_open = self.stage.read(cx).profile_popover_open
+                || self.inspector.read(cx).floating_card_mode
+                || matches!(
+                    self.bot_fusion.profile_card_motion.phase,
+                    ProfileCardMotionPhase::Opening | ProfileCardMotionPhase::Open
+                );
+            let fresh_snapshot = if was_open {
+                self.capture_profile_avatar_snapshot(cx)
+            } else {
+                None
+            };
             self.inspector.update(cx, |insp, icx| {
-                if insp.floating_card_mode {
+                if insp.floating_card_mode || insp.floating_hero_avatar_hidden {
                     insp.close_openbot_popovers();
                     insp.blur_bot_input();
                     insp.close();
                     icx.notify();
                 }
             });
+            let closing_gen = if was_open {
+                self.bot_fusion
+                    .profile_card_motion
+                    .begin_close(fresh_snapshot, now)
+            } else {
+                self.bot_fusion.profile_card_motion.cancel();
+                None
+            };
+            let keep_header_hidden = closing_gen.is_some();
+            self.stage.update(cx, |st, scx| {
+                let mut changed = false;
+                if st.profile_popover_open {
+                    st.profile_popover_open = false;
+                    changed = true;
+                }
+                if st.profile_avatar_transition_hidden != keep_header_hidden {
+                    st.profile_avatar_transition_hidden = keep_header_hidden;
+                    changed = true;
+                }
+                if changed {
+                    scx.notify();
+                }
+            });
+            if let Some(gen_id) = closing_gen {
+                self.spawn_profile_card_motion_ticker(gen_id, cx);
+            }
         }
         cx.notify();
+    }
+
+    /// Renders the single shared-element avatar flying between top-center and the right-edge profile panel.
+    pub fn render_flying_profile_avatar(
+        &self,
+        snap: &ProfileAvatarSnapshot,
+        size_px: f32,
+        pal: &TdesktopThemePalette,
+    ) -> AnyElement {
+        let is_dark = pal.mode.is_dark();
+        let ob = pal.openbot_palette();
+        if let Some(ref custom) = snap.custom_photo {
+            return div()
+                .w(px(size_px))
+                .h(px(size_px))
+                .rounded_full()
+                .overflow_hidden()
+                .border_1()
+                .border_color(ob.border_strong_hairline())
+                .child(
+                    img(custom.clone())
+                        .w(px(size_px))
+                        .h(px(size_px))
+                        .object_fit(ObjectFit::Cover),
+                )
+                .into_any_element();
+        }
+        if snap.is_group {
+            let (members, agents) =
+                crate::views::stage::openbot_stage_chrome::build_channel_avatar_inputs(
+                    snap.chat_id,
+                    (!snap.group_member_tiles.is_empty())
+                        .then_some(snap.group_member_tiles.as_slice()),
+                    &snap.group_member_briefs,
+                );
+            let img_url = snap.avatar_url.as_deref().filter(|u| !u.trim().is_empty());
+            return crate::components::avatar::render_channel_avatar(
+                &members,
+                &agents,
+                crate::components::avatar::ChannelAvatarLayout::Cluster,
+                None,
+                img_url,
+                false,
+                size_px,
+                None,
+                is_dark,
+                0.0,
+            )
+            .into_any_element();
+        }
+        if snap.is_bot {
+            let (mood, activity) =
+                crate::views::stage::openbot_stage_chrome::activity_str_to_openbot_mood(
+                    &snap.bot_activity_state,
+                );
+            if let Some(ref fab) = snap.active_fabushi_bot {
+                let (shape, hue, color_hex) =
+                    normalize_fabushi_plush_spec(&fab.avatar_shape, &fab.avatar_color);
+                if snap.style_flat
+                    || snap.expression != openbot_contracts::avatar::BloubExpression::Neutre
+                {
+                    let seed_base = if fab.agent_id.trim().is_empty() {
+                        format!("bot-{}", fab.bot_user_id)
+                    } else {
+                        fab.agent_id.clone()
+                    };
+                    let style = if snap.style_flat {
+                        openbot_contracts::avatar::AvatarStyle::Flat
+                    } else {
+                        openbot_contracts::avatar::AvatarStyle::Plush
+                    };
+                    let sh = shape.unwrap_or(openbot_contracts::avatar::BloubShape::Cercle);
+                    let seed = openbot_contracts::avatar::avatar_seed_for_face(
+                        &seed_base,
+                        sh,
+                        snap.expression,
+                        style,
+                    )
+                    .unwrap_or(seed_base);
+                    let mut props =
+                        crate::components::bloub_avatar::AgentAvatarProps::new(seed)
+                            .with_size(size_px)
+                            .with_mood(mood);
+                    props.shape_override = Some(sh);
+                    props.expression_override = Some(snap.expression);
+                    props.hue = hue;
+                    props.color = color_hex;
+                    props.activity = activity;
+                    props.dark_scheme = is_dark;
+                    return crate::components::bloub_avatar::render_agent_avatar(&props, None, 0.0)
+                        .into_any_element();
+                }
+                let seed = if fab.agent_id.trim().is_empty() {
+                    snap.title.as_str()
+                } else {
+                    fab.agent_id.as_str()
+                };
+                return crate::components::avatar::render_plush_bot_avatar(
+                    seed,
+                    shape,
+                    hue,
+                    color_hex.as_deref(),
+                    size_px,
+                    mood,
+                    activity,
+                )
+                .into_any_element();
+            }
+            let fallback_seed = format!("bot_{}_{}", snap.chat_id, snap.title);
+            return crate::components::avatar::render_plush_bot_avatar(
+                &fallback_seed,
+                None,
+                None,
+                None,
+                size_px,
+                mood,
+                activity,
+            )
+            .into_any_element();
+        }
+        let pid = snap.chat_id as i64;
+        let (grad_top, grad_bot) = pal.peer_avatar_gradient(pid);
+        let img_src = snap
+            .avatar_url
+            .as_deref()
+            .and_then(|u| crate::views::stage::rich_meta::resolve_image_source(u, None));
+        div()
+            .w(px(size_px))
+            .h(px(size_px))
+            .rounded_full()
+            .overflow_hidden()
+            .border_1()
+            .border_color(ob.border_strong_hairline())
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(rgb(grad_top), 0.0),
+                linear_color_stop(rgb(grad_bot), 1.0),
+            ))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when_some(img_src, |el, src| {
+                el.child(img(src).size_full().object_fit(ObjectFit::Cover))
+            })
+            .when(
+                snap.avatar_url.as_deref().map_or(true, |u| u.trim().is_empty()),
+                |el| {
+                    el.text_size(px((size_px * 0.34).clamp(14.0, 26.0)))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0xFFFFFF))
+                        .child(snap.initials.clone())
+                },
+            )
+            .into_any_element()
     }
 
     /// Reconciles external changes to `inspector.is_open` or `bot_fusion.companion_open`
@@ -4017,7 +4540,7 @@ impl AppShell {
             });
         }
         self.bot_fusion.side_panel.open_new_tab_page();
-        self.set_floating_profile_card_open(false, cx);
+        self.cancel_floating_profile_card_immediately(cx);
         self.sync_unified_side_panel_flags(cx);
         cx.notify();
     }
@@ -4035,7 +4558,7 @@ impl AppShell {
         let is_zh = self.active_lang_id().starts_with("zh");
         let cwd = resolve_user_home_dir();
         let tab_id = self.bot_fusion.side_panel.open_custom_tab(kind, is_zh, cwd);
-        self.set_floating_profile_card_open(false, cx);
+        self.cancel_floating_profile_card_immediately(cx);
         self.composer.update(cx, |c, ccx| {
             c.is_input_focused = false;
             ccx.notify();
@@ -4064,7 +4587,7 @@ impl AppShell {
             });
         }
         self.bot_fusion.side_panel.select_custom_tab(&id);
-        self.set_floating_profile_card_open(false, cx);
+        self.cancel_floating_profile_card_immediately(cx);
         let is_term = self
             .bot_fusion
             .side_panel
@@ -4568,7 +5091,7 @@ impl AppShell {
     ) {
         self.blur_side_terminals(cx);
         self.bot_fusion.side_panel.open_pane(pane);
-        self.set_floating_profile_card_open(false, cx);
+        self.cancel_floating_profile_card_immediately(cx);
         if pane == SidePanelPaneKind::Browser {
             let bw = self.ensure_browser_workspace_background(cx);
             let show_live = self.bot_fusion.side_panel.browser_page_tabs_shown
@@ -4747,7 +5270,7 @@ impl AppShell {
 
     /// Switches full-view main canvas from Bot chat back to the active workspace tab while staying in Full View.
     pub fn switch_full_view_to_tabs(&mut self, cx: &mut Context<Self>) {
-        self.set_floating_profile_card_open(false, cx);
+        self.cancel_floating_profile_card_immediately(cx);
         self.bot_fusion.side_panel.switch_full_view_to_tabs();
         if let Some(tid) = self
             .bot_fusion
@@ -4782,12 +5305,12 @@ impl AppShell {
         if !self.bot_fusion.side_panel.state.open {
             self.bot_fusion.side_panel.open_new_tab_page();
             self.bot_fusion.side_panel.enter_full_view();
-            self.set_floating_profile_card_open(false, cx);
+            self.cancel_floating_profile_card_immediately(cx);
         } else if self.bot_fusion.side_panel.state.maximized {
             self.bot_fusion.side_panel.exit_full_view();
         } else {
             self.bot_fusion.side_panel.enter_full_view();
-            self.set_floating_profile_card_open(false, cx);
+            self.cancel_floating_profile_card_immediately(cx);
         }
         self.sync_unified_side_panel_flags(cx);
         cx.notify();
@@ -4936,6 +5459,12 @@ impl AppShell {
             }
             OpenBotInspectorAction::UpdateChatInfo { title, about } => {
                 if let Some(cid) = active_chat {
+                    self.bot_browser
+                        .group_orchestrator
+                        .configs
+                        .entry(cid)
+                        .or_default()
+                        .instructions = about.clone();
                     self.stage.update(cx, |st, scx| {
                         if st.active_chat_id == Some(cid) {
                             st.chat_title = title.clone();
@@ -4979,6 +5508,30 @@ impl AppShell {
                 member_name,
             } => {
                 if let Some(cid) = active_chat {
+                    self.session_sync.channel_lead_by_chat.insert(cid, user_id);
+                    self.bot_browser
+                        .group_orchestrator
+                        .configs
+                        .entry(cid)
+                        .or_default()
+                        .lead_user_id = Some(user_id);
+                    if let Some(rc) = self.session_sync.rich_chats_by_id.get_mut(&cid) {
+                        rc.lead_user_id = Some(user_id);
+                    }
+                    if let Some(mems) = self.session_sync.chat_members_by_chat.get_mut(&cid) {
+                        for m in mems.iter_mut() {
+                            if m.user_id == user_id {
+                                m.role = "admin".to_string();
+                                m.admin_title = Some("Lead".to_string());
+                            } else if m
+                                .admin_title
+                                .as_deref()
+                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("lead"))
+                            {
+                                m.admin_title = None;
+                            }
+                        }
+                    }
                     if let Some(fence) = self.capture_client_fence() {
                         let lang_owned = lang.clone();
                         let name_owned = member_name.clone();
@@ -5084,6 +5637,9 @@ impl AppShell {
                     scx.notify();
                 });
                 if let Some(cid) = active_chat {
+                    if self.is_group_chat_by_id(cid, cx) {
+                        self.record_group_context_reset(cid, cx);
+                    }
                     self.show_chat_toast(
                         cid,
                         tr_str(&lang, "已开启新对话", "Started new conversation").to_string(),
@@ -5200,6 +5756,12 @@ impl AppShell {
             }
             OpenBotInspectorAction::SetChannelBrowserPolicy(policy) => {
                 if let Some(cid) = active_chat {
+                    self.bot_browser
+                        .group_orchestrator
+                        .configs
+                        .entry(cid)
+                        .or_default()
+                        .browser_policy = policy.clone();
                     self.show_chat_toast(
                         cid,
                         format!("{}: {policy}", tr_str(&lang, "浏览器权限", "Browser access")),
@@ -5214,6 +5776,12 @@ impl AppShell {
                     st_cx.notify();
                 });
                 if let Some(cid) = active_chat {
+                    self.bot_browser
+                        .group_orchestrator
+                        .configs
+                        .entry(cid)
+                        .or_default()
+                        .isolated = isolated;
                     self.show_chat_toast(
                         cid,
                         if isolated {
@@ -5242,15 +5810,18 @@ impl AppShell {
             }
             OpenBotInspectorAction::OpenBrowserPreview { session_id } => {
                 if self.inspector.read(cx).floating_card_mode {
-                    self.set_floating_profile_card_open(false, cx);
+                    self.cancel_floating_profile_card_immediately(cx);
                 }
                 self.open_browser_live_preview_in_side_panel(session_id.as_deref(), None, cx);
             }
             OpenBotInspectorAction::OpenBuiltInBrowser { session_id } => {
                 if self.inspector.read(cx).floating_card_mode {
-                    self.set_floating_profile_card_open(false, cx);
+                    self.cancel_floating_profile_card_immediately(cx);
                 }
                 self.open_browser_full_view_for_tab(session_id.as_deref(), cx);
+            }
+            OpenBotInspectorAction::CloseFloatingProfileCard => {
+                self.set_floating_profile_card_open(false, cx);
             }
             OpenBotInspectorAction::NotifyStatus(msg) => {
                 if let Some(cid) = active_chat {

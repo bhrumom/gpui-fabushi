@@ -292,6 +292,30 @@ impl AppShell {
                             match add_res {
                                 Ok(_) => {
                                     if let Some(ref mems) = refreshed_members {
+                                        shell
+                                            .session_sync
+                                            .chat_members_by_chat
+                                            .insert(cid, mems.clone());
+                                        if let Some(lead_uid) = mems.iter().find_map(|m| {
+                                            m.admin_title
+                                                .as_deref()
+                                                .is_some_and(|t| {
+                                                    t.trim().eq_ignore_ascii_case("lead")
+                                                })
+                                                .then_some(m.user_id)
+                                        }) {
+                                            shell
+                                                .session_sync
+                                                .channel_lead_by_chat
+                                                .insert(cid, lead_uid);
+                                            shell
+                                                .bot_browser
+                                                .group_orchestrator
+                                                .configs
+                                                .entry(cid)
+                                                .or_default()
+                                                .lead_user_id = Some(lead_uid);
+                                        }
                                         let mut mapped = map_chat_members_to_inspector(
                                             mems,
                                             &shell.session_sync.contacts_list,
@@ -326,7 +350,9 @@ impl AppShell {
                                                 item.color =
                                                     TdesktopThemePalette::bot_hue_colors(hue, is_dark)
                                                         .0;
-                                                item.role = "AI Bot".to_string();
+                                                if !item.role.eq_ignore_ascii_case("Lead") {
+                                                    item.role = "AI Bot".to_string();
+                                                }
                                                 item.is_online = true;
                                             }
                                         }
@@ -778,6 +804,100 @@ impl AppShell {
         cx.notify();
     }
 
+    /// Propagates a bot's updated display name, title, description, and avatar visuals
+    /// immediately to cached `rich_chats_by_id`, `ChatSidebar` dialog rows, active `ConversationStage`,
+    /// and `ContextInspector` so closing the profile card animates with the newly saved avatar/name.
+    pub fn apply_fabushi_bot_identity_to_views(
+        &mut self,
+        bot: &gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto,
+        cx: &mut Context<Self>,
+    ) {
+        let bot_uid = bot.bot_user_id.max(0) as u64;
+        let display_name = bot.display_name.trim();
+        let mut affected_cids: Vec<u64> = Vec::new();
+        if let Some(cid) = bot.companion_chat_id.filter(|&c| c > 0) {
+            affected_cids.push(cid as u64);
+        }
+        if bot_uid > 0 {
+            for (&cid, &peer_uid) in &self.session_sync.chat_peer_user_ids {
+                if peer_uid == bot_uid {
+                    let is_direct = self
+                        .session_sync
+                        .rich_chats_by_id
+                        .get(&cid)
+                        .map(|rc| !rc.is_group && !rc.is_channel && !matches!(rc.chat_type, 1 | 2 | 3))
+                        .unwrap_or(true);
+                    if is_direct && !affected_cids.contains(&cid) {
+                        affected_cids.push(cid);
+                    }
+                }
+            }
+            for (&cid, rc) in &self.session_sync.rich_chats_by_id {
+                if rc.is_bot && rc.peer_user_id == Some(bot_uid) && !affected_cids.contains(&cid) {
+                    affected_cids.push(cid);
+                }
+            }
+        }
+        if !display_name.is_empty() {
+            for &cid in &affected_cids {
+                if let Some(rc) = self.session_sync.rich_chats_by_id.get_mut(&cid) {
+                    rc.title = display_name.to_string();
+                }
+            }
+            let init: String = display_name
+                .split_whitespace()
+                .filter_map(|w| w.chars().next())
+                .take(2)
+                .collect::<String>()
+                .to_uppercase();
+            let avatar_initials = if init.is_empty() {
+                display_name.chars().take(2).collect::<String>().to_uppercase()
+            } else {
+                init
+            };
+            let avatar_initials = if avatar_initials.is_empty() {
+                "AI".to_string()
+            } else {
+                avatar_initials
+            };
+            let avatar_rgb = crate::components::avatar::parse_fabushi_hex_color(&bot.avatar_color);
+            self.sidebar.update(cx, |sb, sbcx| {
+                let mut changed = false;
+                for dlg in &mut sb.dialogs {
+                    if affected_cids.contains(&dlg.id) {
+                        dlg.peer_name = display_name.to_string();
+                        dlg.avatar_initials = avatar_initials.clone();
+                        if let Some(rgb) = avatar_rgb {
+                            dlg.avatar_color = rgb;
+                        }
+                        changed = true;
+                    }
+                }
+                if changed {
+                    sbcx.notify();
+                }
+            });
+            let active_chat_matches = self
+                .stage
+                .read(cx)
+                .active_chat_id
+                .is_some_and(|cid| affected_cids.contains(&cid))
+                || self
+                    .stage
+                    .read(cx)
+                    .active_fabushi_bot
+                    .as_ref()
+                    .is_some_and(|b| b.bot_user_id == bot.bot_user_id);
+            if active_chat_matches {
+                self.stage.update(cx, |st, stcx| {
+                    st.chat_title = display_name.to_string();
+                    stcx.notify();
+                });
+            }
+        }
+        self.sync_fabushi_bots_to_views(cx);
+    }
+
     /// Patches a Fabushi Bot's live backend configuration (model, thinking effort, persona, etc.)
     /// with session fencing and full state synchronization across Inspector, Stage, and bot caches.
     pub(crate) fn patch_fabushi_bot_from_ui(
@@ -787,6 +907,66 @@ impl AppShell {
         target_cid: Option<u64>,
         cx: &mut Context<Self>,
     ) {
+        let mut optimistic_bot: Option<gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto> =
+            None;
+        let has_identity_change = req.display_name.is_some()
+            || req.title.is_some()
+            || req.description.is_some()
+            || req.avatar_shape.is_some()
+            || req.avatar_color.is_some();
+        if has_identity_change {
+            if let Some(slot) = self
+                .miniapps
+                .fabushi_bots
+                .iter_mut()
+                .find(|b| b.bot_user_id.max(0) as u64 == bot_id)
+            {
+                if let Some(ref name) = req.display_name {
+                    if !name.trim().is_empty() {
+                        slot.display_name = name.trim().to_string();
+                    }
+                }
+                if let Some(ref title) = req.title {
+                    slot.title = title.clone();
+                }
+                if let Some(ref desc) = req.description {
+                    slot.description = desc.clone();
+                }
+                if let Some(ref shape) = req.avatar_shape {
+                    slot.avatar_shape = shape.clone();
+                }
+                if let Some(ref color) = req.avatar_color {
+                    slot.avatar_color = color.clone();
+                }
+                optimistic_bot = Some(slot.clone());
+            } else if let Some(mut cur) = self.inspector.read(cx).active_fabushi_bot.clone() {
+                if cur.bot_user_id.max(0) as u64 == bot_id {
+                    if let Some(ref name) = req.display_name {
+                        if !name.trim().is_empty() {
+                            cur.display_name = name.trim().to_string();
+                        }
+                    }
+                    if let Some(ref title) = req.title {
+                        cur.title = title.clone();
+                    }
+                    if let Some(ref desc) = req.description {
+                        cur.description = desc.clone();
+                    }
+                    if let Some(ref shape) = req.avatar_shape {
+                        cur.avatar_shape = shape.clone();
+                    }
+                    if let Some(ref color) = req.avatar_color {
+                        cur.avatar_color = color.clone();
+                    }
+                    self.miniapps.fabushi_bots.push(cur.clone());
+                    optimistic_bot = Some(cur);
+                }
+            }
+            if let Some(ref bot) = optimistic_bot {
+                self.apply_fabushi_bot_identity_to_views(bot, cx);
+            }
+        }
+
         let Some(fence) = self.capture_client_fence() else {
             return;
         };
@@ -854,7 +1034,7 @@ impl AppShell {
                                 });
                             }
                         }
-                        shell.sync_fabushi_bots_to_views(cx);
+                        shell.apply_fabushi_bot_identity_to_views(&updated, cx);
                         shell.refresh_miniapps_catalog(None, cx);
                         let msg = tr_str(
                             &lang_owned,

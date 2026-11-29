@@ -16548,6 +16548,43 @@ fn test_m5_r11_identity_switch_seq_decoupling_and_cross_route_deletes() {
     run_in_headless_subprocess("test_m5_r11_identity_switch_seq_decoupling_and_cross_route_deletes");
 }
 
+// One-shot gates for writes and captured stale responses in T11-01/T11-06a.
+#[derive(Default)]
+struct R11Gate(std::sync::atomic::AtomicU8);
+
+impl R11Gate {
+    const IDLE: u8 = 0;
+    const ARMED: u8 = 1;
+    const HELD: u8 = 2;
+    const RELEASED: u8 = 3;
+
+    fn arm(&self) {
+        assert_eq!(self.0.swap(Self::ARMED, Ordering::SeqCst), Self::IDLE);
+    }
+
+    fn reached(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == Self::HELD
+    }
+
+    fn release(&self) {
+        assert_eq!(self.0.swap(Self::RELEASED, Ordering::SeqCst), Self::HELD);
+    }
+
+    async fn hold_if_armed(&self) {
+        if self.0.compare_exchange(
+            Self::ARMED, Self::HELD, Ordering::SeqCst, Ordering::SeqCst
+        ).is_ok() {
+            tokio::time::timeout(Duration::from_secs(12), async {
+                while self.reached() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("R11 request gate was not released");
+        }
+    }
+}
+
 struct R11MockState {
     alice_id: String,
     bot_a_id: String,
@@ -16595,6 +16632,10 @@ struct R11MockState {
 
     // Deterministic delay knobs & atomic counters
     identities_get_received: std::sync::atomic::AtomicUsize,
+    t11_profile_write: R11Gate,
+    t11_profile_stale_response: R11Gate,
+    t11_comment_delete: R11Gate,
+    t11_detail_stale_response: R11Gate,
     actor_patch_pre_delays_by_name: std::sync::Mutex<std::collections::HashMap<String, u64>>,
     actor_patch_received: std::sync::atomic::AtomicUsize,
     actor_patch_completed: std::sync::atomic::AtomicUsize,
@@ -16925,6 +16966,10 @@ fn spawn_r11_server(
         deleted_comments: std::sync::Mutex::new(std::collections::HashSet::new()),
         comment_updated_ts: AtomicI64::new(1_750_000_000_000),
         identities_get_received: AtomicUsize::new(0),
+        t11_profile_write: R11Gate::default(),
+        t11_profile_stale_response: R11Gate::default(),
+        t11_comment_delete: R11Gate::default(),
+        t11_detail_stale_response: R11Gate::default(),
         actor_patch_pre_delays_by_name: std::sync::Mutex::new(std::collections::HashMap::new()),
         actor_patch_received: AtomicUsize::new(0),
         actor_patch_completed: AtomicUsize::new(0),
@@ -17332,6 +17377,9 @@ fn spawn_r11_server(
                             total_comments: 0,
                         }
                     };
+                    if pid == st.p_part2 && resp.comments.iter().any(|c| c.comment_id == st.c_leaf) {
+                        st.t11_detail_stale_response.hold_if_armed().await;
+                    }
                     let post = st.detail_get_post_delay_ms.swap(0, Ordering::SeqCst);
                     if post > 0 {
                         tokio::time::sleep(Duration::from_millis(post)).await;
@@ -17393,6 +17441,9 @@ fn spawn_r11_server(
                         .trim_start_matches("/api/v1/community/comments/")
                         .to_string();
                     st.delete_comment_received.fetch_add(1, Ordering::SeqCst);
+                    if cid == st.c_leaf {
+                        st.t11_comment_delete.hold_if_armed().await;
+                    }
                     let pre = st.delete_comment_pre_delay_ms.swap(0, Ordering::SeqCst);
                     if pre > 0 {
                         tokio::time::sleep(Duration::from_millis(pre)).await;
@@ -17430,6 +17481,9 @@ fn spawn_r11_server(
                         recent_comments,
                         moderated_communities: Vec::new(),
                     };
+                    if aid == st.bot_a_id && resp.actor.display_name == "Bot V1" {
+                        st.t11_profile_stale_response.hold_if_armed().await;
+                    }
                     let post = st.profile_get_post_delay_ms.swap(0, Ordering::SeqCst);
                     if post > 0 {
                         tokio::time::sleep(Duration::from_millis(post)).await;
@@ -17443,6 +17497,9 @@ fn spawn_r11_server(
                     let req: UpdateCommunityActorRequest =
                         serde_json::from_slice(body_bytes).expect("r11 patch actor");
                     st.actor_patch_received.fetch_add(1, Ordering::SeqCst);
+                    if aid == st.bot_a_id && req.display_name.as_deref() == Some("Bot V2") {
+                        st.t11_profile_write.hold_if_armed().await;
+                    }
                     let pre = req
                         .display_name
                         .as_deref()
@@ -17661,11 +17718,8 @@ async fn run_r11_t01_to_t03(
     let ap_done1 = srv.actor_patch_completed.load(Ordering::SeqCst);
     let pg_rx1 = srv.profile_get_received.load(Ordering::SeqCst);
     let pg_done1 = srv.profile_get_completed.load(Ordering::SeqCst);
-    srv.actor_patch_pre_delays_by_name
-        .lock()
-        .unwrap()
-        .insert("Bot V2".to_string(), 180);
-    srv.profile_get_post_delay_ms.store(380, Ordering::SeqCst);
+    srv.t11_profile_write.arm();
+    srv.t11_profile_stale_response.arm();
     let _ = cw.update(app, |w, cx| {
         let a = w.state.actor_profile.as_ref().unwrap().actor.clone();
         w.open_edit_profile_modal(a, cx);
@@ -17674,7 +17728,8 @@ async fn run_r11_t01_to_t03(
     });
     assert!(
         pump_until(app, Duration::from_secs(4), |_| {
-            srv.actor_patch_received.load(Ordering::SeqCst) > ap_rx1
+            srv.t11_profile_write.reached()
+                && srv.actor_patch_received.load(Ordering::SeqCst) > ap_rx1
         })
         .await,
         "T11-01: PATCH /actors/b:911002 must arrive in pre-commit delay"
@@ -17685,11 +17740,22 @@ async fn run_r11_t01_to_t03(
     assert!(
         pump_until(app, Duration::from_secs(4), |cx| {
             cw.read(cx).state.profile_loading
+                && srv.t11_profile_stale_response.reached()
                 && srv.profile_get_received.load(Ordering::SeqCst) > pg_rx1
         })
         .await,
         "T11-01: switch_active_actor GET #1 must read stale Bot V1 while profile_loading"
     );
+    srv.t11_profile_write.release();
+    assert!(
+        pump_until(app, Duration::from_secs(4), |_| {
+            srv.actor_patch_completed.load(Ordering::SeqCst) > ap_done1
+                && srv.profile_get_received.load(Ordering::SeqCst) >= pg_rx1 + 2
+        })
+        .await,
+        "T11-01: PATCH must commit and trigger GET #2 while the stale response is held"
+    );
+    srv.t11_profile_stale_response.release();
     assert!(
         pump_until(app, Duration::from_secs(5), |cx| {
             let st = &cw.read(cx).state;
@@ -18885,8 +18951,8 @@ async fn run_r11_t05_to_t06(
     let dc_done6a = srv.delete_comment_completed.load(Ordering::SeqCst);
     let dg_rx6a = srv.detail_get_received.load(Ordering::SeqCst);
     let dg_done6a = srv.detail_get_completed.load(Ordering::SeqCst);
-    srv.delete_comment_pre_delay_ms.store(140, Ordering::SeqCst);
-    srv.detail_get_post_delay_ms.store(360, Ordering::SeqCst);
+    srv.t11_comment_delete.arm();
+    srv.t11_detail_stale_response.arm();
     let _ = cw.update(app, |w, cx| {
         // Cold ActorProfile: detail_post is None (so old pre-captured reload_pid was None!)
         w.state.detail_post = None;
@@ -18894,7 +18960,8 @@ async fn run_r11_t05_to_t06(
     });
     assert!(
         pump_until(app, Duration::from_secs(4), |_| {
-            srv.delete_comment_received.load(Ordering::SeqCst) > dc_rx6a
+            srv.t11_comment_delete.reached()
+                && srv.delete_comment_received.load(Ordering::SeqCst) > dc_rx6a
         })
         .await
     );
@@ -18904,11 +18971,22 @@ async fn run_r11_t05_to_t06(
     assert!(
         pump_until(app, Duration::from_secs(4), |cx| {
             cw.read(cx).state.detail_loading
+                && srv.t11_detail_stale_response.reached()
                 && srv.detail_get_received.load(Ordering::SeqCst) > dg_rx6a
         })
         .await,
         "T11-06a: GET #1 must read pre-delete c_leaf while detail_loading"
     );
+    srv.t11_comment_delete.release();
+    assert!(
+        pump_until(app, Duration::from_secs(4), |_| {
+            srv.delete_comment_completed.load(Ordering::SeqCst) > dc_done6a
+                && srv.detail_get_received.load(Ordering::SeqCst) >= dg_rx6a + 2
+        })
+        .await,
+        "T11-06a: DELETE must commit and trigger GET #2 while the stale response is held"
+    );
+    srv.t11_detail_stale_response.release();
     assert!(
         pump_until(app, Duration::from_secs(5), |cx| {
             let st = &cw.read(cx).state;

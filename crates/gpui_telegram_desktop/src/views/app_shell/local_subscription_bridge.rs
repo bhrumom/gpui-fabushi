@@ -229,6 +229,89 @@ pub fn openbot_provider_accounts_dir() -> Option<PathBuf> {
     })
 }
 
+/// Resolves the default OpenBot runtime data directory (`<app_config>/openbot`).
+pub fn openbot_runtime_data_dir_default() -> Option<PathBuf> {
+    openbot_provider_accounts_dir().and_then(|p| p.parent().map(PathBuf::from))
+}
+
+/// Maps an isolated multi-account ID (`codex_acct:<slot>`, `claude_acct:<slot>`,
+/// `grok_acct:<slot>`, `antigravity_acct:<slot>`, `gemini_acct:<slot>`) to its isolated home dir.
+/// Returns `None` for non-isolated IDs, read-only external OpenBot mirrors (`openbot_*`), or
+/// unsafe path segments.
+pub fn isolated_slot_dir_for_account_id(account_id: &str) -> Option<PathBuf> {
+    let (prefix, slot) = account_id.trim().split_once(':')?;
+    let provider = match prefix {
+        "codex_acct" => "codex",
+        "claude_acct" => "claude",
+        "grok_acct" => "grok",
+        "antigravity_acct" => "antigravity",
+        "gemini_acct" => "gemini",
+        _ => return None,
+    };
+    let slot = slot.trim();
+    if slot.is_empty()
+        || slot.starts_with("openbot_")
+        || slot.contains('/')
+        || slot.contains('\\')
+        || slot.contains("..")
+    {
+        return None;
+    }
+    Some(openbot_provider_accounts_dir()?.join(provider).join(slot))
+}
+
+/// Allocates a new isolated multi-account slot (`a<16hex>`) under
+/// `<openbot_provider_accounts_dir()>/<provider>/<slot>/` (matching OpenBot `ProviderAccountStore`).
+/// Returns `(account_id, slot_name, slot_dir)`.
+pub fn allocate_isolated_account_slot(provider_key: &str) -> Result<(String, String, PathBuf), String> {
+    let provider = match provider_key.trim().to_ascii_lowercase().as_str() {
+        "codex" | "codex_chatgpt" | "chatgpt" => "codex",
+        "claude" | "claude_code" => "claude",
+        "grok" | "grok_supergrok" => "grok",
+        "antigravity" => "antigravity",
+        "gemini" | "gemini_code_assist" => "gemini",
+        other => {
+            return Err(format!(
+                "Provider '{other}' does not support isolated multi-account slots"
+            ))
+        }
+    };
+    let root = openbot_provider_accounts_dir()
+        .ok_or_else(|| "无法定位多账号存储目录".to_string())?;
+    let provider_root = root.join(provider);
+    std::fs::create_dir_all(&provider_root)
+        .map_err(|e| format!("创建账号目录失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(&provider_root, std::fs::Permissions::from_mode(0o700));
+    }
+    let hex16 = &uuid::Uuid::new_v4().simple().to_string()[..16];
+    let slot = format!("a{hex16}");
+    let slot_dir = provider_root.join(&slot);
+    std::fs::create_dir_all(&slot_dir)
+        .map_err(|e| format!("创建隔离账号槽位失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&slot_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok((format!("{provider}_acct:{slot}"), slot, slot_dir))
+}
+
+/// Deletes an app-managed isolated multi-account directory (`*_acct:<slot>`).
+pub fn remove_isolated_account_slot(account_id: &str) -> Result<bool, String> {
+    let Some(dir) = isolated_slot_dir_for_account_id(account_id) else {
+        return Ok(false);
+    };
+    if !dir.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_dir_all(&dir).map_err(|e| format!("删除隔离账号目录失败: {e}"))?;
+    Ok(true)
+}
+
 /// Runs read-only discovery of canonical OpenBot-native local AI credentials on this desktop machine
 /// (NO third-party `~/.config/magpie` scraping, NO `~/.config/gcloud` Vertex ADC, NO cloud sync).
 pub fn discover_local_subscriptions_for_server(_server_base_url: &str) -> Vec<ClientSubscriptionSyncItem> {
@@ -241,6 +324,22 @@ pub fn sync_item_to_account_dto(
     active_provider: Option<&str>,
 ) -> SubscriptionAccountDto {
     sync_item_to_account_dto_with_health(item, active_provider, None)
+}
+
+fn is_claude_cli_or_refreshable_account(item: &ClientSubscriptionSyncItem) -> bool {
+    let acc = &item.account;
+    if acc.kind != SubscriptionKind::ClaudeCode {
+        return false;
+    }
+    let has_hdr = |key: &str, expected: &str| {
+        acc.headers
+            .get(key)
+            .or_else(|| item.raw_headers.get(key))
+            .is_some_and(|v| v == expected)
+    };
+    has_hdr("x-claude-has-refresh-token", "true")
+        || has_hdr("x-claude-cli-verified", "true")
+        || has_hdr("x-claude-auth-source", "api_key_helper")
 }
 
 /// Converts a client-discovered `ClientSubscriptionSyncItem` into a UI `SubscriptionAccountDto`,
@@ -271,17 +370,20 @@ pub fn sync_item_to_account_dto_with_health(
     }
 
     let now_ms = Utc::now().timestamp_millis();
+    let claude_cli_refreshable = is_claude_cli_or_refreshable_account(item);
     let (mut usable, mut unavailable_code, mut unavailable_reason) = health
         .map(|h| (h.usable, h.error_code.clone(), h.reason.clone()))
         .unwrap_or((true, None, None));
     if usable {
-        let non_refreshable =
-            acc.kind != SubscriptionKind::GoogleVertex && acc.kind != SubscriptionKind::CodexChatGpt;
+        let non_refreshable = acc.kind != SubscriptionKind::GoogleVertex
+            && acc.kind != SubscriptionKind::CodexChatGpt
+            && !claude_cli_refreshable;
         if non_refreshable && acc.expires_at_ms.is_some_and(|exp| exp <= now_ms) {
             usable = false;
             unavailable_code = Some("token_expired".to_string());
             unavailable_reason = Some("登录凭据已过期，请点击「重新登录」".to_string());
         } else if !acc.active
+            && !claude_cli_refreshable
             && item.vertex_adc.is_none()
             && item.codex_oauth.is_none()
             && item
@@ -306,7 +408,8 @@ pub fn sync_item_to_account_dto_with_health(
 
     SubscriptionAccountDto {
         id: acc.id.clone(),
-        account_id: acc.account_id.clone().or_else(|| acc.email.clone()),
+        email: acc.email.clone(),
+        account_id: acc.account_id.clone(),
         kind: acc.kind.as_str().to_string(),
         label: acc.label.clone(),
         plan: acc.plan.clone(),
@@ -506,6 +609,63 @@ async fn verify_single_discovered_subscription(
                 )
             }
         }
+        SubscriptionKind::ClaudeCode => {
+            if is_claude_cli_or_refreshable_account(item) {
+                return LocalSubscriptionHealth::usable();
+            }
+            let tok = item
+                .access_token
+                .as_deref()
+                .or(acc.access_token.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(t) = tok else {
+                return LocalSubscriptionHealth::unavailable(
+                    "missing_credentials",
+                    "未检测到 Claude 登录凭据，请点击「重新登录」",
+                );
+            };
+            if acc.expires_at_ms.is_some_and(|exp| exp <= now_ms) {
+                return LocalSubscriptionHealth::unavailable(
+                    "token_expired",
+                    "Claude 登录凭据已过期，请点击「重新登录」",
+                );
+            }
+            // Claude OAuth access tokens (`sk-ant-oat*`) are managed by Claude CLI / OAuth beta
+            // headers; do not falsely reject them via plain `/v1/models` API-key probes.
+            if t.starts_with("sk-ant-oat") {
+                return LocalSubscriptionHealth::usable();
+            }
+            if !offline_test {
+                if let Some(base_url) = acc
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let probe_url = format!("{}/models", base_url.trim_end_matches('/'));
+                    let req = http
+                        .get(&probe_url)
+                        .header("anthropic-version", "2023-06-01")
+                        .header("x-api-key", t);
+                    if let Ok(Ok(resp)) =
+                        tokio::time::timeout(Duration::from_secs(5), req.send()).await
+                    {
+                        let status = resp.status();
+                        if status == reqwest::StatusCode::UNAUTHORIZED
+                            || status == reqwest::StatusCode::FORBIDDEN
+                        {
+                            let msg = format!("HTTP {}", status.as_u16());
+                            return LocalSubscriptionHealth::unavailable(
+                                classify_provider_auth_error_code(&msg),
+                                format_provider_unavailable_reason(&acc.id, &msg),
+                            );
+                        }
+                    }
+                }
+            }
+            LocalSubscriptionHealth::usable()
+        }
         _ => {
             let tok = item
                 .access_token
@@ -560,32 +720,6 @@ async fn verify_single_discovered_subscription(
                             "本地代理服务未运行或无法连接",
                         ),
                     };
-                } else if !offline_test && acc.kind == SubscriptionKind::ClaudeCode {
-                    let probe_url = format!("{}/models", base_url.trim_end_matches('/'));
-                    let mut req = http
-                        .get(&probe_url)
-                        .header("anthropic-version", "2023-06-01");
-                    if let Some(t) = tok {
-                        if t.starts_with("sk-ant-oat") {
-                            req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {t}"));
-                        } else {
-                            req = req.header("x-api-key", t);
-                        }
-                    }
-                    if let Ok(Ok(resp)) =
-                        tokio::time::timeout(Duration::from_secs(5), req.send()).await
-                    {
-                        let status = resp.status();
-                        if status == reqwest::StatusCode::UNAUTHORIZED
-                            || status == reqwest::StatusCode::FORBIDDEN
-                        {
-                            let msg = format!("HTTP {}", status.as_u16());
-                            return LocalSubscriptionHealth::unavailable(
-                                classify_provider_auth_error_code(&msg),
-                                format_provider_unavailable_reason(&acc.id, &msg),
-                            );
-                        }
-                    }
                 }
             }
             LocalSubscriptionHealth::usable()
@@ -1696,11 +1830,42 @@ pub fn discover_all_local_subscriptions_in_home() -> Vec<ClientSubscriptionSyncI
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let accounts_dir = openbot_provider_accounts_dir();
-    discover_openbot_native_local_accounts_in_home(
+    let mut items = discover_openbot_native_local_accounts_in_home(
         &home,
         codex_override.as_deref(),
         accounts_dir.as_deref(),
-    )
+    );
+
+    // 1:1 OpenBot fallback: if Keychain / `.credentials.json` / `settings.json` did not yield
+    // a Claude Code sign-in, probe `<claude_bin> auth status --json` when the Claude CLI is
+    // present (managed copy, OpenBot copy, or system PATH).
+    let has_claude = items
+        .iter()
+        .any(|i| i.account.kind == SubscriptionKind::ClaudeCode);
+    if !has_claude && !cfg!(test) {
+        let data_dir = openbot_runtime_data_dir_default().unwrap_or_else(|| home.join(".openbot"));
+        if let Some(claude_bin) = openbot_runtime::find_provider_cli_executable(&data_dir, "claude")
+        {
+            if let Some(acc) = magpie_gateway::probe_claude_cli_auth_status(&claude_bin, None) {
+                let raw_headers = acc.headers.clone();
+                let available_models = default_models_for_subscription_kind(SubscriptionKind::ClaudeCode)
+                    .iter()
+                    .map(|m| (*m).to_string())
+                    .collect();
+                items.push(ClientSubscriptionSyncItem {
+                    access_token: acc.access_token.clone(),
+                    account: acc,
+                    raw_headers,
+                    vertex_adc: None,
+                    codex_oauth: None,
+                    region_id: None,
+                    available_models,
+                });
+            }
+        }
+    }
+
+    items
 }
 
 fn apply_unavailable_override_to_magpie_state(

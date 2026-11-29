@@ -1,5 +1,126 @@
 [
   {
+    "version": "2.0.26",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.26",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新贴边式助手资料页与共享头像飞行动画：点击聊天页顶部居中的 Bot 头像后，头像不再重复显示，而是以平滑缓动缩放动画从聊天页正中飞入贴靠右侧边缘的资料页顶部；点击资料页外部空白处、右上角关闭按钮或按 `Esc` 时，资料页优雅收起且 Bot 头像流畅飞回顶部居中位置。",
+            "Dot 风格悬浮编辑笔与独立头像/名称编辑弹窗：在助手资料页内，仅当鼠标悬停在 Bot 头像上时右下角浮现圆形编辑笔按钮，点击即弹出居中编辑弹窗，支持实时 88px 头像预览、带蓝色聚焦环的名称输入框、头衔与简介编辑、5 列圆角方形造型网格（含上传自定义图片）、表情眼神与主题色板选择，保存后立即同步更新聊天顶栏、侧边栏会话列表与资料页。",
+            "重构 Bot 资料页信息架构（OpenBot 内容与逻辑 × Muse 三栏分类布局 × Dot 极简视觉）：彻底移除资料页中的内置浏览器预览卡片；采用 Muse 三图标分段标签（自动化与动态 / 权限与安全 / 人设与记忆），完整集成 OpenBot 定时任务、近期步骤与工作流、远程电脑、用量、应用连接器、权限级别分段切换与提权二次确认守卫（仅工作区 / 先询问 / 完全访问）、Computer Use 与本地脚本开关、助手与备用模型、文件夹权限、高级与会话清理，以及 Muse 双列渐变卡（人设与指令 / 记忆）、技能与 MCP、数据表和文件媒体。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Edge-docked Bot Profile Panel with shared-element avatar flight animation: clicking the centered Bot avatar smoothly animates and scales it (`50px -> 76px`) from top-center of the chat stage into a right-edge docked profile panel with zero duplicate avatars; clicking outside, pressing `×`, or pressing `Esc` dismisses the panel and animates the avatar smoothly back to top-center.",
+            "Dot-style hover-only edit pencil & centered Bot Avatar/Name edit modal: hovering the Bot avatar inside the profile panel reveals the bottom-right edit pencil badge; clicking opens a centered Dot-style modal with an 88px live preview, focused pill Name input, Title/Description fields, 5-column rounded-square shape picker (with custom photo upload), eyes & color palettes, and instant cross-view propagation upon saving.",
+            "Redesigned Bot Profile combining OpenBot logic, Muse 3-tab categorization, and Dot visual craft (built-in browser preview removed): organized across three Muse icon tabs (Routines & Activity / Permissions & Model / Identity, Persona & Memory) featuring inline OpenBot routines, workflows, usage, devices, apps, 3-level Permissions (`Workspace` / `Ask first` / `Full`) with widening confirmation guard, Computer Use & Local Scripts toggles, Agent & Backup Models, Folders, Advanced/Session controls, Muse 2-column gradient Persona & Memory cards, Skills & MCP, Data Tables, and Shared Media."
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "version": "2.0.25",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.25",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面对齐 OpenBot 服务商发现与运行时更新体系：支持读取 macOS 登录 Shell 完整 `$PATH`、Homebrew/nvm/pnpm/bun/volta/mise 与 OpenBot 托管运行时目录，自动发现本机已安装的 ChatGPT（Codex）、Claude Code（含 macOS Keychain 凭据、`~/.claude.json`、`settings.json` 与 `claude auth status` 回退）与 OpenCode（检测到运行时即显示「在这台电脑上可用」），并在服务商列表与详情页实时检查上游新版本（展示「有可用更新」与「全部更新」以及「运行时」版本/更新/重启卡片）。",
+            "新增独立多账号隔离槽位管理（支持最多 20 个账号）：在 ChatGPT / Claude / Grok / Antigravity 详情页点击「+ 添加账号」时自动分配独立隔离目录（`a<16hex>`），不再覆盖默认账号凭据；新增登录中实时进度提示、取消登录与隔离账号「移除」按钮，同时支持只读复用本机 OpenBot 多账号配置。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复 ChatGPT 服务商列表只显示套餐名（`team`）及详情页只显示工作区 UUID 而不显示账号邮箱的问题：现优先从 OIDC `id_token` 与 `https://api.openai.com/profile` / `auth` JWT 声明中提取真实邮箱（如 `user@gmail.com`），并在服务商列表、账号详情页与模型选择器中统一展示。",
+            "修复点击「+ 添加账号」完成新账号 OAuth 登录后页面列表未出现新增账号的问题：改用隔离槽位保存新账号凭据、强制将完整本地账号列表与健康状态即时回写到设置页与本地推理宿主，并修复无邮箱 Claude OAuth / 可刷新令牌被误判为过期或未连接的问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Full 1:1 alignment with OpenBot provider discovery and live runtime updates: resolves login-shell `$PATH`, Homebrew/nvm/pnpm/bun/volta/mise, and OpenBot-managed runtimes to discover ChatGPT (Codex), Claude Code (macOS Keychain, `~/.claude.json`, `settings.json`, and `claude auth status` fallback), and OpenCode (marked \"Available on this computer\" once its CLI is ready), with live upstream release checks (`Updates available` / `Update all` and the `Runtime` Version/Update/Restart card).",
+            "Isolated multi-account slot management (up to 20 accounts per provider): clicking `+ Add account` allocates a dedicated isolated slot (`a<16hex>`) instead of overwriting `~/.codex/auth.json`, with live sign-in progress/cancel feedback, `Remove` controls for isolated slots, and read-only reuse of local OpenBot accounts."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed ChatGPT displaying the plan (`team`) in the Providers list and a workspace UUID on the detail page instead of the account email: now extracts email from OIDC `id_token` and `https://api.openai.com/profile` / `auth` claims and displays it consistently across the Providers list, detail card, and model picker.",
+            "Fixed newly added OAuth accounts not appearing in the account list after sign-in: isolated slots preserve existing accounts, local discovery results are always applied immediately to settings views and the local inference host, and refreshable Claude Code OAuth sessions are no longer falsely rejected."
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "version": "2.0.24",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.24",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面升级多智能体群聊编排架构（参考 OpenBot Channel 设计）：新增桌面端本地多 Bot 群聊编排引擎，支持单 Bot 极速直达、`@提及`（支持用户名、中英文名与标签）/ `@everyone` / `@所有人` / 回复指定 Bot 精准唤醒，以及由群「♛ 主理人（Lead）」驱动的智能 JSON 调度路由与紧凑分配分割线。",
+            "支持共享群聊上下文包与受限协同执行：每位群内助手共享群指令、群记忆、记忆隔离/浏览器权限策略与对话上下文（支持「开启新对话」水位线重置），按并行上限（最多 2 路）流式回复、支持 Bot 间受限任务转交并自动归档至云端历史。",
+            "新建群聊弹窗支持选择「♛ 主理人」与可选「群聊指令」：勾选首个助手自动指定主理人并支持一键切换，群成员与主理人状态全链路持久化至服务端，群内 `@` 补全同步显示「主理人 · AI Bot」标识。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复在多助手群聊中发送消息没有任何反应的问题：打通桌面端本地 AI 凭据在群聊文本、静音/富文本与图片附件发送全链路中的执行，遇到打招呼或路由异常时确定性由群主理人兜底响应，不再静默。",
+            "修复群聊活跃工作状态条（`ChannelActivityIndicator`）、输入框「停止」中止与暂停任务恢复栏（`ChannelStoppedTasks`「继续 / 全部恢复 / 取消」）未联动的问题，并按会话严格隔离各群任务状态。",
+            "修复群聊消息 `client_nonce` 归档回推可能产生重复气泡、入站发送者身份误回退为群名称，以及成员刷新覆写群主理人角色标识的问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Redesigned multi-agent group chat orchestration aligned with OpenBot Channels: added a local multi-bot group orchestrator supporting instant 1-bot fast path, deterministic `@mention` (username, CJK/multi-word display name, and mention chips), `@everyone`, and reply-to-bot addressing, plus Lead-Agent JSON routing with compact assignment dividers.",
+            "Added shared group context packets and bounded parallel collaboration: bots receive shared channel instructions, channel memories, isolation & browser access policies, and reset-aware shared transcripts, stream concurrently (up to 2 parallel turns) with bounded handoffs, and archive replies cleanly to cloud history.",
+            "Upgraded the New Channel dialog with a `♛ Lead` crown selector (auto-picking the first selected agent with one-click switching) and an optional Channel Instructions field, backed by server-side single-Lead persistence and Lead badges in `@mention` autocomplete."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed sending messages in multi-bot group chats producing zero reaction: wired local desktop AI providers across plain text, rich/silent sends, and image/attachment uploads in group chats, with deterministic Lead fallback on greetings or router timeouts so messages never hit silence.",
+            "Wired live `ChannelActivityIndicator` worker badges, working composer Stop cancellation, and per-chat `ChannelStoppedTasks` Continue / Resume All / Cancel recovery.",
+            "Fixed duplicate group bot bubbles from archived `client_nonce` broadcasts, incoming group sender identity falling back to the group title, and member refreshes overwriting the persisted `Lead` role."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.0.23",
     "date": "2026-11-29",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.23",

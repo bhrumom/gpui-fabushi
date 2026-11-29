@@ -187,6 +187,9 @@ impl AppShell {
 
         let fabushi_target = self.resolve_fabushi_bot_target(active_chat_id, cx);
         let run_local_fabushi = fabushi_target.is_some() && self.can_run_local_fabushi_turn(cx);
+        let run_local_group = !run_local_fabushi
+            && is_group_or_channel
+            && self.should_run_local_group_orchestration(active_chat_id, cx);
 
         {
             let http_req = RichSendMessageRequest {
@@ -206,7 +209,7 @@ impl AppShell {
                 scheduled_at_ms: None,
                 inline_keyboard: None,
                 send_as_peer_id,
-                skip_server_bot_reply: run_local_fabushi,
+                skip_server_bot_reply: run_local_fabushi || run_local_group,
             };
             let sent_msg_id = msg_id;
 
@@ -295,6 +298,15 @@ impl AppShell {
 
         if let Some(target) = fabushi_target.filter(|_| run_local_fabushi) {
             self.spawn_local_fabushi_turn(active_chat_id, target, None, text, cx);
+        } else if run_local_group {
+            self.dispatch_local_group_turn(
+                active_chat_id,
+                Some(msg_id),
+                reply_to_id,
+                text,
+                Vec::new(),
+                cx,
+            );
         } else if is_ai_bot {
             let lang = self.active_lang_id();
             let thinking_txt =
@@ -311,6 +323,27 @@ impl AppShell {
                     st_cx.notify();
                 }
             });
+        } else if is_group_or_channel {
+            let has_cached_ai_bot = self
+                .session_sync
+                .chat_members_by_chat
+                .get(&active_chat_id)
+                .is_some_and(|mems| {
+                    !self
+                        .resolve_group_bot_members_from_items(active_chat_id, mems)
+                        .0
+                        .is_empty()
+                });
+            if has_cached_ai_bot {
+                let lang = self.active_lang_id();
+                let routing_txt =
+                    tr_str(lang, "群助手正在思考...", "Agents are thinking...").to_string();
+                self.sidebar.update(cx, |sb, sb_cx| {
+                    sb.set_typing(active_chat_id, Some(routing_txt));
+                    sb.set_bot_execution_state(active_chat_id, "working");
+                    sb_cx.notify();
+                });
+            }
         }
     }
 

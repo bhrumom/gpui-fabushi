@@ -304,6 +304,8 @@ pub struct CreateChatPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_user_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_nonce: Option<String>,
 }
 
@@ -2096,6 +2098,27 @@ impl HttpClient {
         member_usernames: Vec<String>,
         about: Option<String>,
     ) -> Result<ChatSummary, HttpClientError> {
+        self.create_group_with_options_token(
+            token,
+            title,
+            member_ids,
+            member_usernames,
+            about,
+            None,
+        )
+        .await
+    }
+
+    /// Creates a new group chat via `POST /api/v1/chats/create` with an optional Lead Agent `lead_user_id`.
+    pub async fn create_group_with_options_token(
+        &self,
+        token: &str,
+        title: &str,
+        member_ids: Vec<u64>,
+        member_usernames: Vec<String>,
+        about: Option<String>,
+        lead_user_id: Option<u64>,
+    ) -> Result<ChatSummary, HttpClientError> {
         let client = self.client.clone();
         let url = format!("{}/api/v1/chats/create", self.base_url);
         let token_owned = token.to_string();
@@ -2105,6 +2128,7 @@ impl HttpClient {
             member_ids,
             member_usernames,
             about,
+            lead_user_id,
             client_nonce: None,
         };
 

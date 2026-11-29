@@ -18,8 +18,11 @@ use gpui::{App, AppContext, Application, Entity};
 use gpui_telegram_client::{ClientConfig, TelegramClient};
 use gpui_telegram_desktop::theme::{TdesktopThemeMode, TdesktopThemePalette, TelegramAssetSource};
 use gpui_telegram_desktop::views::app_shell::shell_bot_fusion::{
-    FullViewBotDockMode, OpenBotRightSidePanelState, WorkspaceCustomTabKind,
-    resolve_local_interactive_shell, resolve_user_home_dir,
+    FullViewBotDockMode, OpenBotRightSidePanelState, PROFILE_CARD_DEFAULT_WIDTH_PX,
+    PROFILE_CARD_EDGE_INSET_PX, PROFILE_CLOSE_ANIM_MS, PROFILE_HEADER_AVATAR_PX,
+    PROFILE_HEADER_AVATAR_TOP_Y, PROFILE_HERO_AVATAR_PX, PROFILE_HERO_AVATAR_TOP_OFFSET_IN_CARD,
+    PROFILE_OPEN_ANIM_MS, ProfileAvatarSnapshot, ProfileCardMotionPhase, ProfileCardMotionState,
+    WorkspaceCustomTabKind, resolve_local_interactive_shell, resolve_user_home_dir,
 };
 use gpui_telegram_desktop::views::canonical_composer::CanonicalComposer;
 use gpui_telegram_desktop::views::context_inspector::{
@@ -29,12 +32,17 @@ use gpui_telegram_desktop::views::conversation_stage::{
     ConversationStage, DeliveryStatus, MessageContent, MessageDirection, MessageItemModel,
 };
 use gpui_telegram_desktop::views::drawer::bot_computer_inspector::compute_openbot_bot_settings_layout;
+use gpui_telegram_desktop::views::drawer::inspector_tabs::{
+    OpenBotInspectorAction, OpenBotSettingsSubpage,
+};
 use gpui_telegram_desktop::views::openbot::side_panel::SidePanelPaneKind;
 use gpui_telegram_desktop::views::remote_terminal_view::RemoteTerminalView;
 use gpui_telegram_desktop::views::shell::AppShell;
 use gpui_telegram_desktop::views::stage::stage_bars::{
     OpenBotHeaderProps, TopBarUiAction, compute_openbot_header_layout,
 };
+use gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto;
+use openbot_contracts::avatar::BloubExpression;
 use tempfile::TempDir;
 
 fn sample_text_msg(id: u64, out: bool, text: &str) -> MessageItemModel {
@@ -696,6 +704,12 @@ fn dispatch_muse_headless_target(target: &str) -> ! {
                         "headless_appshell_floating_profile_card_lazy_sidechat_and_fullview_pty" => {
                             body_headless_muse_v2018_end_to_end(cx);
                         }
+                        "test_v2024_bot_profile_muse_categories_openbot_logic_and_no_browser_layout" => {
+                            body_v2024_bot_profile_muse_openbot_layout(cx);
+                        }
+                        "test_v2024_app_shell_profile_flight_hover_edit_modal_and_optimistic_sync_e2e" => {
+                            body_v2024_app_shell_profile_flight_e2e(cx);
+                        }
                         other => panic!("unknown muse headless target: {other}"),
                     }
                 }));
@@ -887,4 +901,383 @@ fn body_headless_muse_v2018_end_to_end(cx: &mut App) {
         s.bot_fusion.kill_all_side_terminals();
     });
 }
+
+fn sample_bot_snapshot(chat_id: u64, title: &str) -> ProfileAvatarSnapshot {
+    ProfileAvatarSnapshot {
+        chat_id,
+        title: title.to_string(),
+        initials: "MU".to_string(),
+        avatar_url: None,
+        active_fabushi_bot: None,
+        is_bot: true,
+        is_group: false,
+        group_member_tiles: Vec::new(),
+        group_member_briefs: Vec::new(),
+        bot_activity_state: "idle".to_string(),
+        custom_photo: None,
+        style_flat: false,
+        expression: BloubExpression::ALL[0],
+        avatar_color: 0x0A84FF,
+    }
+}
+
+#[test]
+fn test_v2024_edge_docked_profile_avatar_flight_geometry_and_reversal() {
+    let mut motion = ProfileCardMotionState::default();
+    let t0 = Instant::now();
+    let stage_w = 960.0_f32;
+
+    // 1. Initial closed frame: header avatar visible, no flying overlay, resting at center.
+    let closed_frame = motion.compute_frame(stage_w, t0);
+    assert_eq!(closed_frame.phase, ProfileCardMotionPhase::Closed);
+    assert!(!closed_frame.show_flying_avatar);
+    assert!(!closed_frame.hide_stage_header_avatar);
+    assert!(!closed_frame.hide_card_hero_avatar);
+    assert!((closed_frame.avatar_center_x - stage_w * 0.5).abs() < 0.01);
+    assert!((closed_frame.avatar_size_px - PROFILE_HEADER_AVATAR_PX).abs() < 0.01);
+
+    // 2. Begin open: avatar launches from exact stage center (50px) toward right-edge panel hero (76px).
+    let gen1 = motion.begin_open(sample_bot_snapshot(777, "Muse"), t0);
+    assert!(gen1 >= 1);
+    assert_eq!(motion.phase, ProfileCardMotionPhase::Opening);
+
+    let start_f = motion.compute_frame(stage_w, t0);
+    assert!(start_f.show_flying_avatar);
+    assert!(start_f.hide_stage_header_avatar);
+    assert!(start_f.hide_card_hero_avatar);
+    assert!((start_f.avatar_center_x - stage_w * 0.5).abs() < 0.01);
+    assert!((start_f.avatar_top_y - PROFILE_HEADER_AVATAR_TOP_Y).abs() < 0.01);
+    assert!((start_f.avatar_size_px - PROFILE_HEADER_AVATAR_PX).abs() < 0.01);
+    assert!((start_f.edge_inset_px - PROFILE_CARD_EDGE_INSET_PX).abs() < 0.01);
+
+    // 3. Mid-flight: avatar moves strictly rightward, scales up smoothly, card slides in from right edge.
+    let t_mid = t0 + Duration::from_millis(PROFILE_OPEN_ANIM_MS / 2);
+    let mid_f = motion.compute_frame(stage_w, t_mid);
+    let expected_end_x = stage_w - PROFILE_CARD_EDGE_INSET_PX - PROFILE_CARD_DEFAULT_WIDTH_PX * 0.5;
+    assert!(mid_f.avatar_center_x > stage_w * 0.5 + 10.0);
+    assert!(mid_f.avatar_center_x < expected_end_x);
+    assert!(mid_f.avatar_size_px > PROFILE_HEADER_AVATAR_PX);
+    assert!(mid_f.avatar_size_px < PROFILE_HERO_AVATAR_PX);
+    assert!(mid_f.card_opacity > 0.5 && mid_f.card_opacity < 1.0);
+    assert!(mid_f.card_slide_x > 0.0 && mid_f.card_slide_x < 38.0);
+
+    // 4. Mid-flight reversal (click outside halfway through Opening): smoothly returns without teleporting.
+    let gen_rev = motion.begin_close(None, t_mid).expect("must enter Closing");
+    assert!(gen_rev > gen1);
+    assert_eq!(motion.phase, ProfileCardMotionPhase::Closing);
+    let rev_start_f = motion.compute_frame(stage_w, t_mid);
+    assert!(
+        (rev_start_f.avatar_center_x - mid_f.avatar_center_x).abs() < 0.5,
+        "reversing mid-flight must start from current position without snapping"
+    );
+    let t_rev_done = t_mid + Duration::from_millis(PROFILE_CLOSE_ANIM_MS + 10);
+    assert!(motion.finish_if_due(t_rev_done));
+    assert_eq!(motion.phase, ProfileCardMotionPhase::Closed);
+    assert!(motion.avatar_snapshot.is_none());
+
+    // 5. Full open -> settle into Open -> full close -> settle back to center Closed.
+    let t1 = t_rev_done;
+    motion.begin_open(sample_bot_snapshot(777, "Muse"), t1);
+    let t1_done = t1 + Duration::from_millis(PROFILE_OPEN_ANIM_MS + 5);
+    assert!(motion.finish_if_due(t1_done));
+    assert_eq!(motion.phase, ProfileCardMotionPhase::Open);
+    let open_f = motion.compute_frame(stage_w, t1_done);
+    assert!(!open_f.show_flying_avatar);
+    assert!(open_f.hide_stage_header_avatar);
+    assert!(!open_f.hide_card_hero_avatar);
+    assert!((open_f.avatar_center_x - expected_end_x).abs() < 0.01);
+    assert!(
+        (open_f.avatar_top_y
+            - (PROFILE_CARD_EDGE_INSET_PX + PROFILE_HERO_AVATAR_TOP_OFFSET_IN_CARD))
+            .abs()
+            < 0.01
+    );
+    assert!((open_f.avatar_size_px - PROFILE_HERO_AVATAR_PX).abs() < 0.01);
+    assert!((open_f.card_slide_x - 0.0).abs() < 0.01);
+    assert!((open_f.card_opacity - 1.0).abs() < 0.01);
+
+    // Close from Open: flies back to center topbar position.
+    motion.begin_close(Some(sample_bot_snapshot(777, "Muse")), t1_done);
+    assert_eq!(motion.phase, ProfileCardMotionPhase::Closing);
+    let close_mid = motion.compute_frame(
+        stage_w,
+        t1_done + Duration::from_millis(PROFILE_CLOSE_ANIM_MS / 2),
+    );
+    assert!(close_mid.show_flying_avatar);
+    assert!(close_mid.hide_stage_header_avatar);
+    assert!(close_mid.avatar_center_x > stage_w * 0.5);
+    assert!(close_mid.avatar_center_x < expected_end_x);
+
+    // Cancel immediately (chat switch / side panel open) snaps cleanly to Closed.
+    motion.cancel();
+    assert_eq!(motion.phase, ProfileCardMotionPhase::Closed);
+    assert!(motion.avatar_snapshot.is_none());
+}
+
+#[test]
+fn test_v2024_bot_profile_muse_categories_openbot_logic_and_no_browser_layout() {
+    run_muse_headless_subprocess(
+        "test_v2024_bot_profile_muse_categories_openbot_logic_and_no_browser_layout",
+    );
+}
+
+fn body_v2024_bot_profile_muse_openbot_layout(cx: &mut App) {
+    let pal = TdesktopThemePalette::build_openbot(TdesktopThemeMode::Night, 0, 15, 16);
+    let insp = cx.new(|_| ContextInspector::new());
+    let sample_bot = FabushiBotSummaryDto {
+        bot_user_id: 9001,
+        owner_user_id: 42,
+        agent_id: "muse-agent".to_string(),
+        username: "muse_bot".to_string(),
+        display_name: "Muse".to_string(),
+        title: "Personal AI Partner".to_string(),
+        description: "Helps plan schedules and research".to_string(),
+        avatar_shape: "bloub".to_string(),
+        avatar_color: "#22C55E".to_string(),
+        preferred_model: "claude-opus-4-6".to_string(),
+        companion_chat_id: Some(777),
+        ..Default::default()
+    };
+
+    insp.update(cx, |i, icx| {
+        i.is_open = true;
+        i.floating_card_mode = true;
+        i.embedded_in_side_panel = false;
+        i.profile.is_bot = true;
+        i.profile.is_viewer_owner = true;
+        i.profile.bot_id = 9001;
+        i.profile.name = "Muse".to_string();
+        i.profile.username = "@muse_bot".to_string();
+        i.set_active_fabushi_bot(Some(sample_bot.clone()));
+
+        // Layout metrics: floating edge-docked profile card uses 76px hero, embedded uses 62px.
+        let floating_layout = compute_openbot_bot_settings_layout(i, &pal);
+        assert!(floating_layout.mounted);
+        assert_eq!(floating_layout.hero_avatar_px, PROFILE_HERO_AVATAR_PX);
+        assert_eq!(floating_layout.host, "floating_profile_card");
+
+        i.floating_card_mode = false;
+        i.embedded_in_side_panel = true;
+        let embedded_layout = compute_openbot_bot_settings_layout(i, &pal);
+        assert_eq!(embedded_layout.hero_avatar_px, 62.0);
+        assert_eq!(embedded_layout.host, "side_panel_assistant_settings");
+        i.embedded_in_side_panel = false;
+        i.floating_card_mode = true;
+
+        // Hover-only edit pencil flag defaults to false and resets on close().
+        assert!(!i.hero_avatar_hovered);
+        i.hero_avatar_hovered = true;
+        assert!(i.hero_avatar_hovered);
+
+        // Clicking edit pencil opens Dot-style Bot Identity & Avatar edit modal with seeded drafts.
+        assert!(!i.avatar_editor_open);
+        i.open_bot_identity_avatar_editor(icx);
+        assert!(i.avatar_editor_open);
+        assert_eq!(i.bot_draft_name, "Muse");
+        assert_eq!(i.bot_draft_title, "Personal AI Partner");
+        assert_eq!(i.bot_draft_description, "Helps plan schedules and research");
+        i.close_bot_identity_avatar_editor();
+        assert!(!i.avatar_editor_open);
+
+        // Muse 3-tab categorization (0=ListTasks, 1=ShieldCheck, 2=Fingerprint) + OpenBot logic.
+        i.bot_profile_card_tab = 1;
+        i.bot_access_level = "workspace".to_string();
+        i.request_bot_access_level_change("full");
+        assert_eq!(
+            i.bot_pending_access_level.as_deref(),
+            Some("full"),
+            "widening permission from workspace to full must trigger OpenBot confirmation guard"
+        );
+        assert_eq!(i.bot_access_level, "workspace");
+        i.confirm_pending_access_level_change();
+        assert_eq!(i.bot_access_level, "full");
+        assert!(i.bot_pending_access_level.is_none());
+
+        // All OpenBot settings subpages open and navigate back cleanly.
+        for subpage in [
+            OpenBotSettingsSubpage::Routines,
+            OpenBotSettingsSubpage::Workflows,
+            OpenBotSettingsSubpage::Usage,
+            OpenBotSettingsSubpage::BackupModels,
+            OpenBotSettingsSubpage::Folders,
+            OpenBotSettingsSubpage::Advanced,
+            OpenBotSettingsSubpage::Instructions,
+            OpenBotSettingsSubpage::Memories,
+            OpenBotSettingsSubpage::Skills,
+            OpenBotSettingsSubpage::DataTables,
+            OpenBotSettingsSubpage::SharedMedia,
+        ] {
+            let _ = i.open_bot_subpage(subpage);
+            assert_eq!(i.openbot_subpage, Some(subpage));
+            assert!(i.navigate_back_subpage());
+            assert!(i.openbot_subpage.is_none());
+        }
+
+        // Closing resets hover, hidden hero, and modal states cleanly.
+        i.hero_avatar_hovered = true;
+        i.floating_hero_avatar_hidden = true;
+        i.open_bot_identity_avatar_editor(icx);
+        i.close();
+        assert!(!i.hero_avatar_hovered);
+        assert!(!i.floating_hero_avatar_hidden);
+        assert!(!i.avatar_editor_open);
+    });
+}
+
+#[test]
+fn test_v2024_app_shell_profile_flight_hover_edit_modal_and_optimistic_sync_e2e() {
+    run_muse_headless_subprocess(
+        "test_v2024_app_shell_profile_flight_hover_edit_modal_and_optimistic_sync_e2e",
+    );
+}
+
+fn body_v2024_app_shell_profile_flight_e2e(cx: &mut App) {
+    let mut cfg = ClientConfig::default();
+    cfg.server_url = "http://127.0.0.1:9".to_string();
+    let client = Arc::new(TelegramClient::new(cfg));
+    let _rt = client.runtime().enter();
+
+    let shell: Entity<AppShell> = cx.new(|cx| {
+        let mut s = AppShell::new_with_client(client.clone(), cx);
+        s.is_authenticated = true;
+        s
+    });
+
+    let stage_ent = shell.read(cx).stage.clone();
+    let insp_ent = shell.read(cx).inspector.clone();
+    let sidebar_ent = shell.read(cx).sidebar.clone();
+
+    let bot_dto = FabushiBotSummaryDto {
+        bot_user_id: 9002,
+        owner_user_id: 42,
+        agent_id: "dot-bot".to_string(),
+        username: "dot_bot".to_string(),
+        display_name: "Dot".to_string(),
+        title: "AI Friend".to_string(),
+        description: "Remembers what matters".to_string(),
+        avatar_shape: "circle".to_string(),
+        avatar_color: "#22C55E".to_string(),
+        companion_chat_id: Some(888),
+        ..Default::default()
+    };
+
+    shell.update(cx, |s, scx| {
+        s.miniapps.fabushi_bots.push(bot_dto.clone());
+        s.sidebar.update(scx, |sb, sbcx| {
+            sb.append_plush_bot_dialog(888, "Dot", "dot-bot", "circle", "#22C55E");
+            sb.active_chat_id = Some(888);
+            sbcx.notify();
+        });
+        s.stage.update(scx, |st, stcx| {
+            st.set_chat(888, "Dot", "online", "DO", 0x22C55E);
+            st.is_bot_chat = true;
+            st.set_active_fabushi_bot(Some(bot_dto.clone()));
+            stcx.notify();
+        });
+        s.inspector.update(scx, |insp, icx| {
+            insp.profile.is_bot = true;
+            insp.profile.is_viewer_owner = true;
+            insp.profile.bot_id = 9002;
+            insp.profile.name = "Dot".to_string();
+            insp.profile.username = "@dot_bot".to_string();
+            insp.set_active_fabushi_bot(Some(bot_dto.clone()));
+            icx.notify();
+        });
+    });
+
+    // 1. Clicking centered bot avatar starts Opening flight & hides topbar avatar (no duplicate).
+    stage_ent.update(cx, |st, scx| {
+        st.handle_topbar_action(TopBarUiAction::ToggleProfilePopover, scx);
+    });
+    assert!(stage_ent.read(cx).profile_popover_open);
+    assert!(stage_ent.read(cx).profile_avatar_transition_hidden);
+    assert!(insp_ent.read(cx).is_open);
+    assert!(insp_ent.read(cx).floating_card_mode);
+    assert_eq!(
+        shell.read(cx).bot_fusion.profile_card_motion.phase,
+        ProfileCardMotionPhase::Opening
+    );
+
+    // 2. Open Dot-style edit modal & optimistically update bot name/avatar across all views.
+    insp_ent.update(cx, |insp, icx| {
+        insp.open_bot_identity_avatar_editor(icx);
+    });
+    assert!(insp_ent.read(cx).avatar_editor_open);
+
+    let mut updated_bot = bot_dto.clone();
+    updated_bot.display_name = "Nova".to_string();
+    updated_bot.avatar_shape = "star".to_string();
+    updated_bot.avatar_color = "#FF6B6B".to_string();
+    shell.update(cx, |s, scx| {
+        if let Some(slot) = s
+            .miniapps
+            .fabushi_bots
+            .iter_mut()
+            .find(|b| b.bot_user_id == 9002)
+        {
+            *slot = updated_bot.clone();
+        }
+        s.apply_fabushi_bot_identity_to_views(&updated_bot, scx);
+    });
+    assert_eq!(stage_ent.read(cx).chat_title, "Nova");
+    assert_eq!(
+        sidebar_ent
+            .read(cx)
+            .dialogs
+            .iter()
+            .find(|d| d.id == 888)
+            .map(|d| d.peer_name.as_str()),
+        Some("Nova")
+    );
+    assert_eq!(
+        insp_ent
+            .read(cx)
+            .active_fabushi_bot
+            .as_ref()
+            .map(|b| b.display_name.as_str()),
+        Some("Nova")
+    );
+
+    // 3. Close button inside floating profile card emits CloseFloatingProfileCard -> Closing return flight.
+    insp_ent.update(cx, |insp, icx| {
+        insp.close_bot_identity_avatar_editor();
+        insp.pending_openbot_action = Some(OpenBotInspectorAction::CloseFloatingProfileCard);
+        icx.notify();
+    });
+    shell.update(cx, |s, scx| {
+        s.drain_and_handle_openbot_inspector_action(scx);
+    });
+    assert!(!stage_ent.read(cx).profile_popover_open);
+    assert!(!insp_ent.read(cx).is_open);
+    assert_eq!(
+        shell.read(cx).bot_fusion.profile_card_motion.phase,
+        ProfileCardMotionPhase::Closing
+    );
+    assert!(
+        stage_ent.read(cx).profile_avatar_transition_hidden,
+        "header avatar must stay hidden during Closing return flight until avatar lands"
+    );
+    assert_eq!(
+        shell
+            .read(cx)
+            .bot_fusion
+            .profile_card_motion
+            .avatar_snapshot
+            .as_ref()
+            .map(|snap| snap.title.as_str()),
+        Some("Nova"),
+        "closing flight snapshot must carry the newly saved bot name & avatar"
+    );
+
+    // 4. Immediate cancellation (chat switch / side panel open) snaps cleanly to Closed.
+    shell.update(cx, |s, scx| {
+        s.cancel_floating_profile_card_immediately(scx);
+    });
+    assert_eq!(
+        shell.read(cx).bot_fusion.profile_card_motion.phase,
+        ProfileCardMotionPhase::Closed
+    );
+    assert!(!stage_ent.read(cx).profile_avatar_transition_hidden);
+}
+
 

@@ -79,7 +79,11 @@ pub fn infer_subscription_kind(
         if lower.contains("codex") || lower == "chatgpt" {
             return Some(SubscriptionKind::CodexChatGpt);
         }
-        if lower.contains("claude_code") || lower.starts_with("claude:") {
+        if lower.contains("claude_code")
+            || lower == "claude"
+            || lower.starts_with("claude:")
+            || lower.starts_with("claude_acct:")
+        {
             return Some(SubscriptionKind::ClaudeCode);
         }
         if lower.contains("github_copilot") || lower.contains("copilot") {
@@ -88,13 +92,19 @@ pub fn infer_subscription_kind(
         if lower.contains("gemini_code_assist")
             || lower.contains("gemini_jetski")
             || lower.contains("magpie_gemini")
+            || lower.starts_with("gemini_acct:")
         {
             return Some(SubscriptionKind::GeminiCodeAssist);
         }
         if lower.contains("antigravity") {
             return Some(SubscriptionKind::Antigravity);
         }
-        if lower.contains("grok_supergrok") || lower.contains("supergrok") {
+        if lower.contains("grok_supergrok")
+            || lower.contains("supergrok")
+            || lower == "grok"
+            || lower.starts_with("grok:")
+            || lower.starts_with("grok_acct:")
+        {
             return Some(SubscriptionKind::GrokSuperGrok);
         }
     }
@@ -312,10 +322,27 @@ pub fn resolve_cli_binary(program: &str) -> Option<PathBuf> {
         .map(PathBuf::from);
     if let Some(ref h) = home {
         search_dirs.push(h.join(".local").join("bin"));
+        search_dirs.push(h.join(".claude").join("local"));
+        search_dirs.push(h.join(".opencode").join("bin"));
+        search_dirs.push(h.join(".grok").join("bin"));
+        search_dirs.push(h.join(".kimi-code").join("bin"));
         search_dirs.push(h.join(".cargo").join("bin"));
         search_dirs.push(h.join(".npm-global").join("bin"));
+        search_dirs.push(h.join(".volta").join("bin"));
+        search_dirs.push(h.join(".bun").join("bin"));
+        #[cfg(target_os = "macos")]
+        search_dirs.push(h.join("Library").join("pnpm"));
+        #[cfg(not(target_os = "macos"))]
+        search_dirs.push(h.join(".local").join("share").join("pnpm"));
+        search_dirs.push(h.join(".local").join("share").join("mise").join("shims"));
+        search_dirs.push(h.join(".asdf").join("shims"));
         search_dirs.push(h.join("google-cloud-sdk").join("bin"));
-        search_dirs.push(h.join("Library").join("Application Support").join("google-cloud-sdk").join("bin"));
+        search_dirs.push(
+            h.join("Library")
+                .join("Application Support")
+                .join("google-cloud-sdk")
+                .join("bin"),
+        );
         search_dirs.push(h.join("bin"));
     }
     #[cfg(unix)]
@@ -868,7 +895,9 @@ pub async fn run_codex_pkce_oauth_login(
 async fn run_managed_cli_login(
     kind: SubscriptionKind,
     binary: &str,
+    explicit_bin: Option<&Path>,
     args: &[&str],
+    extra_envs: &[(&str, String)],
     command_hint: &str,
     mut cancel_rx: watch::Receiver<bool>,
     timeout: Duration,
@@ -876,7 +905,11 @@ async fn run_managed_cli_login(
     if *cancel_rx.borrow() {
         return Err(ReauthError::Cancelled);
     }
-    let Some(bin_path) = resolve_cli_binary(binary) else {
+    let bin_path = explicit_bin
+        .filter(|p| p.is_file())
+        .map(Path::to_path_buf)
+        .or_else(|| resolve_cli_binary(binary));
+    let Some(bin_path) = bin_path else {
         return Err(ReauthError::CliNotInstalled {
             binary: binary.to_string(),
             command_hint: command_hint.to_string(),
@@ -889,6 +922,9 @@ async fn run_managed_cli_login(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    for (k, v) in extra_envs {
+        cmd.env(k, v);
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| ReauthError::Failed(format!("无法启动 `{command_hint}`: {e}")))?;
@@ -914,7 +950,7 @@ async fn run_managed_cli_login(
         return Ok(ReauthSuccess {
             kind,
             auth_file_path: None,
-            detail_zh: format!("{} 重新登录成功", kind.display_name()),
+            detail_zh: format!("{} 登录成功", kind.display_name()),
             detail_en: format!("{} sign-in completed", kind.display_name()),
         });
     }
@@ -945,29 +981,45 @@ async fn run_managed_cli_login(
     }
 }
 
-/// Runs the appropriate interactive browser/CLI re-authentication flow for `kind`.
-pub async fn run_interactive_subscription_reauth(
+/// Runs the appropriate interactive browser/CLI re-authentication flow for `kind`, optionally
+/// writing credentials into an isolated multi-account directory (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
+/// `GROK_HOME`, `GEMINI_HOME`) matching OpenBot's `ProviderAccounts` design.
+pub async fn run_interactive_subscription_reauth_in_dir(
     kind: SubscriptionKind,
     home: &Path,
+    isolated_dir: Option<&Path>,
+    data_dir: Option<&Path>,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<ReauthSuccess, ReauthError> {
     let timeout = Duration::from_secs(DEFAULT_REAUTH_TIMEOUT_SECS);
     match kind {
         SubscriptionKind::CodexChatGpt => {
-            let opts = CodexOAuthLoginOptions::default_for_home(home);
+            let mut opts = CodexOAuthLoginOptions::default_for_home(home);
+            if let Some(dir) = isolated_dir {
+                opts.codex_home = dir.to_path_buf();
+            }
             match run_codex_pkce_oauth_login(opts, cancel_rx.clone(), None).await {
                 Ok(ok) => Ok(ok),
                 Err(ReauthError::Cancelled) => Err(ReauthError::Cancelled),
                 Err(ReauthError::TimedOut) => Err(ReauthError::TimedOut),
                 Err(first_err) => {
                     // Fallback: if local loopback port bind failed and `codex` CLI is installed, invoke `codex login`.
-                    if resolve_cli_binary("codex").is_some()
+                    let codex_bin = data_dir
+                        .and_then(|d| openbot_runtime::find_provider_cli_executable(d, "codex"))
+                        .or_else(|| resolve_cli_binary("codex"));
+                    if codex_bin.is_some()
                         && matches!(&first_err, ReauthError::Failed(m) if m.contains("端口"))
                     {
+                        let mut envs = Vec::new();
+                        if let Some(dir) = isolated_dir {
+                            envs.push(("CODEX_HOME", dir.to_string_lossy().to_string()));
+                        }
                         run_managed_cli_login(
                             SubscriptionKind::CodexChatGpt,
                             "codex",
+                            codex_bin.as_deref(),
                             &["login"],
+                            &envs,
                             "codex login",
                             cancel_rx,
                             timeout,
@@ -982,10 +1034,16 @@ pub async fn run_interactive_subscription_reauth(
         SubscriptionKind::GoogleVertex
         | SubscriptionKind::GeminiCodeAssist
         | SubscriptionKind::Antigravity => {
+            let mut envs = Vec::new();
+            if let Some(dir) = isolated_dir {
+                envs.push(("GEMINI_HOME", dir.to_string_lossy().to_string()));
+            }
             run_managed_cli_login(
                 kind,
                 "gcloud",
+                None,
                 &["auth", "application-default", "login"],
+                &envs,
                 "gcloud auth application-default login",
                 cancel_rx,
                 timeout,
@@ -993,10 +1051,19 @@ pub async fn run_interactive_subscription_reauth(
             .await
         }
         SubscriptionKind::ClaudeCode => {
+            let claude_bin = data_dir
+                .and_then(|d| openbot_runtime::find_provider_cli_executable(d, "claude"))
+                .or_else(|| resolve_cli_binary("claude"));
+            let mut envs = Vec::new();
+            if let Some(dir) = isolated_dir {
+                envs.push(("CLAUDE_CONFIG_DIR", dir.to_string_lossy().to_string()));
+            }
             run_managed_cli_login(
                 SubscriptionKind::ClaudeCode,
                 "claude",
+                claude_bin.as_deref(),
                 &["auth", "login"],
+                &envs,
                 "claude auth login",
                 cancel_rx,
                 timeout,
@@ -1004,20 +1071,70 @@ pub async fn run_interactive_subscription_reauth(
             .await
         }
         SubscriptionKind::GitHubCopilot => {
-            run_managed_cli_login(
-                SubscriptionKind::GitHubCopilot,
-                "gh",
-                &["auth", "login", "--web"],
-                "gh auth login --web",
-                cancel_rx,
-                timeout,
-            )
-            .await
+            let copilot_bin = data_dir
+                .and_then(|d| openbot_runtime::find_provider_cli_executable(d, "copilot"));
+            if let Some(ref bin) = copilot_bin {
+                run_managed_cli_login(
+                    SubscriptionKind::GitHubCopilot,
+                    "copilot",
+                    Some(bin.as_path()),
+                    &["login"],
+                    &[("COPILOT_AUTO_UPDATE", "false".to_string())],
+                    "copilot login",
+                    cancel_rx,
+                    timeout,
+                )
+                .await
+            } else {
+                run_managed_cli_login(
+                    SubscriptionKind::GitHubCopilot,
+                    "gh",
+                    None,
+                    &["auth", "login", "--web"],
+                    &[],
+                    "gh auth login --web",
+                    cancel_rx,
+                    timeout,
+                )
+                .await
+            }
         }
-        SubscriptionKind::GrokSuperGrok => Err(ReauthError::Failed(
-            "Grok 请在服务商配置页更新 API Key 或重新获取会话凭据".to_string(),
-        )),
+        SubscriptionKind::GrokSuperGrok => {
+            let grok_bin = data_dir
+                .and_then(|d| openbot_runtime::find_provider_cli_executable(d, "grok"))
+                .or_else(|| resolve_cli_binary("grok"));
+            if let Some(ref bin) = grok_bin {
+                let mut envs = vec![("GROK_OAUTH2_REFERRER", "openbot".to_string())];
+                if let Some(dir) = isolated_dir {
+                    envs.push(("GROK_HOME", dir.to_string_lossy().to_string()));
+                }
+                run_managed_cli_login(
+                    SubscriptionKind::GrokSuperGrok,
+                    "grok",
+                    Some(bin.as_path()),
+                    &["--no-auto-update", "login"],
+                    &envs,
+                    "grok login",
+                    cancel_rx,
+                    timeout,
+                )
+                .await
+            } else {
+                Err(ReauthError::Failed(
+                    "Grok 请先下载 Grok CLI 运行时或在服务商配置页更新 API 密钥".to_string(),
+                ))
+            }
+        }
     }
+}
+
+/// Runs the appropriate interactive browser/CLI re-authentication flow for `kind` in the default home directory.
+pub async fn run_interactive_subscription_reauth(
+    kind: SubscriptionKind,
+    home: &Path,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<ReauthSuccess, ReauthError> {
+    run_interactive_subscription_reauth_in_dir(kind, home, None, None, cancel_rx).await
 }
 
 #[cfg(test)]

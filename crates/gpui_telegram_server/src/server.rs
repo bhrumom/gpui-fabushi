@@ -4951,6 +4951,27 @@ pub(crate) fn detect_target_bots_with_addressing(
             }
         };
 
+        // Align server-side multi-bot ordering with OpenBot Lead Agent: if one of the
+        // group's AI bots has `admin_title == "Lead"`, place it first so general greetings
+        // and primary fallback routing deterministically select the group's Lead bot.
+        let persisted_lead_bot: Option<UserId> = ai_bot_members.iter().copied().find(|&buid| {
+            state
+                .db
+                .get_chat_member(chat_id, buid)
+                .ok()
+                .flatten()
+                .and_then(|m| m.admin_title)
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("lead"))
+        });
+        if let Some(lead_uid) = persisted_lead_bot {
+            if let Some(pos) = ai_bot_members.iter().position(|&id| id == lead_uid) {
+                if pos > 0 {
+                    ai_bot_members.remove(pos);
+                    ai_bot_members.insert(0, lead_uid);
+                }
+            }
+        }
+
         let candidates: Vec<gpui_telegram_agent::GroupWakeBotCandidate> = ai_bot_members
             .iter()
             .map(|&buid| {
@@ -5036,6 +5057,17 @@ pub(crate) fn detect_target_bots_with_addressing(
                 },
             );
             if decision.should_wake && !decision.wake_bot_user_ids.is_empty() {
+                if decision.reason == gpui_telegram_agent::GroupWakeReason::PrimaryFallback {
+                    let top_had_signal = decision
+                        .scores
+                        .first()
+                        .is_some_and(|s| s.score > 0.0);
+                    if !top_had_signal {
+                        if let Some(lead_uid) = persisted_lead_bot {
+                            return vec![(lead_uid, false)];
+                        }
+                    }
+                }
                 let is_explicit = matches!(
                     decision.reason,
                     gpui_telegram_agent::GroupWakeReason::MentionAll
@@ -6175,6 +6207,35 @@ async fn chats_members_update(
         invited_by: target_member.invited_by,
         updated_at_ms: now_ms,
     };
+
+    let promoting_lead = member
+        .admin_title
+        .as_deref()
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("lead"));
+    if promoting_lead {
+        if let Ok(existing_members) = state.db.get_chat_members(ChatId(chat_id)) {
+            for other_uid in existing_members {
+                if other_uid == UserId(user_id) {
+                    continue;
+                }
+                if let Ok(Some(mut other)) = state.db.get_chat_member(ChatId(chat_id), other_uid) {
+                    if other
+                        .admin_title
+                        .as_deref()
+                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("lead"))
+                    {
+                        other.admin_title = None;
+                        if other.role.eq_ignore_ascii_case("admin") {
+                            other.role = "member".to_string();
+                            other.admin_rights = 0;
+                        }
+                        other.updated_at_ms = now_ms;
+                        let _ = state.db.add_chat_member(&other);
+                    }
+                }
+            }
+        }
+    }
 
     match state.db.add_chat_member(&member) {
         Ok(_) => {

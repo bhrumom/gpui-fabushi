@@ -3182,6 +3182,7 @@ pub struct MuseStageHeaderProps<'a> {
     pub side_chats_count: usize,
     pub side_chats_open: bool,
     pub profile_popover_open: bool,
+    pub hide_center_avatar: bool,
     pub show_side_chats_btn: bool,
 }
 
@@ -3393,13 +3394,14 @@ pub fn render_muse_apple_stage_header<V: 'static>(
                     }),
             )
         })
-        // Centered Muse / Apple Messages avatar + frosted name pill
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(3.0))
+        // Centered Muse / Apple Messages avatar + frosted name pill (hidden while avatar moves to/lives in right-edge profile panel)
+        .when(!props.hide_center_avatar, |hdr| {
+            hdr.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(3.0))
                 .child(
                     div()
                         .id("topbar-peer-header")
@@ -3527,6 +3529,7 @@ pub fn render_muse_apple_stage_header<V: 'static>(
                     )
                 }),
         )
+        })
         .into_any_element()
 }
 

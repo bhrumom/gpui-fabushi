@@ -1300,6 +1300,9 @@ fn dispatch_headless_hermes_bugfix_target(target: &str) -> ! {
         "v2017_cjk_ime_modals" => {
             HeadlessRunner::Sync(body_v2017_channel_create_and_global_search_cjk_ime_input)
         }
+        "openbot_channel_create_lead" => {
+            HeadlessRunner::Sync(body_openbot_channel_create_dialog_lead_crown_and_instructions)
+        }
         other => {
             eprintln!("unknown headless hermes bugfix target: {other}");
             std::process::exit(101);
@@ -3614,5 +3617,380 @@ fn test_v2017_channel_create_and_global_search_cjk_ime_input() {
         "v2017_cjk_ime_modals",
     );
 }
+
+#[test]
+fn test_openbot_group_lead_mapping_and_mentions_preserve_lead_badge() {
+    use gpui_telegram_client::net::http_client::ChatMemberItem;
+    use gpui_telegram_desktop::views::app_shell::shell_actions::map_chat_members_to_inspector;
+    use gpui_telegram_desktop::views::app_shell::shell_stage_actions::build_mention_candidates;
+    use gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto;
+
+    let members = vec![
+        ChatMemberItem {
+            user_id: 1,
+            role: "owner".to_string(),
+            first_name: Some("Alice".to_string()),
+            username: Some("alice".to_string()),
+            is_bot: false,
+            ..Default::default()
+        },
+        ChatMemberItem {
+            user_id: 201,
+            role: "member".to_string(),
+            first_name: Some("GitHub".to_string()),
+            username: Some("github".to_string()),
+            is_bot: true,
+            ..Default::default()
+        },
+        ChatMemberItem {
+            user_id: 202,
+            role: "admin".to_string(),
+            admin_title: Some("Lead".to_string()),
+            first_name: Some("PM".to_string()),
+            username: Some("pm_lead".to_string()),
+            is_bot: true,
+            ..Default::default()
+        },
+    ];
+
+    let mapped = map_chat_members_to_inspector(&members, &[]);
+    let lead_item = mapped.iter().find(|m| m.id == 202).expect("lead member");
+    assert_eq!(lead_item.role, "Lead");
+    assert!(lead_item.is_bot);
+
+    let mut insp = ContextInspector::new();
+    insp.sync_members(mapped, String::new(), true);
+    assert_eq!(
+        insp.channel_lead_user_id,
+        Some(202),
+        "ContextInspector::sync_members must prioritize explicit Lead bot over human owner"
+    );
+
+    let fab_bots = vec![
+        FabushiBotSummaryDto {
+            bot_user_id: 201,
+            agent_id: "github-dev".to_string(),
+            username: "github".to_string(),
+            display_name: "GitHub 助手".to_string(),
+            ..Default::default()
+        },
+        FabushiBotSummaryDto {
+            bot_user_id: 202,
+            agent_id: "pm-lead".to_string(),
+            username: "pm_lead".to_string(),
+            display_name: "产品经理".to_string(),
+            ..Default::default()
+        },
+    ];
+    let mention_rows = build_mention_candidates(true, &members, &[], &fab_bots, None);
+    assert_eq!(mention_rows[0].0.username, "everyone");
+    let pm_row = mention_rows
+        .iter()
+        .find(|(r, _)| r.user_id == 202)
+        .expect("pm mention row");
+    assert_eq!(pm_row.1.as_deref(), Some("主理人 · AI Bot"));
+    let gh_row = mention_rows
+        .iter()
+        .find(|(r, _)| r.user_id == 201)
+        .expect("github mention row");
+    assert_eq!(gh_row.1.as_deref(), Some("AI Bot"));
+}
+
+fn body_openbot_channel_create_dialog_lead_crown_and_instructions(cx: &mut gpui::App) {
+    use gpui::{AppContext as _, KeyDownEvent, Keystroke, Modifiers};
+    use gpui_telegram_desktop::theme::{TdesktopThemeMode, TdesktopThemePalette};
+    use gpui_telegram_desktop::views::openbot::channel_editor::{
+        ChannelCreateDialogModal, ChannelCreateInputField, ChannelCreateMemberCandidate,
+    };
+
+    let pal = TdesktopThemePalette::build(TdesktopThemeMode::Night, 0, 14, 18);
+    let candidates = vec![
+        ChannelCreateMemberCandidate {
+            id: "bot-1".to_string(),
+            user_id: Some(900_001),
+            name: "PM Lead".to_string(),
+            username: Some("pm_bot".to_string()),
+            description: "Product manager".to_string(),
+            is_bot: true,
+            avatar_seed: None,
+            avatar_shape: None,
+            avatar_hue: None,
+            avatar_color: None,
+            avatar_url: None,
+        },
+        ChannelCreateMemberCandidate {
+            id: "bot-2".to_string(),
+            user_id: Some(900_002),
+            name: "GitHub Bot".to_string(),
+            username: Some("github".to_string()),
+            description: "Code engineer".to_string(),
+            is_bot: true,
+            avatar_seed: None,
+            avatar_shape: None,
+            avatar_hue: None,
+            avatar_color: None,
+            avatar_url: None,
+        },
+    ];
+
+    let modal = cx.new(|mcx| ChannelCreateDialogModal::new(candidates, pal, "zh-CN", mcx));
+    modal.update(cx, |m, mcx| {
+        m.insert_committed_text("chanping", mcx);
+        let tab = KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: "tab".to_string(),
+                key_char: None,
+            },
+            is_held: false,
+        };
+        m.handle_key_down(&tab, mcx);
+        assert_eq!(m.active_field, ChannelCreateInputField::Instructions);
+        m.insert_committed_text("专注产品讨论，默认中文简洁回复", mcx);
+
+        // Selecting first bot auto-nominates it as Lead.
+        m.toggle_member("bot-1");
+        assert_eq!(m.lead_candidate_id.as_deref(), Some("bot-1"));
+        // Selecting second bot keeps first as Lead until switched.
+        m.toggle_member("bot-2");
+        assert_eq!(m.lead_candidate_id.as_deref(), Some("bot-1"));
+        // Switching Lead crown to bot-2.
+        m.set_lead_candidate("bot-2");
+        assert_eq!(m.lead_candidate_id.as_deref(), Some("bot-2"));
+        // Unselecting current Lead auto-falls back to remaining bot-1.
+        m.toggle_member("bot-2");
+        assert_eq!(m.lead_candidate_id.as_deref(), Some("bot-1"));
+        // Re-select bot-2 and make it Lead before submit.
+        m.toggle_member("bot-2");
+        m.set_lead_candidate("bot-2");
+
+        m.try_submit(mcx);
+        let sub = m.take_pending_submit().expect("channel create submission");
+        assert_eq!(sub.name, "chanping");
+        assert_eq!(sub.lead_user_id, Some(900_002));
+        assert_eq!(
+            sub.instructions.as_deref(),
+            Some("专注产品讨论，默认中文简洁回复")
+        );
+        assert_eq!(sub.member_user_ids, vec![900_001, 900_002]);
+    });
+}
+
+#[test]
+fn test_openbot_channel_create_dialog_lead_crown_and_instructions() {
+    spawn_headless_hermes_bugfix_test(
+        "test_openbot_channel_create_dialog_lead_crown_and_instructions",
+        "openbot_channel_create_lead",
+    );
+}
+
+#[test]
+fn test_openbot_group_orchestrator_addressing_routing_context_and_handoffs() {
+    use gpui_telegram_desktop::views::app_shell::shell_group_orchestrator::{
+        build_group_member_context_packet, build_lead_routing_prompt, clean_group_bot_reply_text,
+        extract_bot_handoffs, format_group_working_label, format_routing_divider_text,
+        parse_group_explicit_targets, parse_lead_routing_decision, GroupAddressingResult,
+        GroupBotMember, GroupChannelRuntimeConfig, GroupTranscriptEntry, LeadRoutingDecision,
+    };
+    use std::collections::HashSet;
+
+    let bots = vec![
+        GroupBotMember {
+            bot_user_id: 101,
+            agent_id: "pm-lead".to_string(),
+            username: "pm_bot".to_string(),
+            display_name: "产品经理".to_string(),
+            title: "Product Lead".to_string(),
+            description: "Coordinates roadmap and product decisions".to_string(),
+            avatar_shape: "circle".to_string(),
+            avatar_color: "blue".to_string(),
+            is_lead: true,
+            provision_spec: None,
+            explicit_profile_model: None,
+        },
+        GroupBotMember {
+            bot_user_id: 102,
+            agent_id: "github-dev".to_string(),
+            username: "github".to_string(),
+            display_name: "GitHub 助手".to_string(),
+            title: "Code Engineer".to_string(),
+            description: "Reviews pull requests, git repos, and Rust builds".to_string(),
+            avatar_shape: "square".to_string(),
+            avatar_color: "purple".to_string(),
+            is_lead: false,
+            provision_spec: None,
+            explicit_profile_model: None,
+        },
+        GroupBotMember {
+            bot_user_id: 103,
+            agent_id: "design-bot".to_string(),
+            username: "designer".to_string(),
+            display_name: "UI Designer".to_string(),
+            title: "Visual Designer".to_string(),
+            description: "Creates mockups, layouts, and color systems".to_string(),
+            avatar_shape: "pentagon".to_string(),
+            avatar_color: "red".to_string(),
+            is_lead: false,
+            provision_spec: None,
+            explicit_profile_model: None,
+        },
+    ];
+
+    // 1. Deterministic OpenBot addressing (@everyone, @所有人, @username, CJK/multi-word, chips, reply, emails)
+    assert_eq!(
+        parse_group_explicit_targets("@everyone 大家介绍一下自己", &bots, None),
+        GroupAddressingResult::Everyone
+    );
+    assert_eq!(
+        parse_group_explicit_targets("请 @所有人 看下方案", &bots, None),
+        GroupAddressingResult::Everyone
+    );
+    assert_eq!(
+        parse_group_explicit_targets("@github 帮我看看 PR", &bots, None),
+        GroupAddressingResult::ExplicitMentions(vec![102])
+    );
+    assert_eq!(
+        parse_group_explicit_targets("@产品经理 和 @UI Designer 一起评审", &bots, None),
+        GroupAddressingResult::ExplicitMentions(vec![101, 103])
+    );
+    assert_eq!(
+        parse_group_explicit_targets("@[GitHub 助手](agent:github-dev) check CI", &bots, None),
+        GroupAddressingResult::ExplicitMentions(vec![102])
+    );
+    assert_eq!(
+        parse_group_explicit_targets("contact me at test@github.com", &bots, None),
+        GroupAddressingResult::Unaddressed
+    );
+    assert_eq!(
+        parse_group_explicit_targets("这个配色不错，再调亮一点", &bots, Some(103)),
+        GroupAddressingResult::ReplyToBot(103)
+    );
+    assert_eq!(
+        parse_group_explicit_targets("你好", &bots, None),
+        GroupAddressingResult::Unaddressed
+    );
+
+    // 2. Lead-Agent JSON router (anonymized m1..mN, greeting fallback, idle ack, mid-text @ override, malformed fallback)
+    let (prompt, map) = build_lead_routing_prompt(
+        "chanping",
+        "Always reply concisely in Chinese",
+        101,
+        &bots,
+        &[],
+        "你好",
+    );
+    assert!(prompt.contains("Select the channel members who respond"));
+    assert_eq!(map.get("m1"), Some(&101));
+    assert_eq!(map.get("m2"), Some(&102));
+    assert_eq!(map.get("m3"), Some(&103));
+    assert_eq!(
+        parse_lead_routing_decision(
+            "```json\n{\"agentIds\": [\"m2\", \"m3\"]}\n```",
+            &map,
+            &bots,
+            101,
+            "帮我评审前端代码和UI"
+        ),
+        LeadRoutingDecision::Assign(vec![102, 103])
+    );
+    assert_eq!(
+        parse_lead_routing_decision("{\"idle\": true}", &map, &bots, 101, "你好"),
+        LeadRoutingDecision::Assign(vec![101])
+    );
+    assert_eq!(
+        parse_lead_routing_decision("{\"idle\": true}", &map, &bots, 101, "👍"),
+        LeadRoutingDecision::Idle
+    );
+    assert_eq!(
+        parse_lead_routing_decision(
+            "{\"idle\": true}",
+            &map,
+            &bots,
+            101,
+            "好的 @github 顺便看一下"
+        ),
+        LeadRoutingDecision::Assign(vec![102])
+    );
+    assert_eq!(
+        parse_lead_routing_decision("", &map, &bots, 101, "帮我规划下周迭代"),
+        LeadRoutingDecision::Assign(vec![101])
+    );
+
+    // 3. Shared context packet (instructions, memories, isolation, browser policy, context reset, sibling peers)
+    let cfg = GroupChannelRuntimeConfig {
+        lead_user_id: Some(101),
+        instructions: "Use bullet points".to_string(),
+        memories: vec!["Product targets macOS & Linux".to_string()],
+        isolated: true,
+        browser_policy: "lead_only".to_string(),
+        context_reset_after_msg_id: Some(10),
+    };
+    let transcript = vec![
+        GroupTranscriptEntry {
+            msg_id: 9,
+            sender_id: 1,
+            sender_name: "Me".to_string(),
+            is_outgoing_user: true,
+            is_bot: false,
+            text: "Old pre-reset message".to_string(),
+            reply_to_sender: None,
+            reply_to_snippet: None,
+        },
+        GroupTranscriptEntry {
+            msg_id: 11,
+            sender_id: 101,
+            sender_name: "产品经理".to_string(),
+            is_outgoing_user: false,
+            is_bot: true,
+            text: "已整理需求列表".to_string(),
+            reply_to_sender: None,
+            reply_to_snippet: None,
+        },
+    ];
+    let packet = build_group_member_context_packet(
+        "chanping",
+        &cfg,
+        &bots[1],
+        &bots,
+        &["UI Designer".to_string()],
+        &transcript,
+        "请各自发表看法",
+        3,
+    );
+    assert!(packet.contains("Use bullet points"));
+    assert!(packet.contains("Product targets macOS & Linux"));
+    assert!(packet.contains("Only the channel Lead may use the shared browser"));
+    assert!(packet.contains("This channel is isolated"));
+    assert!(!packet.contains("Old pre-reset message"));
+    assert!(packet.contains("已整理需求列表"));
+    assert!(packet.contains("Other members answer this same request separately: UI Designer"));
+
+    // 4. Handoff parsing loop guards & reply prefix stripping
+    let mut dispatched = HashSet::from([101]);
+    let raw = "产品经理: 我先给出产品框架。\n[[handoff:@github|评估 Rust 实现工作量]]\n[[handoff:@pm_bot|self loop]]";
+    assert_eq!(
+        extract_bot_handoffs(raw, 101, &bots, &dispatched),
+        vec![(102, "评估 Rust 实现工作量".to_string())]
+    );
+    dispatched.insert(102);
+    assert!(extract_bot_handoffs(raw, 101, &bots, &dispatched).is_empty());
+    assert_eq!(clean_group_bot_reply_text(raw, "产品经理"), "我先给出产品框架。");
+
+    // 5. Routing divider & working labels
+    assert_eq!(
+        format_routing_divider_text(true, &["github".to_string(), "designer".to_string()]),
+        "已分配给 github 和 designer"
+    );
+    assert_eq!(
+        format_routing_divider_text(false, &["A".to_string(), "B".to_string()]),
+        "Assigned to A and B"
+    );
+    assert_eq!(
+        format_group_working_label(true, &["github".to_string(), "11".to_string()]),
+        "github、11 正在工作..."
+    );
+}
+
+
 
 

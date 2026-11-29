@@ -50,6 +50,8 @@ pub struct ShellSessionSyncState {
     pub contacts_list: Vec<ContactDto>,
     pub rich_chats_by_id: HashMap<u64, HermesRichChatDto>,
     pub chat_peer_user_ids: HashMap<u64, u64>,
+    pub chat_members_by_chat: HashMap<u64, Vec<gpui_telegram_client::net::http_client::ChatMemberItem>>,
+    pub channel_lead_by_chat: HashMap<u64, u64>,
     pub pending_outgoing_nonces: HashMap<u64, u64>,
     pub resolved_outgoing_nonces: HashMap<u64, u64>,
     pub pending_nonce_reactions: HashMap<u64, Vec<(String, bool)>>,
@@ -92,6 +94,8 @@ impl ShellSessionSyncState {
             contacts_list: Vec::new(),
             rich_chats_by_id: HashMap::new(),
             chat_peer_user_ids: HashMap::new(),
+            chat_members_by_chat: HashMap::new(),
+            channel_lead_by_chat: HashMap::new(),
             pending_outgoing_nonces: HashMap::new(),
             resolved_outgoing_nonces: HashMap::new(),
             pending_nonce_reactions: HashMap::new(),
@@ -158,6 +162,8 @@ impl ShellSessionSyncState {
         self.contacts_list.clear();
         self.rich_chats_by_id.clear();
         self.chat_peer_user_ids.clear();
+        self.chat_members_by_chat.clear();
+        self.channel_lead_by_chat.clear();
         self.draft_op_gen_by_chat.clear();
         self.in_flight_send_draft_gen_by_chat.clear();
         self.last_draft_text_by_chat.clear();

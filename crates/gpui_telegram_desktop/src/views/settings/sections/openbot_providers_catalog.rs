@@ -324,12 +324,12 @@ pub fn canonical_builtin_provider_id(kind_or_id: &str) -> Option<&'static str> {
     let lower = kind_or_id.trim().to_ascii_lowercase();
     let head = lower.split(':').next().unwrap_or(lower.as_str());
     match head {
-        "codex" | "codex_chatgpt" | "chatgpt" | "magpie_codex" => Some("codex"),
-        "claude" | "claude_code" => Some("claude"),
-        "grok" | "grok_supergrok" => Some("grok"),
+        "codex" | "codex_acct" | "codex_chatgpt" | "chatgpt" | "magpie_codex" => Some("codex"),
+        "claude" | "claude_acct" | "claude_code" => Some("claude"),
+        "grok" | "grok_acct" | "grok_supergrok" => Some("grok"),
         "opencode" => Some("opencode"),
-        "antigravity" | "gemini" | "gemini_code_assist" | "google_vertex" | "google-vertex"
-        | "magpie_gemini" => Some("antigravity"),
+        "antigravity" | "antigravity_acct" | "gemini" | "gemini_acct" | "gemini_code_assist"
+        | "google_vertex" | "google-vertex" | "magpie_gemini" => Some("antigravity"),
         "cursor" | "cursor_cli" => Some("cursor"),
         "cline" => Some("cline"),
         "pi" => Some("pi"),

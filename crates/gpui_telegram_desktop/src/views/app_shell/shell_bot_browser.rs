@@ -126,6 +126,7 @@ pub struct ShellBotBrowserState {
     pub active_vault_user_id: Option<u64>,
     pub ime_preedit_input_gen: Option<u64>,
     pub last_rendered_cdp_surface_focused: bool,
+    pub group_orchestrator: super::shell_group_orchestrator::ShellGroupOrchestratorState,
 }
 
 impl Default for ShellBotBrowserState {
@@ -164,6 +165,8 @@ impl ShellBotBrowserState {
             active_vault_user_id: None,
             ime_preedit_input_gen: None,
             last_rendered_cdp_surface_focused: false,
+            group_orchestrator:
+                super::shell_group_orchestrator::ShellGroupOrchestratorState::default(),
         }
     }
 
@@ -198,6 +201,7 @@ impl ShellBotBrowserState {
         self.active_vault_user_id = None;
         self.ime_preedit_input_gen = None;
         self.last_rendered_cdp_surface_focused = false;
+        self.group_orchestrator.reset_on_logout();
     }
 
     /// Returns the deterministic local message ID for `card_id` in `chat_id`, allocating one if new.
@@ -957,7 +961,7 @@ async fn push_all_local_vault_items_with_session(
     Ok(report)
 }
 
-fn split_text_chunks(text: &str, max_chars: usize) -> Vec<String> {
+pub(crate) fn split_text_chunks(text: &str, max_chars: usize) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut current = String::new();
     let mut count = 0usize;

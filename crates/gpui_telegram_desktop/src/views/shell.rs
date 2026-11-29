@@ -4609,10 +4609,15 @@ impl Render for AppShell {
             });
         }
         let publish_review_modal_open = self.is_publish_review_modal_active(cx);
+        let bot_identity_edit_modal_open = {
+            let insp = self.inspector.read(cx);
+            insp.is_open && insp.avatar_editor_open && insp.active_fabushi_bot.is_some()
+        };
         let has_blocking_overlay = contacts_open
             || creation_modal.is_some()
             || self.modal_container.read(cx).is_modal_active()
             || publish_review_modal_open
+            || bot_identity_edit_modal_open
             || self.global_search_modal.is_some()
             || self.channel_create_dialog.is_some()
             || self
@@ -4749,6 +4754,28 @@ impl Render for AppShell {
             && self.stage.read(cx).profile_popover_open
             && self.inspector.read(cx).floating_card_mode
             && self.inspector.read(cx).is_open;
+        let show_bot_identity_edit_modal = {
+            let insp = self.inspector.read(cx);
+            insp.is_open
+                && insp.avatar_editor_open
+                && insp.profile.is_bot
+                && insp.profile.is_viewer_owner
+                && insp.active_fabushi_bot.is_some()
+        };
+        let chat_col_w = if full_view_showing_bot {
+            workspace_avail_px
+        } else if shell_frame.stage_column_rect.width > 0.0 {
+            shell_frame.stage_column_rect.width
+        } else {
+            self.stage.read(cx).effective_stage_width()
+        };
+        let profile_motion_frame = self
+            .bot_fusion
+            .profile_card_motion
+            .compute_frame(chat_col_w, std::time::Instant::now());
+        if self.bot_fusion.profile_card_motion.is_animating() {
+            window.request_animation_frame();
+        }
         let unified_side_panel = (shell_frame.right_drawer.mount_unified_side_panel
             && !full_view_showing_bot)
             .then(|| {
@@ -4871,8 +4898,56 @@ impl Render for AppShell {
             .when(show_chat_sidebar, |row| {
                 row.when(!sidebar_is_closed, |r| r.child(self.sidebar.clone()))
                     .when(show_chat_pane, |r| {
+                        let is_dark_shell = pal.mode.is_dark();
+                        let card_surface_bg: Rgba = if is_dark_shell {
+                            rgb(0x1C1C1E).into()
+                        } else {
+                            rgb(0xFFFFFF).into()
+                        };
+                        let card_border_col: Rgba = if is_dark_shell {
+                            Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.09 }
+                        } else {
+                            Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.08 }
+                        };
+                        let show_closing_card_ghost = !show_floating_profile_card
+                            && !is_apple_compose_mode
+                            && show_chat_pane
+                            && profile_motion_frame.phase
+                                == crate::views::app_shell::shell_bot_fusion::ProfileCardMotionPhase::Closing;
+                        let flying_avatar_el = (!is_apple_compose_mode
+                            && show_chat_pane
+                            && profile_motion_frame.show_flying_avatar)
+                            .then(|| {
+                                self.bot_fusion
+                                    .profile_card_motion
+                                    .avatar_snapshot
+                                    .as_ref()
+                                    .map(|snap| {
+                                        let sz = profile_motion_frame.avatar_size_px;
+                                        let left_x =
+                                            profile_motion_frame.avatar_center_x - sz * 0.5;
+                                        let top_y = profile_motion_frame.avatar_top_y;
+                                        deferred(
+                                            div()
+                                                .id("muse-floating-avatar-flight")
+                                                .absolute()
+                                                .left(px(left_x))
+                                                .top(px(top_y))
+                                                .w(px(sz))
+                                                .h(px(sz))
+                                                .child(self.render_flying_profile_avatar(
+                                                    snap, sz, &pal,
+                                                )),
+                                        )
+                                        .with_priority(58)
+                                    })
+                            })
+                            .flatten();
+
                         r.child(
                             div()
+                                .id("app-shell-chat-column")
+                                .relative()
                                 .flex()
                                 .flex_col()
                                 .flex_1()
@@ -4894,48 +4969,6 @@ impl Render for AppShell {
                                         } else {
                                             self.stage.clone().into_any_element()
                                         })
-                                        .when(show_floating_profile_card, |el| {
-                                            let ob_p = pal.openbot_palette();
-                                            let card_h = (panel_height_px - 150.0).clamp(320.0, 520.0);
-                                            let profile_card = div()
-                                                .id("muse-floating-profile-card")
-                                                .w(px(356.0))
-                                                .h(px(card_h))
-                                                .rounded(px(18.0))
-                                                .bg(ob_p.bg_canvas())
-                                                .border_1()
-                                                .border_color(ob_p.border_strong_hairline())
-                                                .shadow(pal.popover_shadows())
-                                                .overflow_hidden()
-                                                .occlude()
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                })
-                                                .flex()
-                                                .flex_col()
-                                                .child(self.inspector.clone());
-                                            el.child(
-                                                div()
-                                                    .id("muse-floating-profile-backdrop")
-                                                    .absolute()
-                                                    .inset_0()
-                                                    .flex()
-                                                    .justify_center()
-                                                    .items_start()
-                                                    .pt(px(94.0))
-                                                    .occlude()
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.set_floating_profile_card_open(
-                                                                false, cx,
-                                                            );
-                                                        }),
-                                                    )
-                                                    .child(deferred(profile_card).with_priority(52)),
-                                            )
-                                        })
                                         .when(!has_blocking_overlay, |el| {
                                             el.when_some(current_toast.clone(), |el, toast| {
                                                 let bottom_gap = if show_bot_start_bar {
@@ -4955,6 +4988,78 @@ impl Render for AppShell {
                                 )
                                 .when_some(bot_fusion_strip, |el, strip| el.child(strip))
                                 .when(!hide_composer, |el| el.child(self.composer.clone()))
+                                .when(show_floating_profile_card, |el| {
+                                    let edge = profile_motion_frame.edge_inset_px;
+                                    let card_w = profile_motion_frame.card_width_px;
+                                    let right_px = edge - profile_motion_frame.card_slide_x;
+                                    let profile_card = div()
+                                        .id("muse-floating-profile-card")
+                                        .absolute()
+                                        .top(px(edge))
+                                        .bottom(px(edge))
+                                        .right(px(right_px))
+                                        .w(px(card_w))
+                                        .rounded(px(18.0))
+                                        .bg(card_surface_bg)
+                                        .border_1()
+                                        .border_color(card_border_col)
+                                        .shadow(pal.popover_shadows())
+                                        .opacity(profile_motion_frame.card_opacity)
+                                        .overflow_hidden()
+                                        .occlude()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .flex()
+                                        .flex_col()
+                                        .child(self.inspector.clone());
+                                    el.child(
+                                        div()
+                                            .id("muse-floating-profile-backdrop")
+                                            .absolute()
+                                            .inset_0()
+                                            .bg(Rgba {
+                                                r: 0.0,
+                                                g: 0.0,
+                                                b: 0.0,
+                                                a: (if is_dark_shell { 0.14 } else { 0.04 })
+                                                    * profile_motion_frame.card_opacity,
+                                            })
+                                            .occlude()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.set_floating_profile_card_open(false, cx);
+                                                }),
+                                            )
+                                            .child(deferred(profile_card).with_priority(52)),
+                                    )
+                                })
+                                .when(show_closing_card_ghost, |el| {
+                                    let edge = profile_motion_frame.edge_inset_px;
+                                    let card_w = profile_motion_frame.card_width_px;
+                                    let right_px = edge - profile_motion_frame.card_slide_x;
+                                    el.child(
+                                        deferred(
+                                            div()
+                                                .id("muse-floating-profile-closing-ghost")
+                                                .absolute()
+                                                .top(px(edge))
+                                                .bottom(px(edge))
+                                                .right(px(right_px))
+                                                .w(px(card_w))
+                                                .rounded(px(18.0))
+                                                .bg(card_surface_bg)
+                                                .border_1()
+                                                .border_color(card_border_col)
+                                                .shadow(pal.popover_shadows())
+                                                .opacity(profile_motion_frame.card_opacity),
+                                        )
+                                        .with_priority(52),
+                                    )
+                                })
+                                .when_some(flying_avatar_el, |el, av| el.child(av))
                                 .into_any_element(),
                         )
                     })
@@ -5042,8 +5147,26 @@ impl Render for AppShell {
                         return;
                     }
                     if this.active_panel == ActiveWorkspacePanel::Chats {
+                        if this.inspector.read(cx).avatar_editor_open {
+                            this.inspector.update(cx, |insp, icx| {
+                                insp.close_bot_identity_avatar_editor();
+                                icx.notify();
+                            });
+                            cx.stop_propagation();
+                            return;
+                        }
                         if this.stage.read(cx).profile_popover_open {
-                            this.set_floating_profile_card_open(false, cx);
+                            let navigated_back = this.inspector.update(cx, |insp, icx| {
+                                if insp.navigate_back_subpage() {
+                                    icx.notify();
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            if !navigated_back {
+                                this.set_floating_profile_card_open(false, cx);
+                            }
                             cx.stop_propagation();
                             return;
                         }
@@ -5575,6 +5698,9 @@ impl Render for AppShell {
             .when(rail_help_open, |el| el.child(self.render_rail_help_menu_overlay(cx)))
             .when(account_popover_open, |el| el.child(self.render_account_popover_overlay(cx)))
             .child(self.modal_container.clone())
+            .when(show_bot_identity_edit_modal, |el| {
+                el.child(self.render_bot_identity_avatar_edit_modal_overlay(cx))
+            })
             .when(publish_review_modal_open, |el| {
                 el.child(self.render_publish_review_modal_overlay(cx))
             })
@@ -6091,7 +6217,8 @@ impl AppShell {
             title: sub.name.clone(),
             member_ids: sub.member_user_ids,
             member_usernames: sub.member_usernames,
-            about: None,
+            about: sub.instructions,
+            lead_user_id: sub.lead_user_id,
         };
         if self.is_authenticated && self.session_sync.session_token.is_some() {
             self.dispatch_create_group(req, cx);

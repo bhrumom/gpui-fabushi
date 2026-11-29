@@ -1002,6 +1002,7 @@ impl ChatSidebar {
                     member_ids,
                     member_usernames,
                     about,
+                    lead_user_id: None,
                 });
             }
         }

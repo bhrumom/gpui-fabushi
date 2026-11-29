@@ -176,8 +176,11 @@ impl AppShell {
         };
         let title = req.title.clone();
         let member_ids = req.member_ids.clone();
+        let member_ids_for_cache = member_ids.clone();
         let member_usernames = req.member_usernames.clone();
         let about = req.about.clone();
+        let about_for_cache = about.clone();
+        let lead_user_id = req.lead_user_id;
         let local_dialog_id = req.local_dialog_id;
 
         cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -187,7 +190,14 @@ impl AppShell {
             let res = fence
                 .client
                 .http_client
-                .create_group_with_token(&fence.token, &title, member_ids, member_usernames, about)
+                .create_group_with_options_token(
+                    &fence.token,
+                    &title,
+                    member_ids,
+                    member_usernames,
+                    about,
+                    lead_user_id,
+                )
                 .await;
             let _ = weak_shell.update(app, |shell, cx| {
                 if !fence.is_valid(shell) {
@@ -202,6 +212,80 @@ impl AppShell {
                         } else {
                             resp.title.trim().to_string()
                         };
+                        let resolved_lead_uid = lead_user_id.or_else(|| {
+                            member_ids_for_cache.iter().copied().find(|uid| {
+                                shell.miniapps.fabushi_bots.iter().any(|fb| {
+                                    fb.bot_user_id > 0 && fb.bot_user_id as u64 == *uid
+                                })
+                            })
+                        });
+                        if let Some(luid) = resolved_lead_uid {
+                            shell
+                                .session_sync
+                                .channel_lead_by_chat
+                                .insert(server_chat_id, luid);
+                            shell
+                                .bot_browser
+                                .group_orchestrator
+                                .configs
+                                .entry(server_chat_id)
+                                .or_default()
+                                .lead_user_id = Some(luid);
+                        }
+                        if let Some(instr) = about_for_cache
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            shell
+                                .bot_browser
+                                .group_orchestrator
+                                .configs
+                                .entry(server_chat_id)
+                                .or_default()
+                                .instructions = instr.to_string();
+                        }
+                        // Pre-seed cached members from selected IDs + local fabushi_bots so
+                        // immediate first messages route cleanly before async get_chat_members returns.
+                        let mut seeded_members: Vec<gpui_telegram_client::net::http_client::ChatMemberItem> =
+                            Vec::new();
+                        for uid in &member_ids_for_cache {
+                            if let Some(fb) = shell
+                                .miniapps
+                                .fabushi_bots
+                                .iter()
+                                .find(|b| b.bot_user_id > 0 && b.bot_user_id as u64 == *uid)
+                            {
+                                let is_lead = resolved_lead_uid == Some(*uid);
+                                seeded_members.push(
+                                    gpui_telegram_client::net::http_client::ChatMemberItem {
+                                        user_id: *uid,
+                                        role: if is_lead {
+                                            "admin".to_string()
+                                        } else {
+                                            "member".to_string()
+                                        },
+                                        admin_title: is_lead.then(|| "Lead".to_string()),
+                                        username: Some(fb.username.clone()),
+                                        first_name: Some(fb.display_name.clone()),
+                                        is_bot: true,
+                                        agent_id: (!fb.agent_id.trim().is_empty())
+                                            .then(|| fb.agent_id.clone()),
+                                        avatar_shape: (!fb.avatar_shape.trim().is_empty())
+                                            .then(|| fb.avatar_shape.clone()),
+                                        avatar_color: (!fb.avatar_color.trim().is_empty())
+                                            .then(|| fb.avatar_color.clone()),
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                        }
+                        if !seeded_members.is_empty() {
+                            shell
+                                .session_sync
+                                .chat_members_by_chat
+                                .insert(server_chat_id, seeded_members);
+                        }
                         let mut selected_peer: Option<DialogItemModel> = None;
                         let mut moved_briefs = None;
                         shell.sidebar.update(cx, |sb, sb_cx| {
@@ -601,6 +685,19 @@ impl AppShell {
                                             if pid > 0 {
                                                 shell.session_sync.chat_peer_user_ids.insert(cid, pid);
                                             }
+                                        }
+                                        if let Some(lead_uid) = rc.lead_user_id.filter(|&u| u > 0) {
+                                            shell
+                                                .session_sync
+                                                .channel_lead_by_chat
+                                                .insert(cid, lead_uid);
+                                            shell
+                                                .bot_browser
+                                                .group_orchestrator
+                                                .configs
+                                                .entry(cid)
+                                                .or_default()
+                                                .lead_user_id = Some(lead_uid);
                                         }
                                     }
                                 }

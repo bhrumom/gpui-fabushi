@@ -86,12 +86,18 @@ pub fn map_chat_members_to_inspector(members: &[ChatMemberItem], contacts: &[Con
             let is_bot = m.is_bot
                 || contact_opt.is_some_and(|c| c.is_bot)
                 || m.role.to_ascii_lowercase().contains("bot");
+            let is_lead = m
+                .admin_title
+                .as_deref()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("lead"));
             MemberItem {
                 id: m.user_id,
                 initials: derive_initials(&name),
                 name,
                 color: peer_avatar_color(m.user_id),
-                role: if is_bot && m.role.eq_ignore_ascii_case("member") {
+                role: if is_lead {
+                    "Lead".to_string()
+                } else if is_bot && m.role.eq_ignore_ascii_case("member") {
                     "bot".to_string()
                 } else {
                     m.role.clone()

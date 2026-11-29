@@ -751,7 +751,8 @@ impl AppShell {
         }
     }
 
-    /// Resolves `(display_name, initials, avatar_color)` for an incoming message sender from contacts, rich chats, sidebar, or stage.
+    /// Resolves `(display_name, initials, avatar_color)` for an incoming message sender from
+    /// bots, group roster, contacts, rich chats, sidebar, or stage.
     pub fn resolve_incoming_sender_identity(
         &self,
         chat_u64: u64,
@@ -759,6 +760,62 @@ impl AppShell {
         cx: &gpui::App,
     ) -> (String, String, u32) {
         let color = peer_avatar_color(sender_id);
+        let is_dark = self.theme_state.palette.mode.is_dark();
+        if sender_id > 0 {
+            if let Some(fb) = self
+                .miniapps
+                .fabushi_bots
+                .iter()
+                .find(|b| b.bot_user_id > 0 && b.bot_user_id as u64 == sender_id)
+            {
+                let hue = if TdesktopThemePalette::is_tinted_bot_hue(&fb.avatar_color) {
+                    fb.avatar_color.as_str()
+                } else {
+                    TdesktopThemePalette::bot_hue_name_for_id(sender_id)
+                };
+                let bot_color = TdesktopThemePalette::bot_hue_colors(hue, is_dark).0;
+                let name = fb.display_name.trim();
+                if !name.is_empty() {
+                    return with_initials(name.to_string(), bot_color);
+                }
+                let uname = fb.username.trim();
+                if !uname.is_empty() {
+                    return with_initials(uname.to_string(), bot_color);
+                }
+            }
+            if let Some(members) = self.session_sync.chat_members_by_chat.get(&chat_u64) {
+                if let Some(m) = members.iter().find(|m| m.user_id == sender_id) {
+                    let mut full = m.first_name.as_deref().unwrap_or("").trim().to_string();
+                    if let Some(l) = m
+                        .last_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                    {
+                        if !full.is_empty() {
+                            full.push(' ');
+                        }
+                        full.push_str(l);
+                    }
+                    let candidate = (!full.is_empty()).then_some(full).or_else(|| {
+                        m.username
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    });
+                    if let Some(name) = candidate {
+                        let mem_color = if m.is_bot {
+                            let hue = TdesktopThemePalette::bot_hue_name_for_id(sender_id);
+                            TdesktopThemePalette::bot_hue_colors(hue, is_dark).0
+                        } else {
+                            color
+                        };
+                        return with_initials(name, mem_color);
+                    }
+                }
+            }
+        }
         if let Some(c) = self.session_sync.contacts_list.iter().find(|c| c.user_id == sender_id) {
             let mut full = c.first_name.trim().to_string();
             if let Some(l) = c.last_name.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
@@ -815,7 +872,10 @@ impl AppShell {
             }
         }
         let st = self.stage.read(cx);
-        if st.active_chat_id == Some(chat_u64) && !st.chat_title.trim().is_empty() {
+        if st.active_chat_id == Some(chat_u64)
+            && !st.is_group_chat
+            && !st.chat_title.trim().is_empty()
+        {
             return with_initials(st.chat_title.clone(), st.chat_avatar_color);
         }
         with_initials(format!("User {}", sender_id), color)
@@ -1245,6 +1305,29 @@ impl AppShell {
                                     if shell.stage.read(cx).active_chat_id != Some(target_chat_u64) {
                                         return;
                                     }
+                                    shell
+                                        .session_sync
+                                        .chat_members_by_chat
+                                        .insert(target_chat_u64, mems.clone());
+                                    let persisted_lead = mems.iter().find_map(|m| {
+                                        m.admin_title
+                                            .as_deref()
+                                            .is_some_and(|t| t.trim().eq_ignore_ascii_case("lead"))
+                                            .then_some(m.user_id)
+                                    });
+                                    if let Some(lead_uid) = persisted_lead {
+                                        shell
+                                            .session_sync
+                                            .channel_lead_by_chat
+                                            .insert(target_chat_u64, lead_uid);
+                                        shell
+                                            .bot_browser
+                                            .group_orchestrator
+                                            .configs
+                                            .entry(target_chat_u64)
+                                            .or_default()
+                                            .lead_user_id = Some(lead_uid);
+                                    }
                                     let mut mapped = map_chat_members_to_inspector(
                                         &mems,
                                         &shell.session_sync.contacts_list,
@@ -1277,7 +1360,9 @@ impl AppShell {
                                             item.color =
                                                 TdesktopThemePalette::bot_hue_colors(hue, is_dark)
                                                     .0;
-                                            item.role = "AI Bot".to_string();
+                                            if !item.role.eq_ignore_ascii_case("Lead") {
+                                                item.role = "AI Bot".to_string();
+                                            }
                                             item.is_online = true;
                                         }
                                     }
@@ -1646,35 +1731,34 @@ impl AppShell {
         };
         let server_id = u64::try_from(msg.id.0).unwrap_or(0);
 
-        if is_outgoing {
-            if let Some(nonce) = msg.client_nonce {
-                let was_tracked = self
-                    .session_sync
-                    .pending_outgoing_nonces
-                    .remove(&nonce)
-                    .is_some()
-                    || self.session_sync.resolved_outgoing_nonces.contains_key(&nonce)
-                    || self.has_stage_or_history_message(chat_u64, nonce, cx)
-                    || (server_id > 0
-                        && self.has_stage_or_history_message(chat_u64, server_id, cx));
-                if was_tracked {
-                    if server_id > 0 {
-                        self.session_sync
-                            .resolved_outgoing_nonces
-                            .insert(nonce, server_id);
-                    }
-                    self.reconcile_outgoing_message(
-                        chat_u64,
-                        nonce,
-                        server_id,
-                        DeliveryStatus::Read,
-                        0,
-                        cx,
-                    );
-                    return;
+        if let Some(nonce) = msg.client_nonce {
+            let was_tracked = self
+                .session_sync
+                .pending_outgoing_nonces
+                .remove(&nonce)
+                .is_some()
+                || self.session_sync.resolved_outgoing_nonces.contains_key(&nonce)
+                || self.has_stage_or_history_message(chat_u64, nonce, cx)
+                || (server_id > 0 && self.has_stage_or_history_message(chat_u64, server_id, cx));
+            if was_tracked {
+                if server_id > 0 {
+                    self.session_sync
+                        .resolved_outgoing_nonces
+                        .insert(nonce, server_id);
                 }
+                self.reconcile_outgoing_message(
+                    chat_u64,
+                    nonce,
+                    server_id,
+                    DeliveryStatus::Read,
+                    0,
+                    cx,
+                );
+                return;
             }
-            if server_id > 0 && self.has_stage_or_history_message(chat_u64, server_id, cx) {
+        }
+        if server_id > 0 && self.has_stage_or_history_message(chat_u64, server_id, cx) {
+            if is_outgoing {
                 self.reconcile_outgoing_message(
                     chat_u64,
                     server_id,
@@ -1683,8 +1767,8 @@ impl AppShell {
                     0,
                     cx,
                 );
-                return;
             }
+            return;
         }
 
         let (stage_content, raw_text, sidebar_preview) = match &msg.content {
@@ -1840,6 +1924,53 @@ impl AppShell {
             self.resolve_incoming_sender_identity(chat_u64, msg.sender_id.0, cx)
         };
 
+        let reply_ref = msg.reply_to.as_ref().and_then(|hdr| {
+            let target_id = u64::try_from(hdr.reply_to_msg_id.0).ok()?;
+            if target_id == 0 {
+                return None;
+            }
+            let st = self.stage.read(cx);
+            let existing = if st.active_chat_id == Some(chat_u64) {
+                st.messages.iter().find(|m| m.id == target_id)
+            } else {
+                st.chat_histories
+                    .get(&chat_u64)
+                    .and_then(|h| h.iter().find(|m| m.id == target_id))
+            };
+            if let Some(target_msg) = existing {
+                let snippet = hdr
+                    .quote_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| match &target_msg.content {
+                        MessageContent::Text { text, .. } => {
+                            text.chars().take(80).collect::<String>()
+                        }
+                        MessageContent::Media { caption, .. } => caption
+                            .clone()
+                            .unwrap_or_else(|| "[Media]".to_string()),
+                        _ => "[Message]".to_string(),
+                    });
+                Some(crate::views::stage::cards::ReplyReference {
+                    message_id: target_id,
+                    sender_name: target_msg.sender_name.clone(),
+                    snippet,
+                })
+            } else {
+                hdr.quote_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|q| crate::views::stage::cards::ReplyReference {
+                        message_id: target_id,
+                        sender_name: String::new(),
+                        snippet: q.chars().take(80).collect(),
+                    })
+            }
+        });
+
         let model = MessageItemModel {
             id: server_id,
             sender_id: msg.sender_id.0,
@@ -1853,7 +1984,7 @@ impl AppShell {
             },
             timestamp: msg.date.with_timezone(&chrono::Local).format("%H:%M").to_string(),
             delivery_status: DeliveryStatus::Read,
-            reply_to: None,
+            reply_to: reply_ref,
             reactions: vec![],
             content: stage_content,
             bot_keyboard: inline_kb.clone(),
@@ -1866,6 +1997,11 @@ impl AppShell {
                 .map(|ttl| msg.date.timestamp_millis().saturating_add(i64::from(ttl) * 1000))
         });
         let is_current_chat = self.stage.read(cx).active_chat_id == Some(chat_u64);
+        let group_run_still_active = self
+            .bot_browser
+            .group_orchestrator
+            .active_runs
+            .contains_key(&chat_u64);
 
         if is_current_chat {
             self.stage.update(cx, |st, st_cx| {
@@ -1874,7 +2010,10 @@ impl AppShell {
                         st.message_expirations.insert(server_id, exp);
                     }
                 }
-                if !is_outgoing && st.bot_activity_state.eq_ignore_ascii_case("thinking") {
+                if !is_outgoing
+                    && !group_run_still_active
+                    && st.bot_activity_state.eq_ignore_ascii_case("thinking")
+                {
                     st.set_bot_activity("idle", None);
                 }
                 st.add_message(model.clone());
@@ -1912,7 +2051,7 @@ impl AppShell {
 
         let sb_preview_for_dialog = sidebar_preview.clone();
         self.sidebar.update(cx, |sb, sb_cx| {
-            if !is_outgoing {
+            if !is_outgoing && !group_run_still_active {
                 sb.set_typing(chat_u64, None);
                 if is_bot_chat {
                     sb.set_bot_execution_state(

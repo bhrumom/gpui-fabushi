@@ -2666,10 +2666,7 @@ impl AppShell {
                 cx,
                 |this, task_id, cx| {
                     if this.bot_fusion.stopped_tasks.begin_resume(&task_id) {
-                        this.bot_fusion
-                            .stopped_tasks
-                            .items
-                            .retain(|t| t.task_id != task_id);
+                        this.resume_stopped_group_task(&task_id, None, cx);
                         this.bot_fusion.stopped_tasks.finish_resume(&task_id);
                         cx.notify();
                     }
@@ -2685,10 +2682,7 @@ impl AppShell {
                     let mut resumed_any = false;
                     for tid in ids {
                         if this.bot_fusion.stopped_tasks.begin_resume(&tid) {
-                            this.bot_fusion
-                                .stopped_tasks
-                                .items
-                                .retain(|t| t.task_id != tid);
+                            this.resume_stopped_group_task(&tid, None, cx);
                             this.bot_fusion.stopped_tasks.finish_resume(&tid);
                             resumed_any = true;
                         }
@@ -2699,10 +2693,7 @@ impl AppShell {
                 },
                 |this, task_id, cx| {
                     this.bot_fusion.stopped_tasks.finish_resume(&task_id);
-                    this.bot_fusion
-                        .stopped_tasks
-                        .items
-                        .retain(|t| t.task_id != task_id);
+                    this.cancel_stopped_group_task(&task_id, cx);
                     cx.notify();
                 },
             ) {
@@ -4936,6 +4927,12 @@ impl AppShell {
             }
             OpenBotInspectorAction::UpdateChatInfo { title, about } => {
                 if let Some(cid) = active_chat {
+                    self.bot_browser
+                        .group_orchestrator
+                        .configs
+                        .entry(cid)
+                        .or_default()
+                        .instructions = about.clone();
                     self.stage.update(cx, |st, scx| {
                         if st.active_chat_id == Some(cid) {
                             st.chat_title = title.clone();
@@ -4979,6 +4976,30 @@ impl AppShell {
                 member_name,
             } => {
                 if let Some(cid) = active_chat {
+                    self.session_sync.channel_lead_by_chat.insert(cid, user_id);
+                    self.bot_browser
+                        .group_orchestrator
+                        .configs
+                        .entry(cid)
+                        .or_default()
+                        .lead_user_id = Some(user_id);
+                    if let Some(rc) = self.session_sync.rich_chats_by_id.get_mut(&cid) {
+                        rc.lead_user_id = Some(user_id);
+                    }
+                    if let Some(mems) = self.session_sync.chat_members_by_chat.get_mut(&cid) {
+                        for m in mems.iter_mut() {
+                            if m.user_id == user_id {
+                                m.role = "admin".to_string();
+                                m.admin_title = Some("Lead".to_string());
+                            } else if m
+                                .admin_title
+                                .as_deref()
+                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("lead"))
+                            {
+                                m.admin_title = None;
+                            }
+                        }
+                    }
                     if let Some(fence) = self.capture_client_fence() {
                         let lang_owned = lang.clone();
                         let name_owned = member_name.clone();
@@ -5084,6 +5105,9 @@ impl AppShell {
                     scx.notify();
                 });
                 if let Some(cid) = active_chat {
+                    if self.is_group_chat_by_id(cid, cx) {
+                        self.record_group_context_reset(cid, cx);
+                    }
                     self.show_chat_toast(
                         cid,
                         tr_str(&lang, "已开启新对话", "Started new conversation").to_string(),
@@ -5200,6 +5224,12 @@ impl AppShell {
             }
             OpenBotInspectorAction::SetChannelBrowserPolicy(policy) => {
                 if let Some(cid) = active_chat {
+                    self.bot_browser
+                        .group_orchestrator
+                        .configs
+                        .entry(cid)
+                        .or_default()
+                        .browser_policy = policy.clone();
                     self.show_chat_toast(
                         cid,
                         format!("{}: {policy}", tr_str(&lang, "浏览器权限", "Browser access")),
@@ -5214,6 +5244,12 @@ impl AppShell {
                     st_cx.notify();
                 });
                 if let Some(cid) = active_chat {
+                    self.bot_browser
+                        .group_orchestrator
+                        .configs
+                        .entry(cid)
+                        .or_default()
+                        .isolated = isolated;
                     self.show_chat_toast(
                         cid,
                         if isolated {

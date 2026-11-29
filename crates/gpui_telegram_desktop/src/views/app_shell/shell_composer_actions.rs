@@ -634,6 +634,10 @@ impl AppShell {
             .as_ref()
             .map(|(_, s)| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let run_local_group = scheduled_at_ms.is_none()
+            && self.is_group_chat_by_id(chat_id, cx)
+            && self.should_run_local_group_orchestration(chat_id, cx);
+        let trimmed_for_group = trimmed.clone();
         let req = RichSendMessageRequest {
             chat_id: chat_id as i64,
             text: Some(trimmed.clone()),
@@ -649,7 +653,7 @@ impl AppShell {
             scheduled_at_ms,
             inline_keyboard: None,
             send_as_peer_id,
-            skip_server_bot_reply: false,
+            skip_server_bot_reply: run_local_group,
         };
         let Some(fence) = self.capture_client_fence() else {
             return;
@@ -676,14 +680,14 @@ impl AppShell {
             let task_client = fence.client.clone();
             let exp_tok = fence.token.clone();
             let exp_epoch = fence.client_epoch;
-            let send_res: Result<(), (bool, String)> = fence
+            let send_res: Result<Option<u64>, (bool, String)> = fence
                 .client
                 .runtime()
                 .spawn(async move {
                     task_client
                         .send_message_durable_with_token(&exp_tok, exp_epoch, req)
                         .await
-                        .map(|_| ())
+                        .map(|resp| u64::try_from(resp.message_id).ok().filter(|&id| id > 0))
                         .map_err(|e| {
                             let is_unauth = matches!(
                                 &e,
@@ -747,7 +751,7 @@ impl AppShell {
                 let owns_draft = send_draft_gen
                     .is_some_and(|g| s.session_sync.finish_in_flight_send_draft(chat_id, g));
                 match send_res {
-                    Ok(()) => {
+                    Ok(server_msg_id) => {
                         if owns_draft
                             && s.session_sync
                                 .last_draft_text_by_chat
@@ -788,6 +792,16 @@ impl AppShell {
                         }
                         if s.stage.read(cx).active_chat_id == Some(chat_id) {
                             s.load_historical_messages(chat_id, cx);
+                        }
+                        if run_local_group {
+                            s.dispatch_local_group_turn(
+                                chat_id,
+                                server_msg_id,
+                                reply_to,
+                                trimmed_for_group,
+                                Vec::new(),
+                                cx,
+                            );
                         }
                     }
                     Err((is_unauthorized, err)) => {
@@ -972,11 +986,14 @@ impl AppShell {
         } else {
             None
         };
-        let skip_server_bot_reply = local_bot_target.is_some();
+        let run_local_group = local_bot_target.is_none()
+            && self.is_group_chat_by_id(chat_id, cx)
+            && self.should_run_local_group_orchestration(chat_id, cx);
+        let skip_server_bot_reply = local_bot_target.is_some() || run_local_group;
 
         // Prepare multimodal image attachments for local Fabushi AI bot turns (up to 4 images, <= 6 MiB each).
         let mut vision_images: Vec<gpui_telegram_agent::hermes::HermesImageAttachment> = Vec::new();
-        if local_bot_target.is_some() {
+        if local_bot_target.is_some() || run_local_group {
             use base64::Engine as _;
             for p in paths.iter().take(4) {
                 if !crate::views::composer::clipboard_image::is_image_path(p) {
@@ -1158,6 +1175,23 @@ impl AppShell {
                         s.spawn_local_fabushi_turn_with_images(
                             chat_id,
                             target,
+                            None,
+                            prompt,
+                            vision_images,
+                            cx,
+                        );
+                    } else if run_local_group {
+                        let prompt = caption_for_bot.unwrap_or_else(|| {
+                            if s.active_lang_id().starts_with("zh") {
+                                "请查看并分析我刚刚发送的附件/图片。".to_string()
+                            } else {
+                                "Please inspect and respond to the attachment(s) I just sent."
+                                    .to_string()
+                            }
+                        });
+                        s.dispatch_local_group_turn(
+                            chat_id,
+                            None,
                             None,
                             prompt,
                             vision_images,
@@ -1403,17 +1437,18 @@ impl AppShell {
         }
         if stop_turn {
             let active_chat_id = self.stage.read(cx).active_chat_id;
-            self.stage.update(cx, |st, scx| {
-                st.set_bot_activity("idle", None);
-                scx.notify();
-            });
             if let Some(cid) = active_chat_id {
+                self.stop_active_group_turns(cid, cx);
                 self.sidebar.update(cx, |sb, sb_cx| {
                     sb.set_typing(cid, None);
                     sb.set_bot_execution_state(cid, "idle");
                     sb_cx.notify();
                 });
             }
+            self.stage.update(cx, |st, scx| {
+                st.set_bot_activity("idle", None);
+                scx.notify();
+            });
             self.composer.update(cx, |c, ccx| {
                 c.set_agent_busy(false);
                 ccx.notify();

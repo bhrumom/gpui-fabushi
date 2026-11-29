@@ -292,6 +292,30 @@ impl AppShell {
                             match add_res {
                                 Ok(_) => {
                                     if let Some(ref mems) = refreshed_members {
+                                        shell
+                                            .session_sync
+                                            .chat_members_by_chat
+                                            .insert(cid, mems.clone());
+                                        if let Some(lead_uid) = mems.iter().find_map(|m| {
+                                            m.admin_title
+                                                .as_deref()
+                                                .is_some_and(|t| {
+                                                    t.trim().eq_ignore_ascii_case("lead")
+                                                })
+                                                .then_some(m.user_id)
+                                        }) {
+                                            shell
+                                                .session_sync
+                                                .channel_lead_by_chat
+                                                .insert(cid, lead_uid);
+                                            shell
+                                                .bot_browser
+                                                .group_orchestrator
+                                                .configs
+                                                .entry(cid)
+                                                .or_default()
+                                                .lead_user_id = Some(lead_uid);
+                                        }
                                         let mut mapped = map_chat_members_to_inspector(
                                             mems,
                                             &shell.session_sync.contacts_list,
@@ -326,7 +350,9 @@ impl AppShell {
                                                 item.color =
                                                     TdesktopThemePalette::bot_hue_colors(hue, is_dark)
                                                         .0;
-                                                item.role = "AI Bot".to_string();
+                                                if !item.role.eq_ignore_ascii_case("Lead") {
+                                                    item.role = "AI Bot".to_string();
+                                                }
                                                 item.is_online = true;
                                             }
                                         }

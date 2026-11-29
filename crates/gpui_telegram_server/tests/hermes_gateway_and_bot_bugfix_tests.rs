@@ -1503,4 +1503,214 @@ async fn test_group_creation_and_cloud_bot_avatar_persistence_across_devices() {
     );
 }
 
+#[tokio::test]
+async fn test_openbot_group_lead_persistence_promotion_and_local_reply_archive() {
+    let dir = TempDirGuard::new("openbot_group_lead_e2e");
+    let (_state, app) = open_durable(&dir);
+    let (_alice_uid, alice_tok) = reg(&app, "alice_group_lead").await;
+
+    // 1. Provision two Fabushi AI bots.
+    let (st_b1, b1) = api(
+        &app,
+        Method::POST,
+        "/api/v1/fabushi-bots",
+        Some(&alice_tok),
+        Some(json!({
+            "display_name": "产品经理",
+            "username": "pm_lead_bot",
+            "description": "Product manager"
+        })),
+    )
+    .await;
+    assert_eq!(st_b1, StatusCode::CREATED, "bot1 create failed: {b1}");
+    let bot1_uid = b1["bot"]["bot_user_id"].as_u64().unwrap();
+
+    let (st_b2, b2) = api(
+        &app,
+        Method::POST,
+        "/api/v1/fabushi-bots",
+        Some(&alice_tok),
+        Some(json!({
+            "display_name": "GitHub 助手",
+            "username": "github_group_bot",
+            "description": "Rust & GitHub engineer"
+        })),
+    )
+    .await;
+    assert_eq!(st_b2, StatusCode::CREATED, "bot2 create failed: {b2}");
+    let bot2_uid = b2["bot"]["bot_user_id"].as_u64().unwrap();
+
+    // 2. Create group explicitly nominating bot2 as Lead with channel instructions (`about`).
+    let (st_grp, grp_v) = api(
+        &app,
+        Method::POST,
+        "/api/v1/chats/create",
+        Some(&alice_tok),
+        Some(json!({
+            "title": "chanping",
+            "about": "默认使用简洁中文输出",
+            "member_ids": [bot1_uid, bot2_uid],
+            "lead_user_id": bot2_uid
+        })),
+    )
+    .await;
+    assert_eq!(st_grp, StatusCode::CREATED, "group create failed: {grp_v}");
+    let grp_cid = grp_v["chat_id"].as_i64().unwrap();
+
+    // 3. Verify GET /api/v1/chats and GET /api/v1/chats/{id} expose `lead_user_id == bot2_uid`.
+    let (st_list, list_v) = api(&app, Method::GET, "/api/v1/chats", Some(&alice_tok), None).await;
+    assert_eq!(st_list, StatusCode::OK);
+    let grp_entry = list_v["chats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["chat_id"].as_i64() == Some(grp_cid))
+        .expect("created group in chats list");
+    assert_eq!(grp_entry["lead_user_id"].as_u64(), Some(bot2_uid));
+    assert_eq!(grp_entry["about"].as_str(), Some("默认使用简洁中文输出"));
+
+    let (st_mem, mem_v) = api(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chats/{grp_cid}/members"),
+        Some(&alice_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_mem, StatusCode::OK);
+    let members = mem_v["members"].as_array().unwrap();
+    let m2 = members
+        .iter()
+        .find(|m| m["user_id"].as_u64() == Some(bot2_uid))
+        .unwrap();
+    assert_eq!(m2["admin_title"].as_str(), Some("Lead"));
+    let m1 = members
+        .iter()
+        .find(|m| m["user_id"].as_u64() == Some(bot1_uid))
+        .unwrap();
+    assert!(m1["admin_title"].is_null());
+
+    // 4. Promote bot1 to Lead and verify previous Lead (bot2) is atomically demoted.
+    let (st_prom, prom_v) = api(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/chats/{grp_cid}/members/{bot1_uid}"),
+        Some(&alice_tok),
+        Some(json!({
+            "role": "admin",
+            "admin_title": "Lead"
+        })),
+    )
+    .await;
+    assert_eq!(st_prom, StatusCode::OK, "promote lead failed: {prom_v}");
+
+    let (st_mem2, mem_v2) = api(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chats/{grp_cid}/members"),
+        Some(&alice_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_mem2, StatusCode::OK);
+    let members2 = mem_v2["members"].as_array().unwrap();
+    let m1_after = members2
+        .iter()
+        .find(|m| m["user_id"].as_u64() == Some(bot1_uid))
+        .unwrap();
+    let m2_after = members2
+        .iter()
+        .find(|m| m["user_id"].as_u64() == Some(bot2_uid))
+        .unwrap();
+    assert_eq!(m1_after["admin_title"].as_str(), Some("Lead"));
+    assert!(
+        m2_after["admin_title"].is_null(),
+        "previous lead must be demoted when a new lead is promoted: {m2_after}"
+    );
+
+    let (st_list2, list_v2) =
+        api(&app, Method::GET, "/api/v1/chats", Some(&alice_tok), None).await;
+    assert_eq!(st_list2, StatusCode::OK);
+    let grp_entry2 = list_v2["chats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["chat_id"].as_i64() == Some(grp_cid))
+        .unwrap();
+    assert_eq!(grp_entry2["lead_user_id"].as_u64(), Some(bot1_uid));
+
+    // 5. Send user message with skip_server_bot_reply=true and archive local bot reply into group.
+    let (st_send, send_v) = api(
+        &app,
+        Method::POST,
+        "/api/v1/messages/send",
+        Some(&alice_tok),
+        Some(json!({
+            "chat_id": grp_cid,
+            "text": "你好",
+            "skip_server_bot_reply": true
+        })),
+    )
+    .await;
+    assert!(
+        st_send == StatusCode::OK || st_send == StatusCode::CREATED,
+        "group send failed ({st_send}): {send_v}"
+    );
+    let user_msg_id = send_v["message_id"].as_i64().unwrap();
+
+    let (st_arch, arch_v) = api(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chats/{grp_cid}/messages/archive-local-bot-reply"),
+        Some(&alice_tok),
+        Some(json!({
+            "bot_user_id": bot1_uid as i64,
+            "text": "你好！我是本群主理人产品经理，有什么可以帮你？",
+            "reply_to_msg_id": user_msg_id,
+            "client_nonce": 900123
+        })),
+    )
+    .await;
+    assert!(
+        st_arch == StatusCode::OK || st_arch == StatusCode::CREATED,
+        "group archive failed ({st_arch}): {arch_v}"
+    );
+    let archived_msg_id = arch_v["message_id"].as_i64().unwrap();
+    assert!(archived_msg_id > user_msg_id);
+
+    let msgs = poll_chat_messages_until(&app, &alice_tok, grp_cid, 2).await;
+    let bot_msg = msgs
+        .iter()
+        .find(|m| m["message_id"].as_i64() == Some(archived_msg_id))
+        .expect("archived bot reply persisted in group history");
+    assert_eq!(bot_msg["sender_id"].as_u64(), Some(bot1_uid));
+    assert_eq!(bot_msg["reply_to"].as_i64(), Some(user_msg_id));
+
+    // 6. Creating a group without explicit `lead_user_id` auto-promotes the first bot as Lead.
+    let (st_auto, auto_v) = api(
+        &app,
+        Method::POST,
+        "/api/v1/chats/create",
+        Some(&alice_tok),
+        Some(json!({
+            "title": "auto-lead-group",
+            "member_ids": [bot1_uid, bot2_uid]
+        })),
+    )
+    .await;
+    assert_eq!(st_auto, StatusCode::CREATED);
+    let auto_cid = auto_v["chat_id"].as_i64().unwrap();
+    let (st_alist, alist_v) =
+        api(&app, Method::GET, "/api/v1/chats", Some(&alice_tok), None).await;
+    assert_eq!(st_alist, StatusCode::OK);
+    let auto_entry = alist_v["chats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["chat_id"].as_i64() == Some(auto_cid))
+        .unwrap();
+    assert_eq!(auto_entry["lead_user_id"].as_u64(), Some(bot1_uid));
+}
+
+
 

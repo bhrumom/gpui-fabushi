@@ -1,5 +1,52 @@
 [
   {
+    "version": "2.0.24",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.24",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面升级多智能体群聊编排架构（参考 OpenBot Channel 设计）：新增桌面端本地多 Bot 群聊编排引擎，支持单 Bot 极速直达、`@提及`（支持用户名、中英文名与标签）/ `@everyone` / `@所有人` / 回复指定 Bot 精准唤醒，以及由群「♛ 主理人（Lead）」驱动的智能 JSON 调度路由与紧凑分配分割线。",
+            "支持共享群聊上下文包与受限协同执行：每位群内助手共享群指令、群记忆、记忆隔离/浏览器权限策略与对话上下文（支持「开启新对话」水位线重置），按并行上限（最多 2 路）流式回复、支持 Bot 间受限任务转交并自动归档至云端历史。",
+            "新建群聊弹窗支持选择「♛ 主理人」与可选「群聊指令」：勾选首个助手自动指定主理人并支持一键切换，群成员与主理人状态全链路持久化至服务端，群内 `@` 补全同步显示「主理人 · AI Bot」标识。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复在多助手群聊中发送消息没有任何反应的问题：打通桌面端本地 AI 凭据在群聊文本、静音/富文本与图片附件发送全链路中的执行，遇到打招呼或路由异常时确定性由群主理人兜底响应，不再静默。",
+            "修复群聊活跃工作状态条（`ChannelActivityIndicator`）、输入框「停止」中止与暂停任务恢复栏（`ChannelStoppedTasks`「继续 / 全部恢复 / 取消」）未联动的问题，并按会话严格隔离各群任务状态。",
+            "修复群聊消息 `client_nonce` 归档回推可能产生重复气泡、入站发送者身份误回退为群名称，以及成员刷新覆写群主理人角色标识的问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Redesigned multi-agent group chat orchestration aligned with OpenBot Channels: added a local multi-bot group orchestrator supporting instant 1-bot fast path, deterministic `@mention` (username, CJK/multi-word display name, and mention chips), `@everyone`, and reply-to-bot addressing, plus Lead-Agent JSON routing with compact assignment dividers.",
+            "Added shared group context packets and bounded parallel collaboration: bots receive shared channel instructions, channel memories, isolation & browser access policies, and reset-aware shared transcripts, stream concurrently (up to 2 parallel turns) with bounded handoffs, and archive replies cleanly to cloud history.",
+            "Upgraded the New Channel dialog with a `♛ Lead` crown selector (auto-picking the first selected agent with one-click switching) and an optional Channel Instructions field, backed by server-side single-Lead persistence and Lead badges in `@mention` autocomplete."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed sending messages in multi-bot group chats producing zero reaction: wired local desktop AI providers across plain text, rich/silent sends, and image/attachment uploads in group chats, with deterministic Lead fallback on greetings or router timeouts so messages never hit silence.",
+            "Wired live `ChannelActivityIndicator` worker badges, working composer Stop cancellation, and per-chat `ChannelStoppedTasks` Continue / Resume All / Cancel recovery.",
+            "Fixed duplicate group bot bubbles from archived `client_nonce` broadcasts, incoming group sender identity falling back to the group title, and member refreshes overwriting the persisted `Lead` role."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.0.23",
     "date": "2026-11-29",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.23",

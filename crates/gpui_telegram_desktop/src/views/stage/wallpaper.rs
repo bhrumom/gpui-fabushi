@@ -609,9 +609,9 @@ pub fn render_openbot_channel_empty_state(
             "Add agents in channel settings to start collaborating.".to_string()
         }
     } else if is_zh {
-        format!("共 {} 位成员 · 使用 @提及 指定回复或 @everyone 通知全部", member_count)
+        format!("共 {} 位成员 · 直接发言由主理人智能调度，也可 @助手 指定或 @everyone 全员回复", member_count)
     } else {
-        format!("{} members · Mention @agent to assign or @everyone to broadcast", member_count)
+        format!("{} members · Send a message for Lead routing, @agent to assign, or @everyone", member_count)
     };
     let clean_sub = subtitle.trim();
 

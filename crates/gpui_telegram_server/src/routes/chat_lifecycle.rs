@@ -206,6 +206,24 @@ fn resolve_bot_cloud_avatar(
     (Some(aid), Some(shape), Some(color))
 }
 
+fn resolve_group_lead_user_id(state: &AppState, chat: &ChatRecord, members: &[UserId]) -> Option<u64> {
+    if !matches!(chat.chat_type, 1 | 2 | 3) {
+        return None;
+    }
+    for &uid in members {
+        if let Ok(Some(m)) = state.db.get_chat_member(chat.chat_id, uid) {
+            if !crate::db::ServerDatabase::is_inactive_member_role(&m.role)
+                && m.admin_title
+                    .as_deref()
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("lead"))
+            {
+                return Some(uid.0);
+            }
+        }
+    }
+    None
+}
+
 pub async fn chats_list_clean(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
     crate::routes::enforce_ttl_expiry(&state).await;
     let chats = match state.db.list_user_chats(auth.user_id) {
@@ -217,6 +235,7 @@ pub async fn chats_list_clean(auth: AuthBearer, State(state): State<Arc<AppState
         let (peer, is_bot_chat) = resolve_direct_peer_and_bot(&state, auth.user_id, &c, &members);
         let (peer_agent_id, peer_avatar_shape, peer_avatar_color) =
             resolve_bot_cloud_avatar(&state, peer.as_ref(), is_bot_chat);
+        let lead_user_id = resolve_group_lead_user_id(&state, &c, &members);
         let (is_archived, is_pinned, is_muted, mute_until_ms) = state.db.get_user_chat_setting(auth.user_id, c.chat_id).unwrap_or((false, false, false, None));
         let rs = state.db.get_read_state(c.chat_id, auth.user_id, TopicId(0)).ok().flatten();
         let draft = state.db.get_draft(auth.user_id, c.chat_id, 0).ok().flatten();
@@ -255,6 +274,7 @@ pub async fn chats_list_clean(auth: AuthBearer, State(state): State<Arc<AppState
         obj.insert("peer_agent_id".into(), json!(peer_agent_id));
         obj.insert("peer_avatar_shape".into(), json!(peer_avatar_shape));
         obj.insert("peer_avatar_color".into(), json!(peer_avatar_color));
+        obj.insert("lead_user_id".into(), json!(lead_user_id));
         obj.insert("is_blocked".into(), json!(is_blocked));
         obj.insert("message_ttl_seconds".into(), json!(ttl_seconds));
         obj.insert("is_forum".into(), json!(c.is_forum));
@@ -473,15 +493,47 @@ pub async fn chats_create_strict(auth: AuthBearer, State(state): State<Arc<AppSt
         pts: 0, last_message_id: MsgId(0), last_message_date_ms: 0, unread_count: 0, account_generation: 1,
         created_at_ms: now_ms, updated_at_ms: now_ms,
     };
+    let requested_lead_uid = payload
+        .get("lead_user_id")
+        .and_then(|v| v.as_u64())
+        .filter(|&id| id > 0)
+        .map(UserId);
+    let effective_lead_uid = if matches!(chat_type, 1 | 2 | 3) {
+        requested_lead_uid
+            .filter(|uid| member_ids.contains(uid))
+            .or_else(|| {
+                member_ids.iter().copied().find(|&uid| {
+                    state
+                        .db
+                        .get_user(uid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|u| u.is_bot)
+                        || state.fabushi_bots.get_by_user_id(uid.0 as i64).is_some()
+                })
+            })
+    } else {
+        None
+    };
     let mut members_to_insert = Vec::with_capacity(1 + member_ids.len());
     members_to_insert.push(ChatMemberRecord {
         chat_id, user_id: auth.user_id, role: "owner".into(), permissions_bitmask: 0xFFFF,
         admin_title: None, admin_rights: 0xFFFF, banned_rights: 0, until_date_ms: None, joined_at_ms: now_ms, invited_by: None, updated_at_ms: now_ms,
     });
     for &m in &member_ids {
+        let is_lead = effective_lead_uid == Some(m);
         members_to_insert.push(ChatMemberRecord {
-            chat_id, user_id: m, role: "member".into(), permissions_bitmask: 0xFFFF,
-            admin_title: None, admin_rights: 0, banned_rights: 0, until_date_ms: None, joined_at_ms: now_ms, invited_by: Some(auth.user_id), updated_at_ms: now_ms,
+            chat_id,
+            user_id: m,
+            role: if is_lead { "admin".into() } else { "member".into() },
+            permissions_bitmask: 0xFFFF,
+            admin_title: is_lead.then(|| "Lead".to_string()),
+            admin_rights: if is_lead { 0x1F } else { 0 },
+            banned_rights: 0,
+            until_date_ms: None,
+            joined_at_ms: now_ms,
+            invited_by: Some(auth.user_id),
+            updated_at_ms: now_ms,
         });
     }
     if let Err(e) = state.db.create_chat_with_members(&rec, &members_to_insert) {
@@ -513,6 +565,7 @@ pub(crate) fn chat_detail_json(state: &AppState, user_id: UserId, chat: &ChatRec
     let (peer, is_bot) = resolve_direct_peer_and_bot(state, user_id, chat, &members);
     let (peer_agent_id, peer_avatar_shape, peer_avatar_color) =
         resolve_bot_cloud_avatar(state, peer.as_ref(), is_bot);
+    let lead_user_id = resolve_group_lead_user_id(state, chat, &members);
     let (is_archived, is_pinned, is_muted, mute_until_ms) = state
         .db
         .get_user_chat_setting(user_id, chat.chat_id)
@@ -537,6 +590,7 @@ pub(crate) fn chat_detail_json(state: &AppState, user_id: UserId, chat: &ChatRec
         "peer_user_id": peer_user_id, "peer_username": peer_username, "peer_display_name": peer_display_name,
         "peer_phone": peer_phone, "peer_bio": peer_bio,
         "peer_agent_id": peer_agent_id, "peer_avatar_shape": peer_avatar_shape, "peer_avatar_color": peer_avatar_color,
+        "lead_user_id": lead_user_id,
         "is_blocked": is_blocked, "message_ttl_seconds": ttl_seconds,
         "is_archived": is_archived, "is_pinned": is_pinned, "is_muted": is_muted, "mute_until_ms": mute_until_ms,
         "pts": chat.pts, "last_message_id": chat.last_message_id.0, "last_message_date_ms": chat.last_message_date_ms,

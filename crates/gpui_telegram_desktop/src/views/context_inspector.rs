@@ -1256,15 +1256,26 @@ impl ContextInspector {
     }
 
     pub fn sync_members(&mut self, members: Vec<MemberItem>, invite_link: String, is_group_or_channel: bool) {
-        if self.channel_lead_user_id.is_none() {
+        let explicit_lead = members
+            .iter()
+            .find(|m| m.role.eq_ignore_ascii_case("lead") || m.role == "主理人")
+            .map(|m| m.id);
+        if let Some(lead_id) = explicit_lead {
+            self.channel_lead_user_id = Some(lead_id);
+        } else if self.channel_lead_user_id.is_none()
+            || !members
+                .iter()
+                .any(|m| Some(m.id) == self.channel_lead_user_id)
+        {
             self.channel_lead_user_id = members
                 .iter()
-                .find(|m| {
-                    m.role.eq_ignore_ascii_case("owner")
-                        || m.role.eq_ignore_ascii_case("admin")
-                        || m.role.eq_ignore_ascii_case("lead")
-                        || m.role == "群主"
-                        || m.role == "主理人"
+                .find(|m| m.is_bot)
+                .or_else(|| {
+                    members.iter().find(|m| {
+                        m.role.eq_ignore_ascii_case("owner")
+                            || m.role.eq_ignore_ascii_case("admin")
+                            || m.role == "群主"
+                    })
                 })
                 .or_else(|| members.first())
                 .map(|m| m.id);

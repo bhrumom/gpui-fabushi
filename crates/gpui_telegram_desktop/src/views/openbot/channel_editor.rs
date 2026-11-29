@@ -2257,11 +2257,14 @@ pub struct ChannelCreateSubmission {
     pub member_user_ids: Vec<u64>,
     pub member_usernames: Vec<String>,
     pub member_agent_ids: Vec<String>,
+    pub lead_user_id: Option<u64>,
+    pub instructions: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelCreateInputField {
     Name,
+    Instructions,
     MemberSearch,
 }
 
@@ -2269,10 +2272,12 @@ pub enum ChannelCreateInputField {
 /// Owns its own `FocusHandle` and `EntityInputHandler` `canvas` for full macOS/Linux CJK IME.
 pub struct ChannelCreateDialogModal {
     pub name: String,
+    pub instructions: String,
     pub search_query: String,
     pub active_field: ChannelCreateInputField,
     pub candidates: Vec<ChannelCreateMemberCandidate>,
     pub selected_ids: Vec<String>,
+    pub lead_candidate_id: Option<String>,
     pub validation_error: Option<String>,
     pub palette: crate::theme::TdesktopThemePalette,
     pub language_id: String,
@@ -2291,10 +2296,12 @@ impl ChannelCreateDialogModal {
     ) -> Self {
         Self {
             name: String::new(),
+            instructions: String::new(),
             search_query: String::new(),
             active_field: ChannelCreateInputField::Name,
             candidates,
             selected_ids: Vec::new(),
+            lead_candidate_id: None,
             validation_error: None,
             palette,
             language_id: language_id.into(),
@@ -2356,11 +2363,42 @@ impl ChannelCreateDialogModal {
             .collect()
     }
 
+    fn first_selected_bot_candidate_id(&self) -> Option<String> {
+        self.selected_ids.iter().find_map(|sid| {
+            self.candidates
+                .iter()
+                .find(|c| &c.id == sid && c.is_bot)
+                .map(|c| c.id.clone())
+        })
+    }
+
+    pub fn set_lead_candidate(&mut self, id: &str) {
+        let is_selected_bot = self.selected_ids.iter().any(|s| s == id)
+            && self
+                .candidates
+                .iter()
+                .any(|c| c.id == id && c.is_bot);
+        if is_selected_bot {
+            self.lead_candidate_id = Some(id.to_string());
+        }
+    }
+
     pub fn toggle_member(&mut self, id: &str) {
         if let Some(pos) = self.selected_ids.iter().position(|s| s == id) {
             self.selected_ids.remove(pos);
+            if self.lead_candidate_id.as_deref() == Some(id) {
+                self.lead_candidate_id = self.first_selected_bot_candidate_id();
+            }
         } else if self.selected_ids.len() < CHANNEL_MEMBERS_MAX {
             self.selected_ids.push(id.to_string());
+            if self.lead_candidate_id.is_none()
+                && self
+                    .candidates
+                    .iter()
+                    .any(|c| c.id == id && c.is_bot)
+            {
+                self.lead_candidate_id = Some(id.to_string());
+            }
         }
         self.validation_error = None;
     }
@@ -2372,7 +2410,10 @@ impl ChannelCreateDialogModal {
     }
 
     pub fn try_submit(&mut self, cx: &mut Context<Self>) {
-        if self.active_field == ChannelCreateInputField::Name {
+        if matches!(
+            self.active_field,
+            ChannelCreateInputField::Name | ChannelCreateInputField::Instructions
+        ) {
             if let Some(pre) = self.ime.ime_preedit.take().filter(|s| !s.is_empty()) {
                 self.insert_committed_text(&pre, cx);
             }
@@ -2461,12 +2502,29 @@ impl ChannelCreateDialogModal {
                 }
             }
         }
+        let effective_lead_cid = self
+            .lead_candidate_id
+            .clone()
+            .filter(|lid| self.selected_ids.iter().any(|s| s == lid))
+            .or_else(|| self.first_selected_bot_candidate_id());
+        let lead_user_id = effective_lead_cid.and_then(|lid| {
+            self.candidates
+                .iter()
+                .find(|c| c.id == lid && c.is_bot)
+                .and_then(|c| c.user_id)
+        });
+        let instructions = {
+            let trimmed_instr = self.instructions.trim();
+            (!trimmed_instr.is_empty()).then(|| trimmed_instr.to_string())
+        };
         self.ime.clear_ime_state();
         self.pending_submit = Some(ChannelCreateSubmission {
             name: resolved_name,
             member_user_ids,
             member_usernames,
             member_agent_ids,
+            lead_user_id,
+            instructions,
         });
         self.pending_close = true;
         cx.notify();
@@ -2475,6 +2533,7 @@ impl ChannelCreateDialogModal {
     fn active_text(&self) -> &str {
         match self.active_field {
             ChannelCreateInputField::Name => &self.name,
+            ChannelCreateInputField::Instructions => &self.instructions,
             ChannelCreateInputField::MemberSearch => &self.search_query,
         }
     }
@@ -2482,6 +2541,7 @@ impl ChannelCreateDialogModal {
     fn active_text_mut(&mut self) -> &mut String {
         match self.active_field {
             ChannelCreateInputField::Name => &mut self.name,
+            ChannelCreateInputField::Instructions => &mut self.instructions,
             ChannelCreateInputField::MemberSearch => &mut self.search_query,
         }
     }
@@ -2493,6 +2553,7 @@ impl ChannelCreateDialogModal {
         }
         let limit = match self.active_field {
             ChannelCreateInputField::Name => CHANNEL_NAME_MAX_LEN,
+            ChannelCreateInputField::Instructions => CHANNEL_INSTRUCTIONS_MAX_LEN,
             ChannelCreateInputField::MemberSearch => 120,
         };
         let buf = self.active_text_mut();
@@ -2551,7 +2612,8 @@ impl ChannelCreateDialogModal {
             cx.stop_propagation();
             self.ime.clear_ime_state();
             self.active_field = match self.active_field {
-                ChannelCreateInputField::Name => ChannelCreateInputField::MemberSearch,
+                ChannelCreateInputField::Name => ChannelCreateInputField::Instructions,
+                ChannelCreateInputField::Instructions => ChannelCreateInputField::MemberSearch,
                 ChannelCreateInputField::MemberSearch => ChannelCreateInputField::Name,
             };
             cx.notify();
@@ -2595,7 +2657,8 @@ impl ChannelCreateDialogModal {
             cx.stop_propagation();
             self.ime.clear_ime_state();
             self.active_field = match self.active_field {
-                ChannelCreateInputField::Name => ChannelCreateInputField::MemberSearch,
+                ChannelCreateInputField::Name => ChannelCreateInputField::Instructions,
+                ChannelCreateInputField::Instructions => ChannelCreateInputField::MemberSearch,
                 ChannelCreateInputField::MemberSearch => ChannelCreateInputField::Name,
             };
             cx.notify();
@@ -2762,7 +2825,8 @@ impl EntityInputHandler for ChannelCreateDialogModal {
         let caret_x = element_bounds.origin.x + px(28.0 + (chars as f32 * 8.5).min(280.0));
         let y_off = match self.active_field {
             ChannelCreateInputField::Name => 112.0,
-            ChannelCreateInputField::MemberSearch => 188.0,
+            ChannelCreateInputField::Instructions => 182.0,
+            ChannelCreateInputField::MemberSearch => 258.0,
         };
         Some(Bounds::new(
             point(caret_x, element_bounds.origin.y + px(y_off)),
@@ -2819,9 +2883,16 @@ impl Render for ChannelCreateDialogModal {
 
         let preedit = self.ime.ime_preedit.clone().unwrap_or_default();
         let name_focused = self.active_field == ChannelCreateInputField::Name;
+        let instructions_focused = self.active_field == ChannelCreateInputField::Instructions;
         let search_focused = self.active_field == ChannelCreateInputField::MemberSearch;
         let name_base = self.name.clone();
         let name_preedit = if name_focused {
+            preedit.clone()
+        } else {
+            String::new()
+        };
+        let instructions_base = self.instructions.clone();
+        let instructions_preedit = if instructions_focused {
             preedit.clone()
         } else {
             String::new()
@@ -2841,7 +2912,7 @@ impl Render for ChannelCreateDialogModal {
         let mut list = div()
             .id("channel-create-member-scroll")
             .w_full()
-            .max_h(px(320.0))
+            .max_h(px(280.0))
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -2865,9 +2936,17 @@ impl Render for ChannelCreateDialogModal {
                     }),
             );
         } else {
+            let active_lead_id = self
+                .lead_candidate_id
+                .clone()
+                .or_else(|| self.first_selected_bot_candidate_id());
             for (idx, cand) in filtered.into_iter().enumerate() {
                 let is_checked = self.selected_ids.iter().any(|s| s == &cand.id);
+                let is_lead = is_checked
+                    && cand.is_bot
+                    && active_lead_id.as_deref() == Some(cand.id.as_str());
                 let cid = cand.id.clone();
+                let lead_cid = cand.id.clone();
                 let avatar_el: AnyElement = if cand.is_bot {
                     let seed = cand.avatar_seed.as_deref().unwrap_or(&cand.name);
                     let color_hint = cand.avatar_color.clone().or_else(|| {
@@ -2979,7 +3058,55 @@ impl Render for ChannelCreateDialogModal {
                                     )
                                 }),
                         )
-                        .when(cand.is_bot, |row| {
+                        .when(cand.is_bot && is_checked, |row| {
+                            row.child(
+                                div()
+                                    .id(("channel-create-lead-btn", idx))
+                                    .flex_shrink_0()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(if is_lead {
+                                        rgba(0xF59E0B2E)
+                                    } else {
+                                        ob.bg_control_active()
+                                    })
+                                    .border_1()
+                                    .border_color(if is_lead {
+                                        rgba(0xF59E0B73)
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .text_size(px(10.5))
+                                    .font_weight(if is_lead {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if is_lead {
+                                        rgb(0xD97706).into()
+                                    } else {
+                                        ob.text_muted()
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.set_lead_candidate(&lead_cid);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if is_lead {
+                                        if is_zh { "♛ 主理人" } else { "♛ Lead" }
+                                    } else if is_zh {
+                                        "设为主理人"
+                                    } else {
+                                        "Set Lead"
+                                    }),
+                            )
+                        })
+                        .when(cand.is_bot && !is_checked, |row| {
                             row.child(
                                 div()
                                     .flex_shrink_0()
@@ -3005,6 +3132,7 @@ impl Render for ChannelCreateDialogModal {
             0x212121,
         ));
         let name_empty = name_base.is_empty() && name_preedit.is_empty();
+        let instructions_empty = instructions_base.is_empty() && instructions_preedit.is_empty();
         let search_empty = search_base.is_empty() && search_preedit.is_empty();
         let card = div()
             .id("openbot-channel-create-dialog-card")
@@ -3177,6 +3305,111 @@ impl Render for ChannelCreateDialogModal {
                         div()
                             .flex()
                             .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ob.text_secondary())
+                                    .child(if is_zh {
+                                        "群聊指令（可选）"
+                                    } else {
+                                        "Instructions (optional)"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("channel-create-instructions-input")
+                                    .h(px(36.0))
+                                    .px(px(12.0))
+                                    .rounded(px(8.0))
+                                    .bg(input_bg)
+                                    .border_1()
+                                    .border_color(if instructions_focused {
+                                        focus_border
+                                    } else {
+                                        idle_border
+                                    })
+                                    .cursor_text()
+                                    .flex()
+                                    .items_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            if this.active_field
+                                                != ChannelCreateInputField::Instructions
+                                            {
+                                                this.ime.clear_ime_state();
+                                                this.active_field =
+                                                    ChannelCreateInputField::Instructions;
+                                            }
+                                            window.focus(&this.focus_handle);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if instructions_empty {
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(13.0))
+                                            .text_color(ob.text_dim())
+                                            .when(instructions_focused, |el| {
+                                                el.child(
+                                                    div()
+                                                        .w(px(1.5))
+                                                        .h(px(15.0))
+                                                        .mr(px(2.0))
+                                                        .bg(ob.text_primary()),
+                                                )
+                                            })
+                                            .child(if is_zh {
+                                                "例如：本群用于产品评审，默认简洁中文输出"
+                                            } else {
+                                                "e.g. Shared rules or goals for agents in this channel"
+                                            })
+                                    } else {
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(13.0))
+                                            .text_color(ob.text_primary())
+                                            .when(!instructions_base.is_empty(), |el| {
+                                                el.child(instructions_base)
+                                            })
+                                            .when(!instructions_preedit.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .border_b_1()
+                                                        .border_color(ob.text_primary())
+                                                        .text_color(ob.text_secondary())
+                                                        .child(instructions_preedit),
+                                                )
+                                            })
+                                            .when(instructions_focused, |el| {
+                                                el.child(
+                                                    div()
+                                                        .w(px(1.5))
+                                                        .h(px(15.0))
+                                                        .ml(px(1.0))
+                                                        .bg(ob.text_primary()),
+                                                )
+                                            })
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
                             .gap(px(8.0))
                             .child(
                                 div()
@@ -3196,9 +3429,9 @@ impl Render for ChannelCreateDialogModal {
                                                 .text_size(px(11.5))
                                                 .text_color(ob.text_muted())
                                                 .child(if is_zh {
-                                                    format!("已选 {selected_count}")
+                                                    format!("已选 {selected_count} · ♛ 默认调度主理人")
                                                 } else {
-                                                    format!("{selected_count} selected")
+                                                    format!("{selected_count} selected · ♛ Lead router")
                                                 }),
                                         )
                                     }),

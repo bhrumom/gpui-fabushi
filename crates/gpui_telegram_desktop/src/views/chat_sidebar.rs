@@ -142,6 +142,7 @@ pub struct PendingCreateGroupRequest {
     pub member_ids: Vec<u64>,
     pub member_usernames: Vec<String>,
     pub about: Option<String>,
+    pub lead_user_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

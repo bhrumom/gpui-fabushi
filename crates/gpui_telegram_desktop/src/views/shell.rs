@@ -6091,7 +6091,8 @@ impl AppShell {
             title: sub.name.clone(),
             member_ids: sub.member_user_ids,
             member_usernames: sub.member_usernames,
-            about: None,
+            about: sub.instructions,
+            lead_user_id: sub.lead_user_id,
         };
         if self.is_authenticated && self.session_sync.session_token.is_some() {
             self.dispatch_create_group(req, cx);

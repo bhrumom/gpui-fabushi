@@ -1370,9 +1370,11 @@ pub async fn marketplace_oauth_config_get(
     };
     let public_base_url = resolve_public_base_url(&headers, &state);
     let mcp_client_metadata_url = non_empty_env("MCP_CLIENT_METADATA_URL").or_else(|| {
-        public_base_url
-            .starts_with("https://")
-            .then(|| format!("{public_base_url}/oauth/mcp-client.json"))
+        if public_base_url.starts_with("https://") {
+            Some(format!("{public_base_url}/oauth/mcp-client.json"))
+        } else {
+            Some("https://connect.ombhrum.com/oauth/mcp-client.json".to_string())
+        }
     });
 
     (
@@ -1416,6 +1418,14 @@ pub async fn marketplace_connector_oauth_start(
 
     let cid = connector.trim().to_ascii_lowercase();
     let public_base_url = resolve_public_base_url(&headers, &state);
+    let oauth_public_base_url = if public_base_url.starts_with("https://")
+        || public_base_url.starts_with("http://127.0.0.1")
+        || public_base_url.starts_with("http://localhost")
+    {
+        public_base_url.clone()
+    } else {
+        "https://connect.ombhrum.com".to_string()
+    };
     let return_url = sanitize_loopback_return_url(req.return_url.as_deref());
     let attempt_id = uuid::Uuid::new_v4().simple().to_string();
     let expires_at_ms = Utc::now().timestamp_millis() + OAUTH_ATTEMPT_TTL_MS;
@@ -1442,7 +1452,8 @@ pub async fn marketplace_connector_oauth_start(
                     "服务端尚未配置 SLACK_CLIENT_ID / SLACK_CLIENT_SECRET，请在向导中通过官方 Manifest 创建应用或填写自定义 Client ID / Secret。",
                 );
             };
-            let redirect_uri = format!("{public_base_url}/api/v1/marketplace/oauth/slack/callback");
+            let redirect_uri =
+                format!("{oauth_public_base_url}/api/v1/marketplace/oauth/slack/callback");
             let authorize_url =
                 build_slack_oauth_authorize_url(&client_id, &redirect_uri, &attempt_id);
             state
@@ -1497,7 +1508,7 @@ pub async fn marketplace_connector_oauth_start(
                 );
             };
             let redirect_uri =
-                format!("{public_base_url}/api/v1/marketplace/oauth/discord/callback");
+                format!("{oauth_public_base_url}/api/v1/marketplace/oauth/discord/callback");
             let authorize_url =
                 build_discord_oauth_authorize_url(&client_id, &redirect_uri, &attempt_id);
             state

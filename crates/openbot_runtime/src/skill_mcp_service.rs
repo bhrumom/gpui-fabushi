@@ -2482,7 +2482,7 @@ impl McpGateway {
             }
         } else {
             McpOAuthRegisteredClient {
-                client_id: "fabushi-openbot-desktop".to_string(),
+                client_id: "fabushi-desktop".to_string(),
                 client_secret: None,
                 token_endpoint_auth_method: Some("none".to_string()),
             }
@@ -2803,7 +2803,7 @@ impl McpGateway {
                     json!({
                         "protocolVersion": "2025-03-26",
                         "capabilities": {},
-                        "clientInfo": { "name": "fabushi-openbot", "version": env!("CARGO_PKG_VERSION") }
+                        "clientInfo": { "name": "fabushi", "version": env!("CARGO_PKG_VERSION") }
                     }),
                 );
                 let initialized_notif = json!({
@@ -3028,7 +3028,7 @@ pub async fn call_http_mcp_endpoint_jsonrpc(
             "protocolVersion": "2025-03-26",
             "capabilities": {},
             "clientInfo": {
-                "name": "fabushi-openbot",
+                "name": "fabushi",
                 "version": env!("CARGO_PKG_VERSION")
             }
         }),
@@ -3283,7 +3283,7 @@ pub async fn discover_mcp_oauth(
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
                 "clientInfo": {
-                    "name": "fabushi-openbot",
+                    "name": "fabushi",
                     "version": env!("CARGO_PKG_VERSION")
                 }
             }),
@@ -3473,7 +3473,7 @@ pub async fn register_mcp_oauth_client_full(
     for auth_method in attempts {
         let mut body = json!({
             "client_name": "Fabushi",
-            "client_uri": "https://api.ombhrum.com",
+            "client_uri": "https://connect.ombhrum.com",
             "redirect_uris": [redirect_uri],
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],

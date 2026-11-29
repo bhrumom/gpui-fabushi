@@ -936,7 +936,8 @@ impl AppShell {
             .marketplace
             .oauth_config
             .as_ref()
-            .and_then(|c| c.mcp_client_metadata_url.clone());
+            .and_then(|c| c.mcp_client_metadata_url.clone())
+            .or_else(|| Some("https://connect.ombhrum.com/oauth/mcp-client.json".to_string()));
         let tokio_rt = Arc::clone(self.client.runtime());
         let fence = self.capture_client_fence();
 

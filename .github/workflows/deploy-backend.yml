@@ -24,16 +24,21 @@ on:
       - "crates/openbot_storage/**"
       - "crates/openbot_runtime/**"
       - "inherited/**"
+      - "infra/cloudflare-connect-gateway/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/deploy-backend.yml"
   workflow_dispatch:
     inputs:
       verify_live_routes:
-        description: "Run live post-deploy verification against Cloud VM :8080"
+        description: "Run live post-deploy verification against Cloud VM & https://connect.ombhrum.com"
         required: false
         default: true
         type: boolean
+
+permissions:
+  contents: read
+  id-token: write
 
 concurrency:
   group: gpui-telegram-deploy-backend-${{ github.ref }}
@@ -48,6 +53,116 @@ env:
   CI: "true"
 
 jobs:
+  deploy-connect-https-gateway:
+    name: Provision https://connect.ombhrum.com (Cloudflare HTTPS Gateway)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Provision DNS, Worker, and Route for https://connect.ombhrum.com
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
+            echo "::notice::CLOUDFLARE_API_TOKEN is not configured; skipping connect.ombhrum.com gateway setup."
+            exit 0
+          fi
+
+          api_base="https://api.cloudflare.com/client/v4"
+          root_domain="ombhrum.com"
+          hostname="connect.ombhrum.com"
+          worker_name="fabushi-connect-gateway"
+
+          cf_json() {
+            local method="$1"
+            local url="$2"
+            local body="${3:-}"
+            if [ -n "${body}" ]; then
+              curl -sS -X "${method}" "${url}" \
+                -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+                -H "Content-Type: application/json" \
+                --data "${body}"
+            else
+              curl -sS -X "${method}" "${url}" \
+                -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+                -H "Content-Type: application/json"
+            fi
+          }
+
+          zone_resp="$(cf_json GET "${api_base}/zones?name=${root_domain}&status=active")"
+          if [ "$(jq -r '.success // false' <<< "${zone_resp}")" != "true" ]; then
+            echo "Failed to resolve Cloudflare zone for ${root_domain}:" >&2
+            jq '{success,errors,messages}' <<< "${zone_resp}" >&2
+            exit 1
+          fi
+          zone_id="$(jq -r '.result[0].id // empty' <<< "${zone_resp}")"
+          account_id="$(jq -r '.result[0].account.id // empty' <<< "${zone_resp}")"
+          test -n "${zone_id}"
+          test -n "${account_id}"
+          echo "Resolved Cloudflare zone for ${root_domain}."
+
+          # 1. Upsert proxied DNS A record so Cloudflare edge terminates TLS for connect.ombhrum.com
+          dns_lookup="$(cf_json GET "${api_base}/zones/${zone_id}/dns_records?type=A&name=${hostname}")"
+          record_id="$(jq -r '.result[0].id // empty' <<< "${dns_lookup}")"
+          dns_body="$(jq -n --arg name "${hostname}" '{type:"A",name:$name,content:"192.0.2.1",ttl:1,proxied:true}')"
+          if [ -n "${record_id}" ]; then
+            dns_res="$(cf_json PUT "${api_base}/zones/${zone_id}/dns_records/${record_id}" "${dns_body}")"
+          else
+            dns_res="$(cf_json POST "${api_base}/zones/${zone_id}/dns_records" "${dns_body}")"
+          fi
+          if [ "$(jq -r '.success // false' <<< "${dns_res}")" != "true" ]; then
+            echo "Failed to upsert DNS record for ${hostname}:" >&2
+            jq '{success,errors,messages}' <<< "${dns_res}" >&2
+            exit 1
+          fi
+          echo "Upserted proxied DNS record for ${hostname}."
+
+          # 2. Deploy Cloudflare Worker module (zero external npm/wrangler dependency)
+          worker_res="$(curl -sS -X PUT \
+            "${api_base}/accounts/${account_id}/workers/scripts/${worker_name}" \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            -F 'metadata={"main_module":"worker.mjs","compatibility_date":"2025-02-01"};type=application/json' \
+            -F 'worker.mjs=@infra/cloudflare-connect-gateway/worker.mjs;type=application/javascript+module')"
+          if [ "$(jq -r '.success // false' <<< "${worker_res}")" != "true" ]; then
+            echo "Failed to deploy Cloudflare Worker ${worker_name}:" >&2
+            jq '{success,errors,messages}' <<< "${worker_res}" >&2
+            exit 1
+          fi
+          echo "Deployed Cloudflare Worker ${worker_name}."
+
+          # 3. Bind route connect.ombhrum.com/* -> fabushi-connect-gateway
+          route_pattern="${hostname}/*"
+          routes_resp="$(cf_json GET "${api_base}/zones/${zone_id}/workers/routes")"
+          existing_route_id="$(jq -r --arg pat "${route_pattern}" '.result[]? | select(.pattern == $pat) | .id' <<< "${routes_resp}" | head -n 1)"
+          route_body="$(jq -n --arg pat "${route_pattern}" --arg script "${worker_name}" '{pattern:$pat,script:$script}')"
+          if [ -n "${existing_route_id}" ]; then
+            route_res="$(cf_json PUT "${api_base}/zones/${zone_id}/workers/routes/${existing_route_id}" "${route_body}")"
+          else
+            route_res="$(cf_json POST "${api_base}/zones/${zone_id}/workers/routes" "${route_body}")"
+          fi
+          if [ "$(jq -r '.success // false' <<< "${route_res}")" != "true" ]; then
+            echo "Failed to bind route ${route_pattern}:" >&2
+            jq '{success,errors,messages}' <<< "${route_res}" >&2
+            exit 1
+          fi
+          echo "Bound Cloudflare route ${route_pattern} -> ${worker_name}."
+
+          # 4. Live-verify HTTPS CIMD endpoint and health proxy
+          for i in $(seq 1 12); do
+            if cimd="$(curl -fsS --max-time 10 "https://${hostname}/oauth/mcp-client.json" 2>/dev/null)"; then
+              echo "LIVE CIMD OK on attempt ${i}:"
+              echo "${cimd}"
+              jq -e '.client_name == "Fabushi"' <<< "${cimd}" >/dev/null
+              curl -fsS --max-time 10 "https://${hostname}/api/v1/status" || true
+              echo ""
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Timed out waiting for https://${hostname}/oauth/mcp-client.json propagation." >&2
+          exit 1
+
   build-and-deploy-backend:
     name: Build & Deploy gpui_telegram_server (Ubuntu 22.04 -> Cloud VM)
     runs-on: ubuntu-22.04
@@ -66,7 +181,7 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev \
             libxrandr-dev libxi-dev libxcursor-dev libvulkan-dev \
             libasound2-dev libfontconfig1-dev libfreetype6-dev \
-            ca-certificates curl openssh-client rsync
+            ca-certificates curl openssh-client rsync jq
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: mozilla-actions/sccache-action@v0.0.11
@@ -91,43 +206,211 @@ jobs:
             target/release/publish_fabushi_miniapp
           retention-days: 7
 
+      - name: Detect Cloud VM Deployment Transport
+        id: deploy_mode
+        env:
+          SSH_HOST: ${{ secrets.BACKEND_SSH_HOST }}
+          SSH_KEY: ${{ secrets.BACKEND_SSH_PRIVATE_KEY }}
+          GCP_WIF: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_SA: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+        run: |
+          if [ -n "${SSH_HOST:-}" ] && [ -n "${SSH_KEY:-}" ]; then
+            echo "mode=ssh" >> "$GITHUB_OUTPUT"
+          elif [ -n "${GCP_WIF:-}" ] && [ -n "${GCP_SA:-}" ]; then
+            echo "mode=gcp" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=none" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Authenticate to Google Cloud via Workload Identity Federation
+        if: steps.deploy_mode.outputs.mode == 'gcp'
+        id: gcp_auth
+        continue-on-error: true
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Google Cloud SDK
+        if: steps.deploy_mode.outputs.mode == 'gcp' && steps.gcp_auth.outcome == 'success'
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Deploy Binaries to Cloud VM (34.46.77.133) via gcloud compute
+        if: steps.deploy_mode.outputs.mode == 'gcp' && steps.gcp_auth.outcome == 'success'
+        env:
+          DEPLOY_PATH: ${{ secrets.BACKEND_DEPLOY_PATH }}
+          SERVICE_NAME: ${{ secrets.BACKEND_SERVICE_NAME }}
+        run: |
+          set -euo pipefail
+          REMOTE_DIR="${DEPLOY_PATH:-/opt/fabushi/gpui-server}"
+          SVC="${SERVICE_NAME:-gpui-telegram-server}"
+          TARGET_IP="34.46.77.133"
+
+          VM_PROJECT=""
+          VM_NAME=""
+          VM_ZONE=""
+
+          # Locate the GCE VM owning external IP 34.46.77.133 across accessible projects
+          projects="$(gcloud projects list --format='value(projectId)' 2>/dev/null || true)"
+          default_proj="$(gcloud config get-value project 2>/dev/null || true)"
+          for proj in ${default_proj} ${projects}; do
+            [ -z "${proj}" ] && continue
+            found="$(gcloud compute instances list \
+              --project="${proj}" \
+              --filter="networkInterfaces.accessConfigs.natIP=${TARGET_IP}" \
+              --format="value(name,zone.basename())" 2>/dev/null | head -n 1 || true)"
+            if [ -n "${found}" ]; then
+              VM_PROJECT="${proj}"
+              VM_NAME="$(awk '{print $1}' <<< "${found}")"
+              VM_ZONE="$(awk '{print $2}' <<< "${found}")"
+              break
+            fi
+          done
+
+          if [ -z "${VM_NAME}" ] || [ -z "${VM_ZONE}" ]; then
+            echo "::warning::Could not locate GCE instance owning ${TARGET_IP} with current GCP_SERVICE_ACCOUNT permissions."
+            exit 0
+          fi
+          echo "Found Cloud VM ${VM_NAME} in zone ${VM_ZONE} (project ${VM_PROJECT})."
+
+          gcloud compute scp --project="${VM_PROJECT}" --zone="${VM_ZONE}" --quiet \
+            target/release/gpui_telegram_server \
+            target/release/fabushi_miniapp_server \
+            target/release/publish_fabushi_miniapp \
+            "${VM_NAME}:/tmp/"
+
+          gcloud compute ssh --project="${VM_PROJECT}" --zone="${VM_ZONE}" --quiet "${VM_NAME}" --command "bash -s" <<EOF
+          set -euo pipefail
+          sudo mkdir -p "${REMOTE_DIR}/target/release" /opt/fabushi/data /opt/fabushi/logs
+          for bin_name in gpui_telegram_server fabushi_miniapp_server publish_fabushi_miniapp; do
+            sudo mv "/tmp/\${bin_name}" "${REMOTE_DIR}/target/release/\${bin_name}"
+            sudo chmod 755 "${REMOTE_DIR}/target/release/\${bin_name}"
+          done
+
+          sudo python3 - "${REMOTE_DIR}/.env" <<'PYEOF'
+          import os, sys
+
+          target = sys.argv[1]
+          merged = {}
+          order = []
+
+          def load_file(path, allowed_prefixes=None):
+              if not os.path.isfile(path):
+                  return
+              with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                  for raw in f:
+                      line = raw.strip()
+                      if not line or line.startswith("#") or "=" not in line:
+                          continue
+                      if line.startswith("export "):
+                          line = line[7:].strip()
+                      k, v = line.split("=", 1)
+                      k = k.strip()
+                      if not k:
+                          continue
+                      if allowed_prefixes and not any(k.startswith(p) for p in allowed_prefixes):
+                          continue
+                      if k not in merged:
+                          order.append(k)
+                      if v.strip() or k not in merged:
+                          merged[k] = v
+
+          llm_prefixes = (
+              "DEEPSEEK_", "OPENAI_", "ANTHROPIC_", "OPENROUTER_",
+              "NOUS_", "HERMES_", "DACHENG_", "CODEX_",
+              "SLACK_", "DISCORD_", "FABUSHI_GITHUB_", "OPENBOT_GITHUB_",
+              "TELEGRAM_CONNECTOR_", "MCP_"
+          )
+          load_file(target)
+          for p in ("/opt/dacheng-ai/.env", "/opt/fabushi/.env", "/opt/fabushi/ai-backend/.env"):
+              load_file(p, allowed_prefixes=llm_prefixes)
+
+          defaults = {
+              "MCP_PUBLIC_BASE_URL": "https://connect.ombhrum.com",
+              "MCP_CLIENT_METADATA_URL": "https://connect.ombhrum.com/oauth/mcp-client.json",
+              "FABUSHI_GITHUB_CLIENT_ID": "Iv23liL2h8S0YhSRlDgh",
+              "FABUSHI_GITHUB_APP_SLUG": "fabushi-ai",
+          }
+          for k, v in defaults.items():
+              if k not in merged:
+                  order.append(k)
+              merged[k] = v
+
+          tmp = target + ".tmp"
+          with open(tmp, "w", encoding="utf-8") as out:
+              for k in order:
+                  out.write(f"{k}={merged[k]}\n")
+          os.chmod(tmp, 0o600)
+          os.replace(tmp, target)
+
+          # Report presence of OAuth connector env keys (names only, never values)
+          for check_key in (
+              "MCP_PUBLIC_BASE_URL",
+              "MCP_CLIENT_METADATA_URL",
+              "FABUSHI_GITHUB_CLIENT_ID",
+              "FABUSHI_GITHUB_APP_SLUG",
+              "SLACK_CLIENT_ID",
+              "SLACK_CLIENT_SECRET",
+              "DISCORD_CLIENT_ID",
+              "DISCORD_CLIENT_SECRET",
+              "TELEGRAM_CONNECTOR_BOT_TOKEN",
+              "TELEGRAM_CONNECTOR_BOT_USERNAME",
+          ):
+              state = "SET" if merged.get(check_key, "").strip() else "UNSET"
+              print(f"[env-check] {check_key}={state}")
+          PYEOF
+
+          sudo chown -R ubuntu:ubuntu "${REMOTE_DIR}" /opt/fabushi/data /opt/fabushi/logs || true
+          sudo systemctl daemon-reload
+          sudo systemctl restart "${SVC}"
+          if sudo systemctl list-unit-files | grep -q "^fabushi-miniapp-server.service"; then
+            sudo systemctl restart fabushi-miniapp-server || true
+          fi
+
+          for i in \$(seq 1 15); do
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1; then
+              echo "Backend health check passed on attempt \${i}"
+              curl -fsS http://127.0.0.1:8080/api/v1/status
+              echo ""
+              curl -fsS http://127.0.0.1:8080/oauth/mcp-client.json
+              echo ""
+              exit 0
+            fi
+            sleep 1
+          done
+          sudo journalctl -u "${SVC}" -n 50 --no-pager
+          exit 1
+          EOF
+
       - name: Configure SSH Credentials from GitHub Secrets
+        if: steps.deploy_mode.outputs.mode == 'ssh'
         env:
           SSH_KEY: ${{ secrets.BACKEND_SSH_PRIVATE_KEY }}
           SSH_HOST: ${{ secrets.BACKEND_SSH_HOST }}
           SSH_PORT: ${{ secrets.BACKEND_SSH_PORT }}
         run: |
-          if [ -z "${SSH_HOST:-}" ] || [ -z "${SSH_KEY:-}" ]; then
-            echo "::notice::BACKEND_SSH_HOST / BACKEND_SSH_PRIVATE_KEY secrets are not configured; skipping automated SSH deploy."
-            exit 0
-          fi
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
           printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
           ssh-keyscan -p "${SSH_PORT:-22}" -H "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
 
-      - name: Sync Source & Deploy Binary to Google Cloud VM
+      - name: Sync Source & Deploy Binary to Google Cloud VM (SSH)
+        if: steps.deploy_mode.outputs.mode == 'ssh'
         env:
           SSH_HOST: ${{ secrets.BACKEND_SSH_HOST }}
           SSH_PORT: ${{ secrets.BACKEND_SSH_PORT }}
           SSH_USER: ${{ secrets.BACKEND_SSH_USER }}
-          SSH_KEY: ${{ secrets.BACKEND_SSH_PRIVATE_KEY }}
           DEPLOY_PATH: ${{ secrets.BACKEND_DEPLOY_PATH }}
           SERVICE_NAME: ${{ secrets.BACKEND_SERVICE_NAME }}
           BACKEND_ENV: ${{ secrets.BACKEND_ENV_FILE }}
           AI_BACKEND_ENV: ${{ secrets.AI_BACKEND_ENV_FILE }}
           AI_BACKEND_SERVICE: ${{ secrets.AI_BACKEND_SERVICE_NAME }}
         run: |
-          if [ -z "${SSH_HOST:-}" ] || [ -z "${SSH_KEY:-}" ]; then
-            echo "Skipping SSH deploy because GitHub Actions SSH secrets are not set."
-            exit 0
-          fi
           PORT_ARG="${SSH_PORT:-22}"
           REMOTE_DIR="${DEPLOY_PATH:-/opt/fabushi/gpui-server}"
           SVC="${SERVICE_NAME:-gpui-telegram-server}"
 
-          # 1. Sync updated source tree to remote workspace
           rsync -az --delete \
             --exclude 'target/' \
             --exclude '.git/' \
@@ -137,7 +420,6 @@ jobs:
             -e "ssh -i ~/.ssh/deploy_key -p ${PORT_ARG} -o StrictHostKeyChecking=no" \
             ./ "${SSH_USER}@${SSH_HOST}:/tmp/gpui-server-sync/"
 
-          # 2. Upload compiled release binaries and runtime .env secrets (never echoed)
           scp -i ~/.ssh/deploy_key -P "${PORT_ARG}" -o StrictHostKeyChecking=no \
             target/release/gpui_telegram_server \
             target/release/fabushi_miniapp_server \
@@ -159,14 +441,13 @@ jobs:
           fi
           rm -f /tmp/gpui_backend.env /tmp/gpui_ai_backend.env
 
-          # 3. Atomically install source + binary + merged .env and restart systemd service
           ssh -i ~/.ssh/deploy_key -p "${PORT_ARG}" -o StrictHostKeyChecking=no "${SSH_USER}@${SSH_HOST}" bash -s <<EOF
           set -euo pipefail
           sudo mkdir -p "${REMOTE_DIR}/target/release" /opt/fabushi/data /opt/fabushi/logs
           sudo rsync -a --exclude 'target/' --exclude '.env' /tmp/gpui-server-sync/ "${REMOTE_DIR}/"
           for bin_name in gpui_telegram_server fabushi_miniapp_server publish_fabushi_miniapp; do
-            sudo mv "/tmp/${bin_name}" "${REMOTE_DIR}/target/release/${bin_name}"
-            sudo chmod 755 "${REMOTE_DIR}/target/release/${bin_name}"
+            sudo mv "/tmp/\${bin_name}" "${REMOTE_DIR}/target/release/\${bin_name}"
+            sudo chmod 755 "${REMOTE_DIR}/target/release/\${bin_name}"
           done
 
           sudo python3 - "${REMOTE_DIR}/.env" <<'PYEOF'
@@ -209,6 +490,17 @@ jobs:
           load_file("/tmp/gpui_ai_backend.env.upload", allowed_prefixes=llm_prefixes)
           load_file("/tmp/gpui_backend.env.upload")
 
+          defaults = {
+              "MCP_PUBLIC_BASE_URL": "https://connect.ombhrum.com",
+              "MCP_CLIENT_METADATA_URL": "https://connect.ombhrum.com/oauth/mcp-client.json",
+              "FABUSHI_GITHUB_CLIENT_ID": "Iv23liL2h8S0YhSRlDgh",
+              "FABUSHI_GITHUB_APP_SLUG": "fabushi-ai",
+          }
+          for k, v in defaults.items():
+              if k not in merged:
+                  order.append(k)
+              merged[k] = v
+
           if merged:
               tmp = target + ".tmp"
               with open(tmp, "w", encoding="utf-8") as out:
@@ -236,9 +528,7 @@ jobs:
               echo "Backend health check passed on attempt \${i}"
               curl -fsS http://127.0.0.1:8080/api/v1/status
               echo ""
-              curl -fsS http://127.0.0.1:8080/.well-known/oauth-protected-resource
-              echo ""
-              curl -fsS http://127.0.0.1:8080/.well-known/oauth-authorization-server
+              curl -fsS http://127.0.0.1:8080/oauth/mcp-client.json
               echo ""
               exit 0
             fi

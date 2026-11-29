@@ -603,7 +603,7 @@ pub async fn verify_native_connector(
             }
             // App-only Bearer tokens return 403 on `/2/users/me`; verify against `/2/tweets/search/recent`
             if status.as_u16() == 403 {
-                let probe_url = format!("{base}/tweets/search/recent?query=openbot&max_results=10");
+                let probe_url = format!("{base}/tweets/search/recent?query=fabushi&max_results=10");
                 let r2 = http
                     .get(&probe_url)
                     .bearer_auth(token)
@@ -1495,7 +1495,8 @@ pub async fn fetch_github_repositories_from_base(
 /// Slack bot scopes and our server's OAuth callback URL so users can redirect straight to Slack
 /// sign-in & workspace installation even when no hosted Slack app env var is preconfigured.
 pub fn build_slack_app_manifest_url(callback_redirect_url: Option<&str>) -> String {
-    let mut redirect_urls = vec!["https://api.ombhrum.com/api/v1/marketplace/oauth/slack/callback".to_string()];
+    let mut redirect_urls =
+        vec!["https://connect.ombhrum.com/api/v1/marketplace/oauth/slack/callback".to_string()];
     if let Some(cb) = callback_redirect_url
         .map(str::trim)
         .filter(|s| s.starts_with("https://") && !redirect_urls.iter().any(|u| u == s))

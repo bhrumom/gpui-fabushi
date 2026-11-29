@@ -975,7 +975,7 @@ pub fn mcp_config_errors(config: &McpServerConfig) -> McpConfigErrors {
     } else if is_reserved_mcp_server_name(name)
         || name.eq_ignore_ascii_case(COMPUTER_USE_MCP_SERVER_NAME)
     {
-        errors.name = Some(format!("OpenBot already uses the name {name}."));
+        errors.name = Some(format!("Fabushi already uses the name {name}."));
     }
     if config.transport == McpTransport::Stdio {
         if config.command.trim().is_empty() {

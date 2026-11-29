@@ -344,7 +344,7 @@ pub fn render_usage_hover_card_localized(
     palette: &OpenBotPalette,
 ) -> Div {
     let dark = palette.scheme.is_dark();
-    let bg = pal(palette, "--openbot-bg-overlay", if dark { 0x1A1A1A } else { 0xFFFFFF });
+    let bg = if dark { rgb(0x1E1E20) } else { rgb(0xFFFFFF) };
     let border = pal(palette, "--openbot-border-grouped", if dark { 0x333335 } else { 0xE2E2E4 });
     let text_pri = pal(palette, "--openbot-text-primary", if dark { 0xFFFFFF } else { 0x111111 });
     let text_muted = pal(palette, "--openbot-text-muted", if dark { 0x979797 } else { 0x6E6E73 });
@@ -352,7 +352,7 @@ pub fn render_usage_hover_card_localized(
     let now_sec = Utc::now().timestamp();
 
     let mut card = div()
-        .w(px(292.0))
+        .w(px(296.0))
         .p(px(14.0))
         .rounded(px(14.0))
         .bg(bg)

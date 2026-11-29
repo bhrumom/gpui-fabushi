@@ -2027,6 +2027,13 @@ fn format_sse_error(format: GatewayResponseFormat, err_type: &str, message: &str
 }
 
 fn record_gateway_usage_event(state: &AppState, uid: UserId, resp: &ProviderResponse) {
+    if gpui_telegram_agent::hermes::providers::is_synthetic_local_rule_usage(
+        &resp.provider_id,
+        &resp.model,
+        Some(resp.api_mode),
+    ) {
+        return;
+    }
     if resp.usage.input_tokens == 0
         && resp.usage.output_tokens == 0
         && resp.usage.cache_read_tokens == 0
@@ -2034,6 +2041,14 @@ fn record_gateway_usage_event(state: &AppState, uid: UserId, resp: &ProviderResp
     {
         return;
     }
+    let total_input = if resp.api_mode == gpui_telegram_agent::hermes::providers::ApiMode::AnthropicMessages {
+        resp.usage
+            .input_tokens
+            .saturating_add(resp.usage.cache_read_tokens)
+            .saturating_add(resp.usage.cache_creation_tokens)
+    } else {
+        resp.usage.input_tokens
+    };
     let _ = state.fabushi_core().store().record_usage_event(
         gpui_telegram_agent::hermes::state_db::UsageEventRecord {
             id: String::new(),
@@ -2042,7 +2057,7 @@ fn record_gateway_usage_event(state: &AppState, uid: UserId, resp: &ProviderResp
             bot_id: String::new(),
             provider_id: resp.provider_id.clone(),
             model: resp.model.clone(),
-            input_tokens: resp.usage.input_tokens as i64,
+            input_tokens: total_input as i64,
             output_tokens: resp.usage.output_tokens as i64,
             cached_tokens: resp.usage.cache_read_tokens as i64,
             cache_creation_tokens: resp.usage.cache_creation_tokens as i64,

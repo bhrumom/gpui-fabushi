@@ -416,6 +416,16 @@ fn lookup_exact_price(key: &str) -> Option<ModelPrice> {
                 short: Rates { input: 4.0, cached: 0.2, cache_write: None, output: 20.0 },
             }),
         }),
+        "antigravity:gemini-4-carbon" => Some(ModelPrice {
+            source: SRC_GEMINI,
+            verified: Some("2026-11-27"),
+            short: Rates { input: 2.0, cached: 0.1, cache_write: None, output: 10.0 },
+            long: None,
+            change: Some(PriceChange {
+                on: "2026-12-01",
+                short: Rates { input: 4.0, cached: 0.2, cache_write: None, output: 20.0 },
+            }),
+        }),
         "antigravity:gemini-4-hydrogen" => Some(ModelPrice {
             source: SRC_GEMINI,
             verified: Some("2026-11-18"),

@@ -630,9 +630,33 @@ impl ModelProfile {
     }
 }
 
+/// Returns `true` when `(provider_id, model, api_mode)` identifies the built-in offline rule-bot
+/// fallback (`local_hermes` / `hermes-local-v1`), whose rough character-count token numbers are NOT
+/// real LLM usage and MUST NEVER be persisted or aggregated into the Usage dashboard.
+pub fn is_synthetic_local_rule_usage(
+    provider_id: &str,
+    model: &str,
+    api_mode: Option<ApiMode>,
+) -> bool {
+    if api_mode == Some(ApiMode::LocalHermes) {
+        return true;
+    }
+    let pid = provider_id.trim().to_ascii_lowercase();
+    if pid == "local_hermes" {
+        return true;
+    }
+    let raw_model = model.trim().to_ascii_lowercase();
+    let tail = raw_model
+        .rsplit_once('/')
+        .map(|(_, t)| t)
+        .unwrap_or(&raw_model);
+    tail == "hermes-local-v1"
+}
+
 /// Computes an estimated API cost in USD from actual token counts using published per-1M token
-/// list prices. Local/offline providers (`local_hermes`, `ollama`, `lmstudio`, `vllm`) and
-/// unrecognized custom models honestly return `0.0` instead of fabricated billing numbers.
+/// list prices (aligned 1:1 with OpenBot `usage-pricing.ts`). Local/offline providers
+/// (`local_hermes`, `ollama`, `lmstudio`, `vllm`) and unrecognized custom models honestly return
+/// `0.0` instead of fabricated billing numbers.
 pub fn estimate_token_cost_usd(
     provider_id: &str,
     model: &str,
@@ -665,8 +689,10 @@ pub fn estimate_token_cost_usd(
     }
 
     // (input_per_1m, cached_input_per_1m, cache_write_per_1m, output_per_1m)
-    let rates: Option<(f64, f64, f64, f64)> = if m.contains("claude-fable-5") {
+    let rates: Option<(f64, f64, f64, f64)> = if m.contains("claude-fable-5-1") || m.contains("claude-fable-5.1") {
         Some((10.0, 0.25, 20.0, 50.0))
+    } else if m.contains("claude-fable-5") {
+        Some((10.0, 1.0, 20.0, 50.0))
     } else if m.contains("claude-opus-5-5") || m.contains("claude-opus-5.5") {
         Some((4.0, 0.20, 8.0, 20.0))
     } else if m.contains("claude-opus-4-5")
@@ -677,17 +703,19 @@ pub fn estimate_token_cost_usd(
         || m.contains("claude-opus-4-8")
         || m.contains("claude-opus-5")
     {
-        Some((5.0, 0.50, 6.25, 25.0))
+        Some((5.0, 0.50, 10.0, 25.0))
     } else if m.contains("claude-opus") || m.contains("claude-4-opus") {
         Some((15.0, 1.50, 18.75, 75.0))
-    } else if m.contains("claude-sonnet-5") {
+    } else if m.contains("claude-sonnet-5-5") || m.contains("claude-sonnet-5.5") {
         Some((2.0, 0.10, 4.0, 10.0))
+    } else if m.contains("claude-sonnet-5") {
+        Some((2.0, 0.20, 4.0, 10.0))
     } else if m.contains("claude-sonnet") || m.contains("claude-3-7-sonnet") || m.contains("claude-3-5-sonnet") {
         Some((3.0, 0.30, 3.75, 15.0))
     } else if m.contains("claude-haiku-5") {
         Some((0.10, 0.01, 0.20, 0.50))
     } else if m.contains("claude-haiku-4-5") || m.contains("claude-haiku-4.5") {
-        Some((1.0, 0.10, 1.25, 5.0))
+        Some((1.0, 0.10, 2.00, 5.0))
     } else if m.contains("claude-3-5-haiku") {
         Some((0.80, 0.08, 1.00, 4.0))
     } else if m.contains("claude-haiku") {
@@ -696,8 +724,10 @@ pub fn estimate_token_cost_usd(
         Some((10.0, 1.0, 12.5, 50.0))
     } else if m.contains("gpt-6.2-astra") {
         Some((8.0, 0.40, 10.0, 40.0))
-    } else if m.contains("gpt-6.2-sol") || m.contains("gpt-6.1-sol") || m.contains("gpt-6-sol") {
+    } else if m.contains("gpt-6.2-sol") || m.contains("gpt-6.1-sol") {
         Some((2.0, 0.10, 2.50, 10.0))
+    } else if m.contains("gpt-6-sol") {
+        Some((2.0, 0.20, 2.50, 10.0))
     } else if m.contains("gpt-6.1-terra") {
         Some((1.0, 0.05, 1.25, 5.0))
     } else if m.contains("gpt-6-luna") {
@@ -748,7 +778,7 @@ pub fn estimate_token_cost_usd(
         Some((3.00, 0.75, 0.0, 15.0))
     } else if m.contains("gemini-4-neon") {
         Some((3.0, 0.15, 0.0, 15.0))
-    } else if m.contains("gemini-4-argon") {
+    } else if m.contains("gemini-4-argon") || m.contains("gemini-4-carbon") {
         Some((2.0, 0.10, 0.0, 10.0))
     } else if m.contains("gemini-4-hydrogen") {
         Some((1.50, 0.075, 0.0, 7.50))
@@ -790,7 +820,10 @@ pub fn estimate_token_cost_usd(
     let uncached_in = if api_mode == ApiMode::AnthropicMessages {
         usage.input_tokens
     } else {
-        usage.input_tokens.saturating_sub(usage.cache_read_tokens)
+        usage
+            .input_tokens
+            .saturating_sub(usage.cache_read_tokens)
+            .saturating_sub(usage.cache_creation_tokens)
     };
     let cost = ((uncached_in as f64) * in_rate
         + (usage.cache_read_tokens as f64) * cached_rate

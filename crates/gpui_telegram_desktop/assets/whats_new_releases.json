@@ -1,5 +1,52 @@
 [
   {
+    "version": "2.0.20",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.20",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "1:1 对齐 OpenBot 极简无框「用量」仪表盘设计：采用纯净画布扁平排版、顶部单行工具栏（含实时 CPU/内存环形指示器与「机器」悬浮详情弹窗，点击「磁盘 ›」直达文件库存储页）、紧凑三下拉筛选器（全部助手 / 费用·Token / 7天·30天·90天·1年）与矢量刷新按钮。",
+            "升级圆角顶堆叠柱状图与交互式悬停浮窗（支持每日/每周/每月自动分桶与本地时区对齐）、5 列 × 2 行无边框「合计」指标网格、以及含技能「占比」列的扁平「明细」表格。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复用量面板与左侧实时配额圆环数据不一致及假数据问题：服务端与客户端全面过滤离线规则兜底（local_hermes / hermes-local-v1）及零费用假本地记录，不再把估算文本长度混入真实 API 用量。",
+            "修复本地多助手场景漏统计真实 ChatGPT/Codex/Claude 用量的问题：扫描所有运行中助手引擎及磁盘上的每助手 hermes_state.db 数据库，正确将 codex_oauth 归并为 ChatGPT 并按 OpenBot 最新模型定价表补算等效 API 费用（含 gpt-6.1-sol / gpt-6-luna / gemini-4-carbon / claude-sonnet-5-5 等）。",
+            "修复 Anthropic 缓存输入 token 口径扣减异常、会话消息计数误将工具调用计入用户消息、服务端 90 天上限截断无法查看 1 年数据及管理员视图跨用户串数据等问题。",
+            "修复左侧配额悬浮卡片半透明透字问题、清除误覆盖在用量页右下角的空白 Browser Dock 占位浮窗，并对齐 macOS 内存与十进制磁盘空间统计口径。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "1:1 OpenBot Usage dashboard redesign: flat breathable canvas layout, streamlined header with live CPU/Memory mini-rings and floating Machine popover (with clickable Disk row opening Library storage), compact Agent / Metric / Period dropdowns, and crisp vector icons.",
+            "Upgraded rounded-top stacked bar chart with interactive bucket hover tooltips, local-timezone calendar bucketing, borderless 5-column Totals grid, and flat Breakdown tables (including Skills Share column)."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Eliminated fake usage records causing mismatches with the left sidebar quota rings: excluded offline rule-bot fallbacks (`local_hermes` / `hermes-local-v1`) and zero-cost synthetic local entries across agent, server, and desktop.",
+            "Fixed missing local ChatGPT/Codex/Claude usage by scanning all per-bot engines and on-disk `hermes_state.db` databases, canonicalizing `codex_oauth` to ChatGPT, and re-estimating equivalent API costs using OpenBot's model pricing table.",
+            "Fixed Anthropic input token accounting, accurate user/assistant message role counting, 365-day server history support, and strict per-user isolation on `/api/v1/hermes/usage`.",
+            "Made the left-sidebar usage hover card fully opaque, removed the idle `Browser Dock` placeholder overlay from OpenBot pages, and aligned macOS memory and decimal disk usage metrics with OpenBot."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.0.19",
     "date": "2026-11-29",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.19",

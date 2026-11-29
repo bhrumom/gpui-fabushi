@@ -59,7 +59,7 @@ use crate::views::nav_rail::NavDestination;
 use crate::views::openbot::{
     CreditLedgerEntry, OPENBOT_SYNTHETIC_DIALOG_PREFIX, OpenBotRuntimeBridge,
     OpenBotWorkspaceEvent, OpenBotWorkspaceShell, TelegramBidirectionalProjection,
-    UsageAndCreditsState, UsageAndCreditsUiAction, load_openbot_host_analytics,
+    UsageAndCreditsState, UsageAndCreditsUiAction, load_openbot_host_analytics_scoped,
     load_telegram_bidirectional_projection,
 };
 use crate::views::openbot::agent_studio::{
@@ -1875,6 +1875,10 @@ impl AppShell {
                 ) => {
                     this.refresh_openbot_usage_and_credits(cx);
                 }
+                OpenBotWorkspaceEvent::UsageAction(UsageAndCreditsUiAction::OpenStorage) => {
+                    this.sync_apple_sidebar_to_active_panel(cx);
+                    cx.notify();
+                }
                 OpenBotWorkspaceEvent::UsageAction(
                     UsageAndCreditsUiAction::BuyCredits | UsageAndCreditsUiAction::MoveCredits,
                 ) => {
@@ -1934,31 +1938,206 @@ impl AppShell {
         .detach();
     }
 
-    /// Aggregates local in-process `FabushiBotHost` SQLite `usage_events` into a
-    /// `HermesUsageSummaryDto` so local desktop AI turns appear immediately in the Usage page.
+    /// Aggregates real local desktop AI telemetry across ALL active `FabushiBotHost` per-bot
+    /// engines AND all on-disk `<fabushi_dir>/*/hermes_state.db` stores. Excludes synthetic
+    /// offline rule-bot (`local_hermes` / `hermes-local-v1`) entries, counts real user/assistant
+    /// messages, and buckets into local OS calendar dates so the Usage page reflects real spend.
     fn collect_local_fabushi_usage_dto(
-        host: &gpui_telegram_agent::fabushi_bot::FabushiBotHost,
+        host: Option<&gpui_telegram_agent::fabushi_bot::FabushiBotHost>,
+        fabushi_dir: Option<&std::path::Path>,
+        known_bot_names: &std::collections::HashMap<String, String>,
         range_days: u32,
         agent_filter: Option<&str>,
     ) -> Option<gpui_telegram_client::net::HermesUsageSummaryDto> {
-        use std::collections::{BTreeMap, BTreeSet, HashMap};
-        use chrono::{Duration as ChronoDuration, TimeZone, Utc};
+        use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use chrono::{Duration as ChronoDuration, Local, TimeZone, Utc};
+        use gpui_telegram_agent::hermes::HermesEngine;
+        use gpui_telegram_agent::hermes::providers::{
+            ApiMode, TokenUsage, estimate_token_cost_usd, is_synthetic_local_rule_usage,
+        };
+        use gpui_telegram_agent::hermes::state_db::{
+            HermesStateStore, SessionListFilter, UsageEventRecord,
+        };
         use gpui_telegram_client::net::{
             HermesAgentUsageDto, HermesDailyUsageDto, HermesProviderUsageDto, HermesUsageSummaryDto,
         };
 
         let clamped = range_days.clamp(1, 365);
         let since_ms = (Utc::now() - ChronoDuration::days(i64::from(clamped))).timestamp_millis();
-        let events = host
-            .core_engine()
-            .store()
-            .list_usage_events(Some(since_ms), agent_filter)
-            .ok()?;
-        if events.is_empty() {
+        let filter_trimmed = agent_filter.map(str::trim).filter(|s| !s.is_empty());
+
+        let mut bot_name_map: HashMap<String, String> = known_bot_names.clone();
+        let mut seen_db_paths: HashSet<PathBuf> = HashSet::new();
+
+        enum StoreHandle {
+            Engine(Arc<HermesEngine>),
+            Owned(HermesStateStore),
+        }
+        impl StoreHandle {
+            fn store(&self) -> &HermesStateStore {
+                match self {
+                    Self::Engine(e) => e.store(),
+                    Self::Owned(s) => s,
+                }
+            }
+        }
+        struct StoreTarget {
+            handle: StoreHandle,
+            fallback_agent_key: String,
+            alt_agent_keys: Vec<String>,
+            fallback_name: Option<String>,
+        }
+        let mut stores: Vec<StoreTarget> = Vec::new();
+        let mut seen_store_ptrs: HashSet<usize> = HashSet::new();
+
+        // 1. Collect all active in-process bot instances & engines from FabushiBotHost
+        if let Some(h) = host {
+            for inst in h.list_instances() {
+                let profile_name = inst.profile().name.trim().to_string();
+                let uid_str = inst.bot_user_id.to_string();
+                if !profile_name.is_empty() {
+                    bot_name_map.entry(uid_str.clone()).or_insert_with(|| profile_name.clone());
+                    if !inst.agent_id.trim().is_empty() {
+                        bot_name_map
+                            .entry(inst.agent_id.trim().to_string())
+                            .or_insert_with(|| profile_name.clone());
+                    }
+                }
+                let db_path = inst.agent_dir.join("hermes_state.db");
+                if let Ok(canon) = std::fs::canonicalize(&db_path) {
+                    seen_db_paths.insert(canon);
+                } else {
+                    seen_db_paths.insert(db_path);
+                }
+                let eng = inst.engine();
+                let ptr = Arc::as_ptr(&eng) as usize;
+                if seen_store_ptrs.insert(ptr) {
+                    let mut alts = vec![uid_str.clone()];
+                    if !inst.agent_id.trim().is_empty() {
+                        alts.push(inst.agent_id.trim().to_string());
+                    }
+                    stores.push(StoreTarget {
+                        handle: StoreHandle::Engine(eng),
+                        fallback_agent_key: uid_str,
+                        alt_agent_keys: alts,
+                        fallback_name: (!profile_name.is_empty()).then_some(profile_name),
+                    });
+                }
+            }
+            for (bot_uid, engine) in h.all_engines() {
+                let ptr = Arc::as_ptr(&engine) as usize;
+                if seen_store_ptrs.insert(ptr) {
+                    let key = bot_uid
+                        .map(|u| u.to_string())
+                        .unwrap_or_else(|| "default".to_string());
+                    let fallback_name = bot_name_map.get(&key).cloned();
+                    stores.push(StoreTarget {
+                        handle: StoreHandle::Engine(engine),
+                        fallback_agent_key: key.clone(),
+                        alt_agent_keys: vec![key],
+                        fallback_name,
+                    });
+                }
+            }
+        }
+
+        // 2. Also scan all on-disk <fabushi_dir>/hermes_state.db and <fabushi_dir>/*/hermes_state.db
+        //    so usage from previously active or unbooted local bots is never missed.
+        if let Some(root_dir) = fabushi_dir {
+            let mut candidate_dirs: Vec<(PathBuf, Option<String>)> =
+                vec![(root_dir.to_path_buf(), None)];
+            if let Ok(entries) = std::fs::read_dir(root_dir) {
+                for ent in entries.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        let dir_name = ent.file_name().to_string_lossy().to_string();
+                        if dir_name == "agents" {
+                            if let Ok(sub) = std::fs::read_dir(&p) {
+                                for sub_ent in sub.flatten() {
+                                    let sp = sub_ent.path();
+                                    if sp.is_dir() {
+                                        let slug = sub_ent.file_name().to_string_lossy().to_string();
+                                        candidate_dirs.push((sp, Some(slug)));
+                                    }
+                                }
+                            }
+                        } else {
+                            candidate_dirs.push((p, Some(dir_name)));
+                        }
+                    }
+                }
+            }
+
+            for (dir, dir_slug) in candidate_dirs {
+                // Harvest display name & bot_user_id from profile.json / settings.json when present
+                let mut disk_name: Option<String> = None;
+                let mut disk_uid: Option<String> = None;
+                if let Ok(raw) = std::fs::read_to_string(dir.join("profile.json")) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(n) = val
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            disk_name = Some(n.to_string());
+                        }
+                    }
+                }
+                if let Ok(raw) = std::fs::read_to_string(dir.join("settings.json")) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(uid) = val.get("bot_user_id").and_then(|v| v.as_i64()) {
+                            disk_uid = Some(uid.to_string());
+                        }
+                    }
+                }
+                if let Some(ref name) = disk_name {
+                    if let Some(ref uid) = disk_uid {
+                        bot_name_map.entry(uid.clone()).or_insert_with(|| name.clone());
+                    }
+                    if let Some(ref slug) = dir_slug {
+                        bot_name_map.entry(slug.clone()).or_insert_with(|| name.clone());
+                    }
+                }
+
+                let db_path = dir.join("hermes_state.db");
+                if !db_path.is_file() {
+                    continue;
+                }
+                let canon = std::fs::canonicalize(&db_path).unwrap_or(db_path.clone());
+                if !seen_db_paths.insert(canon) {
+                    continue;
+                }
+                if let Ok(store) = HermesStateStore::open(&db_path) {
+                    let fallback_key = disk_uid
+                        .clone()
+                        .or_else(|| dir_slug.clone())
+                        .unwrap_or_else(|| "default".to_string());
+                    let mut alts = vec![fallback_key.clone()];
+                    if let Some(slug) = dir_slug {
+                        if !alts.contains(&slug) {
+                            alts.push(slug);
+                        }
+                    }
+                    let fallback_name = disk_name
+                        .or_else(|| bot_name_map.get(&fallback_key).cloned());
+                    stores.push(StoreTarget {
+                        handle: StoreHandle::Owned(store),
+                        fallback_agent_key: fallback_key,
+                        alt_agent_keys: alts,
+                        fallback_name,
+                    });
+                }
+            }
+        }
+
+        if stores.is_empty() {
             return None;
         }
 
-        let dates = UsageAndCreditsState::utc_date_window(clamped);
+        let dates = UsageAndCreditsState::local_date_window(clamped);
         let date_index: HashMap<&str, usize> = dates
             .iter()
             .enumerate()
@@ -2011,136 +2190,194 @@ impl AppShell {
         let mut by_agent: BTreeMap<String, AAcc> = BTreeMap::new();
         let mut by_day: BTreeMap<String, DAcc> = BTreeMap::new();
         let mut sessions: BTreeSet<String> = BTreeSet::new();
+        let mut seen_event_ids: HashSet<String> = HashSet::new();
+        let mut seen_legacy_sessions: HashSet<String> = HashSet::new();
 
         let mut prompt_tokens = 0u64;
         let mut completion_tokens = 0u64;
         let mut cached_tokens = 0u64;
         let mut cache_creation_tokens = 0u64;
         let mut total_cost = 0.0f64;
+        let mut total_turns = 0u64;
+        let mut total_user_msgs = 0u64;
+        let mut total_assistant_msgs = 0u64;
         let mut earliest_ms: Option<i64> = None;
 
-        for ev in &events {
-            let in_t = ev.input_tokens.max(0) as u64;
-            let out_t = ev.output_tokens.max(0) as u64;
-            let cache_t = ev.cached_tokens.max(0) as u64;
-            let cache_cr = ev.cache_creation_tokens.max(0) as u64;
-            let cost = if ev.cost_usd.is_finite() && ev.cost_usd > 0.0 {
-                ev.cost_usd
+        let infer_api_mode = |provider_id: &str, model: &str| -> ApiMode {
+            let p = provider_id.trim().to_ascii_lowercase();
+            let m = model.trim().to_ascii_lowercase();
+            if p.contains("anthropic") || p.contains("claude") || m.contains("claude") {
+                ApiMode::AnthropicMessages
             } else {
-                gpui_telegram_agent::hermes::providers::estimate_token_cost_usd(
-                    &ev.provider_id,
-                    &ev.model,
-                    gpui_telegram_agent::hermes::providers::ApiMode::ChatCompletions,
-                    &gpui_telegram_agent::hermes::providers::TokenUsage {
-                        input_tokens: in_t,
-                        output_tokens: out_t,
-                        cache_read_tokens: cache_t,
-                        cache_creation_tokens: cache_cr,
-                        total_tokens: in_t.saturating_add(out_t),
-                        estimated_cost_usd: 0.0,
-                    },
-                )
-            };
-            prompt_tokens = prompt_tokens.saturating_add(in_t);
-            completion_tokens = completion_tokens.saturating_add(out_t);
-            cached_tokens = cached_tokens.saturating_add(cache_t);
-            cache_creation_tokens = cache_creation_tokens.saturating_add(cache_cr);
-            total_cost += cost;
-            if !ev.session_id.trim().is_empty() {
-                sessions.insert(ev.session_id.clone());
+                ApiMode::ChatCompletions
             }
-            if earliest_ms.is_none_or(|prev| ev.occurred_at_ms < prev) {
-                earliest_ms = Some(ev.occurred_at_ms);
-            }
+        };
 
-            let day_str = Utc
-                .timestamp_millis_opt(ev.occurred_at_ms)
-                .single()
-                .map(|dt| dt.format("%Y-%m-%d").to_string())
-                .unwrap_or_default();
-            let pid = ev.provider_id.trim().to_string();
-            let model = ev.model.trim().to_string();
-
-            let p_ent = by_provider.entry(pid.clone()).or_insert_with(|| PAcc {
-                input: 0,
-                output: 0,
-                cached: 0,
-                cache_cr: 0,
-                cost: 0.0,
-                turns: 0,
-                models: BTreeSet::new(),
-                daily_cost: vec![0.0; dates.len()],
-                daily_tokens: vec![0; dates.len()],
-                daily_cached: vec![0; dates.len()],
-            });
-            p_ent.input = p_ent.input.saturating_add(in_t);
-            p_ent.output = p_ent.output.saturating_add(out_t);
-            p_ent.cached = p_ent.cached.saturating_add(cache_t);
-            p_ent.cache_cr = p_ent.cache_cr.saturating_add(cache_cr);
-            p_ent.cost += cost;
-            p_ent.turns = p_ent.turns.saturating_add(1);
-            if !model.is_empty() {
-                p_ent.models.insert(model.clone());
-            }
-            if let Some(&idx) = date_index.get(day_str.as_str()) {
-                p_ent.daily_cost[idx] += cost;
-                p_ent.daily_tokens[idx] = p_ent.daily_tokens[idx].saturating_add(in_t + out_t);
-                p_ent.daily_cached[idx] = p_ent.daily_cached[idx].saturating_add(cache_t);
-            }
-
-            let m_ent = by_model
-                .entry((pid.clone(), model.clone()))
-                .or_insert_with(|| MAcc {
-                    provider: pid.clone(),
-                    input: 0,
-                    output: 0,
-                    cached: 0,
-                    cache_cr: 0,
-                    cost: 0.0,
-                    turns: 0,
-                });
-            m_ent.input = m_ent.input.saturating_add(in_t);
-            m_ent.output = m_ent.output.saturating_add(out_t);
-            m_ent.cached = m_ent.cached.saturating_add(cache_t);
-            m_ent.cache_cr = m_ent.cache_cr.saturating_add(cache_cr);
-            m_ent.cost += cost;
-            m_ent.turns = m_ent.turns.saturating_add(1);
-
-            let agent_key = if ev.bot_id.trim().is_empty() {
-                "default".to_string()
-            } else {
-                ev.bot_id.trim().to_string()
-            };
-            let a_ent = by_agent.entry(agent_key.clone()).or_insert_with(|| AAcc {
-                name: if agent_key == "default" {
-                    "New agent".to_string()
+        let resolve_agent_display =
+            |key: &str, fallback_name: Option<&str>, map: &HashMap<String, String>| -> String {
+                if let Some(n) = map.get(key) {
+                    if !n.trim().is_empty() {
+                        return n.trim().to_string();
+                    }
+                }
+                if let Some(n) = fallback_name {
+                    if !n.trim().is_empty() {
+                        return n.trim().to_string();
+                    }
+                }
+                if key == "default" {
+                    "Default Assistant".to_string()
                 } else {
-                    agent_key.clone()
-                },
-                provider_id: pid.clone(),
-                sessions: BTreeSet::new(),
-                input: 0,
-                output: 0,
-                cached: 0,
-                cache_cr: 0,
-                cost: 0.0,
-                turns: 0,
-            });
-            if a_ent.provider_id.is_empty() && !pid.is_empty() {
-                a_ent.provider_id = pid.clone();
-            }
-            if !ev.session_id.trim().is_empty() {
-                a_ent.sessions.insert(ev.session_id.clone());
-            }
-            a_ent.input = a_ent.input.saturating_add(in_t);
-            a_ent.output = a_ent.output.saturating_add(out_t);
-            a_ent.cached = a_ent.cached.saturating_add(cache_t);
-            a_ent.cache_cr = a_ent.cache_cr.saturating_add(cache_cr);
-            a_ent.cost += cost;
-            a_ent.turns = a_ent.turns.saturating_add(1);
+                    key.to_string()
+                }
+            };
 
-            if !day_str.is_empty() {
-                let d_ent = by_day.entry(day_str).or_insert_with(|| DAcc {
+        for target in &stores {
+            let mut store_matched_sessions: BTreeSet<String> = BTreeSet::new();
+            let mut store_event_sessions: HashSet<String> = HashSet::new();
+
+            let events: Vec<UsageEventRecord> = target
+                .handle
+                .store()
+                .list_usage_events(Some(since_ms), None)
+                .unwrap_or_default();
+
+            for ev in events {
+                if !ev.id.trim().is_empty() && !seen_event_ids.insert(ev.id.clone()) {
+                    continue;
+                }
+                if is_synthetic_local_rule_usage(&ev.provider_id, &ev.model, None) {
+                    continue;
+                }
+                let agent_key = if !ev.bot_id.trim().is_empty() {
+                    ev.bot_id.trim().to_string()
+                } else {
+                    target.fallback_agent_key.clone()
+                };
+                if let Some(f) = filter_trimmed {
+                    let matches = agent_key == f
+                        || target.alt_agent_keys.iter().any(|k| k == f);
+                    if !matches {
+                        continue;
+                    }
+                }
+
+                let in_t = ev.input_tokens.max(0) as u64;
+                let out_t = ev.output_tokens.max(0) as u64;
+                let cache_t = ev.cached_tokens.max(0) as u64;
+                let cache_cr = ev.cache_creation_tokens.max(0) as u64;
+                if in_t == 0 && out_t == 0 && (!ev.cost_usd.is_finite() || ev.cost_usd <= 0.0) {
+                    continue;
+                }
+
+                let pid = ev.provider_id.trim().to_string();
+                let model = ev.model.trim().to_string();
+                let cost = if ev.cost_usd.is_finite() && ev.cost_usd > 0.0 {
+                    ev.cost_usd
+                } else {
+                    let api_mode = infer_api_mode(&pid, &model);
+                    let est_in = if api_mode == ApiMode::AnthropicMessages {
+                        in_t.saturating_sub(cache_t).saturating_sub(cache_cr)
+                    } else {
+                        in_t
+                    };
+                    estimate_token_cost_usd(
+                        &pid,
+                        &model,
+                        api_mode,
+                        &TokenUsage {
+                            input_tokens: est_in,
+                            output_tokens: out_t,
+                            cache_read_tokens: cache_t,
+                            cache_creation_tokens: cache_cr,
+                            total_tokens: in_t.saturating_add(out_t),
+                            estimated_cost_usd: 0.0,
+                        },
+                    )
+                };
+
+                prompt_tokens = prompt_tokens.saturating_add(in_t);
+                completion_tokens = completion_tokens.saturating_add(out_t);
+                cached_tokens = cached_tokens.saturating_add(cache_t);
+                cache_creation_tokens = cache_creation_tokens.saturating_add(cache_cr);
+                total_cost += cost;
+                total_turns = total_turns.saturating_add(1);
+
+                if !ev.session_id.trim().is_empty() {
+                    sessions.insert(ev.session_id.clone());
+                    store_matched_sessions.insert(ev.session_id.clone());
+                    store_event_sessions.insert(ev.session_id.clone());
+                }
+                if earliest_ms.is_none_or(|prev| ev.occurred_at_ms < prev) {
+                    earliest_ms = Some(ev.occurred_at_ms);
+                }
+
+                let day_str = Local
+                    .timestamp_millis_opt(ev.occurred_at_ms)
+                    .single()
+                    .or_else(|| {
+                        Utc.timestamp_millis_opt(ev.occurred_at_ms)
+                            .single()
+                            .map(|u| u.with_timezone(&Local))
+                    })
+                    .map(|dt| dt.format("%Y-%m-%d").to_string())
+                    .unwrap_or_default();
+
+                let p_ent = by_provider.entry(pid.clone()).or_insert_with(|| PAcc {
+                    input: 0,
+                    output: 0,
+                    cached: 0,
+                    cache_cr: 0,
+                    cost: 0.0,
+                    turns: 0,
+                    models: BTreeSet::new(),
+                    daily_cost: vec![0.0; dates.len()],
+                    daily_tokens: vec![0; dates.len()],
+                    daily_cached: vec![0; dates.len()],
+                });
+                p_ent.input = p_ent.input.saturating_add(in_t);
+                p_ent.output = p_ent.output.saturating_add(out_t);
+                p_ent.cached = p_ent.cached.saturating_add(cache_t);
+                p_ent.cache_cr = p_ent.cache_cr.saturating_add(cache_cr);
+                p_ent.cost += cost;
+                p_ent.turns = p_ent.turns.saturating_add(1);
+                if !model.is_empty() {
+                    p_ent.models.insert(model.clone());
+                }
+                if let Some(&idx) = date_index.get(day_str.as_str()) {
+                    p_ent.daily_cost[idx] += cost;
+                    p_ent.daily_tokens[idx] =
+                        p_ent.daily_tokens[idx].saturating_add(in_t.saturating_add(out_t));
+                    p_ent.daily_cached[idx] = p_ent.daily_cached[idx].saturating_add(cache_t);
+                }
+
+                let m_ent = by_model
+                    .entry((pid.clone(), model.clone()))
+                    .or_insert_with(|| MAcc {
+                        provider: pid.clone(),
+                        input: 0,
+                        output: 0,
+                        cached: 0,
+                        cache_cr: 0,
+                        cost: 0.0,
+                        turns: 0,
+                    });
+                m_ent.input = m_ent.input.saturating_add(in_t);
+                m_ent.output = m_ent.output.saturating_add(out_t);
+                m_ent.cached = m_ent.cached.saturating_add(cache_t);
+                m_ent.cache_cr = m_ent.cache_cr.saturating_add(cache_cr);
+                m_ent.cost += cost;
+                m_ent.turns = m_ent.turns.saturating_add(1);
+
+                let a_name = resolve_agent_display(
+                    &agent_key,
+                    target.fallback_name.as_deref(),
+                    &bot_name_map,
+                );
+                let a_ent = by_agent.entry(agent_key.clone()).or_insert_with(|| AAcc {
+                    name: a_name,
+                    provider_id: pid.clone(),
+                    sessions: BTreeSet::new(),
                     input: 0,
                     output: 0,
                     cached: 0,
@@ -2148,14 +2385,243 @@ impl AppShell {
                     cost: 0.0,
                     turns: 0,
                 });
-                d_ent.input = d_ent.input.saturating_add(in_t);
-                d_ent.output = d_ent.output.saturating_add(out_t);
-                d_ent.cached = d_ent.cached.saturating_add(cache_t);
-                d_ent.cache_cr = d_ent.cache_cr.saturating_add(cache_cr);
-                d_ent.cost += cost;
-                d_ent.turns = d_ent.turns.saturating_add(1);
+                if a_ent.provider_id.is_empty() && !pid.is_empty() {
+                    a_ent.provider_id = pid.clone();
+                }
+                if !ev.session_id.trim().is_empty() {
+                    a_ent.sessions.insert(ev.session_id.clone());
+                }
+                a_ent.input = a_ent.input.saturating_add(in_t);
+                a_ent.output = a_ent.output.saturating_add(out_t);
+                a_ent.cached = a_ent.cached.saturating_add(cache_t);
+                a_ent.cache_cr = a_ent.cache_cr.saturating_add(cache_cr);
+                a_ent.cost += cost;
+                a_ent.turns = a_ent.turns.saturating_add(1);
+
+                if !day_str.is_empty() {
+                    let d_ent = by_day.entry(day_str).or_insert_with(|| DAcc {
+                        input: 0,
+                        output: 0,
+                        cached: 0,
+                        cache_cr: 0,
+                        cost: 0.0,
+                        turns: 0,
+                    });
+                    d_ent.input = d_ent.input.saturating_add(in_t);
+                    d_ent.output = d_ent.output.saturating_add(out_t);
+                    d_ent.cached = d_ent.cached.saturating_add(cache_t);
+                    d_ent.cache_cr = d_ent.cache_cr.saturating_add(cache_cr);
+                    d_ent.cost += cost;
+                    d_ent.turns = d_ent.turns.saturating_add(1);
+                }
+            }
+
+            // Rescue real-provider legacy sessions that predate `usage_events` (excluding local rule-bot!)
+            let legacy_sessions = target
+                .handle
+                .store()
+                .list_sessions(SessionListFilter {
+                    limit: Some(500),
+                    ..Default::default()
+                })
+                .unwrap_or_default();
+            for sess in legacy_sessions {
+                let ts_ms = sess.ended_at.unwrap_or(sess.started_at);
+                if ts_ms < since_ms {
+                    continue;
+                }
+                if store_event_sessions.contains(&sess.id)
+                    || !seen_legacy_sessions.insert(sess.id.clone())
+                {
+                    continue;
+                }
+                if is_synthetic_local_rule_usage(&sess.api_mode, &sess.model, None) {
+                    continue;
+                }
+                let in_t = sess.input_tokens.max(0) as u64;
+                let out_t = sess.output_tokens.max(0) as u64;
+                if in_t == 0 && out_t == 0 {
+                    continue;
+                }
+                let agent_key = sess
+                    .bot_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| target.fallback_agent_key.clone());
+                if let Some(f) = filter_trimmed {
+                    let matches = agent_key == f
+                        || target.alt_agent_keys.iter().any(|k| k == f);
+                    if !matches {
+                        continue;
+                    }
+                }
+                let model = sess.model.trim().to_string();
+                let pid = if model.to_ascii_lowercase().contains("claude") {
+                    "claude".to_string()
+                } else if model.to_ascii_lowercase().contains("gpt-")
+                    || model.to_ascii_lowercase().contains("codex")
+                {
+                    "codex".to_string()
+                } else if model.to_ascii_lowercase().contains("gemini") {
+                    "antigravity".to_string()
+                } else if model.to_ascii_lowercase().contains("grok") {
+                    "grok".to_string()
+                } else if !sess.api_mode.trim().is_empty() {
+                    sess.api_mode.trim().to_string()
+                } else {
+                    "other".to_string()
+                };
+                if is_synthetic_local_rule_usage(&pid, &model, None) {
+                    continue;
+                }
+                let cost = if sess.total_cost_usd.is_finite() && sess.total_cost_usd > 0.0 {
+                    sess.total_cost_usd
+                } else {
+                    estimate_token_cost_usd(
+                        &pid,
+                        &model,
+                        infer_api_mode(&pid, &model),
+                        &TokenUsage {
+                            input_tokens: in_t,
+                            output_tokens: out_t,
+                            cache_read_tokens: 0,
+                            cache_creation_tokens: 0,
+                            total_tokens: in_t.saturating_add(out_t),
+                            estimated_cost_usd: 0.0,
+                        },
+                    )
+                };
+                let turns = (sess.message_count.max(1) as u64 + 1) / 2;
+                prompt_tokens = prompt_tokens.saturating_add(in_t);
+                completion_tokens = completion_tokens.saturating_add(out_t);
+                total_cost += cost;
+                total_turns = total_turns.saturating_add(turns);
+                sessions.insert(sess.id.clone());
+                store_matched_sessions.insert(sess.id.clone());
+                if earliest_ms.is_none_or(|prev| ts_ms < prev) {
+                    earliest_ms = Some(ts_ms);
+                }
+
+                let day_str = Local
+                    .timestamp_millis_opt(ts_ms)
+                    .single()
+                    .or_else(|| {
+                        Utc.timestamp_millis_opt(ts_ms)
+                            .single()
+                            .map(|u| u.with_timezone(&Local))
+                    })
+                    .map(|dt| dt.format("%Y-%m-%d").to_string())
+                    .unwrap_or_default();
+
+                let p_ent = by_provider.entry(pid.clone()).or_insert_with(|| PAcc {
+                    input: 0,
+                    output: 0,
+                    cached: 0,
+                    cache_cr: 0,
+                    cost: 0.0,
+                    turns: 0,
+                    models: BTreeSet::new(),
+                    daily_cost: vec![0.0; dates.len()],
+                    daily_tokens: vec![0; dates.len()],
+                    daily_cached: vec![0; dates.len()],
+                });
+                p_ent.input = p_ent.input.saturating_add(in_t);
+                p_ent.output = p_ent.output.saturating_add(out_t);
+                p_ent.cost += cost;
+                p_ent.turns = p_ent.turns.saturating_add(turns);
+                if !model.is_empty() {
+                    p_ent.models.insert(model.clone());
+                }
+                if let Some(&idx) = date_index.get(day_str.as_str()) {
+                    p_ent.daily_cost[idx] += cost;
+                    p_ent.daily_tokens[idx] =
+                        p_ent.daily_tokens[idx].saturating_add(in_t.saturating_add(out_t));
+                }
+
+                let m_ent = by_model
+                    .entry((pid.clone(), model.clone()))
+                    .or_insert_with(|| MAcc {
+                        provider: pid.clone(),
+                        input: 0,
+                        output: 0,
+                        cached: 0,
+                        cache_cr: 0,
+                        cost: 0.0,
+                        turns: 0,
+                    });
+                m_ent.input = m_ent.input.saturating_add(in_t);
+                m_ent.output = m_ent.output.saturating_add(out_t);
+                m_ent.cost += cost;
+                m_ent.turns = m_ent.turns.saturating_add(turns);
+
+                let a_name = resolve_agent_display(
+                    &agent_key,
+                    target.fallback_name.as_deref(),
+                    &bot_name_map,
+                );
+                let a_ent = by_agent.entry(agent_key.clone()).or_insert_with(|| AAcc {
+                    name: a_name,
+                    provider_id: pid.clone(),
+                    sessions: BTreeSet::new(),
+                    input: 0,
+                    output: 0,
+                    cached: 0,
+                    cache_cr: 0,
+                    cost: 0.0,
+                    turns: 0,
+                });
+                a_ent.sessions.insert(sess.id.clone());
+                a_ent.input = a_ent.input.saturating_add(in_t);
+                a_ent.output = a_ent.output.saturating_add(out_t);
+                a_ent.cost += cost;
+                a_ent.turns = a_ent.turns.saturating_add(turns);
+
+                if !day_str.is_empty() {
+                    let d_ent = by_day.entry(day_str).or_insert_with(|| DAcc {
+                        input: 0,
+                        output: 0,
+                        cached: 0,
+                        cache_cr: 0,
+                        cost: 0.0,
+                        turns: 0,
+                    });
+                    d_ent.input = d_ent.input.saturating_add(in_t);
+                    d_ent.output = d_ent.output.saturating_add(out_t);
+                    d_ent.cost += cost;
+                    d_ent.turns = d_ent.turns.saturating_add(turns);
+                }
+            }
+
+            if !store_matched_sessions.is_empty() {
+                let sids: Vec<String> = store_matched_sessions.into_iter().collect();
+                if let Ok((u_cnt, a_cnt)) = target
+                    .handle
+                    .store()
+                    .count_messages_by_role_for_sessions(&sids, Some(since_ms))
+                {
+                    total_user_msgs = total_user_msgs.saturating_add(u_cnt);
+                    total_assistant_msgs = total_assistant_msgs.saturating_add(a_cnt);
+                }
             }
         }
+
+        if total_turns == 0 && prompt_tokens == 0 && completion_tokens == 0 && total_cost <= 0.0 {
+            return None;
+        }
+
+        // Fall back to turn counts only when the store had usage_events without message rows.
+        let user_messages = if total_user_msgs > 0 {
+            total_user_msgs
+        } else {
+            total_turns
+        };
+        let assistant_messages = if total_assistant_msgs > 0 {
+            total_assistant_msgs
+        } else {
+            total_turns
+        };
 
         let providers_dto: Vec<HermesProviderUsageDto> = by_provider
             .into_iter()
@@ -2229,11 +2695,16 @@ impl AppShell {
             .collect();
 
         let collection_started_at = earliest_ms
-            .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
+            .and_then(|ms| {
+                Local
+                    .timestamp_millis_opt(ms)
+                    .single()
+                    .or_else(|| Utc.timestamp_millis_opt(ms).single().map(|u| u.with_timezone(&Local)))
+            })
             .map(|dt| dt.format("%Y-%m-%d").to_string());
 
         Some(HermesUsageSummaryDto {
-            total_turns: events.len() as u64,
+            total_turns,
             prompt_tokens,
             completion_tokens,
             cached_tokens,
@@ -2245,20 +2716,21 @@ impl AppShell {
             dates,
             by_provider: providers_dto,
             sessions_count: sessions.len().max(1) as u64,
-            user_messages: events.len() as u64,
-            assistant_messages: events.len() as u64,
+            user_messages,
+            assistant_messages,
             cache_creation_tokens,
             by_agent: agents_dto,
             daily: daily_dto,
             by_skill: Vec::new(),
             collection_started_at,
-            updated_at: Some(Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()),
+            updated_at: Some(Local::now().format("%Y/%-m/%-d %H:%M:%S").to_string()),
         })
     }
 
     /// Fetches real server AI billing telemetry (`GET /api/v1/hermes/usage?days=N`), local in-process
-    /// `FabushiBotHost` SQLite `usage_events`, local `openbot.db` `AgentUsageStore` analytics, real
-    /// host OS CPU/Memory/Disk metrics, wallet Stars/TON balance, and live provider quota rings.
+    /// & on-disk `FabushiBotHost` SQLite `usage_events`, local `openbot.db` `AgentUsageStore`
+    /// analytics, real host OS CPU/Memory/Disk metrics, wallet Stars/TON balance, and live provider
+    /// quota rings.
     pub fn refresh_openbot_usage_and_credits(&mut self, cx: &mut Context<Self>) {
         let (range_days, selected_agent) = self
             .openbot_workspace
@@ -2273,20 +2745,101 @@ impl AppShell {
             .unwrap_or((30, None));
         let data_dir = self.openbot_data_dir();
         let pref_dir = self.preferences_dir.clone();
+        let fabushi_dir = self
+            .session_sync
+            .user_id
+            .map(|uid| crate::views::app_shell::shell_bot_browser::user_local_fabushi_dir(&pref_dir, uid));
         let local_fabushi_opt = self.bot_browser.local_fabushi.clone();
+
+        // Build known assistant directory (`(id, display_name, provider_hint)`) & name map
+        let mut known_bot_names: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut known_agents: Vec<(String, String, String)> = Vec::new();
+        let infer_model_provider = |model: &str| -> String {
+            let m = model.trim().to_ascii_lowercase();
+            if m.contains("claude") {
+                "claude".to_string()
+            } else if m.contains("gpt-") || m.contains("codex") || m.starts_with("o3") || m.starts_with("o4") {
+                "codex".to_string()
+            } else if m.contains("grok") {
+                "grok".to_string()
+            } else if m.contains("gemini") {
+                "antigravity".to_string()
+            } else {
+                String::new()
+            }
+        };
+        for bot in &self.miniapps.fabushi_bots {
+            let uid_str = bot.bot_user_id.to_string();
+            let name = if !bot.display_name.trim().is_empty() {
+                bot.display_name.trim().to_string()
+            } else if !bot.username.trim().is_empty() {
+                bot.username.trim().to_string()
+            } else {
+                uid_str.clone()
+            };
+            known_bot_names.insert(uid_str.clone(), name.clone());
+            if !bot.agent_id.trim().is_empty() {
+                known_bot_names.insert(bot.agent_id.trim().to_string(), name.clone());
+            }
+            known_agents.push((uid_str, name, infer_model_provider(&bot.preferred_model)));
+        }
+        if let Some(ref host) = local_fabushi_opt {
+            for inst in host.list_instances() {
+                let uid_str = inst.bot_user_id.to_string();
+                let name = inst.profile().name.trim().to_string();
+                let display = if !name.is_empty() { name } else { uid_str.clone() };
+                known_bot_names.entry(uid_str.clone()).or_insert_with(|| display.clone());
+                if !inst.agent_id.trim().is_empty() {
+                    known_bot_names
+                        .entry(inst.agent_id.trim().to_string())
+                        .or_insert_with(|| display.clone());
+                }
+                if !known_agents.iter().any(|(id, _, _)| id == &uid_str) {
+                    known_agents.push((
+                        uid_str,
+                        display,
+                        infer_model_provider(&inst.settings().preferred_model),
+                    ));
+                }
+            }
+        }
+        if let Some(ref ws) = self.openbot_workspace {
+            let r = ws.read(cx);
+            for a in &r.agents {
+                if !a.id.trim().is_empty() && !a.name.trim().is_empty() {
+                    known_bot_names
+                        .entry(a.id.trim().to_string())
+                        .or_insert_with(|| a.name.trim().to_string());
+                    if !known_agents.iter().any(|(id, _, _)| id == a.id.trim()) {
+                        known_agents.push((a.id.trim().to_string(), a.name.trim().to_string(), String::new()));
+                    }
+                }
+            }
+        }
 
         // Also kick off real upstream rate-limit polling for the left-sidebar rings.
         self.refresh_live_provider_usage_rings(cx);
 
         let Some(fence) = self.capture_client_fence() else {
-            let local_analytics = load_openbot_host_analytics(&data_dir, range_days);
-            let local_fab_dto = local_fabushi_opt
-                .as_ref()
-                .and_then(|h| Self::collect_local_fabushi_usage_dto(h, range_days, selected_agent.as_deref()));
+            let local_analytics = load_openbot_host_analytics_scoped(
+                &data_dir,
+                range_days,
+                selected_agent.as_deref(),
+                None,
+            );
+            let local_fab_dto = Self::collect_local_fabushi_usage_dto(
+                local_fabushi_opt.as_deref(),
+                fabushi_dir.as_deref(),
+                &known_bot_names,
+                range_days,
+                selected_agent.as_deref(),
+            );
             let machine = crate::views::openbot::machine_metrics::sample_host_machine_metrics(&pref_dir);
             let storage = crate::views::openbot::machine_metrics::sample_local_storage_metrics(&pref_dir);
             if let Some(ws) = self.openbot_workspace.clone() {
                 ws.update(cx, |w, wcx| {
+                    w.usage_credits.sync_known_agents(known_agents);
                     w.usage_credits.apply_machine_metrics(machine);
                     w.library_panel.resources = machine;
                     w.library_panel.storage = storage;
@@ -2304,6 +2857,7 @@ impl AppShell {
 
         if let Some(ws) = self.openbot_workspace.clone() {
             ws.update(cx, |w, wcx| {
+                w.usage_credits.sync_known_agents(known_agents.clone());
                 w.usage_credits.is_loading = true;
                 w.usage_credits.sync_error = None;
                 wcx.notify();
@@ -2343,14 +2897,19 @@ impl AppShell {
             let agent_for_local = selected_agent.clone();
             let (local_analytics, local_fab_dto, machine, storage) = runtime
                 .spawn_blocking(move || {
-                    let ob = load_openbot_host_analytics(&data_dir, range_days);
-                    let lf = local_fabushi_opt.as_ref().and_then(|h| {
-                        Self::collect_local_fabushi_usage_dto(
-                            h,
-                            range_days,
-                            agent_for_local.as_deref(),
-                        )
-                    });
+                    let ob = load_openbot_host_analytics_scoped(
+                        &data_dir,
+                        range_days,
+                        agent_for_local.as_deref(),
+                        None,
+                    );
+                    let lf = Self::collect_local_fabushi_usage_dto(
+                        local_fabushi_opt.as_deref(),
+                        fabushi_dir.as_deref(),
+                        &known_bot_names,
+                        range_days,
+                        agent_for_local.as_deref(),
+                    );
                     let m = crate::views::openbot::machine_metrics::sample_host_machine_metrics(
                         &pref_dir,
                     );
@@ -2396,6 +2955,10 @@ impl AppShell {
                         if active_range != range_days {
                             return;
                         }
+                        if w.usage_credits.selected_agent_id != selected_agent {
+                            return;
+                        }
+                        w.usage_credits.sync_known_agents(known_agents);
                         w.usage_credits.apply_machine_metrics(machine);
                         w.library_panel.resources = machine;
                         w.library_panel.storage = storage;

@@ -4135,6 +4135,11 @@ impl AppShell {
                             Some(session_for_cookies),
                             cx,
                         );
+                        if shell.openbot_workspace.as_ref().is_some_and(|ws| {
+                            ws.read(cx).active_page == crate::views::openbot::OpenBotPage::Usage
+                        }) {
+                            shell.refresh_openbot_usage_and_credits(cx);
+                        }
                         cx.spawn(async move |weak_reset: WeakEntity<Self>, app_reset: &mut AsyncApp| {
                             app_reset
                                 .background_executor()

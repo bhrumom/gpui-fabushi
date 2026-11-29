@@ -19,7 +19,7 @@ pub fn sample_host_machine_metrics(data_dir: &Path) -> MachineResourcesMetrics {
         .unwrap_or(1);
     let cpu_percent = sample_cpu_percent();
     let (memory_used_bytes, memory_total_bytes) = sample_memory_bytes();
-    let (disk_used_bytes, disk_total_bytes) = sample_disk_bytes(data_dir);
+    let (disk_used_bytes, disk_free_bytes, disk_total_bytes) = sample_disk_bytes(data_dir);
 
     MachineResourcesMetrics {
         cpu_percent,
@@ -28,6 +28,7 @@ pub fn sample_host_machine_metrics(data_dir: &Path) -> MachineResourcesMetrics {
         memory_total_bytes,
         disk_used_bytes,
         disk_total_bytes,
+        disk_free_bytes_opt: (disk_total_bytes > 0).then_some(disk_free_bytes),
         sampled: cpu_percent.is_some() || memory_total_bytes > 0 || disk_total_bytes > 0,
     }
 }
@@ -38,7 +39,7 @@ pub fn sample_local_storage_metrics(data_dir: &Path) -> StorageUsageMetrics {
     let agents_bytes = measure_dir_bytes(&data_dir.join("local_fabushi"));
     let media_bytes = measure_dir_bytes(&data_dir.join("media"));
     let database_bytes = measure_dir_bytes(&data_dir.join("openbot"));
-    let (_, disk_total) = sample_disk_bytes(data_dir);
+    let (_, _, disk_total) = sample_disk_bytes(data_dir);
     StorageUsageMetrics {
         used_bytes,
         quota_bytes: disk_total,
@@ -217,6 +218,8 @@ fn sample_memory_bytes() -> (u64, u64) {
     };
     let text = String::from_utf8_lossy(&out.stdout);
     let mut page_size = 4096u64;
+    let mut pages_anon = 0u64;
+    let mut pages_purgeable = 0u64;
     let mut pages_active = 0u64;
     let mut pages_wired = 0u64;
     let mut pages_compressed = 0u64;
@@ -237,7 +240,11 @@ fn sample_memory_bytes() -> (u64, u64) {
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0)
         };
-        if line.starts_with("Pages active:") {
+        if line.starts_with("Anonymous pages:") {
+            pages_anon = parse_val(line);
+        } else if line.starts_with("Pages purgeable:") {
+            pages_purgeable = parse_val(line);
+        } else if line.starts_with("Pages active:") {
             pages_active = parse_val(line);
         } else if line.starts_with("Pages wired down:") {
             pages_wired = parse_val(line);
@@ -245,9 +252,18 @@ fn sample_memory_bytes() -> (u64, u64) {
             pages_compressed = parse_val(line);
         }
     }
-    let used = (pages_active + pages_wired + pages_compressed)
-        .saturating_mul(page_size)
-        .min(total);
+    // 1:1 OpenBot `darwinMemory` formula matching macOS Activity Monitor.
+    let used_pages = if pages_anon > 0 {
+        pages_anon
+            .saturating_sub(pages_purgeable)
+            .saturating_add(pages_wired)
+            .saturating_add(pages_compressed)
+    } else {
+        pages_active
+            .saturating_add(pages_wired)
+            .saturating_add(pages_compressed)
+    };
+    let used = used_pages.saturating_mul(page_size).min(total);
     (used, total)
 }
 
@@ -283,7 +299,7 @@ fn sample_memory_bytes() -> (u64, u64) {
 }
 
 #[cfg(unix)]
-fn sample_disk_bytes(path: &Path) -> (u64, u64) {
+fn sample_disk_bytes(path: &Path) -> (u64, u64, u64) {
     let probe_path = if path.exists() {
         path
     } else {
@@ -295,23 +311,32 @@ fn sample_disk_bytes(path: &Path) -> (u64, u64) {
         .output()
     {
         Ok(o) => o,
-        Err(_) => return (0, 0),
+        Err(_) => return (0, 0, 0),
     };
     let text = String::from_utf8_lossy(&out.stdout);
     let Some(line) = text.lines().nth(1) else {
-        return (0, 0);
+        return (0, 0, 0);
     };
     let cols: Vec<&str> = line.split_whitespace().collect();
     if cols.len() < 4 {
-        return (0, 0);
+        return (0, 0, 0);
     }
     let total_kb = cols[1].parse::<u64>().unwrap_or(0);
     let used_kb = cols[2].parse::<u64>().unwrap_or(0);
-    (used_kb.saturating_mul(1024), total_kb.saturating_mul(1024))
+    let avail_kb = cols[3].parse::<u64>().unwrap_or(total_kb.saturating_sub(used_kb));
+    let total = total_kb.saturating_mul(1024);
+    let free = avail_kb.saturating_mul(1024);
+    // On macOS APFS, `total - avail` reflects real occupied space matching Finder & OpenBot `statfs`.
+    let used = if cfg!(target_os = "macos") && total >= free {
+        total.saturating_sub(free)
+    } else {
+        used_kb.saturating_mul(1024)
+    };
+    (used, free, total)
 }
 
 #[cfg(target_os = "windows")]
-fn sample_disk_bytes(_path: &Path) -> (u64, u64) {
+fn sample_disk_bytes(_path: &Path) -> (u64, u64, u64) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let out = match std::process::Command::new("powershell")
@@ -325,13 +350,13 @@ fn sample_disk_bytes(_path: &Path) -> (u64, u64) {
         .output()
     {
         Ok(o) => o,
-        Err(_) => return (0, 0),
+        Err(_) => return (0, 0, 0),
     };
     let text = String::from_utf8_lossy(&out.stdout);
     let mut parts = text.split_whitespace();
     let total = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let free = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    (total.saturating_sub(free), total)
+    (total.saturating_sub(free), free, total)
 }
 
 #[cfg(test)]

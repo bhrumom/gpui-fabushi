@@ -716,23 +716,68 @@ impl OpenBotRuntimeBridge {
     }
 }
 
+/// Best-effort local IANA timezone lookup (`TZ`, `/etc/localtime` symlink -> `zoneinfo/...`),
+/// falling back cleanly to `"UTC"` if unresolved or invalid.
+pub fn detect_local_iana_timezone() -> String {
+    if let Ok(tz) = std::env::var("TZ") {
+        let trimmed = tz.trim().trim_start_matches(':');
+        if !trimmed.is_empty() && openbot_contracts::routines::is_valid_timezone(trimmed) {
+            return trimmed.to_string();
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(link) = std::fs::read_link("/etc/localtime") {
+        let s = link.to_string_lossy();
+        if let Some((_, zone)) = s.split_once("zoneinfo/") {
+            let trimmed = zone.trim();
+            if !trimmed.is_empty() && openbot_contracts::routines::is_valid_timezone(trimmed) {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "UTC".to_string()
+}
+
 /// Reads real local SQLite `AgentUsageStore` host analytics directly from `<data_dir>/openbot.db`
-/// for the last `range_days` UTC days, returning `None` cleanly if `openbot.db` does not exist.
+/// for the last `range_days` days, returning `None` cleanly if `openbot.db` does not exist.
 pub fn load_openbot_host_analytics(data_dir: &Path, range_days: u32) -> Option<HostAnalytics> {
+    load_openbot_host_analytics_scoped(data_dir, range_days, None, None)
+}
+
+/// Reads real local SQLite `AgentUsageStore` host analytics scoped by optional `agent_id` and
+/// optional IANA `time_zone` (defaults to local OS timezone when `None`).
+pub fn load_openbot_host_analytics_scoped(
+    data_dir: &Path,
+    range_days: u32,
+    agent_id: Option<&str>,
+    time_zone: Option<&str>,
+) -> Option<HostAnalytics> {
     let db_path = data_dir.join("openbot.db");
     if !db_path.is_file() {
         return None;
     }
     let db = OpenBotDatabase::open(&db_path).ok()?;
-    let dates = super::secondary_pages::UsageAndCreditsState::utc_date_window(range_days);
+    let tz = time_zone
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && openbot_contracts::routines::is_valid_timezone(s))
+        .map(ToString::to_string)
+        .unwrap_or_else(detect_local_iana_timezone);
+    let dates = if tz == "UTC" {
+        super::secondary_pages::UsageAndCreditsState::utc_date_window(range_days)
+    } else {
+        super::secondary_pages::UsageAndCreditsState::local_date_window(range_days)
+    };
     let start_date = dates.first()?.clone();
     let end_date = dates.last()?.clone();
     db.usage_store()
         .read_host_analytics(&HostAnalyticsInput {
-            agent_id: None,
+            agent_id: agent_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
             start_date,
             end_date,
-            time_zone: "UTC".to_string(),
+            time_zone: tz,
         })
         .ok()
 }

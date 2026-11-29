@@ -59,7 +59,7 @@ use super::page_rail::render_page_rail;
 use super::queue_and_voice::{QueuePanelState, VoicePillState, render_queue_panel, render_voice_pill};
 use super::secondary_pages::{
     CreditLedgerEntry, CrmPageState, LibraryPanelState, MarketplacePageState, RoutineCalendarState,
-    TasksPanelState, UsageAndCreditsState, UsageAndCreditsUiAction,
+    TasksPanelState, UsageAndCreditsState, UsageAndCreditsUiAction, UsageOpenPopover,
     render_credits_wallet_interactive, render_crm_page, render_library_panel,
     render_marketplace_page, render_routine_calendar, render_tasks_panel, render_usage_and_credits,
     render_usage_and_credits_interactive,
@@ -1550,25 +1550,71 @@ impl OpenBotWorkspaceShell {
             UsageAndCreditsUiAction::SelectRangeDays(days) => {
                 let clamped = (*days).clamp(1, 365);
                 self.usage_credits.selected_range_days = clamped;
+                self.usage_credits.open_popover = UsageOpenPopover::None;
+                self.usage_credits.machine_popover_open = false;
+                self.usage_credits.hovered_chart_bucket = None;
                 self.usage_credits.is_loading = true;
                 self.usage_credits.sync_error = None;
             }
             UsageAndCreditsUiAction::SelectMetricMode(mode) => {
                 self.usage_credits.metric_mode = *mode;
+                self.usage_credits.open_popover = UsageOpenPopover::None;
+                self.usage_credits.machine_popover_open = false;
+                self.usage_credits.hovered_chart_bucket = None;
             }
             UsageAndCreditsUiAction::SelectAgentFilter(agent_id) => {
                 self.usage_credits.selected_agent_id = agent_id.clone();
+                self.usage_credits.open_popover = UsageOpenPopover::None;
+                self.usage_credits.machine_popover_open = false;
+                self.usage_credits.hovered_chart_bucket = None;
+                self.usage_credits.is_loading = true;
+                self.usage_credits.sync_error = None;
             }
             UsageAndCreditsUiAction::SelectBreakdownTab(tab) => {
                 self.usage_credits.breakdown_tab = *tab;
             }
             UsageAndCreditsUiAction::ToggleMachinePopover => {
-                self.usage_credits.machine_popover_open = !self.usage_credits.machine_popover_open;
+                let next_open = self.usage_credits.open_popover != UsageOpenPopover::Machine
+                    && !self.usage_credits.machine_popover_open;
+                self.usage_credits.open_popover = if next_open {
+                    UsageOpenPopover::Machine
+                } else {
+                    UsageOpenPopover::None
+                };
+                self.usage_credits.machine_popover_open = next_open;
+            }
+            UsageAndCreditsUiAction::TogglePopover(pop) => {
+                let next = if self.usage_credits.open_popover == *pop {
+                    UsageOpenPopover::None
+                } else {
+                    *pop
+                };
+                self.usage_credits.open_popover = next;
+                self.usage_credits.machine_popover_open = next == UsageOpenPopover::Machine;
+            }
+            UsageAndCreditsUiAction::ClosePopovers => {
+                self.usage_credits.open_popover = UsageOpenPopover::None;
+                self.usage_credits.machine_popover_open = false;
+            }
+            UsageAndCreditsUiAction::HoverChartBucket(idx) => {
+                if self.usage_credits.hovered_chart_bucket == *idx {
+                    return;
+                }
+                self.usage_credits.hovered_chart_bucket = *idx;
+                cx.notify();
+                return;
+            }
+            UsageAndCreditsUiAction::OpenStorage => {
+                self.usage_credits.open_popover = UsageOpenPopover::None;
+                self.usage_credits.machine_popover_open = false;
+                self.select_page(OpenBotPage::Library);
             }
             UsageAndCreditsUiAction::ToggleAboutEstimates => {
                 self.usage_credits.about_estimates_open = !self.usage_credits.about_estimates_open;
             }
             UsageAndCreditsUiAction::Refresh => {
+                self.usage_credits.open_popover = UsageOpenPopover::None;
+                self.usage_credits.machine_popover_open = false;
                 self.usage_credits.is_loading = true;
                 self.usage_credits.sync_error = None;
             }
@@ -2233,7 +2279,12 @@ impl OpenBotWorkspaceShell {
             );
         }
 
-        if self.os_surfaces.browser_dock.is_open() {
+        if self.os_surfaces.browser_dock.is_open()
+            && (!self.os_surfaces.browser_dock.message_preview.is_empty()
+                || self.os_surfaces.browser_dock.needs_answer()
+                || self.os_surfaces.browser_dock.teach_recording
+                || self.os_surfaces.browser_dock.queued_count > 0)
+        {
             root = root.child(
                 deferred(
                     div()

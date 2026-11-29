@@ -15,7 +15,8 @@ use gpui_telegram_agent::fabushi_bot::{AgentAddress, AgentGroupAddress, FabushiB
 use gpui_telegram_agent::hermes::commands::{InlineActionButton, SlashCommandParser};
 use gpui_telegram_agent::hermes::memory::{MemoryTarget, ObservationCategory, SoulProfile};
 use gpui_telegram_agent::hermes::providers::{
-    estimate_token_cost_usd, ApiMode, CredentialEntry, ProviderConfig, TokenUsage,
+    estimate_token_cost_usd, is_synthetic_local_rule_usage, ApiMode, CredentialEntry,
+    ProviderConfig, TokenUsage,
 };
 use gpui_telegram_agent::hermes::security::{
     ApprovalDecisionAction, ApprovalMode, ApprovalStatus as SecurityApprovalStatus,
@@ -6691,17 +6692,19 @@ fn canonical_billing_provider(raw_provider: &str, model: &str) -> (String, Strin
     if p == "openai"
         || p == "openai_responses"
         || p == "codex"
+        || p == "chatgpt"
         || p.starts_with("codex_")
         || p.starts_with("codex:")
+        || p.starts_with("magpie_codex")
         || tail_model.starts_with("gpt-")
         || tail_model.starts_with("codex")
         || tail_model.starts_with("o1")
         || tail_model.starts_with("o3")
         || tail_model.starts_with("o4")
     {
-        return ("codex".to_string(), "OpenAI / Codex".to_string());
+        return ("codex".to_string(), "ChatGPT".to_string());
     }
-    if p == "grok" || p == "xai" || p.starts_with("xai") || tail_model.contains("grok") {
+    if p == "grok" || p == "xai" || p.starts_with("xai") || p.starts_with("grok_") || tail_model.contains("grok") {
         return ("grok".to_string(), "Grok".to_string());
     }
     if p.contains("gemini")
@@ -6709,7 +6712,7 @@ fn canonical_billing_provider(raw_provider: &str, model: &str) -> (String, Strin
         || p == "antigravity"
         || tail_model.contains("gemini")
     {
-        return ("gemini".to_string(), "Gemini".to_string());
+        return ("antigravity".to_string(), "Gemini".to_string());
     }
     if p.contains("deepseek") || tail_model.contains("deepseek") {
         return ("deepseek".to_string(), "DeepSeek".to_string());
@@ -6759,7 +6762,7 @@ pub async fn hermes_usage_get(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HermesUsageQuery>,
 ) -> Response {
-    let range_days = q.days.unwrap_or(7).clamp(1, 90);
+    let range_days = q.days.unwrap_or(7).clamp(1, 365);
     let today_utc = Utc::now().date_naive();
     let mut dates: Vec<String> = Vec::with_capacity(range_days as usize);
     let mut date_index: HashMap<String, usize> = HashMap::with_capacity(range_days as usize);
@@ -6776,7 +6779,6 @@ pub async fn hermes_usage_get(
         .unwrap_or(0);
 
     let caller_uid_str = auth.user_id.0.to_string();
-    let is_admin = caller_is_admin(&state, auth.user_id);
 
     let (engines, owned_engines_for_tools): (Vec<Arc<HermesEngine>>, Vec<Arc<HermesEngine>>) =
         if let Some(bid) = q.bot_id {
@@ -6788,14 +6790,12 @@ pub async fn hermes_usage_get(
         } else {
             let owned = engines_owned_by_user(&state, auth.user_id);
             let mut scan = owned.clone();
-            if !is_admin {
-                // Include shared core engine for session-scoped event lookup only (filtered by auth below),
-                // WITHOUT counting another user's tool_calls.
+            if !scan.iter().any(|e| Arc::ptr_eq(e, &state.fabushi_core())) {
                 scan.push(state.fabushi_core());
-                for (_, eng) in state.fabushi_bots.all_engines() {
-                    if !scan.iter().any(|e| Arc::ptr_eq(e, &eng)) {
-                        scan.push(eng);
-                    }
+            }
+            for (_, eng) in state.fabushi_bots.all_engines() {
+                if !scan.iter().any(|e| Arc::ptr_eq(e, &eng)) {
+                    scan.push(eng);
                 }
             }
             (scan, owned)
@@ -6842,31 +6842,28 @@ pub async fn hermes_usage_get(
         if !ev.session_id.is_empty() {
             sessions_with_events.insert(ev.session_id.clone());
         }
+        // Never emit fake token counts from the offline rule-bot (`local_hermes` / `hermes-local-v1`).
+        if is_synthetic_local_rule_usage(&ev.provider_id, &ev.model, None) {
+            continue;
+        }
+        // Strictly scope personal usage telemetry to the authenticated caller so admins never
+        // see other users' or system-wide legacy sessions mixed into their own Usage dashboard.
         let allowed = if !ev.user_id.trim().is_empty() {
-            ev.user_id.trim() == caller_uid_str || is_admin
+            ev.user_id.trim() == caller_uid_str
         } else if !ev.session_id.is_empty() && sessions_by_id.contains_key(&ev.session_id) {
             authorized_session_ids.contains(&ev.session_id)
         } else {
-            is_admin
+            false
         };
         if allowed {
             authorized_events.push(ev);
         }
     }
 
-    // Legacy fallback: include pre-existing authorized sessions that recorded totals before
-    // `usage_events` existed so historical real spend is preserved without double counting.
-    let mut authorized_session_messages: u64 = 0;
+    // Legacy fallback: include pre-existing authorized REAL-provider sessions that recorded totals
+    // before `usage_events` existed, strictly excluding offline `local_hermes` / `hermes-local-v1`.
     for (sid, sess) in &sessions_by_id {
-        if !authorized_session_ids.contains(sid) {
-            continue;
-        }
-        let ts_ms = sess.ended_at.unwrap_or(sess.started_at);
-        if q.days.is_none() || ts_ms >= window_start_ms {
-            authorized_session_messages =
-                authorized_session_messages.saturating_add(sess.message_count.max(0) as u64);
-        }
-        if sessions_with_events.contains(sid) {
+        if !authorized_session_ids.contains(sid) || sessions_with_events.contains(sid) {
             continue;
         }
         if sess.input_tokens <= 0 && sess.output_tokens <= 0 && sess.total_cost_usd <= 0.0 {
@@ -6879,19 +6876,23 @@ pub async fn hermes_usage_get(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&sess.api_mode)
             .to_string();
+        let api_mode_parsed = match sess.api_mode.as_str() {
+            "anthropic_messages" => Some(ApiMode::AnthropicMessages),
+            "codex_responses" => Some(ApiMode::CodexResponses),
+            "local_hermes" => Some(ApiMode::LocalHermes),
+            _ => Some(ApiMode::ChatCompletions),
+        };
+        if is_synthetic_local_rule_usage(&raw_provider, &sess.model, api_mode_parsed) {
+            continue;
+        }
+        let ts_ms = sess.ended_at.unwrap_or(sess.started_at);
         let cost = if sess.total_cost_usd > 0.0 && sess.total_cost_usd.is_finite() {
             sess.total_cost_usd
         } else {
-            let api_mode = match sess.api_mode.as_str() {
-                "anthropic_messages" => ApiMode::AnthropicMessages,
-                "codex_responses" => ApiMode::CodexResponses,
-                "local_hermes" => ApiMode::LocalHermes,
-                _ => ApiMode::ChatCompletions,
-            };
             estimate_token_cost_usd(
                 &raw_provider,
                 &sess.model,
-                api_mode,
+                api_mode_parsed.unwrap_or(ApiMode::ChatCompletions),
                 &TokenUsage {
                     input_tokens: sess.input_tokens.max(0) as u64,
                     output_tokens: sess.output_tokens.max(0) as u64,
@@ -7001,11 +7002,23 @@ pub async fn hermes_usage_get(
         let out_tok = ev.output_tokens.max(0) as u64;
         let cache_tok = ev.cached_tokens.max(0) as u64;
         let cache_create_tok = ev.cache_creation_tokens.max(0) as u64;
-        let uncached_tok = in_tok.saturating_sub(cache_tok);
+        let uncached_tok = in_tok.saturating_sub(cache_tok).saturating_sub(cache_create_tok);
         let cost = if ev.cost_usd.is_finite() && ev.cost_usd > 0.0 {
             ev.cost_usd
         } else {
-            0.0
+            estimate_token_cost_usd(
+                &ev.provider_id,
+                &ev.model,
+                ApiMode::ChatCompletions,
+                &TokenUsage {
+                    input_tokens: in_tok,
+                    output_tokens: out_tok,
+                    cache_read_tokens: cache_tok,
+                    cache_creation_tokens: cache_create_tok,
+                    total_tokens: in_tok.saturating_add(out_tok),
+                    estimated_cost_usd: 0.0,
+                },
+            )
         };
 
         event_turns = event_turns.saturating_add(1);
@@ -7058,9 +7071,15 @@ pub async fn hermes_usage_get(
         };
         let a_agg = by_agent_map.entry(agent_key.clone()).or_insert_with(|| {
             let label = if agent_key == "default" {
-                "Default Assistant".to_string()
+                "Fabushi".to_string()
             } else {
-                format!("Bot #{agent_key}")
+                agent_key
+                    .parse::<i64>()
+                    .ok()
+                    .and_then(|bid| state.fabushi_bots.get_by_user_id(bid))
+                    .map(|inst| inst.profile().name)
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| format!("Bot #{agent_key}"))
             };
             AgentAgg {
                 agent_id: agent_key.clone(),
@@ -7107,9 +7126,9 @@ pub async fn hermes_usage_get(
         if let Some(dt) = Utc.timestamp_millis_opt(ev.occurred_at_ms).single() {
             let day_key = dt.date_naive().format("%Y-%m-%d").to_string();
             if let Some(&idx) = date_index.get(&day_key) {
+                let proc_tok = in_tok.saturating_add(out_tok);
                 p_agg.daily_cost_usd[idx] += cost;
-                p_agg.daily_tokens[idx] = p_agg.daily_tokens[idx]
-                    .saturating_add(in_tok.saturating_add(out_tok).saturating_add(cache_create_tok));
+                p_agg.daily_tokens[idx] = p_agg.daily_tokens[idx].saturating_add(proc_tok);
                 p_agg.daily_cached_tokens[idx] =
                     p_agg.daily_cached_tokens[idx].saturating_add(cache_tok);
                 if let Some(d_agg) = daily_list.get_mut(idx) {
@@ -7117,14 +7136,27 @@ pub async fn hermes_usage_get(
                     d_agg.cached_input = d_agg.cached_input.saturating_add(cache_tok);
                     d_agg.cache_creation = d_agg.cache_creation.saturating_add(cache_create_tok);
                     d_agg.output = d_agg.output.saturating_add(out_tok);
-                    d_agg.processed_tokens = d_agg.processed_tokens.saturating_add(
-                        in_tok
-                            .saturating_add(out_tok)
-                            .saturating_add(cache_create_tok),
-                    );
+                    d_agg.processed_tokens = d_agg.processed_tokens.saturating_add(proc_tok);
                     d_agg.cost_usd += cost;
                     d_agg.turns = d_agg.turns.saturating_add(1);
                 }
+            }
+        }
+    }
+
+    // Count real user & assistant messages for active real-usage sessions across scanned engines.
+    let active_session_vec: Vec<String> = distinct_sessions.iter().cloned().collect();
+    let msg_since = filter_to_window.then_some(window_start_ms);
+    let mut real_user_msgs: u64 = 0;
+    let mut real_assistant_msgs: u64 = 0;
+    if !active_session_vec.is_empty() {
+        for engine in &engines {
+            if let Ok((u, a)) = engine
+                .store()
+                .count_messages_by_role_for_sessions(&active_session_vec, msg_since)
+            {
+                real_user_msgs = real_user_msgs.saturating_add(u);
+                real_assistant_msgs = real_assistant_msgs.saturating_add(a);
             }
         }
     }
@@ -7164,10 +7196,7 @@ pub async fn hermes_usage_get(
     let by_provider_json: Vec<Value> = by_provider_list
         .into_iter()
         .map(|p| {
-            let total = p
-                .input_tokens
-                .saturating_add(p.output_tokens)
-                .saturating_add(p.cache_creation_tokens);
+            let total = p.input_tokens.saturating_add(p.output_tokens);
             json!({
                 "provider_id": p.provider_id,
                 "display_name": p.display_name,
@@ -7229,17 +7258,19 @@ pub async fn hermes_usage_get(
         })
         .collect();
 
-    let total_tokens = prompt_tokens
-        .saturating_add(completion_tokens)
-        .saturating_add(cache_creation_tokens);
-    let total_turns = if event_turns > 0 {
-        event_turns
-    } else {
-        authorized_session_messages
-    };
+    let total_tokens = prompt_tokens.saturating_add(completion_tokens);
+    let total_turns = event_turns;
     let sessions_count = distinct_sessions.len() as u64;
-    let user_messages = authorized_session_messages.max(total_turns);
-    let assistant_messages = total_turns;
+    let user_messages = if real_user_msgs > 0 {
+        real_user_msgs
+    } else {
+        total_turns
+    };
+    let assistant_messages = if real_assistant_msgs > 0 {
+        real_assistant_msgs
+    } else {
+        total_turns
+    };
     let collection_started_at = earliest_event_ms
         .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
         .map(|dt| dt.to_rfc3339());

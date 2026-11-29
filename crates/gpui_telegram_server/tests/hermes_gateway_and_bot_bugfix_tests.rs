@@ -1203,3 +1203,133 @@ async fn test_hermes_usage_endpoint_real_billing_user_isolation_and_date_windows
     let _ = alice_tok;
 }
 
+#[tokio::test]
+async fn test_hermes_usage_filters_synthetic_local_supports_365d_and_enforces_admin_isolation() {
+    use gpui_telegram_agent::hermes::state_db::{
+        AppendMessageRequest, CreateSessionRequest, UsageEventRecord,
+    };
+
+    let dir = TempDirGuard::new("hermes_usage_openbot_parity");
+    let (state, app) = open_durable(&dir);
+
+    // First registered user (Alice) is admin/owner; second (Bob) is regular user.
+    let (alice_id, alice_tok) = reg(&app, "alice_usage_iso").await;
+    let (bob_id, bob_tok) = reg(&app, "bob_usage_iso").await;
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let core = state.fabushi_core();
+    let store = core.store();
+
+    // Create a real session with 2 user messages, 2 assistant messages, and 1 tool message
+    let sess = store
+        .create_session(CreateSessionRequest {
+            bot_id: Some("777001".into()),
+            source: Some("codex_oauth".into()),
+            model: Some("gpt-6.1-sol".into()),
+            api_mode: Some("chat_completions".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    for (role, text, tc_id, t_name) in [
+        ("user", "hello", None, None),
+        ("tool", "tool_out", Some("call_1"), Some("web")),
+        ("assistant", "hi there", None, None),
+        ("user", "follow up", None, None),
+        ("assistant", "done", None, None),
+    ] {
+        store
+            .append_message(AppendMessageRequest {
+                id: None,
+                session_id: sess.id.clone(),
+                role: role.into(),
+                content: text.into(),
+                reasoning: None,
+                tool_calls_json: None,
+                tool_call_id: tc_id.map(ToString::to_string),
+                tool_name: t_name.map(ToString::to_string),
+                token_count: 100,
+                created_at: Some(now_ms),
+            })
+            .unwrap();
+    }
+
+    // Record a synthetic local_hermes event for Bob (must be completely excluded!)
+    store
+        .record_usage_event(UsageEventRecord {
+            id: "ev_bob_fake_local".into(),
+            session_id: "sess_fake_local".into(),
+            user_id: bob_id.to_string(),
+            bot_id: "777001".into(),
+            provider_id: "local_hermes".into(),
+            model: "hermes-local-v1".into(),
+            input_tokens: 121_400,
+            output_tokens: 1_054,
+            cached_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_usd: 0.0,
+            occurred_at_ms: now_ms,
+        })
+        .unwrap();
+
+    // Record a real codex_oauth event for Bob with cost_usd = 0.0 (must re-estimate > 0 and canonicalize to ChatGPT)
+    store
+        .record_usage_event(UsageEventRecord {
+            id: "ev_bob_real_codex".into(),
+            session_id: sess.id.clone(),
+            user_id: bob_id.to_string(),
+            bot_id: "777001".into(),
+            provider_id: "codex_oauth".into(),
+            model: "gpt-6.1-sol".into(),
+            input_tokens: 100_000,
+            output_tokens: 10_000,
+            cached_tokens: 50_000,
+            cache_creation_tokens: 0,
+            cost_usd: 0.0,
+            occurred_at_ms: now_ms,
+        })
+        .unwrap();
+
+    // Record a real event for Alice 120 days ago (tests ?days=365 window + admin isolation)
+    store
+        .record_usage_event(UsageEventRecord {
+            id: "ev_alice_old_120d".into(),
+            session_id: "sess_alice_120d".into(),
+            user_id: alice_id.to_string(),
+            bot_id: String::new(),
+            provider_id: "anthropic".into(),
+            model: "claude-sonnet-5-5".into(),
+            input_tokens: 20_000,
+            output_tokens: 5_000,
+            cached_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_usd: 0.135,
+            occurred_at_ms: now_ms - 120 * 86_400_000,
+        })
+        .unwrap();
+
+    // 1. Bob sees ONLY his real codex_oauth event (canonicalized to ChatGPT), re-estimated cost > 0, and exact 2/2 message counts.
+    let (st, bob_30d) = api(&app, Method::GET, "/api/v1/hermes/usage?days=30", Some(&bob_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bob_30d["prompt_tokens"], 100_000);
+    assert_eq!(bob_30d["completion_tokens"], 10_000);
+    assert_eq!(bob_30d["total_tokens"], 110_000);
+    assert_eq!(bob_30d["user_messages"], 2);
+    assert_eq!(bob_30d["assistant_messages"], 2);
+    assert!(bob_30d["estimated_cost_usd"].as_f64().unwrap() > 0.15);
+    let bob_provs = bob_30d["by_provider"].as_array().unwrap();
+    assert_eq!(bob_provs.len(), 1);
+    assert_eq!(bob_provs[0]["provider_id"], "codex");
+    assert_eq!(bob_provs[0]["display_name"], "ChatGPT");
+
+    // 2. Alice (admin) querying ?days=365 gets full 365-day window and ONLY Alice's event (no leakage from Bob!).
+    let (st, alice_365d) = api(&app, Method::GET, "/api/v1/hermes/usage?days=365", Some(&alice_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(alice_365d["range_days"], 365);
+    assert_eq!(alice_365d["dates"].as_array().unwrap().len(), 365);
+    assert_eq!(alice_365d["total_tokens"], 25_000);
+    let alice_provs = alice_365d["by_provider"].as_array().unwrap();
+    assert_eq!(alice_provs.len(), 1);
+    assert_eq!(alice_provs[0]["provider_id"], "claude");
+}
+
+

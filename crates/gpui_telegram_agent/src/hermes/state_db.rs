@@ -1024,6 +1024,44 @@ impl HermesStateStore {
         Ok(rows)
     }
 
+    /// Counts real `(user_messages, assistant_messages)` persisted in `messages` for the given
+    /// `session_ids`, optionally bounded to `created_at >= since_ms`.
+    pub fn count_messages_by_role_for_sessions(
+        &self,
+        session_ids: &[String],
+        since_ms: Option<i64>,
+    ) -> Result<(u64, u64)> {
+        if session_ids.is_empty() {
+            return Ok((0, 0));
+        }
+        let conn = self.conn.lock();
+        let mut user_total = 0u64;
+        let mut assistant_total = 0u64;
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT
+                    COALESCE(SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END), 0)
+                FROM messages
+                WHERE session_id = ?1 AND (?2 IS NULL OR created_at >= ?2)
+                "#,
+            )
+            .map_err(db_err)?;
+        for sid in session_ids {
+            if sid.trim().is_empty() {
+                continue;
+            }
+            if let Ok((u, a)) = stmt.query_row(params![sid, since_ms], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            }) {
+                user_total = user_total.saturating_add(u.max(0) as u64);
+                assistant_total = assistant_total.saturating_add(a.max(0) as u64);
+            }
+        }
+        Ok((user_total, assistant_total))
+    }
+
     fn get_session_conn(conn: &Connection, session_id: &str) -> Result<Option<SessionRecord>> {
         conn.query_row(
             r#"

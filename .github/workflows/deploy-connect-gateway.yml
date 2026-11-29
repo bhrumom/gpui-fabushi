@@ -70,7 +70,8 @@ jobs:
             ' <<< "${as_meta}" >/dev/null
             www_auth="$(curl -sS -D - -o /dev/null --max-time 10 -X POST "https://${domain}/mcp" | tr -d '\r' | grep -i '^www-authenticate:' || true)"
             grep -Fq "https://${domain}/.well-known/oauth-protected-resource" <<< "${www_auth}"
-            echo "LIVE HTTPS MCP OAuth 2.1 OK for https://${domain}/mcp"
+            curl -fsS --max-time 10 "https://${domain}/oauth/assets/oauth-ui.js" | grep -Fq "deriveSplitKeyVerifierB64"
+            echo "LIVE HTTPS MCP OAuth 2.1 + Split-Key V2 UI OK for https://${domain}/mcp"
           }
 
           for i in $(seq 1 36); do

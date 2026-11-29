@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   handleRequest,
   isExpectedPublicResource,
@@ -7,6 +10,16 @@ import {
   decodeBasicAuth,
   upgradeHttpOriginRefs,
 } from "./worker.mjs";
+import {
+  deriveSplitKeyVerifierB64,
+  encodeQrMatrix,
+  renderQrSvg,
+  buildOAuthClientBrowserScript,
+} from "./oauth_client_script.mjs";
+import {
+  extractLegacyLoginContext,
+  upgradeLegacyOAuthHtml,
+} from "./oauth_ui.mjs";
 
 function makeLegacyHttpOriginMock() {
   const calls = [];
@@ -415,3 +428,134 @@ test("DCR supports client_secret_basic fallback and /mcp normalizes 2026 MCP-Pro
   assert.equal(mcpResp.status, 200);
   assert.equal(mcpResp.headers.get("mcp-session-id"), "mcp_sess_123");
 });
+
+test("deriveSplitKeyVerifierB64 matches Rust bot-browser Split-Key V2 vector exactly", async () => {
+  const verifier = await deriveSplitKeyVerifierB64("123", "HaSMuZ3+s0Yn3halImsPOg==", {
+    m_cost_kib: 65536,
+    t_cost: 3,
+    p_cost: 1,
+  });
+  assert.equal(verifier, "+VCoNpNUp7Llzcd064Tx5OlSIKcv4R6o7l2iUcKQWpY=");
+});
+
+test("QR encoder generates valid EC-Q matrices and SVG cards for Alipay and Fabushi pairing URIs", () => {
+  const alipayUrl =
+    "https://openauth.alipay.com/oauth2/publicAppAuthorize.htm?app_id=2021006150643038&scope=auth_user&redirect_uri=https%3A%2F%2Fconnect.ombhrum.com%2Fapi%2Fv1%2Fauth%2Falipay%2Fcallback&state=st_123456";
+  const m1 = encodeQrMatrix(alipayUrl);
+  assert.ok(m1.version >= 7 && m1.version <= 20, `expected V7..V20, got V${m1.version}`);
+  assert.equal(m1.size, m1.version * 4 + 17);
+  // Top-left finder pattern center (3,3) is dark and ring at (1,1) is light
+  assert.equal(m1.modules[3 * m1.size + 3], 1);
+  assert.equal(m1.modules[1 * m1.size + 1], 0);
+  // Dark module at (8, size - 8)
+  assert.equal(m1.modules[(m1.size - 8) * m1.size + 8], 1);
+
+  const svgAlipay = renderQrSvg(alipayUrl, { badgeText: "支", badgeBg: "#1677FF" });
+  assert.ok(svgAlipay.startsWith("<svg "));
+  assert.ok(svgAlipay.includes('fill="#1677FF"'));
+  assert.ok(svgAlipay.includes(">支</text>"));
+
+  const pairUri = "tg://login?token=pair_0123456789abcdef0123456789abcdef";
+  const m2 = encodeQrMatrix(pairUri);
+  assert.ok(m2.version >= 2 && m2.version <= 6);
+  const svgApp = renderQrSvg(pairUri, { badgeText: "F", badgeBg: "#1E6BFF" });
+  assert.ok(svgApp.includes('fill="#1E6BFF"'));
+});
+
+test("/oauth/assets/oauth-ui.js serves valid JS synced byte-for-byte with server asset", async () => {
+  const { mockFetch } = makeLegacyHttpOriginMock();
+  const resp = await handleRequest(
+    new Request("https://connect.ombhrum.com/oauth/assets/oauth-ui.js"),
+    mockFetch,
+  );
+  assert.equal(resp.status, 200);
+  assert.match(resp.headers.get("content-type"), /application\/javascript/);
+  assert.equal(resp.headers.get("x-content-type-options"), "nosniff");
+  const script = await resp.text();
+  assert.doesNotThrow(() => new Function(script));
+  assert.equal(script, buildOAuthClientBrowserScript());
+
+  const headResp = await handleRequest(
+    new Request("https://connect.ombhrum.com/oauth/assets/oauth-ui.js", { method: "HEAD" }),
+    mockFetch,
+  );
+  assert.equal(headResp.status, 200);
+  assert.equal(await headResp.text(), "");
+
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const serverAssetPath = path.resolve(
+    here,
+    "../../crates/gpui_telegram_server/assets/oauth_ui.js",
+  );
+  const serverAsset = fs.readFileSync(serverAssetPath, "utf8").trimEnd();
+  assert.equal(
+    serverAsset,
+    script.trimEnd(),
+    "crates/gpui_telegram_server/assets/oauth_ui.js drifted from oauth_client_script.mjs",
+  );
+});
+
+test("legacy VM v1.6.x OAuth login & consent HTML transparently upgrade to Fabushi Desktop UI", async () => {
+  const legacyLoginHtml = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"/><style>body{background:#0d1117}</style></head>
+<body>
+  <div class="card">
+    <span class="badge">Fabushi Official MCP · OAuth 2.1</span>
+    <h1>登录以授权 ChatGPT</h1>
+    <p class="sub">Sign in to your Fabushi account to authorize <strong>ChatGPT</strong> (<span class="mono">fbmcp_cli_chat_1</span>).</p>
+    <div class="err">用户名或密码错误 / Invalid username or password</div>
+    <form method="post" action="/oauth/authorize/login">
+      <input type="hidden" name="tx_id" value="tx_abc123" />
+      <input type="hidden" name="csrf_token" value="csrf_xyz789" />
+      <input type="text" name="username" required />
+      <input type="password" name="password" required />
+    </form>
+    <div class="box">
+      <div class="mono">tg://login?token=pair_deadbeef</div>
+      <form method="post" action="/oauth/authorize/login">
+        <input type="hidden" name="tx_id" value="tx_abc123" />
+        <input type="hidden" name="csrf_token" value="csrf_xyz789" />
+        <input type="hidden" name="pair_token" value="pair_deadbeef" />
+      </form>
+    </div>
+  </div>
+</body></html>`;
+
+  const ctx = extractLegacyLoginContext(legacyLoginHtml);
+  assert.deepEqual(ctx, {
+    txId: "tx_abc123",
+    csrfToken: "csrf_xyz789",
+    pairToken: "pair_deadbeef",
+    clientName: "ChatGPT",
+    clientId: "fbmcp_cli_chat_1",
+    errorMsg: "用户名或密码错误 / Invalid username or password",
+  });
+
+  const upgradedLogin = upgradeLegacyOAuthHtml(legacyLoginHtml, "connect.ombhrum.com");
+  assert.ok(upgradedLogin.includes('data-fabushi-oauth-ui="v2"'));
+  assert.ok(upgradedLogin.includes('id="fb-oauth-root"'));
+  assert.ok(upgradedLogin.includes('name="tx_id" value="tx_abc123"'));
+  assert.ok(upgradedLogin.includes('name="csrf_token" value="csrf_xyz789"'));
+  assert.ok(upgradedLogin.includes('name="pair_token" value="pair_deadbeef"'));
+  assert.ok(upgradedLogin.includes('data-fb-tab="alipay"'));
+  assert.ok(upgradedLogin.includes('src="/oauth/assets/oauth-ui.js"'));
+  assert.ok(upgradedLogin.includes("用户名或密码错误 / Invalid username or password"));
+  assert.ok(!upgradedLogin.includes("tg://login?token=pair_deadbeef"));
+
+  // Already v2 HTML passes through untouched (only http->https upgraded).
+  const v2Passthrough = upgradeLegacyOAuthHtml(
+    upgradedLogin + "<!-- http://connect.ombhrum.com/mcp -->",
+    "connect.ombhrum.com",
+  );
+  assert.ok(v2Passthrough.includes("https://connect.ombhrum.com/mcp"));
+  assert.ok(!v2Passthrough.includes("http://connect.ombhrum.com/mcp"));
+
+  // Legacy consent HTML gets desktop styling & HTTPS resource without modifying inputs.
+  const legacyConsentHtml = `<!DOCTYPE html><html><head><style>body{background:#0d1117}</style></head><body><div class="card"><h1>授权 ChatGPT 访问您的账号？</h1><p class="sub">Resource: <span class="mono">http://connect.ombhrum.com/mcp</span></p><form method="post" action="/oauth/authorize/approve"><input type="hidden" name="tx_id" value="tx_abc123" /><input type="hidden" name="csrf_token" value="csrf_next" /><button type="submit" name="decision" value="approve">Approve</button></form></div></body></html>`;
+  const upgradedConsent = upgradeLegacyOAuthHtml(legacyConsentHtml, "connect.ombhrum.com");
+  assert.ok(upgradedConsent.includes("https://connect.ombhrum.com/mcp"));
+  assert.ok(upgradedConsent.includes("fb-hero fb-hero--sm"));
+  assert.ok(upgradedConsent.includes('name="csrf_token" value="csrf_next"'));
+});
+

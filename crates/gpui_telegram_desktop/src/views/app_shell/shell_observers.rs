@@ -2083,6 +2083,7 @@ impl AppShell {
                     self.sync_computers_to_views(cx);
                 } else if *sec == SettingsSectionType::AiProviders {
                     self.refresh_magpie_state(cx);
+                    self.probe_provider_runtimes_and_sync(cx);
                 } else if *sec == SettingsSectionType::PrivacySecurity {
                     self.settings_router.update(cx, |r, rcx| {
                         let _ = r.ensure_privacy(rcx);

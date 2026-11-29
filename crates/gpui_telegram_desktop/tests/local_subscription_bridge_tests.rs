@@ -593,3 +593,227 @@ fn server_400_provider_unavailable_is_not_bypassed_by_legacy_fallback() {
         "explicit 400 provider_unavailable must NOT fall back to legacy /providers upsert"
     );
 }
+
+#[test]
+fn isolated_account_slots_email_preservation_and_refreshable_claude_work() {
+    use gpui_telegram_desktop::views::app_shell::local_subscription_bridge::{
+        allocate_isolated_account_slot, isolated_slot_dir_for_account_id,
+        remove_isolated_account_slot, sync_item_to_account_dto_with_health,
+    };
+
+    // 1. Codex DTO preserves email separately from workspace UUID in account_id
+    let mut codex = sample_codex_item();
+    codex.account.email = Some("bhrumom@gmail.com".to_string());
+    codex.account.account_id = Some("db161389-24cc-422f-9768-4f6fb962e001".to_string());
+    let dto = sync_item_to_account_dto_with_health(&codex, None, None);
+    assert_eq!(dto.email.as_deref(), Some("bhrumom@gmail.com"));
+    assert_eq!(
+        dto.account_id.as_deref(),
+        Some("db161389-24cc-422f-9768-4f6fb962e001")
+    );
+    assert_eq!(dto.display_email(), Some("bhrumom@gmail.com"));
+    assert!(dto.usable);
+
+    // 2. Refreshable Claude Code session stays usable even if accessToken exp is in the past
+    let mut claude_headers = BTreeMap::new();
+    claude_headers.insert("x-claude-has-refresh-token".to_string(), "true".to_string());
+    let claude_item = ClientSubscriptionSyncItem {
+        account: SubscriptionAccount {
+            id: "claude_code:keychain".to_string(),
+            kind: SubscriptionKind::ClaudeCode,
+            label: "Claude Code".to_string(),
+            email: None,
+            account_id: None,
+            plan: Some("max".to_string()),
+            active: true,
+            base_url: Some("https://api.anthropic.com".to_string()),
+            protocol: ProtocolKind::AnthropicMessages,
+            default_model: Some("claude-sonnet-4-6".to_string()),
+            source_path: "macos-keychain:Claude Code-credentials".to_string(),
+            expires_at_ms: Some(1_000), // expired access token, but refresh token is present!
+            access_token: Some("sk-ant-oat01-expired-but-refreshable".to_string()),
+            headers: claude_headers.clone(),
+        },
+        access_token: Some("sk-ant-oat01-expired-but-refreshable".to_string()),
+        raw_headers: claude_headers,
+        vertex_adc: None,
+        codex_oauth: None,
+        region_id: None,
+        available_models: Vec::new(),
+    };
+    let claude_dto = sync_item_to_account_dto_with_health(&claude_item, None, None);
+    assert!(
+        claude_dto.usable,
+        "Claude Code with refresh token must stay usable instead of being marked expired"
+    );
+    assert!(claude_dto.unavailable_reason.is_none());
+
+    // 3. Isolated slot lifecycle under temp GPUI_OPENBOT_ACCOUNTS_DIR (RAII cleanup via TempDir)
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let prev = std::env::var_os("GPUI_OPENBOT_ACCOUNTS_DIR");
+    unsafe {
+        std::env::set_var("GPUI_OPENBOT_ACCOUNTS_DIR", tmp.path());
+    }
+
+    let (slot_id, slot_name, slot_dir) =
+        allocate_isolated_account_slot("codex").expect("allocate codex isolated slot");
+    assert!(slot_id.starts_with("codex_acct:a"));
+    assert!(slot_name.starts_with('a'));
+    assert_eq!(slot_id, format!("codex_acct:{slot_name}"));
+    assert!(slot_dir.is_dir());
+    assert_eq!(
+        isolated_slot_dir_for_account_id(&slot_id).as_deref(),
+        Some(slot_dir.as_path())
+    );
+    assert!(
+        isolated_slot_dir_for_account_id("codex_acct:openbot_external").is_none(),
+        "external OpenBot mirror must never be treated as removable local slot"
+    );
+
+    assert!(
+        remove_isolated_account_slot(&slot_id).expect("remove isolated slot"),
+        "removing existing isolated slot must return true"
+    );
+    assert!(!slot_dir.exists());
+
+    unsafe {
+        match prev {
+            Some(v) => std::env::set_var("GPUI_OPENBOT_ACCOUNTS_DIR", v),
+            None => std::env::remove_var("GPUI_OPENBOT_ACCOUNTS_DIR"),
+        }
+    }
+}
+
+#[test]
+fn openbot_provider_discovery_email_opencode_and_multi_account_alignment_integration() {
+    use gpui_telegram_desktop::views::settings::sections::openbot_providers_catalog::{
+        builtin_provider_def, canonical_builtin_provider_id,
+    };
+    use openbot_runtime::{ProviderRuntimeProbeState, RuntimeInstallPhase};
+
+    assert_eq!(
+        canonical_builtin_provider_id("codex_acct:a1b2c3d4e5f60708"),
+        Some("codex")
+    );
+    assert_eq!(
+        canonical_builtin_provider_id("claude_acct:a1b2c3d4e5f60708"),
+        Some("claude")
+    );
+    assert_eq!(
+        canonical_builtin_provider_id("grok_acct:a1b2c3d4e5f60708"),
+        Some("grok")
+    );
+    assert_eq!(
+        canonical_builtin_provider_id("antigravity_acct:a1b2c3d4e5f60708"),
+        Some("antigravity")
+    );
+    assert_eq!(
+        canonical_builtin_provider_id("gemini_acct:a1b2c3d4e5f60708"),
+        Some("antigravity")
+    );
+
+    let pal = TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x5288C1, 14, 12);
+    let mut view = SettingsAiProvidersSections::new_live(pal, "zh-CN");
+
+    let chatgpt_primary = SubscriptionAccountDto {
+        id: "codex:db161389-24cc-422f-9768-4f6fb962e001".to_string(),
+        email: Some("bhrumom@gmail.com".to_string()),
+        account_id: Some("db161389-24cc-422f-9768-4f6fb962e001".to_string()),
+        kind: "codex_chatgpt".to_string(),
+        label: "Codex (bhrumom@gmail.com · team)".to_string(),
+        plan: Some("team".to_string()),
+        models: vec!["gpt-5.4".to_string()],
+        active: true,
+        usable: true,
+        ..Default::default()
+    };
+    let claude_no_email = SubscriptionAccountDto {
+        id: "claude_code:keychain".to_string(),
+        email: None,
+        account_id: None,
+        kind: "claude_code".to_string(),
+        label: "Claude Code".to_string(),
+        plan: Some("max".to_string()),
+        models: vec!["claude-sonnet-4-6".to_string()],
+        active: false,
+        usable: true,
+        ..Default::default()
+    };
+
+    view.sync_local_subscriptions(vec![chatgpt_primary.clone(), claude_no_email]);
+
+    let mut probes = BTreeMap::new();
+    probes.insert(
+        "opencode".to_string(),
+        ProviderRuntimeProbeState {
+            provider_id: "opencode".to_string(),
+            requires_download: true,
+            phase: RuntimeInstallPhase::Ready,
+            installed_version: Some("1.2.0".to_string()),
+            locked_version: Some("1.2.0".to_string()),
+            available_version: Some("1.3.0".to_string()),
+            has_update: true,
+            executable_path: Some(std::path::PathBuf::from("/usr/local/bin/opencode")),
+            is_managed_copy: false,
+            managed_size_bytes: 0,
+            download_bytes: 0,
+            progress_percent: 100,
+            downloaded_bytes: 0,
+            error: None,
+        },
+    );
+    view.sync_runtime_probes(probes);
+
+    let codex_def = builtin_provider_def("codex").unwrap();
+    let claude_def = builtin_provider_def("claude").unwrap();
+    let opencode_def = builtin_provider_def("opencode").unwrap();
+    let cline_def = builtin_provider_def("cline").unwrap();
+
+    assert!(view.is_builtin_connected(codex_def));
+    assert!(view.is_builtin_connected(claude_def));
+    assert!(view.is_builtin_connected(opencode_def));
+    assert!(!view.is_builtin_connected(cline_def));
+
+    assert_eq!(
+        view.builtin_row_summary(codex_def, "zh-CN"),
+        "bhrumom@gmail.com"
+    );
+    assert_eq!(
+        view.builtin_row_summary(claude_def, "zh-CN"),
+        "在这台电脑上可用"
+    );
+    assert_eq!(
+        view.builtin_row_summary(opencode_def, "zh-CN"),
+        "在这台电脑上可用"
+    );
+
+    let chatgpt_second = SubscriptionAccountDto {
+        id: "codex_acct:a1b2c3d4e5f60708".to_string(),
+        email: Some("rickloveharry@gmail.com".to_string()),
+        account_id: Some("7ad129d0-1111-2222-3333-444455556666".to_string()),
+        kind: "codex_chatgpt".to_string(),
+        label: "Codex (rickloveharry@gmail.com · plus)".to_string(),
+        plan: Some("plus".to_string()),
+        models: vec!["gpt-5.4".to_string()],
+        active: false,
+        usable: true,
+        ..Default::default()
+    };
+    let chatgpt_external_openbot = SubscriptionAccountDto {
+        id: "codex_acct:openbot_acc_1".to_string(),
+        email: Some("mirror@example.com".to_string()),
+        kind: "codex_chatgpt".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        chatgpt_second.display_email(),
+        Some("rickloveharry@gmail.com")
+    );
+    assert!(chatgpt_second.is_removable_isolated_account());
+    assert!(!chatgpt_external_openbot.is_removable_isolated_account());
+
+    view.sync_local_subscriptions(vec![chatgpt_primary, chatgpt_second]);
+    assert_eq!(view.builtin_accounts_for("codex").len(), 2);
+    assert_eq!(view.builtin_row_summary(codex_def, "zh-CN"), "2 个账号");
+    assert_eq!(view.builtin_row_summary(codex_def, "en"), "2 accounts");
+}

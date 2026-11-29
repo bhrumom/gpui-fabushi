@@ -61,18 +61,18 @@ pub use routing::{
     MAX_RATE_REST_MS, OVERLOAD_REST_MS,
 };
 pub use subscriptions::{
-    decode_jwt_payload, default_models_for_subscription_kind,
+    decode_claude_keychain_secret_text, decode_jwt_payload, default_models_for_subscription_kind,
     discover_openbot_native_local_accounts_in_home, discover_subscriptions_in_home,
     discover_syncable_subscriptions_in_home, extract_jwt_exp_ms,
     is_cross_device_syncable_subscription, is_local_proxy_model_alias, is_loopback_server_url,
     is_sensitive_header_name, parse_gcloud_config_default, parse_magpie_logins,
     parse_magpie_providers, parse_vertex_adc_credentials, persist_codex_auth_json,
-    redact_header_value, redact_oauth_error_body, scan_claude_dirs, scan_gemini_dirs,
-    scan_magpie_dir, scan_vertex_adc, CachedVertexToken, ClientSubscriptionSyncItem,
-    CodexOAuthCredentials, CodexTokenManager, GoogleOAuthTokenResponse, SubscriptionAccount,
-    SubscriptionKind, SubscriptionRegistry, TokenRefreshError, VertexAdcCredentials,
-    VertexTokenManager, DEFAULT_CODEX_CLIENT_ID, DEFAULT_TOKEN_REFRESH_LEAD_TIME_MS,
-    GOOGLE_OAUTH2_TOKEN_URL, OPENAI_OAUTH2_TOKEN_URL,
+    probe_claude_cli_auth_status, redact_header_value, redact_oauth_error_body, scan_claude_dirs,
+    scan_gemini_dirs, scan_magpie_dir, scan_vertex_adc, CachedVertexToken,
+    ClientSubscriptionSyncItem, CodexOAuthCredentials, CodexTokenManager,
+    GoogleOAuthTokenResponse, SubscriptionAccount, SubscriptionKind, SubscriptionRegistry,
+    TokenRefreshError, VertexAdcCredentials, VertexTokenManager, DEFAULT_CODEX_CLIENT_ID,
+    DEFAULT_TOKEN_REFRESH_LEAD_TIME_MS, GOOGLE_OAUTH2_TOKEN_URL, OPENAI_OAUTH2_TOKEN_URL,
 };
 pub use usage::{
     estimate_cost_usd, normalize_session_from_map, normalize_session_header, UsageLedger,

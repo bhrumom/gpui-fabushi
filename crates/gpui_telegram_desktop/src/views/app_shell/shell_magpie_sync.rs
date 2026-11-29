@@ -13,19 +13,19 @@ use magpie_gateway::SubscriptionKind;
 
 use crate::i18n::tr_str;
 use crate::views::app_shell::local_subscription_bridge::{
-    activate_subscription_with_local_fallback_pinned,
+    activate_subscription_with_local_fallback_pinned, allocate_isolated_account_slot,
     apply_local_subscription_health_to_fabushi_for_user,
     discover_all_local_subscriptions_in_home, discover_local_subscriptions_for_server,
     enrich_items_with_live_catalog, fetch_live_models_catalog_pinned,
     fetch_models_for_subscription_live_pinned, hydrate_local_subscriptions_into_fabushi_for_user,
-    refresh_and_activate_provider_or_subscription_pinned,
-    refresh_legacy_provider_token_once_pinned, resolve_local_home_dir,
-    sync_local_subscriptions_to_server_pinned, verify_discovered_subscriptions,
-    ActiveProviderReauth, LocalSubscriptionHealth,
+    isolated_slot_dir_for_account_id, refresh_and_activate_provider_or_subscription_pinned,
+    refresh_legacy_provider_token_once_pinned, remove_isolated_account_slot,
+    resolve_local_home_dir, sync_local_subscriptions_to_server_pinned,
+    verify_discovered_subscriptions, ActiveProviderReauth, LocalSubscriptionHealth,
 };
 use crate::views::app_shell::provider_reauth::{
     cli_relogin_command_for_kind, infer_subscription_kind, open_external_url_in_system_browser,
-    run_interactive_subscription_reauth, ReauthError,
+    run_interactive_subscription_reauth_in_dir, ReauthError,
 };
 use crate::views::app_shell::shell_truth::ClientCallFence;
 use crate::views::drawer::InspectorAiModelCatalog;
@@ -37,15 +37,20 @@ use crate::views::shell::AppShell;
 fn is_cloud_synced_subscription_provider_id(pid: &str) -> bool {
     let lower = pid.trim().to_ascii_lowercase();
     lower.starts_with("codex:")
+        || lower.starts_with("codex_acct:")
         || lower.starts_with("magpie_codex:")
         || lower.starts_with("claude_code:")
         || lower.starts_with("claude:")
+        || lower.starts_with("claude_acct:")
         || lower.starts_with("google_vertex:")
         || lower.starts_with("gemini:")
+        || lower.starts_with("gemini_acct:")
         || lower.starts_with("magpie_gemini:")
         || lower.starts_with("antigravity:")
+        || lower.starts_with("antigravity_acct:")
         || lower.starts_with("github_copilot:")
         || lower.starts_with("grok:")
+        || lower.starts_with("grok_acct:")
         || lower.starts_with("magpie_provider:google-vertex")
         || lower.starts_with("magpie_provider:codex")
         || lower.starts_with("magpie_provider:gemini")
@@ -1348,6 +1353,7 @@ impl AppShell {
                     }
                 });
                 shell.show_non_chat_toast(toast, 3000, cx);
+                shell.probe_provider_runtimes_and_sync(cx);
                 cx.notify();
             });
         })
@@ -1793,6 +1799,7 @@ impl AppShell {
             });
         }
         self.refresh_magpie_state(cx);
+        self.probe_provider_runtimes_and_sync(cx);
     }
 
     /// Cancels any active interactive browser/CLI re-authentication session.
@@ -1815,6 +1822,162 @@ impl AppShell {
         cx.notify();
     }
 
+    /// Adds an additional isolated account (`+ 添加账号`, up to 20 per provider, matching OpenBot's
+    /// `ProviderAccounts`). When the provider already has at least one connected account, allocates
+    /// a dedicated `a<16hex>` slot directory so existing credentials (e.g. `~/.codex/auth.json`)
+    /// are preserved intact.
+    pub fn add_provider_account(&mut self, provider_id: String, cx: &mut Context<Self>) {
+        let kind_hint =
+            crate::views::settings::sections::openbot_providers_catalog::builtin_provider_def(
+                &provider_id,
+            )
+            .and_then(|d| d.subscription_kind_hint)
+            .map(str::to_string);
+        let canon =
+            crate::views::settings::sections::openbot_providers_catalog::canonical_builtin_provider_id(
+                &provider_id,
+            )
+            .unwrap_or(provider_id.as_str());
+        let existing_count = self
+            .magpie_local
+            .discovered_items
+            .iter()
+            .filter(|i| {
+                i.account.active
+                    && self.magpie_local.is_local_item_usable(&i.account.id)
+                    && crate::views::settings::sections::openbot_providers_catalog::canonical_builtin_provider_id(
+                        i.account.kind.as_str(),
+                    ) == Some(canon)
+            })
+            .count();
+        if existing_count >= 20 {
+            let lang = self.active_lang_id().to_string();
+            let msg = tr_str(
+                &lang,
+                "每个服务商最多支持添加 20 个账号",
+                "Up to 20 accounts are supported per provider",
+            )
+            .to_string();
+            self.show_non_chat_toast(msg, 2800, cx);
+            return;
+        }
+        // Only allocate an isolated slot when at least 1 account already exists for this provider;
+        // the very first sign-in populates the canonical default home (`~/.codex`, `~/.claude`, ...).
+        let create_isolated = existing_count > 0;
+        self.reauthenticate_provider_or_subscription_in_mode(
+            provider_id,
+            kind_hint,
+            create_isolated,
+            cx,
+        );
+    }
+
+    /// Removes an app-managed isolated account (`*_acct:<slot>`) and immediately refreshes all views.
+    pub fn remove_provider_account(
+        &mut self,
+        _provider_id: String,
+        account_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let client = self.client.clone();
+        let acct_id = account_id.trim().to_string();
+        if acct_id.is_empty() {
+            return;
+        }
+        let acct_task = acct_id.clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let res = client
+                .runtime()
+                .spawn(async move {
+                    let removed = tokio::task::spawn_blocking(move || {
+                        remove_isolated_account_slot(&acct_task)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Remove account task failed: {e}")))?;
+                    let all_local_items = tokio::task::spawn_blocking(
+                        discover_all_local_subscriptions_in_home,
+                    )
+                    .await
+                    .unwrap_or_default();
+                    let all_local_health = verify_discovered_subscriptions(&all_local_items).await;
+                    Ok::<_, String>((removed, all_local_items, all_local_health))
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Remove account failed: {e}")));
+
+            let _ = weak.update(app, |shell, cx| {
+                let lang = shell.active_lang_id().to_string();
+                match res {
+                    Ok((removed, all_local_items, all_local_health)) => {
+                        if let Some(ref host) = shell.bot_browser.local_fabushi {
+                            let uid_str = shell.session_sync.user_id.map(|u| u.to_string());
+                            hydrate_local_subscriptions_into_fabushi_for_user(
+                                host,
+                                &all_local_items,
+                                uid_str.as_deref(),
+                            );
+                            apply_local_subscription_health_to_fabushi_for_user(
+                                host,
+                                &all_local_health,
+                                uid_str.as_deref(),
+                            );
+                            host.sync_all_providers();
+                        }
+                        let usable_local_items: Vec<_> = all_local_items
+                            .iter()
+                            .filter(|item| {
+                                item.account.active
+                                    && all_local_health
+                                        .get(&item.account.id)
+                                        .is_none_or(|h| h.usable)
+                            })
+                            .cloned()
+                            .collect();
+                        shell.magpie_local.discovered_items = usable_local_items;
+                        shell.magpie_local.discovered_health = all_local_health;
+
+                        if shell.magpie_local.active_local_provider_id.as_deref()
+                            == Some(acct_id.as_str())
+                        {
+                            shell.magpie_local.active_local_provider_id = None;
+                            shell.magpie_local.active_local_model = None;
+                        }
+                        if shell.magpie_local.provider_prefs.active_subscription_id.as_deref()
+                            == Some(acct_id.as_str())
+                        {
+                            shell.magpie_local.provider_prefs.active_subscription_id = None;
+                            shell.magpie_local.provider_prefs.active_model = None;
+                            let data_dir = shell.openbot_data_dir();
+                            let _ = shell.magpie_local.provider_prefs.save(&data_dir);
+                        }
+                        let next_state = shell.magpie_local.latest_state.clone().unwrap_or_default();
+                        shell.apply_magpie_state_and_subscriptions_to_views(next_state, None, cx);
+                        let msg = if removed {
+                            tr_str(&lang, "已移除该账号", "Removed account").to_string()
+                        } else {
+                            tr_str(&lang, "该账号不可移除（请在本机 CLI 中登出）", "This account cannot be removed here")
+                                .to_string()
+                        };
+                        shell.settings_router.update(cx, |sr, scx| {
+                            if let Some(ref ap) = sr.settings_ai_providers {
+                                ap.update(scx, |view, vcx| {
+                                    view.set_status(Some(msg.clone()), None);
+                                    vcx.notify();
+                                });
+                            }
+                        });
+                        shell.show_non_chat_toast(msg, 2400, cx);
+                    }
+                    Err(err) => {
+                        shell.show_non_chat_toast(err, 3200, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Launches interactive browser OAuth2 PKCE or managed CLI re-login for a subscription provider
     /// (Codex/ChatGPT, Google Vertex AI, Claude Code, GitHub Copilot, Gemini), then automatically
     /// re-discovers credentials, verifies live availability, hydrates local Fabushi, and activates it.
@@ -1822,6 +1985,16 @@ impl AppShell {
         &mut self,
         provider_id: String,
         kind_hint: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.reauthenticate_provider_or_subscription_in_mode(provider_id, kind_hint, false, cx);
+    }
+
+    fn reauthenticate_provider_or_subscription_in_mode(
+        &mut self,
+        provider_id: String,
+        kind_hint: Option<String>,
+        create_isolated_slot: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(kind) = infer_subscription_kind(&provider_id, kind_hint.as_deref()) else {
@@ -1846,6 +2019,37 @@ impl AppShell {
             return;
         };
 
+        // Determine whether to allocate a fresh isolated slot (`+ 添加账号`), reuse an existing
+        // isolated slot (`codex_acct:<slot>`), or sign into the canonical default home directory.
+        let (isolated_dir, effective_target_id, created_slot_dir_for_cleanup) =
+            if create_isolated_slot {
+                let canon_key = match kind {
+                    SubscriptionKind::CodexChatGpt => "codex",
+                    SubscriptionKind::ClaudeCode => "claude",
+                    SubscriptionKind::GrokSuperGrok => "grok",
+                    SubscriptionKind::Antigravity => "antigravity",
+                    SubscriptionKind::GeminiCodeAssist => "gemini",
+                    _ => "",
+                };
+                if canon_key.is_empty() {
+                    (None, provider_id.clone(), None)
+                } else {
+                    match allocate_isolated_account_slot(canon_key) {
+                        Ok((slot_account_id, _slot_name, slot_dir)) => {
+                            (Some(slot_dir.clone()), slot_account_id, Some(slot_dir))
+                        }
+                        Err(err) => {
+                            self.show_non_chat_toast(err, 3200, cx);
+                            return;
+                        }
+                    }
+                }
+            } else if let Some(existing_slot_dir) = isolated_slot_dir_for_account_id(&provider_id) {
+                (Some(existing_slot_dir), provider_id.clone(), None)
+            } else {
+                (None, provider_id.clone(), None)
+            };
+
         let display_name = match kind {
             SubscriptionKind::CodexChatGpt => "ChatGPT / Codex",
             SubscriptionKind::GoogleVertex => "Google Vertex AI",
@@ -1862,12 +2066,20 @@ impl AppShell {
         let reauth_gen = self.magpie_local.reauth_generation;
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
 
-        let status_zh = format!("正在浏览器中登录 {display_name}，完成授权后将自动刷新并激活…");
-        let status_en = format!(
-            "Waiting for {display_name} sign-in in your browser — will auto-verify and activate…"
-        );
+        let status_zh = if create_isolated_slot {
+            format!("正在浏览器中登录新的 {display_name} 账号，完成授权后将自动添加到账号列表…")
+        } else {
+            format!("正在浏览器中登录 {display_name}，完成授权后将自动刷新并激活…")
+        };
+        let status_en = if create_isolated_slot {
+            format!("Waiting for new {display_name} account sign-in in your browser…")
+        } else {
+            format!(
+                "Waiting for {display_name} sign-in in your browser — will auto-verify and activate…"
+            )
+        };
         self.magpie_local.reauth_in_progress = Some(ActiveProviderReauth {
-            provider_id: provider_id.clone(),
+            provider_id: effective_target_id.clone(),
             display_name: display_name.clone(),
             status_zh: status_zh.clone(),
             status_en: status_en.clone(),
@@ -1896,29 +2108,60 @@ impl AppShell {
         let expected_epoch = fence.client_epoch;
         let base_url = fence.client.http_client.base_url.clone();
         let client = fence.client.clone();
-        let target_pid = provider_id.clone();
+        let target_pid = effective_target_id.clone();
+        let data_dir = self.openbot_data_dir();
         let fence_pre = fence.clone();
 
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             if !fence_pre.preflight_ui(&weak, app).await {
+                if let Some(ref cleanup_dir) = created_slot_dir_for_cleanup {
+                    let _ = std::fs::remove_dir_all(cleanup_dir);
+                }
                 return;
             }
             let client_task = client.clone();
             let base_tok = base_url.clone();
             let tok_task = token.clone();
             let pid_task = target_pid.clone();
+            let cleanup_dir_task = created_slot_dir_for_cleanup.clone();
             let Ok(reauth_res) = client
                 .runtime()
                 .spawn(async move {
-                    let login_ok =
-                        run_interactive_subscription_reauth(kind, &home, cancel_rx).await?;
-                    // Discover ALL local subscriptions (including non-cross-device Codex/Claude)
-                    // so local Fabushi immediately picks up the freshly persisted auth file.
+                    let login_res = run_interactive_subscription_reauth_in_dir(
+                        kind,
+                        &home,
+                        isolated_dir.as_deref(),
+                        Some(&data_dir),
+                        cancel_rx,
+                    )
+                    .await;
+                    let login_ok = match login_res {
+                        Ok(ok) => ok,
+                        Err(err) => {
+                            if let Some(ref cleanup_dir) = cleanup_dir_task {
+                                let _ = std::fs::remove_dir_all(cleanup_dir);
+                            }
+                            return Err(err);
+                        }
+                    };
+                    // Discover ALL local subscriptions (including isolated multi-account slots).
                     let all_local_items = tokio::task::spawn_blocking(
                         discover_all_local_subscriptions_in_home,
                     )
                     .await
                     .unwrap_or_default();
+
+                    // If we allocated a new isolated slot and `dedup_syncable_items` collapsed it
+                    // into an already-existing identical account (same email + same workspace),
+                    // remove the redundant directory so no orphan slot remains on disk.
+                    let mut was_duplicate_account = false;
+                    if let Some(ref cleanup_dir) = cleanup_dir_task {
+                        if !all_local_items.iter().any(|i| i.account.id == pid_task) {
+                            let _ = std::fs::remove_dir_all(cleanup_dir);
+                            was_duplicate_account = true;
+                        }
+                    }
+
                     let all_local_health = verify_discovered_subscriptions(&all_local_items).await;
                     let refresh_res = refresh_and_activate_provider_or_subscription_pinned(
                         &client_task,
@@ -1953,6 +2196,7 @@ impl AppShell {
                     };
                     Ok::<_, ReauthError>((
                         login_ok,
+                        was_duplicate_account,
                         all_local_items,
                         all_local_health,
                         refresh_res,
@@ -1994,13 +2238,14 @@ impl AppShell {
                 match reauth_res {
                     Ok((
                         login_ok,
+                        was_duplicate_account,
                         all_local_items,
                         all_local_health,
                         refresh_res,
                         subs_opt,
                         fallback_state,
                     )) => {
-                        // Immediately hydrate local Fabushi with fresh local credentials (including Codex/Claude).
+                        // Immediately hydrate local Fabushi with fresh local credentials (including Codex/Claude & isolated slots).
                         if let Some(ref host) = shell.bot_browser.local_fabushi {
                             let uid_str = shell.session_sync.user_id.map(|u| u.to_string());
                             hydrate_local_subscriptions_into_fabushi_for_user(
@@ -2027,9 +2272,31 @@ impl AppShell {
                             })
                             .cloned()
                             .collect();
-                        let local_matched_usable = usable_local_items
+                        let matched_usable = usable_local_items
                             .iter()
-                            .find(|item| item.account.kind == kind);
+                            .find(|item| item.account.id == effective_target_id)
+                            .or_else(|| {
+                                usable_local_items
+                                    .iter()
+                                    .find(|item| item.account.kind == kind)
+                            })
+                            .cloned();
+
+                        // Persist newly signed-in / added account as the preferred active local provider
+                        // so `reconcile_magpie_state_with_local_providers` immediately selects it.
+                        if let Some(ref m) = matched_usable {
+                            shell.magpie_local.active_local_provider_id =
+                                Some(m.account.id.clone());
+                            shell.magpie_local.provider_prefs.active_subscription_id =
+                                Some(m.account.id.clone());
+                            let data_dir = shell.openbot_data_dir();
+                            let _ = shell.magpie_local.provider_prefs.save(&data_dir);
+                        }
+
+                        let friendly_acct_name = matched_usable
+                            .as_ref()
+                            .and_then(|m| m.account.email.clone())
+                            .unwrap_or_else(|| display_name.clone());
 
                         let (status_ok, status_err) = match refresh_res {
                             Ok(outcome) => {
@@ -2037,16 +2304,21 @@ impl AppShell {
                                 shell.magpie_local.discovered_health = outcome.local_health;
                                 for (k, v) in &all_local_health {
                                     if v.usable {
-                                        shell.magpie_local.discovered_health.insert(k.clone(), v.clone());
+                                        shell
+                                            .magpie_local
+                                            .discovered_health
+                                            .insert(k.clone(), v.clone());
                                     }
                                 }
-                                if let Some(state) = outcome.state.or(fallback_state) {
-                                    shell.apply_magpie_state_and_subscriptions_to_views(
-                                        state, subs_opt, cx,
-                                    );
-                                } else {
-                                    shell.sync_local_health_to_fabushi();
-                                }
+                                let next_state = outcome
+                                    .state
+                                    .or(fallback_state)
+                                    .or_else(|| shell.magpie_local.latest_state.clone())
+                                    .unwrap_or_default();
+                                shell.apply_magpie_state_and_subscriptions_to_views(
+                                    next_state, subs_opt, cx,
+                                );
+
                                 if outcome.usable && outcome.activated {
                                     if outcome.used_legacy_fallback {
                                         shell.schedule_legacy_token_keepalive(
@@ -2060,14 +2332,32 @@ impl AppShell {
                                         .as_deref()
                                         .map(|m| format!(" ({m})"))
                                         .unwrap_or_default();
-                                    let ok_msg = if is_zh {
-                                        format!("重新登录成功，已自动激活「{display_name}」{mdl_suffix}")
+                                    let ok_msg = if create_isolated_slot && was_duplicate_account {
+                                        if is_zh {
+                                            format!("账号「{friendly_acct_name}」已存在，已刷新其凭据")
+                                        } else {
+                                            format!("Account \"{friendly_acct_name}\" already exists — credentials refreshed")
+                                        }
+                                    } else if create_isolated_slot {
+                                        if is_zh {
+                                            format!("已添加账号「{friendly_acct_name}」并设为当前{mdl_suffix}")
+                                        } else {
+                                            format!("Added account \"{friendly_acct_name}\"{mdl_suffix}")
+                                        }
+                                    } else if is_zh {
+                                        format!("登录成功，已自动激活「{friendly_acct_name}」{mdl_suffix}")
                                     } else {
-                                        format!("Signed in & activated \"{display_name}\"{mdl_suffix}")
+                                        format!("Signed in & activated \"{friendly_acct_name}\"{mdl_suffix}")
                                     };
                                     (Some(ok_msg), None)
-                                } else if local_matched_usable.is_some() {
-                                    let ok_msg = if is_zh {
+                                } else if matched_usable.is_some() {
+                                    let ok_msg = if create_isolated_slot && !was_duplicate_account {
+                                        if is_zh {
+                                            format!("已添加账号「{friendly_acct_name}」")
+                                        } else {
+                                            format!("Added account \"{friendly_acct_name}\"")
+                                        }
+                                    } else if is_zh {
                                         format!("{}，本机服务已就绪", login_ok.detail_zh)
                                     } else {
                                         format!("{}, ready locally", login_ok.detail_en)
@@ -2088,13 +2378,20 @@ impl AppShell {
                             Err(err) => {
                                 shell.magpie_local.discovered_items = usable_local_items.clone();
                                 shell.magpie_local.discovered_health = all_local_health.clone();
-                                if let Some(state) = fallback_state {
-                                    shell.apply_magpie_state_and_subscriptions_to_views(
-                                        state, subs_opt, cx,
-                                    );
-                                }
-                                if local_matched_usable.is_some() {
-                                    let ok_msg = if is_zh {
+                                let next_state = fallback_state
+                                    .or_else(|| shell.magpie_local.latest_state.clone())
+                                    .unwrap_or_default();
+                                shell.apply_magpie_state_and_subscriptions_to_views(
+                                    next_state, subs_opt, cx,
+                                );
+                                if matched_usable.is_some() {
+                                    let ok_msg = if create_isolated_slot && !was_duplicate_account {
+                                        if is_zh {
+                                            format!("已添加账号「{friendly_acct_name}」")
+                                        } else {
+                                            format!("Added account \"{friendly_acct_name}\"")
+                                        }
+                                    } else if is_zh {
                                         format!("{}，本机凭据已更新并激活", login_ok.detail_zh)
                                     } else {
                                         format!("{}, local credentials updated", login_ok.detail_en)
@@ -2129,10 +2426,11 @@ impl AppShell {
                         }
                         if status_ok.is_some() {
                             shell.refresh_tasks_and_mcp(cx);
+                            shell.refresh_live_provider_usage_rings(cx);
                         }
                     }
                     Err(ReauthError::Cancelled) => {
-                        let msg = tr_str(&lang, "已取消重新登录", "Sign-in cancelled").to_string();
+                        let msg = tr_str(&lang, "已取消登录", "Sign-in cancelled").to_string();
                         shell.settings_router.update(cx, |sr, scx| {
                             if let Some(ref ap) = sr.settings_ai_providers {
                                 ap.update(scx, |view, vcx| {
@@ -2174,7 +2472,7 @@ impl AppShell {
                             .map(|c| format!(" (也可运行 `{c}` 后点击刷新)"))
                             .unwrap_or_default();
                         let msg = if is_zh {
-                            format!("重新登录失败：{other_err}{cmd_suffix}")
+                            format!("登录失败：{other_err}{cmd_suffix}")
                         } else {
                             format!("Sign-in failed: {other_err}")
                         };
@@ -2709,10 +3007,13 @@ impl AppShell {
                 self.remove_provider_runtime(provider_id.clone(), cx);
             }
             SettingsAiProvidersEvent::AddProviderAccount { provider_id } => {
-                let kind_hint = crate::views::settings::sections::openbot_providers_catalog::builtin_provider_def(provider_id)
-                    .and_then(|d| d.subscription_kind_hint)
-                    .map(str::to_string);
-                self.reauthenticate_provider_or_subscription(provider_id.clone(), kind_hint, cx);
+                self.add_provider_account(provider_id.clone(), cx);
+            }
+            SettingsAiProvidersEvent::RemoveProviderAccount {
+                provider_id,
+                account_id,
+            } => {
+                self.remove_provider_account(provider_id.clone(), account_id.clone(), cx);
             }
             SettingsAiProvidersEvent::SaveBuiltInProviderApiKey {
                 provider_id,
@@ -2879,10 +3180,12 @@ impl AppShell {
     }
 
     /// Probes all 13 managed CLI runtimes on disk + loads local model visibility & provider prefs,
-    /// then synchronizes them across Settings, Stage Model Picker, and Bot Creator.
+    /// then synchronizes them across Settings, Stage Model Picker, and Bot Creator, followed by
+    /// a non-blocking live upstream release check (1:1 OpenBot `有可用更新` / `全部更新`).
     pub(crate) fn probe_provider_runtimes_and_sync(&mut self, cx: &mut Context<Self>) {
         let data_dir = self.openbot_data_dir();
         let client = self.client.clone();
+        let client_live = client.clone();
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             let Ok((probes, vis, prefs)) = client
                 .runtime()
@@ -2896,16 +3199,34 @@ impl AppShell {
             else {
                 return;
             };
+            let probes_for_live = probes.clone();
             let _ = weak.update(app, |shell, cx| {
-                // Preserve any active streaming download progress so background probes don't flicker UI
-                for (pid, state) in probes {
+                // Preserve any active streaming download progress and previously discovered live updates
+                for (pid, mut state) in probes {
                     let keep_downloading = shell
                         .magpie_local
                         .runtime_download_cancels
                         .contains_key(&pid);
-                    if !keep_downloading {
-                        shell.magpie_local.runtime_probes.insert(pid, state);
+                    if keep_downloading {
+                        continue;
                     }
+                    if let Some(prev) = shell.magpie_local.runtime_probes.get(&pid) {
+                        if let (Some(inst), Some(prev_avail)) = (
+                            state.installed_version.as_deref(),
+                            prev.available_version.as_deref(),
+                        ) {
+                            if openbot_runtime::is_older_version(inst, prev_avail)
+                                && state
+                                    .available_version
+                                    .as_deref()
+                                    .is_none_or(|a| openbot_runtime::is_older_version(a, prev_avail))
+                            {
+                                state.available_version = Some(prev_avail.to_string());
+                                state.has_update = true;
+                            }
+                        }
+                    }
+                    shell.magpie_local.runtime_probes.insert(pid, state);
                 }
                 shell.magpie_local.model_visibility = vis;
                 if shell.magpie_local.active_local_provider_id.is_none() {
@@ -2919,6 +3240,47 @@ impl AppShell {
                 if let Some(latest) = shell.magpie_local.latest_state.clone() {
                     shell.apply_magpie_state_to_views(latest, cx);
                 } else {
+                    shell.sync_openbot_provider_stores_to_views(cx);
+                }
+            });
+
+            // Phase 2: non-blocking upstream release check for installed runtimes (mirrors OpenBot).
+            let live_updates = client_live
+                .runtime()
+                .spawn(async move {
+                    openbot_runtime::fetch_live_runtime_updates(&probes_for_live).await
+                })
+                .await
+                .unwrap_or_default();
+            if live_updates.is_empty() {
+                return;
+            }
+            let _ = weak.update(app, |shell, cx| {
+                let mut changed = false;
+                for (pid, latest_ver) in live_updates {
+                    if shell
+                        .magpie_local
+                        .runtime_download_cancels
+                        .contains_key(&pid)
+                    {
+                        continue;
+                    }
+                    if let Some(entry) = shell.magpie_local.runtime_probes.get_mut(&pid) {
+                        let is_newer = entry
+                            .installed_version
+                            .as_deref()
+                            .is_some_and(|inst| openbot_runtime::is_older_version(inst, &latest_ver));
+                        if is_newer
+                            && (entry.available_version.as_deref() != Some(latest_ver.as_str())
+                                || !entry.has_update)
+                        {
+                            entry.available_version = Some(latest_ver);
+                            entry.has_update = true;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
                     shell.sync_openbot_provider_stores_to_views(cx);
                 }
             });

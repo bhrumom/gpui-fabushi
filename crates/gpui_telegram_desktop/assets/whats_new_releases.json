@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.0.25",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.25",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面对齐 OpenBot 服务商发现与运行时更新体系：支持读取 macOS 登录 Shell 完整 `$PATH`、Homebrew/nvm/pnpm/bun/volta/mise 与 OpenBot 托管运行时目录，自动发现本机已安装的 ChatGPT（Codex）、Claude Code（含 macOS Keychain 凭据、`~/.claude.json`、`settings.json` 与 `claude auth status` 回退）与 OpenCode（检测到运行时即显示「在这台电脑上可用」），并在服务商列表与详情页实时检查上游新版本（展示「有可用更新」与「全部更新」以及「运行时」版本/更新/重启卡片）。",
+            "新增独立多账号隔离槽位管理（支持最多 20 个账号）：在 ChatGPT / Claude / Grok / Antigravity 详情页点击「+ 添加账号」时自动分配独立隔离目录（`a<16hex>`），不再覆盖默认账号凭据；新增登录中实时进度提示、取消登录与隔离账号「移除」按钮，同时支持只读复用本机 OpenBot 多账号配置。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复 ChatGPT 服务商列表只显示套餐名（`team`）及详情页只显示工作区 UUID 而不显示账号邮箱的问题：现优先从 OIDC `id_token` 与 `https://api.openai.com/profile` / `auth` JWT 声明中提取真实邮箱（如 `user@gmail.com`），并在服务商列表、账号详情页与模型选择器中统一展示。",
+            "修复点击「+ 添加账号」完成新账号 OAuth 登录后页面列表未出现新增账号的问题：改用隔离槽位保存新账号凭据、强制将完整本地账号列表与健康状态即时回写到设置页与本地推理宿主，并修复无邮箱 Claude OAuth / 可刷新令牌被误判为过期或未连接的问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Full 1:1 alignment with OpenBot provider discovery and live runtime updates: resolves login-shell `$PATH`, Homebrew/nvm/pnpm/bun/volta/mise, and OpenBot-managed runtimes to discover ChatGPT (Codex), Claude Code (macOS Keychain, `~/.claude.json`, `settings.json`, and `claude auth status` fallback), and OpenCode (marked \"Available on this computer\" once its CLI is ready), with live upstream release checks (`Updates available` / `Update all` and the `Runtime` Version/Update/Restart card).",
+            "Isolated multi-account slot management (up to 20 accounts per provider): clicking `+ Add account` allocates a dedicated isolated slot (`a<16hex>`) instead of overwriting `~/.codex/auth.json`, with live sign-in progress/cancel feedback, `Remove` controls for isolated slots, and read-only reuse of local OpenBot accounts."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed ChatGPT displaying the plan (`team`) in the Providers list and a workspace UUID on the detail page instead of the account email: now extracts email from OIDC `id_token` and `https://api.openai.com/profile` / `auth` claims and displays it consistently across the Providers list, detail card, and model picker.",
+            "Fixed newly added OAuth accounts not appearing in the account list after sign-in: isolated slots preserve existing accounts, local discovery results are always applied immediately to settings views and the local inference host, and refreshable Claude Code OAuth sessions are no longer falsely rejected."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.0.24",
     "date": "2026-11-29",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.24",

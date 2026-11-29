@@ -11,10 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 
 const NATIVE_RUNTIME_LOCK_JSON: &str = include_str!("../assets/native-runtime.lock.json");
 
@@ -111,6 +113,8 @@ pub struct ManagedRuntimeSpec {
     pub target: RuntimeDownloadTarget,
     pub download_url: String,
     pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha512: Option<String>,
     pub download_bytes: u64,
     pub installed_bytes: u64,
     pub executable_name: String,
@@ -287,6 +291,7 @@ fn resolve_managed_runtime_spec_from_value(
         target,
         download_url,
         sha256,
+        sha512: None,
         download_bytes,
         installed_bytes,
         executable_name,
@@ -304,6 +309,11 @@ pub fn managed_runtimes_root(data_dir: &Path) -> PathBuf {
 /// OpenBot on this machine are reused without redundant downloads.
 fn external_openbot_runtime_roots() -> Vec<PathBuf> {
     let mut out = Vec::new();
+    for env_key in ["OPENBOT_USER_DATA", "OPENBOT_DATA_DIR"] {
+        if let Some(dir) = std::env::var_os(env_key).filter(|s| !s.is_empty()) {
+            out.push(PathBuf::from(dir).join("provider-runtimes"));
+        }
+    }
     let home = std::env::var_os("HOME")
         .filter(|s| !s.is_empty())
         .or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()))
@@ -315,6 +325,12 @@ fn external_openbot_runtime_roots() -> Vec<PathBuf> {
                 h.join("Library")
                     .join("Application Support")
                     .join("OpenBot")
+                    .join("provider-runtimes"),
+            );
+            out.push(
+                h.join("Library")
+                    .join("Application Support")
+                    .join("openbot")
                     .join("provider-runtimes"),
             );
         }
@@ -395,13 +411,13 @@ fn cli_binary_candidates(provider_id: &str) -> &'static [&'static str] {
         "claude" => &["claude"],
         "grok" => &["grok"],
         "opencode" => &["opencode"],
-        "antigravity" => &["antigravity", "gemini"],
+        "antigravity" => &["antigravity", "agy", "gemini"],
         "cursor" => &["cursor-agent", "agent"],
         "cline" => &["cline"],
         "kimi" => &["kimi"],
         "devin" => &["devin"],
         "copilot" => &["copilot", "github-copilot-cli"],
-        "mistral" => &["vibe", "mistral"],
+        "mistral" => &["vibe-acp", "vibe", "mistral"],
         "pi" => &["pi"],
         "muse" => &["muse"],
         "hermes" => &["hermes"],
@@ -479,6 +495,14 @@ fn read_version_from_install_dir(dir: &Path) -> Option<String> {
                 return Some(rec.version);
             }
         }
+        // OpenBot's own `openbot-install.json` writes `{ schemaVersion, version, ... }` without our extra fields.
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(ver) = val.get("version").and_then(|v| v.as_str()) {
+                if !ver.trim().is_empty() {
+                    return Some(ver.trim().to_string());
+                }
+            }
+        }
     }
     for manifest_name in [
         "codex-package.json",
@@ -504,9 +528,238 @@ fn read_version_from_install_dir(dir: &Path) -> Option<String> {
     None
 }
 
-fn find_in_system_path(names: &[&str]) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+fn run_command_with_timeout(
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn cached_login_shell_path_dirs() -> Vec<PathBuf> {
+    if cfg!(test) || std::env::var_os("GPUI_OFFLINE_TEST").is_some() {
+        return Vec::new();
+    }
+    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<PathBuf>)>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((fetched_at, ref dirs)) = *guard {
+            if fetched_at.elapsed() < Duration::from_secs(60) {
+                return dirs.clone();
+            }
+        }
+    }
+
+    let preferred = std::env::var("SHELL").ok().unwrap_or_default();
+    let preferred_trim = preferred.trim();
+    let (shell_bin, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
+        let base = Path::new(preferred_trim)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if preferred_trim.starts_with('/')
+            && matches!(base, "bash" | "fish" | "ksh" | "sh" | "zsh")
+        {
+            if base == "sh" {
+                (preferred_trim, &["-lc", "printf %s \"$PATH\""])
+            } else {
+                (preferred_trim, &["-lic", "printf %s \"$PATH\""])
+            }
+        } else {
+            ("/bin/zsh", &["-lic", "printf %s \"$PATH\""])
+        }
+    } else if !preferred_trim.is_empty() && preferred_trim.starts_with('/') {
+        if preferred_trim.ends_with("/sh") {
+            (preferred_trim, &["-lc", "printf %s \"$PATH\""])
+        } else {
+            (preferred_trim, &["-lic", "printf %s \"$PATH\""])
+        }
+    } else {
+        ("/bin/sh", &["-lc", "printf %s \"$PATH\""])
+    };
+
+    let mut dirs = Vec::new();
+    if let Some(out) = run_command_with_timeout(Path::new(shell_bin), args, Duration::from_secs(3)) {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Some(last_line) = stdout.lines().rev().find(|l| !l.trim().is_empty()) {
+                for p in std::env::split_paths(last_line.trim()) {
+                    if p.is_absolute() && !dirs.contains(&p) {
+                        dirs.push(p);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((Instant::now(), dirs.clone()));
+    }
+    dirs
+}
+
+#[cfg(not(unix))]
+fn cached_login_shell_path_dirs() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+fn configured_cli_path_override(provider_id: &str) -> Option<PathBuf> {
+    let key = format!("OPENBOT_{}_PATH", provider_id.trim().to_ascii_uppercase());
+    std::env::var_os(key)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+}
+
+fn provider_fallback_paths(provider_id: &str, names: &[&str], home: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(not(target_os = "windows"))]
+    {
+        for &name in names {
+            out.push(home.join(".local").join("bin").join(name));
+        }
+        match provider_id {
+            "claude" => out.push(home.join(".claude").join("local").join("claude")),
+            "opencode" => out.push(home.join(".opencode").join("bin").join("opencode")),
+            "grok" => out.push(home.join(".grok").join("bin").join("grok")),
+            "kimi" => out.push(home.join(".kimi-code").join("bin").join("kimi")),
+            _ => {}
+        }
+        let mut extra_dirs = vec![
+            home.join(".npm-global").join("bin"),
+            home.join(".volta").join("bin"),
+            home.join(".bun").join("bin"),
+            if cfg!(target_os = "macos") {
+                home.join("Library").join("pnpm")
+            } else {
+                home.join(".local").join("share").join("pnpm")
+            },
+            home.join(".local").join("share").join("mise").join("shims"),
+            home.join(".asdf").join("shims"),
+            home.join(".cargo").join("bin"),
+        ];
+        // Also inspect `~/.nvm/versions/node/*/bin` (newest node version first)
+        let nvm_versions = home.join(".nvm").join("versions").join("node");
+        if let Ok(entries) = fs::read_dir(&nvm_versions) {
+            let mut node_dirs: Vec<(String, PathBuf)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path().join("bin");
+                    p.is_dir().then(|| (e.file_name().to_string_lossy().to_string(), p))
+                })
+                .collect();
+            node_dirs.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, bin_dir) in node_dirs.into_iter().take(4) {
+                extra_dirs.push(bin_dir);
+            }
+        }
+        extra_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        extra_dirs.push(PathBuf::from("/usr/local/bin"));
+        extra_dirs.push(PathBuf::from("/usr/bin"));
+        for dir in extra_dirs {
+            for &name in names {
+                out.push(dir.join(name));
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let appdata = std::env::var_os("APPDATA")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let local_appdata = std::env::var_os("LOCALAPPDATA")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        match provider_id {
+            "codex" => {
+                if let Some(ref la) = local_appdata {
+                    out.push(la.join("Programs").join("OpenAI").join("Codex").join("bin").join("codex.exe"));
+                }
+            }
+            "claude" => {
+                if let Some(ref la) = local_appdata {
+                    out.push(la.join("Microsoft").join("WinGet").join("Links").join("claude.exe"));
+                }
+            }
+            "cursor" => {
+                if let Some(ref la) = local_appdata {
+                    out.push(la.join("cursor-agent").join("cursor-agent.cmd"));
+                }
+            }
+            "grok" => {
+                out.push(home.join(".grok").join("bin").join("grok.exe"));
+                if let Some(ref la) = local_appdata {
+                    out.push(la.join("Microsoft").join("WinGet").join("Links").join("grok.exe"));
+                }
+            }
+            "opencode" => {
+                out.push(home.join(".opencode").join("bin").join("opencode.exe"));
+                if let Some(ref la) = local_appdata {
+                    out.push(la.join("Microsoft").join("WinGet").join("Links").join("opencode.exe"));
+                }
+            }
+            "kimi" => {
+                out.push(home.join(".kimi-code").join("bin").join("kimi.exe"));
+            }
+            _ => {}
+        }
+        for &name in names {
+            if let Some(ref ad) = appdata {
+                out.push(ad.join("npm").join(format!("{name}.cmd")));
+            }
+            out.push(home.join(".local").join("bin").join(format!("{name}.exe")));
+            out.push(home.join(".bun").join("bin").join(format!("{name}.exe")));
+            out.push(home.join(".bun").join("bin").join(format!("{name}.cmd")));
+            if let Some(ref la) = local_appdata {
+                out.push(la.join("pnpm").join(format!("{name}.exe")));
+                out.push(la.join("pnpm").join(format!("{name}.cmd")));
+            }
+        }
+    }
+    out
+}
+
+fn find_in_system_path(provider_id: &str, names: &[&str]) -> Option<PathBuf> {
+    if let Some(override_path) = configured_cli_path_override(provider_id) {
+        return Some(override_path);
+    }
+
+    let mut search_dirs: Vec<PathBuf> = cached_login_shell_path_dirs();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if !search_dirs.contains(&dir) {
+                search_dirs.push(dir);
+            }
+        }
+    }
+
+    for dir in &search_dirs {
         for &name in names {
             let candidate = dir.join(name);
             if candidate.is_file() {
@@ -514,44 +767,65 @@ fn find_in_system_path(names: &[&str]) -> Option<PathBuf> {
             }
             #[cfg(target_os = "windows")]
             {
-                let exe_cand = dir.join(format!("{name}.exe"));
-                if exe_cand.is_file() {
-                    return Some(exe_cand);
-                }
-                let cmd_cand = dir.join(format!("{name}.cmd"));
-                if cmd_cand.is_file() {
-                    return Some(cmd_cand);
+                for ext in ["exe", "cmd", "bat"] {
+                    let win_cand = dir.join(format!("{name}.{ext}"));
+                    if win_cand.is_file() {
+                        return Some(win_cand);
+                    }
                 }
             }
         }
     }
-    // Common macOS/Linux user install locations outside GUI default PATH
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let extra_dirs = [
-            home.join(".local").join("bin"),
-            home.join(".npm-global").join("bin"),
-            home.join(".cargo").join("bin"),
-            PathBuf::from("/opt/homebrew/bin"),
-            PathBuf::from("/usr/local/bin"),
-        ];
-        for dir in extra_dirs {
-            for &name in names {
-                let candidate = dir.join(name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+
+    let home = std::env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()))
+        .map(PathBuf::from);
+    if let Some(h) = home {
+        for candidate in provider_fallback_paths(provider_id, names, &h) {
+            if candidate.is_file() {
+                return Some(candidate);
             }
         }
     }
     None
 }
 
+/// Resolves the best available CLI executable for `provider_id` (own managed copy ->
+/// OpenBot managed copy -> `OPENBOT_<PROVIDER>_PATH` -> login shell PATH -> OS fallback paths).
+pub fn find_provider_cli_executable(data_dir: &Path, provider_id: &str) -> Option<PathBuf> {
+    let id = provider_id.trim().to_ascii_lowercase();
+    let target = RuntimeDownloadTarget::current();
+    let spec = target.and_then(|t| resolve_managed_runtime_spec(&id, t));
+    let expected_exec = spec
+        .as_ref()
+        .map(|s| s.executable_name.as_str())
+        .unwrap_or(id.as_str());
+
+    if let Some(override_path) = configured_cli_path_override(&id) {
+        return Some(override_path);
+    }
+
+    let own_root = managed_runtimes_root(data_dir);
+    if let Some((exec, _, _)) =
+        target.and_then(|t| find_managed_install_in_root(&own_root, &id, t, expected_exec))
+    {
+        return Some(exec);
+    }
+
+    if let Some((exec, _, _)) = target.and_then(|t| {
+        external_openbot_runtime_roots()
+            .into_iter()
+            .find_map(|root| find_managed_install_in_root(&root, &id, t, expected_exec))
+    }) {
+        return Some(exec);
+    }
+
+    find_in_system_path(&id, cli_binary_candidates(&id))
+}
+
 fn probe_cli_version_sync(exec: &Path) -> Option<String> {
-    let output = std::process::Command::new(exec)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
+    let output = run_command_with_timeout(exec, &["--version"], Duration::from_secs(4))?;
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
@@ -634,9 +908,9 @@ pub fn probe_provider_runtime(
         None
     };
 
-    // 3. Check system PATH fallback
+    // 3. Check system PATH (including login shell PATH and full OpenBot fallback locations)
     let sys_hit = if own_hit.is_none() && openbot_hit.is_none() {
-        find_in_system_path(cli_binary_candidates(&id))
+        find_in_system_path(&id, cli_binary_candidates(&id))
     } else {
         None
     };
@@ -930,7 +1204,343 @@ fn sha256_file_hex(path: &Path) -> Result<String, String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Downloads, verifies SHA-256, extracts, and atomically installs a managed provider runtime.
+fn parse_npm_sha512_hex(integrity: &str) -> Option<String> {
+    let b64 = integrity.trim().strip_prefix("sha512-")?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    (bytes.len() == 64).then(|| hex::encode(bytes))
+}
+
+fn is_semver_triplet(s: &str) -> bool {
+    let parts: Vec<&str> = s.trim().split('.').collect();
+    parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+async fn fetch_json_with_ua(
+    http: &reqwest::Client,
+    url: &str,
+    extra_accept: Option<&str>,
+) -> Option<serde_json::Value> {
+    let mut req = http
+        .get(url)
+        .header(reqwest::header::USER_AGENT, "OpenBot-runtime-installer");
+    if let Some(acc) = extra_accept {
+        req = req.header(reqwest::header::ACCEPT, acc);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<serde_json::Value>().await.ok()
+}
+
+async fn fetch_npm_artifact_spec(
+    http: &reqwest::Client,
+    registry: &str,
+    package_name: &str,
+    version_tag: &str,
+    pinned: &ManagedRuntimeSpec,
+    display_version_override: Option<String>,
+) -> Option<ManagedRuntimeSpec> {
+    let manifest_url = format!("{}/{}/{}", registry.trim_end_matches('/'), package_name, version_tag);
+    let manifest = fetch_json_with_ua(http, &manifest_url, None).await?;
+    let pkg_version = manifest.get("version").and_then(|v| v.as_str())?.trim().to_string();
+    if !is_semver_triplet(&pkg_version) {
+        return None;
+    }
+    let dist = manifest.get("dist")?.as_object()?;
+    let tarball = dist.get("tarball").and_then(|v| v.as_str())?.trim().to_string();
+    let expected_prefix = format!("{}/{}/-/", registry.trim_end_matches('/'), package_name);
+    if !tarball.starts_with(&expected_prefix) {
+        return None;
+    }
+    let sha512 = dist
+        .get("integrity")
+        .and_then(|v| v.as_str())
+        .and_then(parse_npm_sha512_hex)?;
+    let mut spec = pinned.clone();
+    spec.version = display_version_override.unwrap_or(pkg_version);
+    spec.download_url = tarball;
+    spec.sha256 = None;
+    spec.sha512 = Some(sha512);
+    Some(spec)
+}
+
+async fn fetch_github_release_spec(
+    http: &reqwest::Client,
+    repo_slug: &str,
+    tag_prefix: &str,
+    asset_name_fn: impl FnOnce(&str) -> String,
+    pinned: &ManagedRuntimeSpec,
+) -> Option<ManagedRuntimeSpec> {
+    let url = format!("https://api.github.com/repos/{repo_slug}/releases/latest");
+    let release = fetch_json_with_ua(http, &url, Some("application/vnd.github+json")).await?;
+    let tag = release.get("tag_name").and_then(|v| v.as_str())?.trim();
+    let version = tag.strip_prefix(tag_prefix)?;
+    if !is_semver_triplet(version) {
+        return None;
+    }
+    let asset_name = asset_name_fn(version);
+    let assets = release.get("assets")?.as_array()?;
+    let asset = assets
+        .iter()
+        .find(|entry| entry.get("name").and_then(|v| v.as_str()) == Some(asset_name.as_str()))?;
+    let digest_str = asset.get("digest").and_then(|v| v.as_str())?;
+    let sha256 = digest_str.strip_prefix("sha256:")?.trim().to_ascii_lowercase();
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let size = asset.get("size").and_then(|v| v.as_u64()).filter(|&s| s > 0)?;
+    let mut spec = pinned.clone();
+    spec.version = version.to_string();
+    spec.download_url = format!(
+        "https://github.com/{repo_slug}/releases/download/{tag}/{asset_name}"
+    );
+    spec.sha256 = Some(sha256);
+    spec.sha512 = None;
+    spec.download_bytes = size;
+    Some(spec)
+}
+
+/// Queries live upstream release metadata for `provider_id` (matching OpenBot's
+/// `provider-runtime-releases.ts`) to detect and install newer runtime versions than the
+/// pinned `native-runtime.lock.json`. Returns `None` gracefully on offline/network errors.
+pub async fn resolve_latest_runtime_spec(
+    provider_id: &str,
+    target: RuntimeDownloadTarget,
+) -> Option<ManagedRuntimeSpec> {
+    if cfg!(test) || std::env::var_os("GPUI_OFFLINE_TEST").is_some() {
+        return None;
+    }
+    let id = provider_id.trim().to_ascii_lowercase();
+    let root: serde_json::Value = serde_json::from_str(NATIVE_RUNTIME_LOCK_JSON).ok()?;
+    let pinned = resolve_managed_runtime_spec_from_value(&root, &id, target)?;
+    let entry = root.get(&id)?.as_object()?;
+    let art = entry.get("artifacts")?.as_object()?.get(target.as_str())?.as_object()?;
+
+    let http = magpie_gateway::build_proxy_aware_http_client(
+        Some(Duration::from_secs(5)),
+        Some(Duration::from_secs(9)),
+    );
+
+    let acp_target = match target {
+        RuntimeDownloadTarget::DarwinArm64 => "darwin-aarch64",
+        RuntimeDownloadTarget::DarwinX64 => "darwin-x86_64",
+        RuntimeDownloadTarget::LinuxX64 => "linux-x86_64",
+        RuntimeDownloadTarget::LinuxArm64 => "linux-aarch64",
+        RuntimeDownloadTarget::Win32X64 => "windows-x86_64",
+    };
+
+    match id.as_str() {
+        "codex" => {
+            let repo = entry.get("repository")?.as_str()?.trim_end_matches('/');
+            let slug = repo.strip_prefix("https://github.com/")?;
+            let asset_name = art.get("asset")?.as_str()?.to_string();
+            fetch_github_release_spec(&http, slug, "rust-v", |_| asset_name, &pinned).await
+        }
+        "claude" => {
+            let registry = entry.get("registry")?.as_str()?.trim_end_matches('/');
+            let sdk_url = format!("{registry}/@anthropic-ai/claude-agent-sdk/latest");
+            let sdk = fetch_json_with_ua(&http, &sdk_url, None).await?;
+            let sdk_ver = sdk.get("version").and_then(|v| v.as_str())?.trim().to_string();
+            let cli_ver = sdk
+                .get("claudeCodeVersion")
+                .and_then(|v| v.as_str())?
+                .trim()
+                .to_string();
+            if !is_semver_triplet(&sdk_ver) || !is_semver_triplet(&cli_ver) {
+                return None;
+            }
+            let pkg = art.get("package")?.as_str()?;
+            fetch_npm_artifact_spec(&http, registry, pkg, &sdk_ver, &pinned, Some(cli_ver)).await
+        }
+        "opencode" => {
+            let registry = entry.get("registry")?.as_str()?.trim_end_matches('/');
+            let umbrella_url = format!("{registry}/@opencode/cli/latest");
+            let umbrella = fetch_json_with_ua(&http, &umbrella_url, None).await?;
+            let ver = umbrella.get("version").and_then(|v| v.as_str())?.trim().to_string();
+            if !is_semver_triplet(&ver) {
+                return None;
+            }
+            let pkg = art.get("package")?.as_str()?;
+            fetch_npm_artifact_spec(&http, registry, pkg, &ver, &pinned, None).await
+        }
+        "cline" => {
+            let registry = entry.get("registry")?.as_str()?.trim_end_matches('/');
+            let pkg = art.get("package")?.as_str()?;
+            fetch_npm_artifact_spec(&http, registry, pkg, "latest", &pinned, None).await
+        }
+        "grok" => {
+            let dist = entry.get("distribution")?.as_str()?.trim_end_matches('/');
+            let resp = http
+                .get(format!("{dist}/stable"))
+                .header(reqwest::header::USER_AGENT, "OpenBot-runtime-installer")
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let ver = resp.text().await.ok()?.trim().to_string();
+            if !is_semver_triplet(&ver) {
+                return None;
+            }
+            let locked_ver = entry.get("version")?.as_str()?;
+            let asset = art
+                .get("asset")?
+                .as_str()?
+                .replace(&format!("grok-{locked_ver}-"), &format!("grok-{ver}-"));
+            let mut spec = pinned;
+            spec.version = ver;
+            spec.download_url = format!("{dist}/{asset}");
+            spec.sha256 = None;
+            spec.sha512 = None;
+            Some(spec)
+        }
+        "pi" => {
+            let ext = if target.is_windows() { "zip" } else { "tar.gz" };
+            let target_part = target.as_str().replace("win32", "windows");
+            fetch_github_release_spec(
+                &http,
+                "earendil-works/pi",
+                "v",
+                |_| format!("pi-{target_part}.{ext}"),
+                &pinned,
+            )
+            .await
+        }
+        "copilot" => {
+            let ext = if target.is_windows() { "zip" } else { "tar.gz" };
+            fetch_github_release_spec(
+                &http,
+                "github/copilot-cli",
+                "v",
+                |_| format!("copilot-{}.{ext}", target.as_str()),
+                &pinned,
+            )
+            .await
+        }
+        "mistral" => {
+            let ext = if target.is_windows() { "zip" } else { "tar.gz" };
+            fetch_github_release_spec(
+                &http,
+                "mistralai/mistral-vibe",
+                "v",
+                |ver| format!("vibe-acp-{acp_target}-{ver}.{ext}"),
+                &pinned,
+            )
+            .await
+        }
+        "antigravity" => {
+            let agy_target = match target {
+                RuntimeDownloadTarget::DarwinArm64 => "mac_arm64",
+                RuntimeDownloadTarget::DarwinX64 => "mac_x64",
+                RuntimeDownloadTarget::LinuxX64 => "linux_x64",
+                RuntimeDownloadTarget::LinuxArm64 => "linux_arm64",
+                RuntimeDownloadTarget::Win32X64 => "windows_x64",
+            };
+            let ext = if target.is_windows() { "zip" } else { "tar.gz" };
+            fetch_github_release_spec(
+                &http,
+                "google-antigravity/antigravity-cli",
+                "",
+                |_| format!("agy_cli_{agy_target}.{ext}"),
+                &pinned,
+            )
+            .await
+        }
+        "kimi" => {
+            let kimi_target = match target {
+                RuntimeDownloadTarget::DarwinArm64 => "aarch64-apple-darwin",
+                RuntimeDownloadTarget::DarwinX64 => "x86_64-apple-darwin",
+                RuntimeDownloadTarget::LinuxX64 => "x86_64-unknown-linux-gnu",
+                RuntimeDownloadTarget::LinuxArm64 => "aarch64-unknown-linux-gnu",
+                RuntimeDownloadTarget::Win32X64 => "x86_64-pc-windows-msvc",
+            };
+            let ext = if target.is_windows() { "zip" } else { "tar.gz" };
+            fetch_github_release_spec(
+                &http,
+                "MoonshotAI/kimi-cli",
+                "",
+                |ver| format!("kimi-{ver}-{kimi_target}-onedir.{ext}"),
+                &pinned,
+            )
+            .await
+        }
+        "devin" => {
+            let manifest =
+                fetch_json_with_ua(&http, "https://static.devin.ai/cli/current/manifest.json", None)
+                    .await?;
+            let ver = manifest.get("version").and_then(|v| v.as_str())?.trim().to_string();
+            if !is_semver_triplet(&ver) {
+                return None;
+            }
+            let triple = match target {
+                RuntimeDownloadTarget::DarwinArm64 => "aarch64-apple-darwin",
+                RuntimeDownloadTarget::DarwinX64 => "x86_64-apple-darwin",
+                RuntimeDownloadTarget::LinuxArm64 => "aarch64-unknown-linux",
+                RuntimeDownloadTarget::LinuxX64 => "x86_64-unknown-linux",
+                RuntimeDownloadTarget::Win32X64 => "x86_64-pc-windows",
+            };
+            let asset = manifest.get("platforms")?.get(triple)?.as_object()?;
+            let sha256 = asset.get("sha256").and_then(|v| v.as_str())?.trim().to_ascii_lowercase();
+            let url = asset.get("url").and_then(|v| v.as_str())?.trim().to_string();
+            if sha256.len() != 64 || !url.starts_with("https://static.devin.ai/cli/") {
+                return None;
+            }
+            let mut spec = pinned;
+            spec.version = ver;
+            spec.download_url = url;
+            spec.sha256 = Some(sha256);
+            spec.sha512 = None;
+            Some(spec)
+        }
+        _ => None,
+    }
+}
+
+/// Concurrently checks live upstream latest releases for all installed managed runtimes
+/// and returns a map of `provider_id -> newer_available_version` for any provider that has
+/// an upstream update newer than its currently installed version.
+pub async fn fetch_live_runtime_updates(
+    probes: &BTreeMap<String, ProviderRuntimeProbeState>,
+) -> BTreeMap<String, String> {
+    if cfg!(test) || std::env::var_os("GPUI_OFFLINE_TEST").is_some() {
+        return BTreeMap::new();
+    }
+    let Some(target) = RuntimeDownloadTarget::current() else {
+        return BTreeMap::new();
+    };
+    let mut join_set = tokio::task::JoinSet::new();
+    for (pid, probe) in probes {
+        if !probe.requires_download || probe.phase != RuntimeInstallPhase::Ready {
+            continue;
+        }
+        let installed = match probe.installed_version.clone() {
+            Some(v) if !v.trim().is_empty() => v,
+            _ => continue,
+        };
+        let pid_cl = pid.clone();
+        join_set.spawn(async move {
+            let latest = resolve_latest_runtime_spec(&pid_cl, target).await?;
+            if is_older_version(&installed, &latest.version) {
+                Some((pid_cl, latest.version))
+            } else {
+                None
+            }
+        });
+    }
+    let mut updates = BTreeMap::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Some((pid, ver))) = res {
+            updates.insert(pid, ver);
+        }
+    }
+    updates
+}
+
+/// Downloads, verifies SHA-256 / SHA-512, extracts, and atomically installs a managed provider runtime.
+/// Prefers the latest upstream release when reachable and newer than the pinned lock, falling back to
+/// `native-runtime.lock.json` seamlessly.
 pub async fn download_and_install_provider_runtime<F>(
     data_dir: &Path,
     provider_id: &str,
@@ -942,8 +1552,12 @@ where
 {
     let target = RuntimeDownloadTarget::current()
         .ok_or_else(|| "This platform/architecture is not supported for managed runtime downloads".to_string())?;
-    let spec = resolve_managed_runtime_spec(provider_id, target)
+    let pinned = resolve_managed_runtime_spec(provider_id, target)
         .ok_or_else(|| format!("No downloadable runtime manifest entry for provider '{provider_id}'"))?;
+    let spec = match resolve_latest_runtime_spec(provider_id, target).await {
+        Some(latest) if !is_older_version(&latest.version, &pinned.version) => latest,
+        _ => pinned,
+    };
 
     download_and_install_with_spec(data_dir, &spec, cancel_rx, &mut on_progress).await
 }
@@ -1001,7 +1615,8 @@ where
         .unwrap_or(spec.download_bytes);
     let mut out_file =
         File::create(&part_path).map_err(|e| format!("Failed creating temp download file: {e}"))?;
-    let mut hasher = Sha256::new();
+    let mut hasher256 = Sha256::new();
+    let mut hasher512 = Sha512::new();
     let mut downloaded_bytes = 0u64;
     let mut last_reported_pct: u8 = 0;
 
@@ -1034,7 +1649,8 @@ where
         out_file
             .write_all(&chunk)
             .map_err(|e| format!("Failed writing downloaded bytes: {e}"))?;
-        hasher.update(&chunk);
+        hasher256.update(&chunk);
+        hasher512.update(&chunk);
         downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
         let pct = if total_bytes > 0 {
             ((downloaded_bytes.saturating_mul(100)) / total_bytes).min(99) as u8
@@ -1057,7 +1673,7 @@ where
         .map_err(|e| format!("Failed flushing download file: {e}"))?;
     drop(out_file);
 
-    // Verify SHA-256 digest
+    // Verify SHA-256 / SHA-512 digest
     on_progress(RuntimeDownloadProgress {
         provider_id: spec.provider_id.clone(),
         phase: RuntimeInstallPhase::Verifying,
@@ -1066,11 +1682,21 @@ where
         percent: 99,
     });
     if let Some(ref expected_hex) = spec.sha256 {
-        let actual_hex = hex::encode(hasher.finalize());
+        let actual_hex = hex::encode(hasher256.finalize());
         if !actual_hex.eq_ignore_ascii_case(expected_hex) {
             let _ = fs::remove_file(&part_path);
             return Err(format!(
                 "SHA-256 verification failed for {}: expected {}, got {}",
+                spec.provider_id, expected_hex, actual_hex
+            ));
+        }
+    }
+    if let Some(ref expected_hex) = spec.sha512 {
+        let actual_hex = hex::encode(hasher512.finalize());
+        if !actual_hex.eq_ignore_ascii_case(expected_hex) {
+            let _ = fs::remove_file(&part_path);
+            return Err(format!(
+                "SHA-512 verification failed for {}: expected {}, got {}",
                 spec.provider_id, expected_hex, actual_hex
             ));
         }
@@ -1388,6 +2014,7 @@ mod tests {
             target,
             download_url: format!("http://{addr}/grok-1.0.22"),
             sha256: Some(expected_sha),
+            sha512: None,
             download_bytes: payload.len() as u64,
             installed_bytes: payload.len() as u64,
             executable_name: if target.is_windows() {
@@ -1419,6 +2046,44 @@ mod tests {
         assert!(removed);
         let after = probe_provider_runtime(tmp.path(), "grok");
         assert!(!after.is_managed_copy);
+    }
+
+    #[test]
+    fn reads_openbot_install_record_and_fallback_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("0.169.0");
+        fs::create_dir_all(dir.join("bin")).expect("mkdir");
+        fs::write(
+            dir.join(INSTALL_RECORD_FILE),
+            r#"{"schemaVersion":1,"version":"0.169.0","files":{}}"#,
+        )
+        .expect("write record");
+        assert_eq!(read_version_from_install_dir(&dir), Some("0.169.0".to_string()));
+
+        let fallbacks = provider_fallback_paths("claude", &["claude"], tmp.path());
+        assert!(
+            fallbacks
+                .iter()
+                .any(|p| p.to_string_lossy().contains(".claude") || p.to_string_lossy().contains("WinGet"))
+        );
+
+        let oc_fallbacks = provider_fallback_paths("opencode", &["opencode"], tmp.path());
+        assert!(
+            oc_fallbacks
+                .iter()
+                .any(|p| p.to_string_lossy().contains(".opencode"))
+        );
+
+        // Verify SHA-512 base64 -> hex parser
+        let digest_bytes = Sha512::digest(b"hello-openbot");
+        let integrity = format!(
+            "sha512-{}",
+            base64::engine::general_purpose::STANDARD.encode(digest_bytes)
+        );
+        assert_eq!(
+            parse_npm_sha512_hex(&integrity),
+            Some(hex::encode(digest_bytes))
+        );
     }
 
     #[test]

@@ -114,9 +114,9 @@ pub use runtime_downloads::{
     ProviderModelVisibilityStore, ProviderRuntimeProbeState, RuntimeArchiveFormat,
     RuntimeDownloadProgress, RuntimeDownloadTarget, RuntimeInstallPhase,
     download_and_install_provider_runtime, download_and_install_with_spec,
-    is_managed_runtime_provider, is_older_version, managed_runtimes_root,
-    probe_all_provider_runtimes, probe_provider_runtime, remove_downloaded_provider_runtime,
-    resolve_managed_runtime_spec,
+    fetch_live_runtime_updates, find_provider_cli_executable, is_managed_runtime_provider,
+    is_older_version, managed_runtimes_root, probe_all_provider_runtimes, probe_provider_runtime,
+    remove_downloaded_provider_runtime, resolve_latest_runtime_spec, resolve_managed_runtime_spec,
 };
 pub use skill_mcp_service::{
     ComputerUseDescriptor, InstalledSkillEntry, InstalledSkillsManifest, MCP_OAUTH_PREFERRED_PORT,

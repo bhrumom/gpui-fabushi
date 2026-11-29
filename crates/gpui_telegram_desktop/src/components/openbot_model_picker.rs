@@ -957,10 +957,12 @@ impl OpenBotModelPickerState {
             let cli_subtitle = match icon_key.as_str() {
                 "codex" => detected_cli_version(detected_coding, CodingProviderKind::Codex)
                     .map(|v| format!("{v} (Codex CLI)"))
+                    .or_else(|| sub.display_email().map(str::to_string))
                     .or_else(|| sub.account_id.clone())
                     .unwrap_or_else(|| "Codex CLI".to_string()),
                 "claude" => detected_cli_version(detected_coding, CodingProviderKind::ClaudeCode)
                     .map(|v| format!("{v} (Claude Code)"))
+                    .or_else(|| sub.display_email().map(str::to_string))
                     .or_else(|| sub.account_id.clone())
                     .unwrap_or_else(|| "Claude Code".to_string()),
                 "opencode" => detected_cli_version(detected_coding, CodingProviderKind::OpenCode)
@@ -971,8 +973,9 @@ impl OpenBotModelPickerState {
                     _ => "Vertex ADC".to_string(),
                 },
                 _ => sub
-                    .account_id
-                    .clone()
+                    .display_email()
+                    .map(str::to_string)
+                    .or_else(|| sub.account_id.clone())
                     .or_else(|| sub.plan.clone())
                     .unwrap_or_else(|| sub.kind.clone()),
             };

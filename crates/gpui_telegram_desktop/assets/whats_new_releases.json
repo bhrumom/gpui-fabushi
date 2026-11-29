@@ -1,5 +1,52 @@
 [
   {
+    "version": "2.0.17",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.17",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面焕新 Muse / 苹果短信风格聊天主界面：聊天顶部居中悬浮立体头像与毛玻璃名称胶囊（实时展示思考状态与当前旁聊标签），搭配苹果信息标志性的蓝色发出气泡与中性浅/深色接收气泡。",
+            "头像左侧聊天框边缘新增悬浮旁聊按钮：点击弹出简洁悬浮页，可在「主聊天」与可折叠的「旁聊」列表之间一键切换、搜索、删除或点击 `+` 新建旁聊；旁聊消息独立隔离，发送首条消息自动提炼标题并跨对话记忆。",
+            "点击居中头像弹出悬浮助手资料卡片：不再挤占右侧工作区，精选重组为「头部头像 + 语音通话 / 通知 / 编辑资料快捷按钮 + 概览 / 能力 / 设置」三标签结构，彻底去除冗杂重复项。",
+            "右侧侧边栏全面升级为「+ 新标签页」工作区：默认呈现搜索文件/输入 URL 入口与「打开」功能卡片（新建页面、终端、新建演示文稿、浏览器、文件），顶栏右上角常驻「进入全屏视图（⇧⌘F）」按钮。",
+            "新增标签页全屏视图与三态悬浮 Bot 交互坞：全屏顶部展示助手面包屑与「退出全屏视图」按钮；底部默认悬浮 Bot 输入条，点击向上展开为完整悬浮聊天框，点击收起折叠为右下角圆形消息图标，再次点击即可还原。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "模型与思考强度选择器整体下移至底部消息输入框内，顶部聊天栏移除冗余的模型按钮与新建话题入口，并支持自下向上展开模型选择弹窗。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Redesigned the chat stage in Muse / Apple Messages style: centered floating prominent avatar with a frosted name pill (showing live thinking status and active side-chat badge) paired with signature iMessage blue outgoing bubbles and neutral incoming bubbles.",
+            "Added a floating Side Chats drawer button on the top-left edge beside the avatar: switch between Main Chat and collapsible Side Chats, search, delete, or create new side chats via `+` with isolated transcripts, auto-titling from the first message, and per-chat persistence.",
+            "Clicking the centered avatar now opens a floating Assistant Profile Card right beneath the avatar instead of taking over the right sidebar, streamlined into Hero + 3 quick actions + 3 clean tabs (Overview / Capabilities / Settings) with all redundant rows removed.",
+            "Right sidebar now opens as a \"+ New Tab\" workspace with a live file/URL search bar, an \"Open\" launcher grid (New Page, Terminal, New Presentation, Browser, Files), and an always-visible \"Enter full view (⇧⌘F)\" button in the top-right header.",
+            "Added Fullscreen Tab View with a 3-state Floating Bot Dock: top breadcrumb + \"Exit full view\" pill, bottom floating Bot composer bar that expands upward into a live floating chat panel on click, and minimizes to a bottom-right circular message icon."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Moved the Model & Thinking Effort selector directly into the bottom message composer bar (opening upward) and removed the redundant model selector and new-thread button from the top chat header."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.0.16",
     "date": "2026-11-29",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.16",

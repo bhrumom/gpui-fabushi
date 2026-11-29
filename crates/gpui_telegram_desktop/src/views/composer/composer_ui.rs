@@ -33,6 +33,37 @@ pub enum ComposerBarAction {
     // Additive M3 OpenBot tri-state ComposerSendControl actions (UI-F12)
     StopActiveTurn,
     StartLiveVoice,
+    // Inline composer model selector pill actions
+    ToggleModelPicker,
+    OpenAiProvidersSettings,
+}
+
+/// Compact inline model + reasoning effort selector props rendered inside the composer input pill.
+#[derive(Debug, Clone, Copy)]
+pub struct ComposerModelSelectorInfo<'a> {
+    pub visible: bool,
+    pub model_label: &'a str,
+    pub thinking_effort: &'a str,
+    pub provider_connected: bool,
+    pub picker_open: bool,
+}
+
+fn compact_composer_model_label(raw: &str, provider_connected: bool, lang_id: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return if provider_connected {
+            tr_str(lang_id, "选择模型", "Model").to_string()
+        } else {
+            tr_str(lang_id, "配置模型", "Connect AI").to_string()
+        };
+    }
+    let short = trimmed
+        .rsplit('/')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    short.to_string()
 }
 
 pub fn render_composer_context_banner<V: 'static>(
@@ -661,6 +692,57 @@ pub fn render_text_input_strip_openbot<V: 'static>(
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, ComposerBarAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
+    render_text_input_strip_openbot_with_model(
+        text,
+        cursor,
+        selection,
+        preedit,
+        is_focused,
+        is_editing,
+        has_attachments,
+        is_formatting_open,
+        is_emoji_open,
+        has_bot_keyboard,
+        is_bot_keyboard_open,
+        is_agent_busy,
+        content_height,
+        overflow_scroll,
+        bot_menu_view,
+        placeholder_override,
+        send_disabled,
+        None,
+        palette,
+        lang_id,
+        cx,
+        on_action,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_text_input_strip_openbot_with_model<V: 'static>(
+    text: &str,
+    cursor: usize,
+    selection: Option<(usize, usize)>,
+    preedit: Option<&str>,
+    is_focused: bool,
+    is_editing: bool,
+    has_attachments: bool,
+    is_formatting_open: bool,
+    is_emoji_open: bool,
+    has_bot_keyboard: bool,
+    is_bot_keyboard_open: bool,
+    is_agent_busy: bool,
+    content_height: Pixels,
+    overflow_scroll: bool,
+    bot_menu_view: Option<AnyElement>,
+    placeholder_override: Option<&str>,
+    send_disabled: bool,
+    model_selector: Option<ComposerModelSelectorInfo<'_>>,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, ComposerBarAction, &mut Context<V>) + Clone + 'static,
+) -> AnyElement {
     let is_empty = text.is_empty() && preedit.map_or(true, |p| p.is_empty());
     let show_send = (!is_empty || is_editing || has_attachments) && !send_disabled;
     let a_att = on_action.clone();
@@ -672,6 +754,7 @@ pub fn render_text_input_strip_openbot<V: 'static>(
     let a_sopt = on_action.clone();
     let a_stop = on_action.clone();
     let a_live_voice = on_action.clone();
+    let a_model = on_action.clone();
     let a_mic = on_action;
 
     let cur = clamp_char_boundary(text, cursor);
@@ -942,11 +1025,101 @@ pub fn render_text_input_strip_openbot<V: 'static>(
         };
 
         let _ = (a_fmt, a_emo, is_formatting_open, is_emoji_open);
+        let model_pill_el: Option<AnyElement> = model_selector.filter(|m| m.visible).map(|m| {
+            let label = compact_composer_model_label(m.model_label, m.provider_connected, lang_id);
+            let effort = crate::views::stage::stage_bars::format_thinking_effort_pill(
+                m.thinking_effort,
+                lang_id,
+            );
+            let bg_norm: Rgba = if m.picker_open {
+                ob.bg_control_active()
+            } else {
+                Rgba::default()
+            };
+            let bg_hov = if m.picker_open {
+                ob.bg_control_active()
+            } else {
+                hover_bg
+            };
+            let a_m = a_model.clone();
+            let unconnected = !m.provider_connected && m.model_label.trim().is_empty();
+            div()
+                .id("cmp-model-picker-btn")
+                .h(px(28.0))
+                .px(px(8.0))
+                .rounded_full()
+                .cursor_pointer()
+                .bg(bg_norm)
+                .hover(move |s| s.bg(bg_hov))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .flex_shrink_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if unconnected {
+                            a_m(this, ComposerBarAction::OpenAiProvidersSettings, cx);
+                        } else {
+                            a_m(this, ComposerBarAction::ToggleModelPicker, cx);
+                        }
+                    }),
+                )
+                .child(openbot_stage_icon(
+                    OpenBotStageIcon::Sparkles,
+                    12.5,
+                    if m.picker_open || !unconnected {
+                        ob.text_secondary()
+                    } else {
+                        ob.text_dim()
+                    },
+                ))
+                .child(
+                    div()
+                        .max_w(px(138.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if m.picker_open {
+                            ob.text_primary()
+                        } else {
+                            ob.text_secondary()
+                        })
+                        .child(label),
+                )
+                .when_some(effort, |el, eff| {
+                    el.child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(ob.bg_control())
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_muted())
+                            .child(eff),
+                    )
+                })
+                .child(openbot_stage_icon(
+                    if m.picker_open {
+                        OpenBotStageIcon::ChevronUp
+                    } else {
+                        OpenBotStageIcon::ChevronDown
+                    },
+                    11.0,
+                    ob.text_dim(),
+                ))
+                .into_any_element()
+        });
         let right_cluster = div()
             .flex()
             .items_center()
             .gap(px(4.0))
             .flex_shrink_0()
+            .when_some(model_pill_el, |cluster, pill| cluster.child(pill))
             .when(has_bot_keyboard, |cluster| {
                 cluster.child(
                     div()
@@ -1064,6 +1237,7 @@ pub fn render_text_input_strip_openbot<V: 'static>(
             .into_any_element();
     }
 
+    let _ = (&model_selector, &a_model);
     let scaled_content_h = px(palette.scaled_px(raw_content_h));
     let input_border_hex = if is_focused {
         palette.accent

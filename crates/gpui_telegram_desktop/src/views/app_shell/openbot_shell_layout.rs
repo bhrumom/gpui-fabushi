@@ -990,7 +990,7 @@ pub fn evaluate_headless_shell_layout_suite() -> HeadlessShellLayoutAudit {
                 || !row_l.min_w_0
                 || !row_l.preview_truncated,
             d7_flat_2d_bot_default: av_resolved.style != AvatarStyle::Plush,
-            d8_blue_bubble_or_raw_json_wall: td_dark.msg_out_bg != 0x242424
+            d8_blue_bubble_or_raw_json_wall: td_dark.msg_out_bg != 0x0A84FF
                 || extract_structured_error_payload(raw_err).is_none(),
             d9_two_row_composer_chip_strip: cmp_l.idle_row_count != 1
                 || (cmp_l.height_px - 48.0).abs() > f32::EPSILON

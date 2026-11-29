@@ -837,8 +837,9 @@ fn m1_ui_f01_openbot_tokens_typed_accessors_oklab_and_chrome_sync() {
     assert_eq!(ob_dark.stage_bg, 0x1A1A1A);
     assert_eq!(ob_dark.dialogs_active_bg, 0x212121);
     assert_eq!(ob_dark.dialogs_hover_bg, 0x242424);
-    assert_eq!(ob_dark.msg_in_bg, 0x212121);
-    assert_eq!(ob_dark.msg_out_bg, 0x242424);
+    assert_eq!(ob_dark.msg_in_bg, 0x242426);
+    assert_eq!(ob_dark.msg_out_bg, 0x0A84FF);
+    assert_eq!(ob_dark.msg_out_fg, 0xFFFFFF);
     assert_eq!(ob_dark.border_fg, 0x262626);
     assert_eq!(ob_dark.unread_badge_bg, 0x705083);
     assert_eq!(ob_dark.unread_badge_fg, 0xF6EFE2);
@@ -856,9 +857,9 @@ fn m1_ui_f01_openbot_tokens_typed_accessors_oklab_and_chrome_sync() {
     assert_eq!(ob_light.window_bg, 0xE8E8EB);
     assert_eq!(ob_light.dialogs_bg, 0xF5F5F6);
     assert_eq!(ob_light.dialogs_active_bg, 0xE8E8EB);
-    assert_eq!(ob_light.msg_in_bg, 0xFFFFFF);
-    assert_eq!(ob_light.msg_out_bg, 0xFCFCFC);
-    assert_eq!(ob_light.msg_out_fg, 0x141414);
+    assert_eq!(ob_light.msg_in_bg, 0xE9E9EB);
+    assert_eq!(ob_light.msg_out_bg, 0x007AFF);
+    assert_eq!(ob_light.msg_out_fg, 0xFFFFFF);
     assert_ne!(ob_light.dialogs_active_bg, 0x1680F3);
     assert_eq!(ob_light.with_openbot_chrome(), ob_light);
 

@@ -18,8 +18,8 @@ use crate::theme::TdesktopThemePalette;
 use crate::views::composer::attachments_drawer::ComposerAttachMiniApp;
 use crate::views::composer::bot_keyboard::BotKeyboardButton;
 use crate::views::composer::composer_ui::{
-    render_composer_context_banner, render_text_input_strip_openbot,
-    render_voice_recording_strip, ComposerBarAction,
+    render_composer_context_banner, render_text_input_strip_openbot_with_model,
+    render_voice_recording_strip, ComposerBarAction, ComposerModelSelectorInfo,
 };
 use crate::views::composer::editor_state::ComposerEditorState;
 use crate::views::composer::field_autocomplete::MentionRow;
@@ -247,6 +247,15 @@ pub struct CanonicalComposer {
     pub pending_openbot_add_action: Option<ComposerOpenBotAddAction>,
     pub pending_stop_active_turn: bool,
     pub pending_live_voice_start: bool,
+    // Inline model selector + Muse side-chat placeholder state
+    pub model_selector_visible: bool,
+    pub active_model_label: String,
+    pub active_thinking_effort: String,
+    pub provider_connected: bool,
+    pub model_picker_open: bool,
+    pub pending_toggle_model_picker: bool,
+    pub pending_open_ai_providers_settings: bool,
+    pub side_chat_title_placeholder: Option<String>,
 }
 
 impl CanonicalComposer {
@@ -319,11 +328,48 @@ impl CanonicalComposer {
             pending_openbot_add_action: None,
             pending_stop_active_turn: false,
             pending_live_voice_start: false,
+            model_selector_visible: false,
+            active_model_label: String::new(),
+            active_thinking_effort: String::new(),
+            provider_connected: false,
+            model_picker_open: false,
+            pending_toggle_model_picker: false,
+            pending_open_ai_providers_settings: false,
+            side_chat_title_placeholder: None,
         }
     }
 
     pub fn set_agent_busy(&mut self, busy: bool) {
         self.is_agent_busy = busy;
+    }
+
+    pub fn sync_model_selector(
+        &mut self,
+        visible: bool,
+        model_label: impl Into<String>,
+        thinking_effort: impl Into<String>,
+        provider_connected: bool,
+        picker_open: bool,
+    ) {
+        self.model_selector_visible = visible;
+        self.active_model_label = model_label.into();
+        self.active_thinking_effort = thinking_effort.into();
+        self.provider_connected = provider_connected;
+        self.model_picker_open = picker_open;
+    }
+
+    pub fn set_side_chat_placeholder(&mut self, side_chat_title: Option<String>) {
+        self.side_chat_title_placeholder = side_chat_title
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    pub fn take_toggle_model_picker(&mut self) -> bool {
+        std::mem::take(&mut self.pending_toggle_model_picker)
+    }
+
+    pub fn take_open_ai_providers_settings(&mut self) -> bool {
+        std::mem::take(&mut self.pending_open_ai_providers_settings)
     }
 
     pub fn take_openbot_add_action(&mut self) -> Option<ComposerOpenBotAddAction> {
@@ -1111,11 +1157,28 @@ impl Render for CanonicalComposer {
                 } else {
                     None
                 };
+                let side_chat_ph = self.side_chat_title_placeholder.as_deref().map(|t| {
+                    if self.lang_id.starts_with("zh") {
+                        format!("在 {t} 中发送消息…")
+                    } else {
+                        format!("Message in {t}…")
+                    }
+                });
                 let effective_placeholder = self
                     .compose_placeholder_override
                     .as_deref()
+                    .or(side_chat_ph.as_deref())
                     .or(self.bot_keyboard.placeholder.as_deref());
-                render_text_input_strip_openbot(
+                let model_selector_info = (!self.is_compose_isolated
+                    && self.model_selector_visible)
+                    .then_some(ComposerModelSelectorInfo {
+                        visible: true,
+                        model_label: &self.active_model_label,
+                        thinking_effort: &self.active_thinking_effort,
+                        provider_connected: self.provider_connected,
+                        picker_open: self.model_picker_open,
+                    });
+                render_text_input_strip_openbot_with_model(
                     &text,
                     cursor,
                     selection,
@@ -1133,6 +1196,7 @@ impl Render for CanonicalComposer {
                     bot_menu_view,
                     effective_placeholder,
                     self.compose_send_disabled,
+                    model_selector_info,
                     &self.palette,
                     &self.lang_id,
                     cx,

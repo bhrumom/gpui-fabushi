@@ -244,15 +244,39 @@ impl AppShell {
             .filter(|s| !s.is_empty())
             .unwrap_or_default();
 
-        self.stage.update(cx, |st, st_cx| {
-            st.sync_model_picker_context(
-                &catalog,
-                bot_override_model,
-                thinking_effort,
-                can_override_bot_model,
-                can_edit_thinking_effort,
+        let (cmp_visible, cmp_model, cmp_effort, cmp_connected, cmp_open) =
+            self.stage.update(cx, |st, st_cx| {
+                st.sync_model_picker_context(
+                    &catalog,
+                    bot_override_model,
+                    thinking_effort,
+                    can_override_bot_model,
+                    can_edit_thinking_effort,
+                );
+                let visible = (st.is_bot_chat || st.active_fabushi_bot.is_some())
+                    && !st.is_group_chat;
+                let connected = !st.model_needs_provider_selection
+                    && (!st.available_models.is_empty()
+                        || !st.active_model_label.trim().is_empty());
+                let res = (
+                    visible,
+                    st.active_model_label.clone(),
+                    st.active_thinking_effort.clone(),
+                    connected,
+                    st.model_picker_open,
+                );
+                st_cx.notify();
+                res
+            });
+        self.composer.update(cx, |c, ccx| {
+            c.sync_model_selector(
+                cmp_visible,
+                cmp_model,
+                cmp_effort,
+                cmp_connected,
+                cmp_open,
             );
-            st_cx.notify();
+            ccx.notify();
         });
     }
 

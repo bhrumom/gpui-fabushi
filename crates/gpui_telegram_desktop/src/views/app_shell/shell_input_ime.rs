@@ -50,6 +50,9 @@ pub(crate) enum ShellInputTarget {
     SidebarSearch,
     StageSearch,
     StageModelPickerSearch,
+    StageSideChatsSearch,
+    SidePanelNewTabSearch,
+    SidePanelCustomTabEditor,
     Composer,
     Absorbed,
 }
@@ -321,8 +324,23 @@ impl AppShell {
             if st.model_picker_open && st.model_picker.search_focused {
                 return ShellInputTarget::StageModelPickerSearch;
             }
+            if st.side_chats_popover_open && st.side_chats_search_focused {
+                return ShellInputTarget::StageSideChatsSearch;
+            }
             if st.search_open {
                 return ShellInputTarget::StageSearch;
+            }
+        }
+        if self.bot_fusion.side_panel.state.open {
+            if self.bot_fusion.side_panel.is_on_new_tab()
+                && self.bot_fusion.side_panel.new_tab_search_focused
+            {
+                return ShellInputTarget::SidePanelNewTabSearch;
+            }
+            if self.bot_fusion.side_panel.active_custom_tab_id.is_some()
+                && self.bot_fusion.side_panel.custom_tab_editor_focused
+            {
+                return ShellInputTarget::SidePanelCustomTabEditor;
             }
         }
         if self.should_hide_composer(cx) {
@@ -784,6 +802,36 @@ impl AppShell {
                 self.stage.read(cx).model_picker.search_query.clone(),
                 pre(),
             ),
+            ShellInputTarget::StageSideChatsSearch => (
+                self.stage.read(cx).side_chats_search_query.clone(),
+                pre(),
+            ),
+            ShellInputTarget::SidePanelNewTabSearch => (
+                self.bot_fusion.side_panel.new_tab_search_query.clone(),
+                pre(),
+            ),
+            ShellInputTarget::SidePanelCustomTabEditor => {
+                let txt = self
+                    .bot_fusion
+                    .side_panel
+                    .active_custom_tab()
+                    .map(|t| match t.kind {
+                        crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page => {
+                            t.body.clone()
+                        }
+                        crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Terminal => {
+                            t.terminal_input.clone()
+                        }
+                        crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Presentation => {
+                            t.slides
+                                .get(t.active_slide_idx)
+                                .map(|(_, body)| body.clone())
+                                .unwrap_or_default()
+                        }
+                    })
+                    .unwrap_or_default();
+                (txt, pre())
+            }
             ShellInputTarget::Composer => {
                 let c = self.composer.read(cx);
                 (
@@ -951,6 +999,33 @@ impl AppShell {
                     st.model_picker.search_query.clear();
                     stcx.notify();
                 });
+            }
+            ShellInputTarget::StageSideChatsSearch => {
+                self.stage.update(cx, |st, stcx| {
+                    st.side_chats_search_query.clear();
+                    stcx.notify();
+                });
+            }
+            ShellInputTarget::SidePanelNewTabSearch => {
+                self.bot_fusion.side_panel.new_tab_search_query.clear();
+            }
+            ShellInputTarget::SidePanelCustomTabEditor => {
+                if let Some(tab) = self.bot_fusion.side_panel.active_custom_tab_mut() {
+                    match tab.kind {
+                        crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page => {
+                            tab.body.clear();
+                        }
+                        crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Terminal => {
+                            tab.terminal_input.clear();
+                        }
+                        crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Presentation => {
+                            let idx = tab.active_slide_idx;
+                            if let Some((_, body)) = tab.slides.get_mut(idx) {
+                                body.clear();
+                            }
+                        }
+                    }
+                }
             }
             ShellInputTarget::Composer => {
                 self.composer.update(cx, |c, ccx| {
@@ -1217,6 +1292,43 @@ impl AppShell {
                         st.model_picker.search_query.push_str(&clean);
                         stcx.notify();
                     });
+                }
+            }
+            ShellInputTarget::StageSideChatsSearch => {
+                if !clean.is_empty() {
+                    self.stage.update(cx, |st, stcx| {
+                        st.side_chats_search_query.push_str(&clean);
+                        stcx.notify();
+                    });
+                }
+            }
+            ShellInputTarget::SidePanelNewTabSearch => {
+                if !clean.is_empty() {
+                    self.bot_fusion.side_panel.new_tab_search_query.push_str(&clean);
+                }
+            }
+            ShellInputTarget::SidePanelCustomTabEditor => {
+                if let Some(tab) = self.bot_fusion.side_panel.active_custom_tab_mut() {
+                    match tab.kind {
+                        crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page => {
+                            if !clean_multiline.is_empty() {
+                                tab.body.push_str(&clean_multiline);
+                            }
+                        }
+                        crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Terminal => {
+                            if !clean.is_empty() {
+                                tab.terminal_input.push_str(&clean);
+                            }
+                        }
+                        crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Presentation => {
+                            if !clean_multiline.is_empty() {
+                                let idx = tab.active_slide_idx;
+                                if let Some((_, body)) = tab.slides.get_mut(idx) {
+                                    body.push_str(&clean_multiline);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             ShellInputTarget::Composer => {
@@ -1790,9 +1902,22 @@ impl AppShell {
             });
             return true;
         }
-        if self.stage.read(cx).model_picker_open {
+        if self.stage.read(cx).side_chats_popover_open {
             self.clear_all_ime_preedits(cx);
             self.stage.update(cx, |st, stcx| {
+                st.side_chats_popover_open = false;
+                st.side_chats_search_focused = false;
+                stcx.notify();
+            });
+            return true;
+        }
+        if self.stage.read(cx).profile_popover_open {
+            self.set_floating_profile_card_open(false, cx);
+            return true;
+        }
+        if self.stage.read(cx).model_picker_open {
+            self.clear_all_ime_preedits(cx);
+            let now_open = self.stage.update(cx, |st, stcx| {
                 if st.model_picker.effort_menu_open {
                     st.model_picker.effort_menu_open = false;
                 } else if !st.model_picker.search_query.is_empty() {
@@ -1803,6 +1928,11 @@ impl AppShell {
                     st.model_picker.effort_menu_open = false;
                 }
                 stcx.notify();
+                st.model_picker_open
+            });
+            self.composer.update(cx, |c, ccx| {
+                c.model_picker_open = now_open;
+                ccx.notify();
             });
             return true;
         }
@@ -1830,7 +1960,11 @@ impl AppShell {
             return true;
         }
         if self.inspector.read(cx).is_open {
-            self.set_inspector_open(false, cx);
+            if self.inspector.read(cx).floating_card_mode {
+                self.set_floating_profile_card_open(false, cx);
+            } else {
+                self.set_inspector_open(false, cx);
+            }
             return true;
         }
         if self.stage.read(cx).search_open {
@@ -2800,6 +2934,107 @@ impl AppShell {
                 }
                 _ => false,
             },
+            ShellInputTarget::StageSideChatsSearch => match key {
+                "backspace" => {
+                    if self.ime.ime_preedit.take().is_none() {
+                        self.stage.update(cx, |st, stcx| {
+                            backspace_string(&mut st.side_chats_search_query, is_alt);
+                            stcx.notify();
+                        });
+                    }
+                    cx.notify();
+                    true
+                }
+                "enter" => {
+                    if !(self.take_ime_preedit_commit(cx) || self.ime.take_just_committed()) {
+                        self.stage.update(cx, |st, stcx| {
+                            let q = st.side_chats_search_query.trim().to_ascii_lowercase();
+                            if let Some((tid, _)) = st
+                                .thread_tabs
+                                .iter()
+                                .find(|(_, lbl)| q.is_empty() || lbl.to_ascii_lowercase().contains(&q))
+                                .cloned()
+                            {
+                                st.select_thread_with_messages(Some(tid));
+                                st.side_chats_popover_open = false;
+                                st.side_chats_search_focused = false;
+                            }
+                            stcx.notify();
+                        });
+                    }
+                    cx.notify();
+                    true
+                }
+                _ => false,
+            },
+            ShellInputTarget::SidePanelNewTabSearch => match key {
+                "backspace" => {
+                    if self.ime.ime_preedit.take().is_none() {
+                        backspace_string(&mut self.bot_fusion.side_panel.new_tab_search_query, is_alt);
+                    }
+                    cx.notify();
+                    true
+                }
+                "enter" => {
+                    if !(self.take_ime_preedit_commit(cx) || self.ime.take_just_committed()) {
+                        self.submit_side_panel_new_tab_search(cx);
+                    }
+                    cx.notify();
+                    true
+                }
+                _ => false,
+            },
+            ShellInputTarget::SidePanelCustomTabEditor => match key {
+                "backspace" => {
+                    if self.ime.ime_preedit.take().is_none() {
+                        if let Some(tab) = self.bot_fusion.side_panel.active_custom_tab_mut() {
+                            match tab.kind {
+                                crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page => {
+                                    backspace_string(&mut tab.body, is_alt);
+                                }
+                                crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Terminal => {
+                                    backspace_string(&mut tab.terminal_input, is_alt);
+                                }
+                                crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Presentation => {
+                                    let idx = tab.active_slide_idx;
+                                    if let Some((_, body)) = tab.slides.get_mut(idx) {
+                                        backspace_string(body, is_alt);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                    true
+                }
+                "enter" => {
+                    if !(self.take_ime_preedit_commit(cx) || self.ime.take_just_committed()) {
+                        let kind = self.bot_fusion.side_panel.active_custom_tab().map(|t| t.kind);
+                        match kind {
+                            Some(crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Terminal) => {
+                                self.run_side_panel_terminal_command(cx);
+                            }
+                            Some(crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page) => {
+                                if let Some(tab) = self.bot_fusion.side_panel.active_custom_tab_mut() {
+                                    tab.body.push('\n');
+                                }
+                            }
+                            Some(crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Presentation) => {
+                                if let Some(tab) = self.bot_fusion.side_panel.active_custom_tab_mut() {
+                                    let idx = tab.active_slide_idx;
+                                    if let Some((_, body)) = tab.slides.get_mut(idx) {
+                                        body.push('\n');
+                                    }
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    cx.notify();
+                    true
+                }
+                _ => false,
+            },
             ShellInputTarget::Composer => {
                 if key == "enter" && self.ime.take_just_committed() {
                     self.composer.update(cx, |c, ccx| {
@@ -3153,7 +3388,10 @@ impl AppShell {
             | ShellInputTarget::AppleCompose
             | ShellInputTarget::SidebarSearch
             | ShellInputTarget::StageSearch
-            | ShellInputTarget::StageModelPickerSearch => {
+            | ShellInputTarget::StageModelPickerSearch
+            | ShellInputTarget::StageSideChatsSearch
+            | ShellInputTarget::SidePanelNewTabSearch
+            | ShellInputTarget::SidePanelCustomTabEditor => {
                 self.ime.ime_preedit = Some(new_text.to_string());
                 self.ime.clear_commit_fence();
             }
@@ -3321,7 +3559,11 @@ impl EntityInputHandler for AppShell {
                 let caret_y = element_bounds.origin.y + element_bounds.size.height - px(52.0);
                 Some(Bounds::new(point(caret_x, caret_y), size(px(2.0), px(18.0))))
             }
-            ShellInputTarget::StageSearch | ShellInputTarget::StageModelPickerSearch => {
+            ShellInputTarget::StageSearch
+            | ShellInputTarget::StageModelPickerSearch
+            | ShellInputTarget::StageSideChatsSearch
+            | ShellInputTarget::SidePanelNewTabSearch
+            | ShellInputTarget::SidePanelCustomTabEditor => {
                 let apple_w = self.apple_sidebar.read(cx).effective_width();
                 let sb_w = self.sidebar.read(cx).effective_width();
                 let caret_x = element_bounds.origin.x

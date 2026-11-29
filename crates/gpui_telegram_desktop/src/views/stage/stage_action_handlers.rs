@@ -392,14 +392,19 @@ impl ConversationStage {
                 self.more_menu_open = false;
                 self.pinned_popover_open = false;
                 self.model_picker_open = false;
+                self.side_chats_popover_open = false;
+                self.side_chats_search_focused = false;
+                self.profile_popover_open = false;
                 self.thread_tab_menu_id = None;
                 self.pending_stage_action =
                     Some(crate::views::conversation_stage::StageAction::NewThread);
             }
             TopBarUiAction::SelectThread(thread_id) => {
-                self.active_thread_id = thread_id;
+                self.select_thread_with_messages(thread_id);
                 self.pinned_popover_open = false;
                 self.model_picker_open = false;
+                self.side_chats_popover_open = false;
+                self.side_chats_search_focused = false;
                 self.thread_tab_menu_id = None;
             }
             TopBarUiAction::DeleteThread(thread_id) => {
@@ -652,6 +657,49 @@ impl ConversationStage {
                 self.toggle_pin_message(msg_id);
                 self.sync_pinned_tracker();
                 self.pending_pin_toggle = Some((msg_id, false));
+            }
+            TopBarUiAction::ToggleSideChatsPopover => {
+                self.more_menu_open = false;
+                self.pinned_popover_open = false;
+                self.model_picker_open = false;
+                self.profile_popover_open = false;
+                self.side_chats_popover_open = !self.side_chats_popover_open;
+                if !self.side_chats_popover_open {
+                    self.side_chats_search_focused = false;
+                }
+            }
+            TopBarUiAction::DismissSideChatsPopover => {
+                self.side_chats_popover_open = false;
+                self.side_chats_search_focused = false;
+            }
+            TopBarUiAction::ToggleSideChatsSection => {
+                self.side_chats_collapsed = !self.side_chats_collapsed;
+            }
+            TopBarUiAction::FocusSideChatsSearch => {
+                self.side_chats_search_focused = true;
+            }
+            TopBarUiAction::ClearSideChatsSearch => {
+                self.side_chats_search_query.clear();
+                self.side_chats_search_focused = true;
+            }
+            TopBarUiAction::ToggleProfilePopover => {
+                self.more_menu_open = false;
+                self.pinned_popover_open = false;
+                self.model_picker_open = false;
+                self.side_chats_popover_open = false;
+                self.side_chats_search_focused = false;
+                self.profile_popover_open = !self.profile_popover_open;
+                self.pending_stage_action = Some(
+                    crate::views::conversation_stage::StageAction::ToggleProfilePopover(
+                        self.profile_popover_open,
+                    ),
+                );
+            }
+            TopBarUiAction::DismissProfilePopover => {
+                self.profile_popover_open = false;
+                self.pending_stage_action = Some(
+                    crate::views::conversation_stage::StageAction::ToggleProfilePopover(false),
+                );
             }
         }
     }

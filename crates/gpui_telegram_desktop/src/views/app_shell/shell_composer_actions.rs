@@ -1268,13 +1268,32 @@ impl AppShell {
             );
         }
 
-        let (ob_add_action, stop_turn, start_live_voice) = self.composer.update(cx, |c, _| {
-            (
-                c.take_openbot_add_action(),
-                c.take_stop_active_turn(),
-                c.take_live_voice_start(),
-            )
-        });
+        let (ob_add_action, stop_turn, start_live_voice, toggle_model_picker, open_ai_providers) =
+            self.composer.update(cx, |c, _| {
+                (
+                    c.take_openbot_add_action(),
+                    c.take_stop_active_turn(),
+                    c.take_live_voice_start(),
+                    c.take_toggle_model_picker(),
+                    c.take_open_ai_providers_settings(),
+                )
+            });
+        if toggle_model_picker {
+            let now_open = self.stage.update(cx, |st, scx| {
+                st.handle_topbar_action(
+                    crate::views::stage::stage_bars::TopBarUiAction::ToggleModelPicker,
+                    scx,
+                );
+                st.model_picker_open
+            });
+            self.composer.update(cx, |c, ccx| {
+                c.model_picker_open = now_open;
+                ccx.notify();
+            });
+        }
+        if open_ai_providers {
+            self.open_ai_providers_settings(cx);
+        }
         if stop_turn {
             let active_chat_id = self.stage.read(cx).active_chat_id;
             self.stage.update(cx, |st, scx| {

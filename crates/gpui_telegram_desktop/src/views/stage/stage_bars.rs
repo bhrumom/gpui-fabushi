@@ -77,6 +77,13 @@ pub enum TopBarUiAction {
     TogglePinnedMessagesPopover,
     JumpPinnedMessage(u64),
     UnpinMessage(u64),
+    ToggleSideChatsPopover,
+    DismissSideChatsPopover,
+    ToggleSideChatsSection,
+    FocusSideChatsSearch,
+    ClearSideChatsSearch,
+    ToggleProfilePopover,
+    DismissProfilePopover,
 }
 
 fn format_ttl_badge(ttl_seconds: u32, lang_id: &str) -> String {
@@ -1740,17 +1747,10 @@ pub fn compute_openbot_header_layout(
     };
     let tab_disabled_by_motion_or_glass = props.reduced_motion || props.window_glass;
     let tab_shape_visible = has_chat && props.external_hosted && !props.window_glass;
-    let model_picker_visible = has_chat && is_bot && !is_group;
+    // Model selector moved into the Composer input bar; Side chats & new-topic moved into floating drawer.
+    let model_picker_visible = false;
     let min_title_w = if has_chat { 96.0 } else { 0.0 };
-    let model_picker_w = if model_picker_visible {
-        match model_picker_fit_mode {
-            HeaderModelPickerFitMode::Full => 136.0,
-            HeaderModelPickerFitMode::Name => 88.0,
-            HeaderModelPickerFitMode::Icon => 32.0,
-        }
-    } else {
-        0.0
-    };
+    let model_picker_w = 0.0;
     let actions_w = if !has_chat {
         28.0
     } else if props.right_panel_slot_open {
@@ -1789,7 +1789,7 @@ pub fn compute_openbot_header_layout(
         title_disabled: is_group && props.is_archived,
         title_subtitle_visible: !props.subtitle.trim().is_empty() && avail_w >= 720.0,
         title_click_target_pane,
-        new_thread_btn_visible: has_chat && is_bot && !is_group,
+        new_thread_btn_visible: false,
         thread_tabs_count: if has_chat {
             1 + props.thread_tabs.len()
         } else {
@@ -1892,6 +1892,120 @@ pub fn render_openbot_conversation_header<V: 'static>(
                 el.border_b_1().border_color(tab_border)
             })
             .window_control_area(WindowControlArea::Drag)
+            .into_any_element();
+    }
+
+    if props.external_hosted {
+        let mut right_actions = div()
+            .id("conversation-header-actions")
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(4.0));
+        if props.pinned_count > 0 || props.pinned_popover_open {
+            let a_pin = on_action.clone();
+            let pin_hover = ob.hover();
+            let pin_active_bg = ob.bg_control_active();
+            right_actions = right_actions.child(
+                div()
+                    .id("hdr-pinned-btn")
+                    .relative()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .flex_shrink_0()
+                    .rounded(px(6.0))
+                    .when(props.pinned_popover_open, |el| el.bg(pin_active_bg))
+                    .hover(move |s| s.bg(pin_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            a_pin(this, TopBarUiAction::TogglePinnedMessagesPopover, cx);
+                        }),
+                    )
+                    .child(openbot_stage_icon(
+                        OpenBotStageIcon::Pin,
+                        14.0,
+                        if props.pinned_popover_open || props.pinned_count > 0 {
+                            ob.text_primary()
+                        } else {
+                            ob.text_muted()
+                        },
+                    ))
+                    .when(props.pinned_count > 0, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(4.0))
+                                .right(px(4.0))
+                                .w(px(5.0))
+                                .h(px(5.0))
+                                .rounded_full()
+                                .bg(ob.accent()),
+                        )
+                    }),
+            );
+        }
+        let a_search = on_action.clone();
+        right_actions = right_actions.child(openbot_header_icon_btn(
+            "tb-search",
+            OpenBotStageIcon::Search,
+            props.search_open,
+            palette,
+            cx,
+            move |this, cx| a_search(this, TopBarUiAction::ToggleSearch, cx),
+        ));
+        let a_more = on_action.clone();
+        right_actions = right_actions.child(openbot_header_icon_btn(
+            "tb-more",
+            OpenBotStageIcon::MoreHorizontal,
+            props.more_menu_open,
+            palette,
+            cx,
+            move |this, cx| a_more(this, TopBarUiAction::ToggleTopMoreMenu, cx),
+        ));
+        if !props.right_panel_slot_open {
+            let a_side = on_action.clone();
+            right_actions = right_actions
+                .child(
+                    div()
+                        .w(px(1.0))
+                        .h(px(18.0))
+                        .mx(px(2.0))
+                        .bg(ob.border_hairline()),
+                )
+                .child(openbot_header_icon_btn(
+                    "hdr-side-panel-toggle",
+                    OpenBotStageIcon::PanelRight,
+                    props.side_panel_open,
+                    palette,
+                    cx,
+                    move |this, cx| a_side(this, TopBarUiAction::ToggleSidePanel, cx),
+                ));
+        }
+
+        return div()
+            .id("openbot-conversation-header")
+            .h(px(layout.height_px))
+            .w_full()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .px(px(8.0))
+            .bg(frame_bg)
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(right_actions)
             .into_any_element();
     }
 
@@ -3019,8 +3133,8 @@ pub fn render_openbot_model_picker_popover<V: 'static>(
     let card = div()
         .id("openbot-model-picker-popover")
         .absolute()
-        .top(px(8.0))
-        .right(px(64.0))
+        .bottom(px(10.0))
+        .right(px(20.0))
         .child(render_openbot_provider_model_picker_card(
             "stage-model",
             &effective_state,
@@ -3049,3 +3163,769 @@ pub fn render_openbot_model_picker_popover<V: 'static>(
         .child(deferred(card).with_priority(44))
         .into_any_element()
 }
+
+/// Props for the Muse / Apple Messages style centered floating avatar header inside `ConversationStage`.
+pub struct MuseStageHeaderProps<'a> {
+    pub chat_id: Option<u64>,
+    pub title: &'a str,
+    pub subtitle: &'a str,
+    pub initials: &'a str,
+    pub avatar_url: Option<&'a str>,
+    pub active_fabushi_bot: Option<&'a FabushiBotSummaryDto>,
+    pub is_bot_chat: bool,
+    pub is_group_chat: bool,
+    pub group_member_tiles: Option<&'a [(String, u32)]>,
+    pub group_member_briefs: &'a [ChannelAgentBrief],
+    pub bot_activity_state: &'a str,
+    pub bot_activity_label: Option<&'a str>,
+    pub active_thread_label: Option<&'a str>,
+    pub side_chats_count: usize,
+    pub side_chats_open: bool,
+    pub profile_popover_open: bool,
+    pub show_side_chats_btn: bool,
+}
+
+/// Renders the Muse / Dot / Apple Messages style floating centered avatar header with:
+/// - Left edge circular hamburger button (`☰`) to open the floating Main Chat / Side Chats popover,
+/// - Centered prominent 48px avatar + frosted name pill (clicking opens the floating Assistant Profile card).
+pub fn render_muse_apple_stage_header<V: 'static>(
+    props: &MuseStageHeaderProps<'_>,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, TopBarUiAction, &mut Context<V>) + Clone + 'static,
+) -> AnyElement {
+    let ob = palette.openbot_palette();
+    let is_dark = palette.mode.is_dark();
+    let chat_id_val = props.chat_id.unwrap_or(0);
+    let is_bot = props.is_bot_chat || props.active_fabushi_bot.is_some();
+    let is_group = props.is_group_chat;
+    let (mood, activity) = activity_str_to_openbot_mood(props.bot_activity_state);
+    let is_thinking = !props.bot_activity_state.trim().is_empty()
+        && !props.bot_activity_state.eq_ignore_ascii_case("idle");
+    let sub_lower = props.subtitle.to_ascii_lowercase();
+    let is_online = sub_lower == "online" || props.subtitle == "在线";
+    let canvas_bg = ob.bg_canvas();
+    let fade_top = TdesktopThemePalette::rgba_with_alpha(palette.stage_bg, 0.94);
+    let fade_bottom = TdesktopThemePalette::rgba_with_alpha(palette.stage_bg, 0.0);
+    let hover_key = format!("muse-stage-avatar:{chat_id_val}");
+
+    let avatar_el: AnyElement = if is_group {
+        let (members, agents) = build_channel_avatar_inputs(
+            chat_id_val,
+            props.group_member_tiles,
+            props.group_member_briefs,
+        );
+        let img_url = props.avatar_url.filter(|u| !u.trim().is_empty());
+        crate::components::avatar::render_channel_avatar_with_hover(
+            &members,
+            &agents,
+            ChannelAvatarLayout::Row,
+            None,
+            img_url,
+            false,
+            44.0,
+            None,
+            is_dark,
+            0.0,
+            Some(&hover_key),
+        )
+        .into_any_element()
+    } else if is_bot {
+        let fallback_seed = format!("bot_{}_{}", chat_id_val, props.title);
+        super::openbot_stage_chrome::render_fabushi_plush_avatar_interactive(
+            format!("muse-stage-bot:{chat_id_val}"),
+            Some(&hover_key),
+            props.active_fabushi_bot,
+            &fallback_seed,
+            50.0,
+            mood,
+            activity,
+            is_thinking,
+            crate::components::bloub_avatar::AvatarMotionMode::Always,
+            true,
+            is_dark,
+        )
+        .into_any_element()
+    } else {
+        let pid = chat_id_val as i64;
+        let (grad_top, grad_bot) = palette.peer_avatar_gradient(pid);
+        let img_src = props.avatar_url.and_then(|u| resolve_image_source(u, None));
+        div()
+            .relative()
+            .w(px(46.0))
+            .h(px(46.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .w(px(46.0))
+                    .h(px(46.0))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(ob.border_strong_hairline())
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(rgb(grad_top), 0.0),
+                        linear_color_stop(rgb(grad_bot), 1.0),
+                    ))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when_some(img_src, |el, src| {
+                        el.child(img(src).size_full().object_fit(ObjectFit::Cover))
+                    })
+                    .when(props.avatar_url.map_or(true, |u| u.trim().is_empty()), |el| {
+                        el.text_size(px(16.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .child(props.initials.to_string())
+                    }),
+            )
+            .when(is_online, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(1.0))
+                        .right(px(1.0))
+                        .w(px(10.0))
+                        .h(px(10.0))
+                        .rounded_full()
+                        .bg(ob.success())
+                        .border_2()
+                        .border_color(canvas_bg),
+                )
+            })
+            .into_any_element()
+    };
+
+    let a_profile = on_action.clone();
+    let a_side_chats = on_action.clone();
+    let a_thread_pill = on_action;
+    let pill_bg = if props.profile_popover_open {
+        ob.bg_control_active()
+    } else {
+        TdesktopThemePalette::rgba_with_alpha(
+            palette.card_bg,
+            if is_dark { 0.90 } else { 0.94 },
+        )
+    };
+    let pill_hover = ob.bg_control_hover();
+    let menu_bg = if props.side_chats_open {
+        ob.bg_control_active()
+    } else {
+        TdesktopThemePalette::rgba_with_alpha(
+            palette.card_bg,
+            if is_dark { 0.86 } else { 0.92 },
+        )
+    };
+    let menu_hover = ob.bg_control_hover();
+    let pill_shadow = vec![BoxShadow {
+        color: hsla(0.0, 0.0, 0.0, if is_dark { 0.34 } else { 0.10 }),
+        offset: point(px(0.0), px(3.0)),
+        blur_radius: px(12.0),
+        spread_radius: px(0.0),
+    }];
+
+    div()
+        .id("muse-stage-floating-header")
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .right(px(0.0))
+        .h(px(100.0))
+        .bg(linear_gradient(
+            180.0,
+            linear_color_stop(fade_top, 0.0),
+            linear_color_stop(fade_bottom, 1.0),
+        ))
+        .flex()
+        .items_start()
+        .justify_center()
+        .pt(px(8.0))
+        // Left-edge floating side-chats menu button (☰) next to avatar
+        .when(props.show_side_chats_btn, |hdr| {
+            hdr.child(
+                div()
+                    .id("stage-side-chats-btn")
+                    .absolute()
+                    .top(px(14.0))
+                    .left(px(14.0))
+                    .w(px(34.0))
+                    .h(px(34.0))
+                    .rounded_full()
+                    .bg(menu_bg)
+                    .border_1()
+                    .border_color(ob.border_strong_hairline())
+                    .shadow(pill_shadow.clone())
+                    .hover(move |s| s.bg(menu_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            a_side_chats(this, TopBarUiAction::ToggleSideChatsPopover, cx);
+                        }),
+                    )
+                    .child(openbot_stage_icon(
+                        OpenBotStageIcon::Menu,
+                        15.0,
+                        if props.side_chats_open || props.active_thread_label.is_some() {
+                            ob.text_primary()
+                        } else {
+                            ob.text_secondary()
+                        },
+                    ))
+                    .when(props.side_chats_count > 0 || props.active_thread_label.is_some(), |btn| {
+                        btn.child(
+                            div()
+                                .absolute()
+                                .top(px(5.0))
+                                .right(px(5.0))
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(rgb(0x0A84FF)),
+                        )
+                    }),
+            )
+        })
+        // Centered Muse / Apple Messages avatar + frosted name pill
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .id("topbar-peer-header")
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .on_hover(cx.listener(move |_this, hovered: &bool, _w, cx| {
+                            if crate::components::bloub_avatar::set_live_avatar_group_hover(
+                                &hover_key,
+                                *hovered,
+                            ) {
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                a_profile(this, TopBarUiAction::ToggleProfilePopover, cx);
+                            }),
+                        )
+                        .child(avatar_el)
+                        .child(
+                            div()
+                                .mt(px(-6.0))
+                                .px(px(12.0))
+                                .py(px(3.0))
+                                .max_w(px(220.0))
+                                .rounded_full()
+                                .bg(pill_bg)
+                                .border_1()
+                                .border_color(ob.border_strong_hairline())
+                                .shadow(pill_shadow.clone())
+                                .hover(move |s| s.bg(pill_hover))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .max_w(px(196.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ob.text_primary())
+                                        .child(props.title.to_string()),
+                                )
+                                .when(is_thinking, |p| {
+                                    let status_txt = props
+                                        .bot_activity_label
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| tr_str(lang_id, "正在思考", "Thinking"));
+                                    p.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .w(px(5.0))
+                                                    .h(px(5.0))
+                                                    .rounded_full()
+                                                    .bg(rgb(0x0A84FF)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(ob.text_muted())
+                                                    .child(status_txt.to_string()),
+                                            ),
+                                    )
+                                }),
+                        ),
+                )
+                .when_some(props.active_thread_label, |col, tlabel| {
+                    let badge_hover = ob.bg_control_hover();
+                    col.child(
+                        div()
+                            .id("muse-active-side-chat-badge")
+                            .cursor_pointer()
+                            .px(px(9.0))
+                            .py(px(1.5))
+                            .max_w(px(210.0))
+                            .rounded_full()
+                            .bg(ob.bg_control())
+                            .border_1()
+                            .border_color(ob.border_hairline())
+                            .hover(move |s| s.bg(badge_hover))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a_thread_pill(
+                                        this,
+                                        TopBarUiAction::ToggleSideChatsPopover,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(5.0))
+                                    .h(px(5.0))
+                                    .rounded_full()
+                                    .bg(rgb(0x0A84FF)),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(11.0))
+                                    .text_color(ob.text_secondary())
+                                    .child(format!(
+                                        "{} · {}",
+                                        tr_str(lang_id, "旁聊", "Side chat"),
+                                        tlabel
+                                    )),
+                            ),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+/// Renders the Muse-style floating Main Chat / Side Chats popover drawer (`image_2.png`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_side_chats_popover<V: 'static>(
+    active_thread_id: Option<&str>,
+    thread_tabs: &[(String, String)],
+    collapsed: bool,
+    search_query: &str,
+    search_focused: bool,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, TopBarUiAction, &mut Context<V>) + Clone + 'static,
+) -> AnyElement {
+    let ob = palette.openbot_palette();
+    let a_dismiss = on_action.clone();
+    let a_close = on_action.clone();
+    let a_search_focus = on_action.clone();
+    let a_search_clear = on_action.clone();
+    let a_main = on_action.clone();
+    let a_toggle_sec = on_action.clone();
+    let a_new = on_action.clone();
+
+    let hover_bg = ob.hover();
+    let active_bg = ob.bg_control_active();
+    let control_hover = ob.bg_control_hover();
+    let main_selected = active_thread_id.is_none();
+    let q_lower = search_query.trim().to_ascii_lowercase();
+    let filtered: Vec<&(String, String)> = thread_tabs
+        .iter()
+        .filter(|(_, lbl)| q_lower.is_empty() || lbl.to_ascii_lowercase().contains(&q_lower))
+        .collect();
+
+    let mut list_col = div()
+        .id("side-chats-popover-list")
+        .flex_1()
+        .min_h(px(0.0))
+        .max_h(px(340.0))
+        .overflow_y_scroll()
+        .px(px(8.0))
+        .pb(px(10.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0));
+
+    // Main chat item ("主聊天")
+    list_col = list_col.child(
+        div()
+            .id("side-chats-main-row")
+            .cursor_pointer()
+            .w_full()
+            .h(px(36.0))
+            .px(px(12.0))
+            .rounded(px(10.0))
+            .bg(if main_selected { active_bg } else { Rgba::default() })
+            .hover(move |s| s.bg(if main_selected { active_bg } else { hover_bg }))
+            .flex()
+            .items_center()
+            .justify_between()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    a_main(this, TopBarUiAction::SelectThread(None), cx);
+                }),
+            )
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(if main_selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(ob.text_primary())
+                    .child(tr_str(lang_id, "主聊天", "Main chat")),
+            )
+            .when(main_selected, |row| {
+                row.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(0x0A84FF)))
+            }),
+    );
+
+    // Side chats header ("旁聊 v" + "+")
+    list_col = list_col.child(
+        div()
+            .w_full()
+            .mt(px(8.0))
+            .mb(px(2.0))
+            .px(px(10.0))
+            .h(px(28.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .id("side-chats-section-toggle")
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            a_toggle_sec(this, TopBarUiAction::ToggleSideChatsSection, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_muted())
+                            .child(tr_str(lang_id, "旁聊", "Side chats")),
+                    )
+                    .child(openbot_stage_icon(
+                        if collapsed {
+                            OpenBotStageIcon::ChevronRight
+                        } else {
+                            OpenBotStageIcon::ChevronDown
+                        },
+                        12.0,
+                        ob.text_muted(),
+                    )),
+            )
+            .child(
+                div()
+                    .id("side-chats-new-btn")
+                    .cursor_pointer()
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .rounded(px(7.0))
+                    .hover(move |s| s.bg(control_hover))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            a_new(this, TopBarUiAction::NewThread, cx);
+                        }),
+                    )
+                    .child(openbot_stage_icon(
+                        OpenBotStageIcon::Plus,
+                        14.0,
+                        ob.text_primary(),
+                    )),
+            ),
+    );
+
+    if !collapsed {
+        if filtered.is_empty() {
+            list_col = list_col.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(12.0))
+                    .text_size(px(12.0))
+                    .text_color(ob.text_dim())
+                    .child(if thread_tabs.is_empty() {
+                        tr_str(lang_id, "暂无旁聊，点击右侧 + 新增话题", "No side chats yet. Click + to start one.")
+                    } else {
+                        tr_str(lang_id, "没有匹配的旁聊", "No matching side chats")
+                    }),
+            );
+        } else {
+            for (idx, (tid, lbl)) in filtered.into_iter().enumerate() {
+                let is_sel = active_thread_id == Some(tid.as_str());
+                let tid_sel = tid.clone();
+                let tid_del = tid.clone();
+                let a_sel = on_action.clone();
+                let a_del = on_action.clone();
+                list_col = list_col.child(
+                    div()
+                        .id(("side-chat-row", idx))
+                        .cursor_pointer()
+                        .w_full()
+                        .min_h(px(36.0))
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(10.0))
+                        .bg(if is_sel { active_bg } else { Rgba::default() })
+                        .hover(move |s| s.bg(if is_sel { active_bg } else { hover_bg }))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                a_sel(this, TopBarUiAction::SelectThread(Some(tid_sel.clone())), cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(13.0))
+                                .font_weight(if is_sel {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_sel {
+                                    ob.text_primary()
+                                } else {
+                                    ob.text_secondary()
+                                })
+                                .child(lbl.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(("side-chat-del", idx))
+                                .cursor_pointer()
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .flex_shrink_0()
+                                .rounded(px(5.0))
+                                .hover(move |s| s.bg(control_hover))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        a_del(this, TopBarUiAction::DeleteThread(tid_del.clone()), cx);
+                                    }),
+                                )
+                                .child(openbot_stage_icon(
+                                    OpenBotStageIcon::Close,
+                                    11.0,
+                                    ob.text_muted(),
+                                )),
+                        ),
+                );
+            }
+        }
+    }
+
+    let search_display = if search_query.is_empty() {
+        if search_focused {
+            format!("| {}", tr_str(lang_id, "搜索", "Search"))
+        } else {
+            tr_str(lang_id, "搜索", "Search").to_string()
+        }
+    } else if search_focused {
+        format!("{search_query}|")
+    } else {
+        search_query.to_string()
+    };
+
+    let card = div()
+        .id("muse-side-chats-popover")
+        .absolute()
+        .top(px(54.0))
+        .left(px(12.0))
+        .w(px(276.0))
+        .max_h(px(460.0))
+        .rounded(px(16.0))
+        .bg(ob.bg_surface())
+        .border_1()
+        .border_color(ob.border_strong_hairline())
+        .shadow(palette.popover_shadows())
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .px(px(10.0))
+                .pt(px(10.0))
+                .pb(px(8.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("side-chats-search-box")
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(34.0))
+                        .px(px(10.0))
+                        .rounded_full()
+                        .bg(ob.bg_control())
+                        .border_1()
+                        .border_color(if search_focused {
+                            ob.accent()
+                        } else {
+                            ob.border_hairline()
+                        })
+                        .cursor_text()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                a_search_focus(this, TopBarUiAction::FocusSideChatsSearch, cx);
+                            }),
+                        )
+                        .child(openbot_stage_icon(
+                            OpenBotStageIcon::Search,
+                            13.5,
+                            ob.text_muted(),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.5))
+                                .text_color(if search_query.is_empty() {
+                                    ob.text_dim()
+                                } else {
+                                    ob.text_primary()
+                                })
+                                .child(search_display),
+                        )
+                        .when(!search_query.is_empty(), |box_el| {
+                            box_el.child(
+                                div()
+                                    .id("side-chats-search-clear")
+                                    .cursor_pointer()
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded_full()
+                                    .hover(move |s| s.bg(control_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            a_search_clear(
+                                                this,
+                                                TopBarUiAction::ClearSideChatsSearch,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(openbot_stage_icon(
+                                        OpenBotStageIcon::Close,
+                                        10.0,
+                                        ob.text_muted(),
+                                    )),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("side-chats-close-btn")
+                        .cursor_pointer()
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .hover(move |s| s.bg(control_hover))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                a_close(this, TopBarUiAction::DismissSideChatsPopover, cx);
+                            }),
+                        )
+                        .child(openbot_stage_icon(
+                            OpenBotStageIcon::Close,
+                            13.0,
+                            ob.text_muted(),
+                        )),
+                ),
+        )
+        .child(list_col);
+
+    div()
+        .id("muse-side-chats-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                a_dismiss(this, TopBarUiAction::DismissSideChatsPopover, cx);
+            }),
+        )
+        .child(deferred(card).with_priority(48))
+        .into_any_element()
+}
+

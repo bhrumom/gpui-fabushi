@@ -939,6 +939,18 @@ impl CanonicalComposer {
             ComposerBarAction::StartLiveVoice => {
                 self.pending_live_voice_start = true;
             }
+            ComposerBarAction::ToggleModelPicker => {
+                self.attachments_drawer.close();
+                self.is_emoji_picker_open = false;
+                self.editor.send_options_open = false;
+                self.pending_toggle_model_picker = true;
+            }
+            ComposerBarAction::OpenAiProvidersSettings => {
+                self.attachments_drawer.close();
+                self.is_emoji_picker_open = false;
+                self.editor.send_options_open = false;
+                self.pending_open_ai_providers_settings = true;
+            }
         }
         cx.notify();
     }

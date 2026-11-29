@@ -2940,7 +2940,7 @@ fn test_webmcp_reused_overlay_switch_and_reload_isolation() {
 async fn body_stage_model_picker_live_sync_and_persistence(mut cx: gpui::AsyncApp) {
     use gpui::{AppContext, Entity};
     use gpui_telegram_client::net::hermes_client::{
-        MagpieProviderDto, MagpieStateDto, MagpieSubscriptionDto,
+        MagpieProviderDto, MagpieStateDto,
     };
     use gpui_telegram_client::{AuthResponse, ClientConfig, TelegramClient};
     use gpui_telegram_desktop::views::stage::stage_bars::TopBarUiAction;
@@ -2976,23 +2976,16 @@ async fn body_stage_model_picker_live_sync_and_persistence(mut cx: gpui::AsyncAp
         let addr = listener.local_addr().expect("local_addr");
         tokio::spawn(async move {
             let make_magpie_state = |active_model: &str| MagpieStateDto {
-                active_provider: "google_vertex:bhrum21@gmail.com".to_string(),
+                active_provider: "custom_gemini_api".to_string(),
                 active_model: active_model.to_string(),
                 allow_local_fallback: false,
-                has_active_subscription: true,
+                has_active_subscription: false,
                 has_configured_provider: true,
                 needs_provider_selection: false,
-                subscriptions: vec![MagpieSubscriptionDto {
-                    id: "google_vertex:bhrum21@gmail.com".to_string(),
-                    kind: "google_vertex".to_string(),
-                    label: "Google Vertex AI".to_string(),
-                    active: true,
-                    default_model: Some(active_model.to_string()),
-                    ..Default::default()
-                }],
+                subscriptions: Vec::new(),
                 providers: vec![MagpieProviderDto {
-                    provider_id: "google_vertex:bhrum21@gmail.com".to_string(),
-                    name: "Google Vertex AI".to_string(),
+                    provider_id: "custom_gemini_api".to_string(),
+                    name: "Custom Gemini API".to_string(),
                     default_model: active_model.to_string(),
                     models: vec![
                         "gemini-3.8-flash".to_string(),
@@ -3001,6 +2994,7 @@ async fn body_stage_model_picker_live_sync_and_persistence(mut cx: gpui::AsyncAp
                     ],
                     enabled: true,
                     is_active: true,
+                    is_subscription: false,
                     ..Default::default()
                 }],
                 ..Default::default()
@@ -3065,15 +3059,24 @@ async fn body_stage_model_picker_live_sync_and_persistence(mut cx: gpui::AsyncAp
                         let cur = st_arc.lock().unwrap().active_model.clone();
                         serde_json::to_string(&make_magpie_state(&cur)).unwrap()
                     } else if method == "GET" && path == "/api/v1/hermes/magpie/subscriptions" {
-                        let cur = st_arc.lock().unwrap().active_model.clone();
-                        json!([{
-                            "id": "google_vertex:bhrum21@gmail.com",
-                            "kind": "google_vertex",
-                            "label": "Google Vertex AI",
-                            "models": ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-2.5-pro"],
-                            "active": true,
-                            "active_model": cur,
-                        }])
+                        "[]".to_string()
+                    } else if method == "POST" && path == "/api/v1/hermes/magpie/providers" {
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(&body_str).unwrap_or_default();
+                        let next_model = parsed
+                            .get("default_model")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("gemini-3.8-flash")
+                            .to_string();
+                        {
+                            let mut g = st_arc.lock().unwrap();
+                            g.active_model = next_model.clone();
+                            g.activated_models.push(next_model.clone());
+                        }
+                        json!({
+                            "ok": true,
+                            "state": make_magpie_state(&next_model),
+                        })
                         .to_string()
                     } else if method == "POST"
                         && path.starts_with("/api/v1/hermes/magpie/subscriptions/")
@@ -3093,7 +3096,7 @@ async fn body_stage_model_picker_live_sync_and_persistence(mut cx: gpui::AsyncAp
                         }
                         json!({
                             "ok": true,
-                            "active_provider_id": "google_vertex:bhrum21@gmail.com",
+                            "active_provider_id": "custom_gemini_api",
                             "active_model": next_model,
                             "state": make_magpie_state(&next_model),
                         })
@@ -3270,6 +3273,7 @@ async fn body_stage_model_picker_live_sync_and_persistence(mut cx: gpui::AsyncAp
     shell
         .read_with(&cx, |s, cx| {
             assert_eq!(s.stage.read(cx).active_model_label, "gemini-2.5-pro");
+            assert_eq!(s.composer.read(cx).active_model_label, "gemini-2.5-pro");
             assert_eq!(s.inspector.read(cx).ai_models.active_model, "gemini-2.5-pro");
         })
         .unwrap();
@@ -3340,6 +3344,9 @@ async fn body_stage_model_picker_live_sync_and_persistence(mut cx: gpui::AsyncAp
             let st = s.stage.read(cx);
             assert_eq!(st.active_model_label, "gemini-3.7-flash");
             assert_eq!(st.active_thinking_effort, "high");
+            let comp = s.composer.read(cx);
+            assert_eq!(comp.active_model_label, "gemini-3.7-flash");
+            assert_eq!(comp.active_thinking_effort, "high");
         })
         .unwrap();
 

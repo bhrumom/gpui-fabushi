@@ -52,11 +52,12 @@ use crate::views::stage::stage_bubble::{
 };
 use crate::views::stage::stage_context_menu::ReactionOverlayMode;
 use crate::views::stage::stage_bars::{
-    compute_chat_search_bar_layout, render_openbot_conversation_header,
-    render_openbot_model_picker_popover, render_openbot_pinned_messages_popover,
-    render_pinned_banner_46px, render_scroll_to_bottom_fab, render_stage_more_menu_overlay,
+    compute_chat_search_bar_layout, render_muse_apple_stage_header,
+    render_openbot_conversation_header, render_openbot_model_picker_popover,
+    render_openbot_pinned_messages_popover, render_pinned_banner_46px,
+    render_scroll_to_bottom_fab, render_side_chats_popover, render_stage_more_menu_overlay,
     render_stage_search_bar, render_stage_top_bar_with_group, ChatSearchBarLayout,
-    OpenBotHeaderProps, OpenBotModelPickerPopoverProps, TopBarUiAction,
+    MuseStageHeaderProps, OpenBotHeaderProps, OpenBotModelPickerPopoverProps, TopBarUiAction,
 };
 use crate::views::stage::wallpaper::{
     render_empty_history_placeholder, render_empty_no_chat_pill, render_loading_history_skeleton,
@@ -467,6 +468,7 @@ pub enum StageAction {
     CancelAiProviderReauth,
     RefreshAndActivateAiProvider(String),
     RefreshAllAiProviders,
+    ToggleProfilePopover(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -750,6 +752,15 @@ pub struct ConversationStage {
     pub window_glass: bool,
     pub direct_dm: DirectDmState,
     pub direct_dm_draft: String,
+    // Muse / Apple Messages floating side-chats popover, profile card & per-thread isolation
+    pub side_chats_popover_open: bool,
+    pub side_chats_collapsed: bool,
+    pub side_chats_search_query: String,
+    pub side_chats_search_focused: bool,
+    pub profile_popover_open: bool,
+    pub compact_floating_overlay: bool,
+    pub chat_thread_tabs: HashMap<u64, Vec<(String, String)>>,
+    pub thread_messages: HashMap<(u64, String), Vec<MessageItemModel>>,
 }
 
 impl ConversationStage {
@@ -913,6 +924,14 @@ impl ConversationStage {
             window_glass: false,
             direct_dm: DirectDmState::default(),
             direct_dm_draft: String::new(),
+            side_chats_popover_open: false,
+            side_chats_collapsed: false,
+            side_chats_search_query: String::new(),
+            side_chats_search_focused: false,
+            profile_popover_open: false,
+            compact_floating_overlay: false,
+            chat_thread_tabs: HashMap::new(),
+            thread_messages: HashMap::new(),
         };
         stage.row_height_cache.rebuild_prefix_sums(&stage.messages);
         stage
@@ -929,6 +948,71 @@ impl ConversationStage {
         }
     }
 
+    /// Returns the display title of the currently active side chat, if any.
+    pub fn active_thread_label(&self) -> Option<&str> {
+        let tid = self.active_thread_id.as_deref()?;
+        self.thread_tabs
+            .iter()
+            .find(|(id, _)| id == tid)
+            .map(|(_, lbl)| lbl.as_str())
+    }
+
+    /// Auto-titles a freshly created default-named side chat from its first user message.
+    pub fn maybe_auto_title_thread(&mut self, thread_id: &str, first_text: &str) {
+        let trimmed = first_text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some((_, lbl)) = self.thread_tabs.iter_mut().find(|(id, _)| id == thread_id) {
+            let is_default = lbl.starts_with("旁聊 #")
+                || lbl.starts_with("新对话 #")
+                || lbl.starts_with("Side chat #")
+                || lbl.starts_with("Thread #");
+            if is_default {
+                let first_line = trimmed.lines().next().unwrap_or(trimmed).trim();
+                let mut short: String = first_line.chars().take(24).collect();
+                if first_line.chars().count() > 24 {
+                    short.push('…');
+                }
+                if !short.is_empty() {
+                    *lbl = short;
+                }
+            }
+        }
+        if let Some(cid) = self.active_chat_id {
+            self.chat_thread_tabs.insert(cid, self.thread_tabs.clone());
+        }
+    }
+
+    /// Persists the current thread's messages and switches the visible timeline to `next_thread_id`
+    /// (`None` = Main Chat, `Some(tid)` = Side Chat).
+    pub fn select_thread_with_messages(&mut self, next_thread_id: Option<String>) {
+        if self.active_thread_id == next_thread_id {
+            return;
+        }
+        if let Some(cid) = self.active_chat_id {
+            if let Some(prev_tid) = self.active_thread_id.clone() {
+                self.thread_messages
+                    .insert((cid, prev_tid), self.messages.clone());
+            } else {
+                self.chat_histories.insert(cid, self.messages.clone());
+            }
+            self.active_thread_id = next_thread_id.clone();
+            self.messages = if let Some(tid) = next_thread_id {
+                self.thread_messages
+                    .get(&(cid, tid))
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                self.chat_histories.get(&cid).cloned().unwrap_or_default()
+            };
+            self.row_height_cache.mark_dirty();
+            self.scroll_to_bottom();
+        } else {
+            self.active_thread_id = next_thread_id;
+        }
+    }
+
     /// Returns the next monotonic display index (`1, 2, 3, ...`) for a new conversation tab,
     /// avoiding duplicate IDs or labels after earlier tabs are deleted.
     pub fn next_thread_tab_number(&self) -> usize {
@@ -941,14 +1025,19 @@ impl ConversationStage {
         (self.thread_tab_seq.max(max_existing) + 1) as usize
     }
 
-    /// Appends a new thread tab to the conversation header and focuses it (`UI-F09-04`).
+    /// Appends a new side-chat thread and focuses it cleanly with an isolated message timeline.
     pub fn append_and_focus_thread_tab(&mut self, title: impl Into<String>) -> String {
         let next_num = self.next_thread_tab_number();
         self.thread_tab_seq = next_num as u64;
         let tid = format!("thread-{next_num}");
         self.thread_tabs.push((tid.clone(), title.into()));
-        self.active_thread_id = Some(tid.clone());
+        if let Some(cid) = self.active_chat_id {
+            self.chat_thread_tabs.insert(cid, self.thread_tabs.clone());
+        }
+        self.select_thread_with_messages(Some(tid.clone()));
         self.thread_tab_menu_id = None;
+        self.side_chats_popover_open = false;
+        self.side_chats_search_focused = false;
         tid
     }
 
@@ -960,17 +1049,34 @@ impl ConversationStage {
             .iter()
             .position(|(tid, _)| tid == thread_id)?;
         let removed = self.thread_tabs.remove(pos);
+        if let Some(cid) = self.active_chat_id {
+            self.thread_messages.remove(&(cid, thread_id.to_string()));
+            self.chat_thread_tabs.insert(cid, self.thread_tabs.clone());
+        }
         if self.thread_tab_menu_id.as_deref() == Some(thread_id) {
             self.thread_tab_menu_id = None;
         }
         if self.active_thread_id.as_deref() == Some(thread_id) {
-            self.active_thread_id = if self.thread_tabs.is_empty() {
+            let next_tid = if self.thread_tabs.is_empty() {
                 None
             } else if pos > 0 {
                 self.thread_tabs.get(pos - 1).map(|(tid, _)| tid.clone())
             } else {
                 self.thread_tabs.first().map(|(tid, _)| tid.clone())
             };
+            self.active_thread_id = next_tid.clone();
+            if let Some(cid) = self.active_chat_id {
+                self.messages = if let Some(tid) = next_tid {
+                    self.thread_messages
+                        .get(&(cid, tid))
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    self.chat_histories.get(&cid).cloned().unwrap_or_default()
+                };
+                self.row_height_cache.mark_dirty();
+                self.scroll_to_bottom();
+            }
         }
         Some(removed)
     }
@@ -978,12 +1084,25 @@ impl ConversationStage {
     /// Deletes all side-thread tabs other than `keep_thread_id` (matching OpenBot `Close others`).
     pub fn remove_other_thread_tabs(&mut self, keep_thread_id: &str) -> usize {
         let before = self.thread_tabs.len();
+        let removed_ids: Vec<String> = self
+            .thread_tabs
+            .iter()
+            .filter(|(tid, _)| tid != keep_thread_id)
+            .map(|(tid, _)| tid.clone())
+            .collect();
         self.thread_tabs.retain(|(tid, _)| tid == keep_thread_id);
         let removed = before.saturating_sub(self.thread_tabs.len());
+        if let Some(cid) = self.active_chat_id {
+            for rid in removed_ids {
+                self.thread_messages.remove(&(cid, rid));
+            }
+            self.chat_thread_tabs.insert(cid, self.thread_tabs.clone());
+        }
         self.thread_tab_menu_id = None;
         if let Some(ref cur) = self.active_thread_id {
             if !self.thread_tabs.iter().any(|(tid, _)| tid == cur) {
-                self.active_thread_id = self.thread_tabs.first().map(|(tid, _)| tid.clone());
+                let next_tid = self.thread_tabs.first().map(|(tid, _)| tid.clone());
+                self.select_thread_with_messages(next_tid);
             }
         }
         removed
@@ -995,12 +1114,24 @@ impl ConversationStage {
             return 0;
         };
         let keep_len = pos + 1;
+        let removed_ids: Vec<String> = self
+            .thread_tabs
+            .iter()
+            .skip(keep_len)
+            .map(|(tid, _)| tid.clone())
+            .collect();
         let removed = self.thread_tabs.len().saturating_sub(keep_len);
         self.thread_tabs.truncate(keep_len);
+        if let Some(cid) = self.active_chat_id {
+            for rid in removed_ids {
+                self.thread_messages.remove(&(cid, rid));
+            }
+            self.chat_thread_tabs.insert(cid, self.thread_tabs.clone());
+        }
         self.thread_tab_menu_id = None;
         if let Some(ref cur) = self.active_thread_id {
             if !self.thread_tabs.iter().any(|(tid, _)| tid == cur) {
-                self.active_thread_id = Some(thread_id.to_string());
+                self.select_thread_with_messages(Some(thread_id.to_string()));
             }
         }
         removed
@@ -1348,6 +1479,15 @@ impl ConversationStage {
             self.model_picker.effort_menu_open = false;
             closed = true;
         }
+        if self.side_chats_popover_open {
+            self.side_chats_popover_open = false;
+            self.side_chats_search_focused = false;
+            closed = true;
+        }
+        if self.profile_popover_open {
+            self.profile_popover_open = false;
+            closed = true;
+        }
         if self.more_menu_open || self.ttl_submenu_open {
             self.more_menu_open = false;
             self.ttl_submenu_open = false;
@@ -1449,6 +1589,14 @@ impl ConversationStage {
         self.thread_tabs.clear();
         self.thread_tab_seq = 0;
         self.thread_tab_menu_id = None;
+        self.side_chats_popover_open = false;
+        self.side_chats_collapsed = false;
+        self.side_chats_search_query.clear();
+        self.side_chats_search_focused = false;
+        self.profile_popover_open = false;
+        self.compact_floating_overlay = false;
+        self.chat_thread_tabs.clear();
+        self.thread_messages.clear();
         self.scroll_rail_hovered = false;
         self.scroll_rail_hovered_turn_idx = None;
         self.chat_custom_colors.clear();
@@ -1490,8 +1638,6 @@ impl ConversationStage {
     /// per-chat color override with WCAG contrast-safe outgoing text color (`PAIR-02`).
     pub fn resolved_message_row_palette(&self) -> TdesktopThemePalette {
         let mut row_palette = self.palette;
-        // OpenBot UI-F10: Keep neutral monochrome outgoing bubbles (#242424 dark / #fcfcfc light)
-        // by default; only honor an explicit user chat-color override with WCAG contrast safety.
         if row_palette.is_apple_style() {
             if let Some(ref accent_hex) = self.explicit_bubble_accent_hex {
                 if let Some(rgb_u32) = crate::components::avatar::parse_fabushi_hex_color(accent_hex) {
@@ -1603,7 +1749,15 @@ impl ConversationStage {
 
     pub fn set_chat(&mut self, chat_id: u64, title: &str, subtitle: &str, initials: &str, color: u32) {
         if let Some(prev_id) = self.active_chat_id {
-            self.chat_histories.insert(prev_id, self.messages.clone());
+            if let Some(prev_tid) = self.active_thread_id.clone() {
+                self.thread_messages
+                    .insert((prev_id, prev_tid), self.messages.clone());
+            } else {
+                self.chat_histories.insert(prev_id, self.messages.clone());
+            }
+            if !self.thread_tabs.is_empty() {
+                self.chat_thread_tabs.insert(prev_id, self.thread_tabs.clone());
+            }
             self.chat_pinned_messages.insert(prev_id, self.pinned_message.clone());
             self.chat_scroll_positions.insert(prev_id, (self.scroll_handle.offset(), self.is_at_bottom()));
         }
@@ -1638,9 +1792,22 @@ impl ConversationStage {
             self.group_member_briefs.clear();
             self.permission_dock.sync_requests(Vec::new());
             self.active_thread_id = None;
-            self.thread_tabs.clear();
-            self.thread_tab_seq = 0;
+            self.thread_tabs = self
+                .chat_thread_tabs
+                .get(&chat_id)
+                .cloned()
+                .unwrap_or_default();
+            self.thread_tab_seq = self
+                .thread_tabs
+                .iter()
+                .filter_map(|(tid, _)| tid.strip_prefix("thread-")?.parse::<u64>().ok())
+                .max()
+                .unwrap_or(0);
             self.thread_tab_menu_id = None;
+            self.side_chats_popover_open = false;
+            self.side_chats_search_query.clear();
+            self.side_chats_search_focused = false;
+            self.profile_popover_open = false;
             self.expanded_error_msg_ids.clear();
             self.expanded_steps_msg_ids.clear();
             self.expanded_long_msg_ids.clear();
@@ -1684,6 +1851,9 @@ impl ConversationStage {
         self.ttl_submenu_open = false;
         self.pinned_popover_open = false;
         self.model_picker_open = false;
+        self.side_chats_popover_open = false;
+        self.side_chats_search_focused = false;
+        self.profile_popover_open = false;
         self.scroll_rail_hovered = false;
         self.scroll_rail_hovered_turn_idx = None;
         self.search_open = false;
@@ -2468,7 +2638,7 @@ impl Render for ConversationStage {
                     .relative()
                     .size_full()
                     .px(px(12.0))
-                    .pt(px(if is_apple { 8.0 } else { 14.0 }))
+                    .pt(px(if is_apple && !self.compact_floating_overlay { 104.0 } else { 14.0 }))
                     .pb(px(if is_apple { 24.0 } else { 46.0 }))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll_handle)
@@ -2977,6 +3147,43 @@ impl Render for ConversationStage {
                         el.child(div().id("stage-bottom-spacer").w_full().h(px(bottom_spacer_height)).flex_shrink_0())
                     }),
             )
+            .when(
+                is_apple
+                    && has_active_chat
+                    && !self.compact_floating_overlay
+                    && !(self.select_mode_active || !self.selected_message_ids.is_empty()),
+                |el| {
+                    let group_tiles = (!self.group_member_tiles.is_empty())
+                        .then_some(self.group_member_tiles.as_slice());
+                    let active_thread_label = self.active_thread_label();
+                    let muse_props = MuseStageHeaderProps {
+                        chat_id: self.active_chat_id,
+                        title: &self.chat_title,
+                        subtitle: &self.chat_subtitle,
+                        initials: &self.chat_avatar_initials,
+                        avatar_url: self.chat_avatar_url.as_deref(),
+                        active_fabushi_bot: self.active_fabushi_bot.as_ref(),
+                        is_bot_chat: self.is_bot_chat,
+                        is_group_chat,
+                        group_member_tiles: group_tiles,
+                        group_member_briefs: &self.group_member_briefs,
+                        bot_activity_state: &self.bot_activity_state,
+                        bot_activity_label: self.bot_activity_detail.as_deref(),
+                        active_thread_label,
+                        side_chats_count: self.thread_tabs.len(),
+                        side_chats_open: self.side_chats_popover_open,
+                        profile_popover_open: self.profile_popover_open,
+                        show_side_chats_btn: true,
+                    };
+                    el.child(render_muse_apple_stage_header(
+                        &muse_props,
+                        &self.palette,
+                        &self.lang_id,
+                        cx,
+                        |this, action, cx| this.handle_topbar_action(action, cx),
+                    ))
+                },
+            )
             .when(is_apple && self.search_open, |el| {
                 let _search_bar_snap = self.chat_search_bar_layout();
                 let _backdrop_hex = self.resolved_backdrop_hex();
@@ -3121,6 +3328,20 @@ impl Render for ConversationStage {
             root = root.child(render_openbot_model_picker_popover(
                 &picker_props,
                 &self.model_picker,
+                &self.palette,
+                &self.lang_id,
+                cx,
+                |this, action, cx| this.handle_topbar_action(action, cx),
+            ));
+        }
+
+        if is_apple && self.side_chats_popover_open && has_active_chat {
+            root = root.child(render_side_chats_popover(
+                self.active_thread_id.as_deref(),
+                &self.thread_tabs,
+                self.side_chats_collapsed,
+                &self.side_chats_search_query,
+                self.side_chats_search_focused,
                 &self.palette,
                 &self.lang_id,
                 cx,

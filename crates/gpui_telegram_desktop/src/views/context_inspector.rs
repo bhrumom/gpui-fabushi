@@ -265,6 +265,10 @@ pub struct ContextInspector {
     pub channel_folders: Vec<String>,
     pub channel_folder_draft: String,
     pub channel_validation_error: Option<String>,
+    // Muse floating assistant profile card & decluttered bot profile tabs
+    pub floating_card_mode: bool,
+    pub bot_profile_card_tab: u8,
+    pub bot_identity_editing: bool,
 }
 
 impl ContextInspector {
@@ -370,6 +374,9 @@ impl ContextInspector {
             channel_folders: Vec::new(),
             channel_folder_draft: String::new(),
             channel_validation_error: None,
+            floating_card_mode: false,
+            bot_profile_card_tab: 0,
+            bot_identity_editing: false,
         }
     }
 
@@ -472,6 +479,8 @@ impl ContextInspector {
         self.coding_draft_model_override.clear();
         self.collapsed_sections.clear();
         self.avatar_editor_open = false;
+        self.bot_profile_card_tab = 0;
+        self.bot_identity_editing = false;
         self.add_member_picker_open = false;
         self.add_member_search_focused = false;
         self.add_member_query.clear();
@@ -1122,6 +1131,8 @@ impl ContextInspector {
     pub fn open(&mut self) { self.is_open = true; }
     pub fn close(&mut self) {
         self.is_open = false;
+        self.floating_card_mode = false;
+        self.bot_identity_editing = false;
         self.pending_leave_chat = false;
         self.clear_copied_feedback();
     }
@@ -1938,7 +1949,7 @@ impl ContextInspector {
         if !self.is_open {
             return ContextInspectorRenderRoute::Closed;
         }
-        if !self.embedded_in_side_panel {
+        if !self.embedded_in_side_panel && !self.floating_card_mode {
             return ContextInspectorRenderRoute::ClassicDrawer;
         }
         if let Some(ob_s) = self.openbot_subpage {
@@ -2010,10 +2021,11 @@ impl Render for ContextInspector {
         } else {
             InspectorSubpage::Main
         };
-        if self.embedded_in_side_panel {
+        if self.embedded_in_side_panel || self.floating_card_mode {
             self.ensure_bot_inputs(cx);
             let lang = self.language_id.as_str();
             let ob = pal.openbot_palette();
+            let is_floating = self.floating_card_mode;
             let subpage = if self.profile.is_bot && allow_owner_subpages {
                 self.subpage
             } else {
@@ -2069,7 +2081,7 @@ impl Render for ContextInspector {
                 .min_w(px(0.0))
                 .min_h(px(0.0))
                 .h_full()
-                .bg(ob.bg_canvas())
+                .bg(if is_floating { ob.bg_canvas() } else { ob.bg_canvas() })
                 .flex()
                 .flex_col()
                 .when(in_subpage, |col| {
@@ -2128,9 +2140,9 @@ impl Render for ContextInspector {
                         .id("inspector-tab-scroll")
                         .flex_1()
                         .min_h(px(0.0))
-                        .px(px(15.0))
-                        .pt(px(16.0))
-                        .pb(px(28.0))
+                        .px(px(if is_floating { 14.0 } else { 15.0 }))
+                        .pt(px(if is_floating { 12.0 } else { 16.0 }))
+                        .pb(px(if is_floating { 18.0 } else { 28.0 }))
                         .overflow_y_scroll()
                         .child(body),
                 )

@@ -253,7 +253,11 @@ impl ConversationStage {
         if let Some(pos) = self.messages.iter().position(|m| m.id == message.id) {
             merge_message_in_place(&mut self.messages[pos], &message);
             if let Some(cid) = self.active_chat_id {
-                let hist = self.chat_histories.entry(cid).or_default();
+                let hist = if let Some(ref tid) = self.active_thread_id {
+                    self.thread_messages.entry((cid, tid.clone())).or_default()
+                } else {
+                    self.chat_histories.entry(cid).or_default()
+                };
                 if let Some(hpos) = hist.iter().position(|m| m.id == message.id) {
                     merge_message_in_place(&mut hist[hpos], &message);
                 } else {
@@ -273,7 +277,19 @@ impl ConversationStage {
         self.is_loading_history = false;
         self.messages.push(message.clone());
         if let Some(cid) = self.active_chat_id {
-            self.chat_histories.entry(cid).or_default().push(message);
+            if let Some(tid) = self.active_thread_id.clone() {
+                self.thread_messages
+                    .entry((cid, tid.clone()))
+                    .or_default()
+                    .push(message.clone());
+                if is_outgoing {
+                    if let MessageContent::Text { ref text, .. } = message.content {
+                        self.maybe_auto_title_thread(&tid, text);
+                    }
+                }
+            } else {
+                self.chat_histories.entry(cid).or_default().push(message);
+            }
         }
         self.row_height_cache.mark_dirty();
 

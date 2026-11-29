@@ -300,6 +300,7 @@ fn body_native_bot_fusion_full_e2e_lifecycle_on_app_shell(cx: &mut App) {
         let mut s = AppShell::new_with_client(client, cx);
         s.preferences_dir = openbot_prefs_dir.clone();
         s.is_authenticated = true;
+        s.session_sync.user_id = Some(42);
         s
     });
 

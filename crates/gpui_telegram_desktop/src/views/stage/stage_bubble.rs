@@ -110,7 +110,7 @@ pub fn compute_openbot_bubble_layout(
     };
     let bg_hex = format!("#{:06x}", bg_u32 & 0x00FF_FFFF);
     let resolved_text_hex = format!("#{:06x}", fg_u32 & 0x00FF_FFFF);
-    let uses_legacy_blue = bg_u32 == 0x007AFF || bg_u32 == 0x0A84FF || bg_u32 == 0x3390EC;
+    let uses_legacy_blue = bg_u32 == 0x3390EC;
     let raw_text = match &msg.content {
         MessageContent::Text { text, .. } => text.as_str(),
         _ => "",
@@ -1088,7 +1088,7 @@ pub fn render_message_row_openbot<V: 'static>(
     } else if is_apple && !is_local_bot_card {
         bubble
             .bg(rgb(bubble_hex))
-            .when(!is_dark && !is_selected, |el| {
+            .when(!is_dark && !is_selected && !is_outgoing, |el| {
                 el.border_1().border_color(ob.border_hairline())
             })
     } else {

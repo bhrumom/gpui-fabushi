@@ -51,6 +51,15 @@ pub enum OpenBotStageIcon {
     SteerZap,
     Trash,
     Edit,
+    Menu,
+    MaximizeDiagonal,
+    MinimizeBar,
+    MessageCircle,
+    Terminal,
+    Presentation,
+    Phone,
+    Bell,
+    Laptop,
 }
 
 fn stroke_poly(
@@ -270,6 +279,90 @@ fn paint_stage_icon_part2(
         }
         OpenBotStageIcon::Edit => {
             stroke_poly(window, o, s, w, &[(4.5, 19.5), (6.0, 14.5), (16.5, 4.0), (20.0, 7.5), (9.5, 18.0), (4.5, 19.5)], c);
+        }
+        OpenBotStageIcon::Menu => {
+            stroke_poly(window, o, s, w, &[(4.5, 7.0), (19.5, 7.0)], c);
+            stroke_poly(window, o, s, w, &[(4.5, 12.0), (19.5, 12.0)], c);
+            stroke_poly(window, o, s, w, &[(4.5, 17.0), (15.5, 17.0)], c);
+        }
+        OpenBotStageIcon::MaximizeDiagonal => {
+            stroke_poly(window, o, s, w, &[(14.0, 5.0), (19.0, 5.0), (19.0, 10.0)], c);
+            stroke_poly(window, o, s, w, &[(19.0, 5.0), (13.5, 10.5)], c);
+            stroke_poly(window, o, s, w, &[(10.0, 19.0), (5.0, 19.0), (5.0, 14.0)], c);
+            stroke_poly(window, o, s, w, &[(5.0, 19.0), (10.5, 13.5)], c);
+        }
+        OpenBotStageIcon::MinimizeBar => {
+            stroke_poly(window, o, s, w, &[(5.5, 12.0), (18.5, 12.0)], c);
+        }
+        OpenBotStageIcon::MessageCircle => {
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (12.0, 3.5),
+                    (17.5, 5.2),
+                    (20.5, 10.2),
+                    (20.0, 15.2),
+                    (16.2, 19.2),
+                    (11.0, 20.2),
+                    (7.8, 19.2),
+                    (4.0, 20.5),
+                    (5.2, 16.5),
+                    (3.5, 12.0),
+                    (5.2, 6.8),
+                    (9.5, 3.8),
+                    (12.0, 3.5),
+                ],
+                c,
+            );
+        }
+        OpenBotStageIcon::Terminal => {
+            stroke_poly(window, o, s, w, &[(4.5, 4.5), (19.5, 4.5), (20.5, 5.5), (20.5, 18.5), (19.5, 19.5), (4.5, 19.5), (3.5, 18.5), (3.5, 5.5), (4.5, 4.5)], c);
+            stroke_poly(window, o, s, w, &[(7.5, 9.5), (10.5, 12.0), (7.5, 14.5)], c);
+            stroke_poly(window, o, s, w, &[(12.5, 14.5), (16.5, 14.5)], c);
+        }
+        OpenBotStageIcon::Presentation => {
+            stroke_poly(window, o, s, w, &[(4.0, 4.5), (20.0, 4.5)], c);
+            stroke_poly(window, o, s, w, &[(5.5, 4.5), (5.5, 15.0), (18.5, 15.0), (18.5, 4.5)], c);
+            stroke_poly(window, o, s, w, &[(12.0, 15.0), (12.0, 20.0)], c);
+            stroke_poly(window, o, s, w, &[(8.5, 20.0), (12.0, 17.5), (15.5, 20.0)], c);
+        }
+        OpenBotStageIcon::Phone => {
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (6.5, 4.5),
+                    (9.5, 4.5),
+                    (10.8, 8.2),
+                    (8.8, 9.8),
+                    (10.5, 13.0),
+                    (14.2, 15.2),
+                    (15.8, 13.2),
+                    (19.5, 14.5),
+                    (19.5, 17.5),
+                    (17.8, 19.5),
+                    (13.0, 18.8),
+                    (8.0, 15.0),
+                    (5.2, 10.0),
+                    (4.5, 6.2),
+                    (6.5, 4.5),
+                ],
+                c,
+            );
+        }
+        OpenBotStageIcon::Bell => {
+            stroke_poly(window, o, s, w, &[(6.0, 16.5), (18.0, 16.5)], c);
+            stroke_poly(window, o, s, w, &[(7.2, 16.5), (7.5, 10.5), (9.2, 6.5), (12.0, 5.0), (14.8, 6.5), (16.5, 10.5), (16.8, 16.5)], c);
+            stroke_poly(window, o, s, w, &[(10.2, 19.2), (12.0, 20.5), (13.8, 19.2)], c);
+        }
+        OpenBotStageIcon::Laptop => {
+            stroke_poly(window, o, s, w, &[(5.5, 5.5), (18.5, 5.5), (18.5, 15.5), (5.5, 15.5), (5.5, 5.5)], c);
+            stroke_poly(window, o, s, w, &[(3.0, 18.5), (21.0, 18.5)], c);
         }
         _ => {}
     }

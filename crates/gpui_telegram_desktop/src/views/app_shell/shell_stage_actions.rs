@@ -2476,14 +2476,18 @@ impl AppShell {
                 StageAction::ToggleBotCompanion => {
                     self.toggle_bot_companion_panel(None, cx);
                 }
+                StageAction::ToggleProfilePopover(open) => {
+                    if self.theme_state.palette.is_apple_style() {
+                        self.set_floating_profile_card_open(open, cx);
+                    } else {
+                        self.set_inspector_open(open, cx);
+                    }
+                }
                 StageAction::OpenAssistantSettings
                 | StageAction::OpenChannelSettings
                 | StageAction::OpenContactProfile => {
                     if self.theme_state.palette.is_apple_style() {
-                        self.open_unified_side_panel_pane(
-                            crate::views::openbot::side_panel::SidePanelPaneKind::Settings,
-                            cx,
-                        );
+                        self.set_floating_profile_card_open(true, cx);
                     } else {
                         self.set_inspector_open(true, cx);
                     }
@@ -2499,35 +2503,48 @@ impl AppShell {
                 StageAction::NewThread => {
                     let next_idx = self.stage.read(cx).next_thread_tab_number();
                     let label = if lang.starts_with("zh") {
-                        format!("新对话 #{next_idx}")
+                        format!("旁聊 #{next_idx}")
                     } else {
-                        format!("Thread #{next_idx}")
+                        format!("Side chat #{next_idx}")
                     };
-                    self.stage.update(cx, |st, scx| {
+                    let active_label = self.stage.update(cx, |st, scx| {
                         st.append_and_focus_thread_tab(label);
+                        st.side_chats_popover_open = false;
+                        let lbl = st.active_thread_label().map(str::to_string);
                         scx.notify();
+                        lbl
                     });
                     self.composer.update(cx, |c, ccx| {
                         c.clear();
+                        c.set_side_chat_placeholder(active_label);
                         c.is_input_focused = true;
                         ccx.notify();
                     });
                     if let Some(cid) = active_chat {
                         self.show_chat_toast(
                             cid,
-                            tr_str(lang, "已创建新对话", "Created new conversation").to_string(),
+                            tr_str(lang, "已创建新旁聊", "Created new side chat").to_string(),
                             1800,
                             cx,
                         );
                     }
                 }
                 StageAction::DeleteThread { label, .. } => {
+                    let active_label = self
+                        .stage
+                        .read(cx)
+                        .active_thread_label()
+                        .map(str::to_string);
+                    self.composer.update(cx, |c, ccx| {
+                        c.set_side_chat_placeholder(active_label);
+                        ccx.notify();
+                    });
                     if let Some(cid) = active_chat {
                         self.show_chat_toast(
                             cid,
                             format!(
                                 "{}: {label}",
-                                tr_str(lang, "已删除对话", "Deleted conversation")
+                                tr_str(lang, "已删除旁聊", "Deleted side chat")
                             ),
                             1800,
                             cx,

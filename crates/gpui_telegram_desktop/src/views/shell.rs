@@ -4146,11 +4146,40 @@ impl Render for AppShell {
         let unified_maximized = shell_frame.right_drawer.unified_maximized;
         let right_panel_slot_w = shell_frame.right_drawer.slot_width_px;
         let active_side_panel_w = shell_frame.side_panel_rect.width;
-        if (self.stage.read(cx).active_side_panel_width_px - active_side_panel_w).abs() > 0.5 {
-            self.stage.update(cx, |st, _| {
-                st.active_side_panel_width_px = active_side_panel_w;
-            });
+        let want_compact_stage = unified_maximized
+            && self.bot_fusion.side_panel.full_view_bot_dock_mode
+                == crate::views::app_shell::shell_bot_fusion::FullViewBotDockMode::ExpandedChat;
+        {
+            let st_r = self.stage.read(cx);
+            let need_stage_sync = (st_r.active_side_panel_width_px - active_side_panel_w).abs() > 0.5
+                || st_r.compact_floating_overlay != want_compact_stage;
+            let cmp_vis = (st_r.is_bot_chat || st_r.active_fabushi_bot.is_some())
+                && !st_r.is_group_chat;
+            let cmp_open = st_r.model_picker_open;
+            let cmp_side_chat = st_r.active_thread_label().map(str::to_string);
+            let cmp_r = self.composer.read(cx);
+            let need_cmp_sync = cmp_r.model_selector_visible != cmp_vis
+                || cmp_r.model_picker_open != cmp_open
+                || cmp_r.side_chat_title_placeholder != cmp_side_chat;
+            if need_stage_sync {
+                self.stage.update(cx, |st, _| {
+                    st.active_side_panel_width_px = active_side_panel_w;
+                    st.compact_floating_overlay = want_compact_stage;
+                });
+            }
+            if need_cmp_sync {
+                self.composer.update(cx, |c, _| {
+                    c.model_selector_visible = cmp_vis;
+                    c.model_picker_open = cmp_open;
+                    c.set_side_chat_placeholder(cmp_side_chat);
+                });
+            }
         }
+        let show_floating_profile_card = !is_apple_compose_mode
+            && !unified_maximized
+            && self.stage.read(cx).profile_popover_open
+            && self.inspector.read(cx).floating_card_mode
+            && self.inspector.read(cx).is_open;
         let unified_side_panel = shell_frame
             .right_drawer
             .mount_unified_side_panel
@@ -4297,6 +4326,56 @@ impl Render for AppShell {
                                         } else {
                                             self.stage.clone().into_any_element()
                                         })
+                                        .when(show_floating_profile_card, |el| {
+                                            let ob_p = pal.openbot_palette();
+                                            let card_h = (panel_height_px - 150.0).clamp(320.0, 520.0);
+                                            let profile_card = div()
+                                                .id("muse-floating-profile-card")
+                                                .w(px(356.0))
+                                                .h(px(card_h))
+                                                .rounded(px(18.0))
+                                                .bg(ob_p.bg_canvas())
+                                                .border_1()
+                                                .border_color(ob_p.border_strong_hairline())
+                                                .shadow(pal.popover_shadows())
+                                                .overflow_hidden()
+                                                .occlude()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .flex()
+                                                .flex_col()
+                                                .child(self.inspector.clone());
+                                            el.child(
+                                                deferred(
+                                                    div()
+                                                        .id("muse-floating-profile-backdrop")
+                                                        .absolute()
+                                                        .inset_0()
+                                                        .occlude()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.set_floating_profile_card_open(
+                                                                    false, cx,
+                                                                );
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .absolute()
+                                                                .top(px(94.0))
+                                                                .left(px(0.0))
+                                                                .right(px(0.0))
+                                                                .flex()
+                                                                .justify_center()
+                                                                .child(profile_card),
+                                                        ),
+                                                )
+                                                .with_priority(52),
+                                            )
+                                        })
                                         .when(!has_blocking_overlay, |el| {
                                             el.when_some(current_toast.clone(), |el, toast| {
                                                 let bottom_gap = if show_bot_start_bar {
@@ -4397,6 +4476,31 @@ impl Render for AppShell {
                         return;
                     }
                     if this.active_panel == ActiveWorkspacePanel::Chats {
+                        if this.stage.read(cx).profile_popover_open {
+                            this.set_floating_profile_card_open(false, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if this.bot_fusion.side_panel.state.maximized
+                            && this.bot_fusion.side_panel.full_view_bot_dock_mode
+                                == crate::views::app_shell::shell_bot_fusion::FullViewBotDockMode::ExpandedChat
+                        {
+                            this.set_full_view_bot_dock_mode(
+                                crate::views::app_shell::shell_bot_fusion::FullViewBotDockMode::ComposerBar,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if this.bot_fusion.side_panel.new_tab_search_focused
+                            || this.bot_fusion.side_panel.custom_tab_editor_focused
+                        {
+                            this.bot_fusion.side_panel.new_tab_search_focused = false;
+                            this.bot_fusion.side_panel.custom_tab_editor_focused = false;
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
                         if this.close_unified_side_panel_popovers() {
                             cx.stop_propagation();
                             cx.notify();
@@ -4423,6 +4527,10 @@ impl Render for AppShell {
                         c
                     });
                     if closed_stage_pop {
+                        this.composer.update(cx, |c, ccx| {
+                            c.model_picker_open = false;
+                            ccx.notify();
+                        });
                         cx.stop_propagation();
                         cx.notify();
                         return;
@@ -4449,6 +4557,13 @@ impl Render for AppShell {
                     if closed {
                         cx.stop_propagation();
                         cx.notify();
+                        return;
+                    }
+                    if this.active_panel == ActiveWorkspacePanel::Chats
+                        && this.bot_fusion.side_panel.state.maximized
+                    {
+                        this.toggle_unified_side_panel_maximize(cx);
+                        cx.stop_propagation();
                         return;
                     }
                     if this.active_panel == ActiveWorkspacePanel::Chats
@@ -4494,6 +4609,17 @@ impl Render for AppShell {
                                 }
                             }
                         }
+                    }
+                    if cmd
+                        && mods.shift
+                        && !mods.alt
+                        && key.eq_ignore_ascii_case("f")
+                        && this.active_panel == ActiveWorkspacePanel::Chats
+                        && this.theme_state.palette.is_apple_style()
+                    {
+                        this.toggle_unified_side_panel_maximize(cx);
+                        cx.stop_propagation();
+                        return;
                     }
                     if cmd && !mods.alt && !mods.shift && key.eq_ignore_ascii_case("k") {
                         this.toggle_global_search_palette(None, cx);

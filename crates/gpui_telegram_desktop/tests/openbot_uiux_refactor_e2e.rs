@@ -240,9 +240,9 @@ fn ui_f01_tokens_oklab_wcag_and_tdesktop_sync() {
     assert!(!dark_ob.window_glass_tokens().contains_key("--openbot-bg-surface"));
 
     let td = openbot_uiux_probe::dark_palette();
-    assert!(!is_legacy_blue_rgb(td.msg_out_bg));
     assert!(!is_legacy_blue_rgb(td.topbar_bg));
-    assert_eq!(td.msg_out_bg, 0x242424);
+    assert_eq!(td.msg_out_bg, 0x0A84FF);
+    assert_eq!(td.msg_out_fg, 0xFFFFFF);
 
     assert_eq!(CHAT_COLOR_PRESETS.len(), 11);
     for hx in ["#4699fe", "#ff00ff"] {
@@ -800,7 +800,7 @@ fn ui_f10_chat_stream_preview_surrogates_error_quarantine_and_boundary() {
         bot_keyboard: None, is_pinned: false,
     };
     let b_out = compute_openbot_bubble_layout(&mk_msg(1, true, "Hello"), grp, false, false, &dark, "en");
-    assert_eq!(b_out.bg_hex, "#242424");
+    assert_eq!(b_out.bg_hex, "#0a84ff");
     assert!(!b_out.uses_legacy_blue);
     assert_eq!((b_out.entry_gap_px, b_out.grouped_gap_px), (OPENBOT_ENTRY_GAP_PX, OPENBOT_GROUPED_GAP_PX));
 

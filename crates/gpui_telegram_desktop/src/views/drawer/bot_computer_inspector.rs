@@ -10,9 +10,7 @@ use crate::components::bloub_avatar::{AgentAvatarProps, render_agent_avatar};
 use crate::components::grok_bot_avatar::trigger_grok_avatar_bounce;
 use crate::i18n::tr_str;
 use crate::theme::assets::{IconName, tg_icon, tg_icon_rgba};
-use crate::theme::openbot_palette::{
-    CHAT_COLOR_PRESETS, OpenBotPalette, parse_css_color_to_rgba,
-};
+use crate::theme::openbot_palette::{OpenBotPalette, parse_css_color_to_rgba};
 use crate::theme::palette::TdesktopThemePalette;
 use crate::views::computer_workbench::{decode_data_url_image, render_ime_text_preview};
 use crate::views::drawer::inspector_panels::{
@@ -23,9 +21,9 @@ use crate::views::drawer::inspector_tabs::{
     InspectorSubpage, OpenBotConfirmGuard, OpenBotInspectorAction, OpenBotInspectorTextField,
     OpenBotSettingsSubpage,
 };
-use crate::views::openbot::side_panel::SidePanelPaneKind;
 use crate::views::stage::openbot_stage_chrome::{
-    activity_str_to_openbot_mood, normalize_fabushi_plush_spec,
+    OpenBotStageIcon, activity_str_to_openbot_mood, normalize_fabushi_plush_spec,
+    openbot_stage_icon,
 };
 use crate::views::ContextInspector;
 use openbot_contracts::avatar::{
@@ -4124,8 +4122,12 @@ pub fn compute_openbot_bot_settings_layout(
     let inset_bg_rgb = crate::views::content_hub::apple_primitives::rgba_to_rgb24(ob.bg_surface());
 
     OpenBotBotSettingsLayout {
-        mounted: inspector.is_open && inspector.embedded_in_side_panel && inspector.profile.is_bot,
-        host: if inspector.embedded_in_side_panel {
+        mounted: inspector.is_open
+            && (inspector.embedded_in_side_panel || inspector.floating_card_mode)
+            && inspector.profile.is_bot,
+        host: if inspector.floating_card_mode {
+            "floating_profile_card"
+        } else if inspector.embedded_in_side_panel {
             "side_panel_assistant_settings"
         } else {
             "classic_drawer"
@@ -4183,7 +4185,9 @@ pub fn compute_openbot_bot_settings_layout(
     }
 }
 
-/// Renders the embedded OpenBot `AgentSettingsPanel` root (`UI-F16`) inside `打开 助手设置`.
+/// Renders the decluttered Muse / Apple-style Assistant Profile Card (`image_5.png`, `image_11.png`).
+/// Redundant model/reasoning selectors (now in the composer), always-open form walls, chat color
+/// swatches, duplicate Files/Coding Session rows, and empty Data Tables/Usage clutter are removed.
 pub fn render_openbot_bot_settings_root(
     inspector: &ContextInspector,
     pal: TdesktopThemePalette,
@@ -4201,8 +4205,17 @@ pub fn render_openbot_bot_settings_root(
 
     let clean_username = model.username.trim().trim_start_matches('@').to_string();
     let display_handle = layout.display_handle.clone();
+    let display_name = if !layout.name.trim().is_empty() {
+        layout.name.clone()
+    } else if !display_handle.is_empty() {
+        display_handle.clone()
+    } else {
+        tr_str(lang, "AI 助手", "AI Assistant").to_string()
+    };
+    let display_title = inspector.bot_draft_title.trim().to_string();
+    let display_bio = layout.bio.trim().to_string();
 
-    // Centered 62x62px 3D plush avatar + 24x24px bottom-right Pencil badge
+    // Centered plush avatar + subtle edit pencil badge for owner
     let hero_avatar: AnyElement = if let Some(ref custom) = inspector
         .bot_avatar_custom_photo
         .as_ref()
@@ -4311,14 +4324,114 @@ pub fn render_openbot_bot_settings_root(
         .into_any_element()
     };
 
+    let target_bot_id = inspector
+        .active_fabushi_bot
+        .as_ref()
+        .map(|b| b.bot_user_id.max(0) as u64)
+        .filter(|&id| id > 0)
+        .unwrap_or(bot_id);
+    let notif_on = model.is_notifications_enabled;
+    let call_target_name = display_name.clone();
+
+    let quick_btn = |id: &'static str,
+                     icon: OpenBotStageIcon,
+                     label: &'static str,
+                     active: bool,
+                     on_tap: Box<dyn Fn(&mut ContextInspector, &mut Context<ContextInspector>)>| {
+        let bg_norm = if active { ob.bg_control_active() } else { ob.bg_surface() };
+        let bg_hov = ob.bg_control_hover();
+        let fg = if active { ob.text_primary() } else { ob.text_secondary() };
+        div()
+            .id(id)
+            .flex_1()
+            .h(px(52.0))
+            .rounded(px(12.0))
+            .bg(bg_norm)
+            .border_1()
+            .border_color(ob.border_hairline())
+            .hover(move |s| s.bg(bg_hov))
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(4.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    on_tap(this, cx);
+                    cx.notify();
+                }),
+            )
+            .child(openbot_stage_icon(icon, 15.0, fg))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(fg)
+                    .child(label),
+            )
+    };
+
+    let quick_actions_row = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(quick_btn(
+            "bot-profile-quick-call",
+            OpenBotStageIcon::Phone,
+            tr_str(lang, "语音通话", "Call"),
+            false,
+            Box::new(move |this, _| {
+                this.pending_action = Some(InspectorAction::StartVoiceCall(call_target_name.clone()));
+            }),
+        ))
+        .child(quick_btn(
+            "bot-action-mute",
+            OpenBotStageIcon::Bell,
+            if notif_on {
+                tr_str(lang, "通知已开", "Alerts On")
+            } else {
+                tr_str(lang, "已静音", "Muted")
+            },
+            notif_on,
+            Box::new(|this, _| {
+                this.profile.is_notifications_enabled = !this.profile.is_notifications_enabled;
+                this.pending_action = Some(InspectorAction::ToggleNotifications(
+                    this.profile.is_notifications_enabled,
+                ));
+            }),
+        ))
+        .child(if is_owner_fabushi {
+            quick_btn(
+                "bot-profile-quick-edit",
+                OpenBotStageIcon::Edit,
+                tr_str(lang, "编辑资料", "Edit"),
+                inspector.bot_identity_editing,
+                Box::new(|this, _| {
+                    this.bot_identity_editing = !this.bot_identity_editing;
+                }),
+            )
+        } else {
+            quick_btn(
+                "bot-profile-quick-group",
+                OpenBotStageIcon::UsersRound,
+                tr_str(lang, "加入群聊", "Add Group"),
+                false,
+                Box::new(move |this, _| {
+                    this.pending_action = Some(InspectorAction::OpenAddBotToGroup(target_bot_id));
+                }),
+            )
+        });
+
     let hero_block = div()
         .w_full()
-        .pt(px(4.0))
-        .pb(px(4.0))
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(7.0))
         .child(
             div()
                 .relative()
@@ -4358,25 +4471,47 @@ pub fn render_openbot_bot_settings_root(
         .child(
             div()
                 .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ob.text_primary())
+                        .child(display_name),
+                )
+                .when(!display_title.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(ob.text_muted())
+                            .child(display_title),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(8.0))
+                .gap(px(6.0))
                 .when(!display_handle.is_empty(), |row| {
                     row.child(
                         div()
                             .id("bot-copy-username")
                             .cursor_pointer()
                             .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(6.0))
+                            .py(px(2.5))
+                            .rounded_full()
                             .bg(ob.bg_surface())
                             .border_1()
                             .border_color(ob.border_hairline())
                             .hover(|s| s.bg(ob.bg_control_hover()))
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(12.0))
+                            .gap(px(4.0))
+                            .text_size(px(11.5))
                             .text_color(ob.text_secondary())
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -4388,29 +4523,42 @@ pub fn render_openbot_bot_settings_root(
                                 }),
                             )
                             .child(display_handle)
-                            .child(tg_icon_rgba(IconName::Copy, 11.0, ob.text_muted())),
+                            .child(tg_icon_rgba(IconName::Copy, 10.5, ob.text_muted())),
                     )
                 })
                 .child(
                     div()
                         .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
+                        .py(px(2.5))
+                        .rounded_full()
                         .bg(ob.bg_surface())
                         .border_1()
                         .border_color(ob.border_hairline())
                         .flex()
                         .items_center()
-                        .gap(px(5.0))
-                        .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(ob.success()))
+                        .gap(px(4.5))
+                        .child(div().w(px(6.5)).h(px(6.5)).rounded_full().bg(ob.success()))
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(11.0))
                                 .text_color(ob.text_muted())
-                                .child(tr_str(lang, "在线 · 已连接", "Online · Connected")),
+                                .child(tr_str(lang, "在线", "Online")),
                         ),
                 ),
         )
+        .when(!display_bio.is_empty() && !inspector.bot_identity_editing, |col| {
+            col.child(
+                div()
+                    .w_full()
+                    .px(px(6.0))
+                    .text_center()
+                    .text_size(px(12.0))
+                    .line_height(px(17.0))
+                    .text_color(ob.text_secondary())
+                    .child(display_bio),
+            )
+        })
+        .child(quick_actions_row)
         .when(inspector.avatar_editor_open && is_owner_fabushi, |col| {
             col.child(render_bot_avatar_editor_popover(inspector, pal, lang, cx))
         });
@@ -4425,635 +4573,450 @@ pub fn render_openbot_bot_settings_root(
     } else {
         inspector.bot_draft_description.clone()
     };
-    let identity_section = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .child(ob_text_input_box(
-            "openbot-bot-name-input",
-            tr_str(lang, "名称", "Name"),
-            &name_val,
-            preedit.as_deref(),
-            tr_str(lang, "输入助手名称", "Agent name"),
-            inspector.openbot_text_focus == Some(OpenBotInspectorTextField::BotName),
-            38.0,
-            !is_owner_fabushi,
-            OpenBotInspectorTextField::BotName,
-            pal,
-            cx,
-        ))
-        .child(ob_text_input_box(
-            "openbot-bot-title-input",
-            tr_str(lang, "称号", "Title"),
-            &inspector.bot_draft_title,
-            preedit.as_deref(),
-            tr_str(lang, "角色定位 / 称号（可选）", "Role title (optional)"),
-            inspector.openbot_text_focus == Some(OpenBotInspectorTextField::BotTitle),
-            38.0,
-            !is_owner_fabushi,
-            OpenBotInspectorTextField::BotTitle,
-            pal,
-            cx,
-        ))
-        .child(ob_text_input_box(
-            "openbot-bot-desc-input",
-            tr_str(lang, "描述", "Description"),
-            &desc_val,
-            preedit.as_deref(),
-            tr_str(lang, "简介与能力说明…", "Describe what this assistant does…"),
-            inspector.openbot_text_focus == Some(OpenBotInspectorTextField::BotDescription),
-            72.0,
-            !is_owner_fabushi,
-            OpenBotInspectorTextField::BotDescription,
-            pal,
-            cx,
-        ))
-        .when(is_owner_fabushi, |col| {
-            col.child(
+    let collapsible_identity_form = (inspector.bot_identity_editing && is_owner_fabushi).then(|| {
+        div()
+            .id("openbot-bot-identity-edit-card")
+            .w_full()
+            .p(px(10.0))
+            .rounded(px(12.0))
+            .bg(ob.bg_surface())
+            .border_1()
+            .border_color(ob.border_hairline())
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(ob_text_input_box(
+                "openbot-bot-name-input",
+                tr_str(lang, "名称", "Name"),
+                &name_val,
+                preedit.as_deref(),
+                tr_str(lang, "输入助手名称", "Agent name"),
+                inspector.openbot_text_focus == Some(OpenBotInspectorTextField::BotName),
+                36.0,
+                false,
+                OpenBotInspectorTextField::BotName,
+                pal,
+                cx,
+            ))
+            .child(ob_text_input_box(
+                "openbot-bot-title-input",
+                tr_str(lang, "定位", "Title"),
+                &inspector.bot_draft_title,
+                preedit.as_deref(),
+                tr_str(lang, "角色定位（可选）", "Role title (optional)"),
+                inspector.openbot_text_focus == Some(OpenBotInspectorTextField::BotTitle),
+                36.0,
+                false,
+                OpenBotInspectorTextField::BotTitle,
+                pal,
+                cx,
+            ))
+            .child(ob_text_input_box(
+                "openbot-bot-desc-input",
+                tr_str(lang, "简介", "Description"),
+                &desc_val,
+                preedit.as_deref(),
+                tr_str(lang, "简短介绍助手能力…", "Short assistant bio…"),
+                inspector.openbot_text_focus == Some(OpenBotInspectorTextField::BotDescription),
+                62.0,
+                false,
+                OpenBotInspectorTextField::BotDescription,
+                pal,
+                cx,
+            ))
+            .child(
                 div()
                     .flex()
+                    .items_center()
                     .justify_end()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("openbot-bot-cancel-identity-btn")
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(7.0))
+                            .hover(|s| s.bg(ob.hover()))
+                            .text_size(px(12.0))
+                            .text_color(ob.text_muted())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.bot_identity_editing = false;
+                                    this.openbot_text_focus = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tr_str(lang, "取消", "Cancel")),
+                    )
                     .child(
                         div()
                             .id("openbot-bot-save-identity-btn")
                             .cursor_pointer()
                             .px(px(12.0))
-                            .py(px(6.0))
+                            .py(px(5.0))
                             .rounded(px(7.0))
-                            .bg(ob.bg_control_hover())
-                            .border_1()
-                            .border_color(ob.border_strong_hairline())
-                            .hover(|s| s.bg(ob.bg_control_active()))
-                            .text_size(px(12.5))
+                            .bg(rgb(0x0A84FF))
+                            .hover(|s| s.opacity(0.9))
+                            .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(ob.text_primary())
+                            .text_color(rgb(0xFFFFFF))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     this.commit_bot_identity_draft();
+                                    this.bot_identity_editing = false;
                                     cx.notify();
                                 }),
                             )
-                            .child(tr_str(lang, "保存资料", "Save Profile")),
+                            .child(tr_str(lang, "保存", "Save")),
                     ),
             )
-        });
+    });
 
-    // Group 1: 资料与作品 (Bot Profile & Creations)
-    let creations_count = inspector.published_creations.len();
-    let media_total = inspector.shared_media.media_items.len()
-        + inspector.shared_media.files.len()
-        + inspector.shared_media.links.len();
-    let target_bot_id = inspector
-        .active_fabushi_bot
-        .as_ref()
-        .map(|b| b.bot_user_id.max(0) as u64)
-        .filter(|&id| id > 0)
-        .unwrap_or(bot_id);
-    let notif_on = model.is_notifications_enabled;
-
-    let mut profile_rows: Vec<AnyElement> = vec![
-        ob_inset_row(
-            "openbot-bot-creations-row",
-            IconName::FolderAll,
-            tr_str(lang, "作品集 (图书 / 音乐 / 游戏)", "Creations (Books / Music / Games)"),
-            Some(if lang.starts_with("zh") {
-                format!("{creations_count} 件")
-            } else {
-                format!("{creations_count}")
-            }),
-            true,
-            false,
-            &ob,
-            |this, _| {
-                this.openbot_subpage = Some(OpenBotSettingsSubpage::Creations);
-            },
-            cx,
-        ),
-        ob_inset_row(
-            "bot-profile-add-to-group",
-            IconName::GroupUsers,
-            tr_str(lang, "添加到群聊", "Add to Group"),
-            None,
-            true,
-            false,
-            &ob,
-            move |this, _| {
-                this.pending_action = Some(InspectorAction::OpenAddBotToGroup(target_bot_id));
-            },
-            cx,
-        ),
-        ob_inset_row(
-            "openbot-bot-shared-media-row",
-            IconName::FileDoc,
-            tr_str(lang, "共享媒体与文件", "Shared Media & Files"),
-            Some(format!("{media_total}")),
-            true,
-            false,
-            &ob,
-            |this, _| {
-                this.openbot_subpage = Some(OpenBotSettingsSubpage::SharedMedia);
-            },
-            cx,
-        ),
-        div()
-            .id("bot-action-mute")
-            .w_full()
-            .min_h(px(40.0))
-            .px(px(12.0))
-            .cursor_pointer()
-            .hover(|s| s.bg(ob.hover()))
-            .flex()
-            .items_center()
-            .justify_between()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.profile.is_notifications_enabled = !this.profile.is_notifications_enabled;
-                    this.pending_action = Some(InspectorAction::ToggleNotifications(
-                        this.profile.is_notifications_enabled,
-                    ));
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(9.0))
-                    .child(tg_icon_rgba(
-                        if notif_on { IconName::Speaker } else { IconName::Mute },
-                        14.0,
-                        ob.text_muted(),
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ob.text_primary())
-                            .child(tr_str(lang, "通知我", "Notify me")),
-                    ),
-            )
-            .child(ob_switch_pill(notif_on, &ob))
-            .into_any_element(),
+    // Clean 3-tab segmented switcher: 概览 / 能力 / 设置
+    let active_card_tab = inspector.bot_profile_card_tab.min(2);
+    let tab_labels = [
+        (0u8, tr_str(lang, "概览", "Overview")),
+        (1u8, tr_str(lang, "能力", "Capabilities")),
+        (2u8, tr_str(lang, "设置", "Settings")),
     ];
-
-    if model.bot_has_main_app || model.miniapp_url.is_some() {
-        let launch_uri = model.miniapp_url.clone().unwrap_or_else(|| {
-            if !clean_username.is_empty() {
-                format!("gpui-miniapp://{clean_username}/app")
+    let segmented_bar = div()
+        .id("bot-profile-segmented-tabs")
+        .w_full()
+        .h(px(32.0))
+        .p(px(2.5))
+        .rounded(px(9.0))
+        .bg(ob.bg_surface())
+        .border_1()
+        .border_color(ob.border_hairline())
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .children(tab_labels.into_iter().map(|(tab_idx, label)| {
+            let selected = active_card_tab == tab_idx;
+            let hover_bg = if selected {
+                ob.bg_control_active()
             } else {
-                String::new()
-            }
-        });
-        let app_title = model
-            .miniapp_title
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| tr_str(lang, "打开应用", "Open App").to_string());
-        profile_rows.push(ob_inset_row(
-            "inspector-launch-miniapp-btn",
-            IconName::FolderBots,
-            app_title,
-            None,
-            true,
-            false,
-            &ob,
-            move |this, _| {
-                this.pending_action = Some(InspectorAction::LaunchMiniApp(launch_uri.clone()));
-            },
-            cx,
-        ));
-    }
-
-    if !model.bot_commands.is_empty() {
-        let first_cmd = model.bot_commands[0].0.clone();
-        let slash = if first_cmd.starts_with('/') {
-            first_cmd
-        } else {
-            format!("/{first_cmd}")
-        };
-        profile_rows.push(ob_inset_row(
-            "openbot-bot-quick-cmds-row",
-            IconName::TerminalMcp,
-            tr_str(lang, "快捷指令", "Quick Commands"),
-            Some(format!("{} ({})", slash, model.bot_commands.len())),
-            true,
-            false,
-            &ob,
-            move |this, _| {
-                this.pending_action = Some(InspectorAction::RunBotCommand(slash.clone()));
-            },
-            cx,
-        ));
-    }
-
-    let profile_group = ob_inset_group(tr_str(lang, "资料与作品", "Profile"), &ob, profile_rows);
-
-    // Group 2: 核心 (Brain)
-    let eff_model_label = format_bot_effective_model_label(inspector, lang);
-    let cur_thinking = inspector
-        .active_fabushi_bot
-        .as_ref()
-        .map(|b| b.thinking_level.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "medium".to_string());
-
-    let mut reasoning_bar = div().w_full().px(px(12.0)).py(px(8.0)).flex().items_center().justify_between().gap(px(6.0))
-        .child(
+                ob.hover()
+            };
             div()
-                .text_size(px(12.5))
-                .text_color(ob.text_muted())
-                .child(tr_str(lang, "推理强度", "Reasoning")),
-        );
-    let mut effort_pills = div().flex().items_center().gap(px(3.0));
-    for (idx, level) in ["off", "low", "medium", "high"].iter().enumerate() {
-        let sel = cur_thinking == *level;
-        let lvl_owned = (*level).to_string();
-        let label_txt = match (*level, lang.starts_with("zh")) {
-            ("off", true) => "关",
-            ("low", true) => "低",
-            ("medium", true) => "中",
-            ("high", true) => "高",
-            (other, _) => other,
-        };
-        effort_pills = effort_pills.child(
-            div()
-                .id(SharedString::from(format!("fabushi-insp-thinking-{idx}")))
+                .id(("bot-profile-tab", tab_idx as usize))
+                .flex_1()
+                .h_full()
+                .rounded(px(7.0))
                 .cursor_pointer()
-                .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(6.0))
-                .bg(if sel { ob.bg_control_active() } else { ob.bg_canvas() })
-                .border_1()
-                .border_color(if sel { ob.text_muted() } else { ob.border_hairline() })
-                .text_size(px(11.5))
-                .font_weight(if sel { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                .text_color(if sel { ob.text_primary() } else { ob.text_muted() })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        if let Some(ref mut fab) = this.active_fabushi_bot {
-                            fab.thinking_level = lvl_owned.clone();
-                        }
-                        if target_bot_id > 0 {
-                            this.pending_action = Some(InspectorAction::PatchFabushiBot {
-                                bot_id: target_bot_id,
-                                req: PatchFabushiBotRequest {
-                                    thinking_level: Some(lvl_owned.clone()),
-                                    ..Default::default()
-                                },
-                            });
-                        }
-                        cx.notify();
-                    }),
-                )
-                .child(label_txt),
-        );
-    }
-    reasoning_bar = reasoning_bar.child(effort_pills);
-
-    let mut bubble_swatches = div().flex().items_center().gap(px(5.0)).flex_wrap();
-    bubble_swatches = bubble_swatches.child(
-        div()
-            .id("openbot-bot-bubble-default")
-            .cursor_pointer()
-            .w(px(18.0))
-            .h(px(18.0))
-            .rounded_full()
-            .bg(ob.bg_canvas())
-            .border_1()
-            .border_color(if inspector.bot_chat_bubble_color.is_none() {
-                ob.text_primary()
-            } else {
-                ob.border_strong_hairline()
-            })
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(9.0))
-            .text_color(ob.text_muted())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.bot_chat_bubble_color = None;
-                    this.pending_openbot_action = Some(OpenBotInspectorAction::SetChatBubbleColor(None));
-                    cx.notify();
-                }),
-            )
-            .child("×"),
-    );
-    for (idx, preset) in CHAT_COLOR_PRESETS.iter().enumerate() {
-        let sel = inspector.bot_chat_bubble_color.as_deref() == Some(preset.hex);
-        let sw = parse_css_color_to_rgba(preset.hex).unwrap_or_else(|| rgb(0x4699FE));
-        let hex_owned = preset.hex.to_string();
-        bubble_swatches = bubble_swatches.child(
-            div()
-                .id(SharedString::from(format!("openbot-bot-bubble-color-{idx}")))
-                .cursor_pointer()
-                .w(px(18.0))
-                .h(px(18.0))
-                .rounded_full()
-                .bg(sw)
-                .border_1()
-                .border_color(if sel {
+                .bg(if selected {
+                    ob.bg_control_active()
+                } else {
+                    Rgba::default()
+                })
+                .hover(move |s| s.bg(hover_bg))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if selected {
                     ob.text_primary()
                 } else {
-                    ob.border_strong_hairline()
+                    ob.text_muted()
                 })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
-                        this.bot_chat_bubble_color = Some(hex_owned.clone());
-                        this.pending_openbot_action = Some(
-                            OpenBotInspectorAction::SetChatBubbleColor(Some(hex_owned.clone())),
-                        );
+                        cx.stop_propagation();
+                        this.bot_profile_card_tab = tab_idx;
                         cx.notify();
                     }),
+                )
+                .child(label)
+        }));
+
+    let tab_content: AnyElement = match active_card_tab {
+        // Tab 0: 概览 (Overview)
+        0 => {
+            let (explicit_comp, eff_comp) = resolve_bot_computer_binding(
+                &inspector.computers,
+                inspector.bot_computer_profile.as_ref(),
+            );
+            let (comp_badge, _) = computer_tier_badge(explicit_comp, eff_comp, lang);
+            let creations_count = inspector.published_creations.len();
+
+            let mut overview_rows: Vec<AnyElement> = vec![
+                ob_inset_row(
+                    "bot-open-computers-list-row",
+                    IconName::ComputerDesktop,
+                    tr_str(lang, "远程电脑", "Remote Computer"),
+                    Some(comp_badge),
+                    true,
+                    false,
+                    &ob,
+                    |this, _| {
+                        this.subpage = InspectorSubpage::ComputersList;
+                        this.pending_action = Some(InspectorAction::OpenBotComputersSubpage);
+                    },
+                    cx,
                 ),
-        );
-    }
+                ob_inset_row(
+                    "openbot-bot-routines-row",
+                    IconName::Play,
+                    tr_str(lang, "定时与自动化", "Routines"),
+                    Some(format!("{}", snap.routines.len())),
+                    true,
+                    false,
+                    &ob,
+                    |this, _| {
+                        let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Routines);
+                    },
+                    cx,
+                ),
+                ob_inset_row(
+                    "openbot-bot-workflows-row",
+                    IconName::Forward,
+                    tr_str(lang, "工作流", "Workflows"),
+                    Some(format!("{}", snap.workflows.len())),
+                    true,
+                    false,
+                    &ob,
+                    |this, _| {
+                        let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Workflows);
+                    },
+                    cx,
+                ),
+                ob_inset_row(
+                    "bot-profile-add-to-group",
+                    IconName::GroupUsers,
+                    tr_str(lang, "添加到群聊", "Add to Group"),
+                    None,
+                    true,
+                    false,
+                    &ob,
+                    move |this, _| {
+                        this.pending_action =
+                            Some(InspectorAction::OpenAddBotToGroup(target_bot_id));
+                    },
+                    cx,
+                ),
+            ];
 
-    let mut brain_rows: Vec<AnyElement> = vec![
-        ob_inset_row(
-            "bot-open-config-editor",
-            IconName::BotRobot,
-            tr_str(lang, "模型与推理", "Model & Reasoning"),
-            Some(eff_model_label),
-            true,
-            false,
-            &ob,
-            move |this, cx| {
-                if is_owner_fabushi {
-                    this.open_bot_config_editor(cx);
+            if model.bot_has_main_app || model.miniapp_url.is_some() {
+                let launch_uri = model.miniapp_url.clone().unwrap_or_else(|| {
+                    if !clean_username.is_empty() {
+                        format!("gpui-miniapp://{clean_username}/app")
+                    } else {
+                        String::new()
+                    }
+                });
+                let app_title = model
+                    .miniapp_title
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| tr_str(lang, "打开应用", "Open App").to_string());
+                overview_rows.push(ob_inset_row(
+                    "inspector-launch-miniapp-btn",
+                    IconName::FolderBots,
+                    app_title,
+                    None,
+                    true,
+                    false,
+                    &ob,
+                    move |this, _| {
+                        this.pending_action =
+                            Some(InspectorAction::LaunchMiniApp(launch_uri.clone()));
+                    },
+                    cx,
+                ));
+            }
+            if creations_count > 0 {
+                overview_rows.push(ob_inset_row(
+                    "openbot-bot-creations-row",
+                    IconName::FolderAll,
+                    tr_str(lang, "作品集", "Creations"),
+                    Some(format!("{creations_count}")),
+                    true,
+                    false,
+                    &ob,
+                    |this, _| {
+                        this.openbot_subpage = Some(OpenBotSettingsSubpage::Creations);
+                    },
+                    cx,
+                ));
+            }
+            if !model.bot_commands.is_empty() {
+                let first_cmd = model.bot_commands[0].0.clone();
+                let slash = if first_cmd.starts_with('/') {
+                    first_cmd
                 } else {
-                    this.pending_action = Some(InspectorAction::OpenAiProvidersSettings);
-                }
-            },
-            cx,
-        ),
-        reasoning_bar.into_any_element(),
-        ob_inset_row(
-            "openbot-bot-backup-models-row",
-            IconName::Forward,
-            tr_str(lang, "备用模型", "Backup Models"),
-            Some(format!("{}/8", inspector.bot_backup_models.len())),
-            true,
-            false,
-            &ob,
-            |this, _| {
-                let _ = this.open_bot_subpage(OpenBotSettingsSubpage::BackupModels);
-            },
-            cx,
-        ),
-        div()
-            .w_full()
-            .px(px(12.0))
-            .py(px(9.0))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(ob.text_muted())
-                    .child(tr_str(lang, "气泡颜色", "Chat Color")),
-            )
-            .child(bubble_swatches)
-            .into_any_element(),
-    ];
-    if inspector
-        .active_fabushi_bot
-        .as_ref()
-        .and_then(|b| b.coding_agent.as_ref())
-        .is_some()
-    {
-        brain_rows.push(ob_inset_row(
-            "openbot-bot-coding-session-row",
-            IconName::TerminalMcp,
-            tr_str(lang, "Coding Agent 工作区", "Coding Session"),
-            Some(inspector.coding_draft_workspace.clone()),
-            true,
-            false,
-            &ob,
-            |this, _| {
-                this.openbot_subpage = Some(OpenBotSettingsSubpage::Folders);
-            },
-            cx,
-        ));
-    }
-    let brain_group = ob_inset_group(tr_str(lang, "核心", "Brain"), &ob, brain_rows);
+                    format!("/{first_cmd}")
+                };
+                overview_rows.push(ob_inset_row(
+                    "openbot-bot-quick-cmds-row",
+                    IconName::TerminalMcp,
+                    tr_str(lang, "快捷指令", "Quick Commands"),
+                    Some(format!("{} ({})", slash, model.bot_commands.len())),
+                    true,
+                    false,
+                    &ob,
+                    move |this, _| {
+                        this.pending_action = Some(InspectorAction::RunBotCommand(slash.clone()));
+                    },
+                    cx,
+                ));
+            }
 
-    // Group 3: 已知 (Knows)
-    let (explicit_comp, eff_comp) =
-        resolve_bot_computer_binding(&inspector.computers, inspector.bot_computer_profile.as_ref());
-    let (comp_badge, _) = computer_tier_badge(explicit_comp, eff_comp, lang);
-    let knows_group = ob_inset_group(
-        tr_str(lang, "已知", "Knows"),
-        &ob,
-        vec![
-            ob_inset_row(
-                "openbot-bot-instructions-row",
-                IconName::FileDoc,
-                tr_str(lang, "指令", "Instructions"),
-                Some(format!("{} chars", inspector.bot_draft_persona.chars().count())),
-                true,
-                false,
-                &ob,
-                |this, _| {
-                    let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Instructions);
-                },
-                cx,
-            ),
-            ob_inset_row(
-                "openbot-bot-memories-row",
-                IconName::FolderAll,
-                tr_str(lang, "记忆", "Memories"),
-                Some(if lang.starts_with("zh") {
-                    format!("已保存 {} 条", snap.memories.len())
-                } else {
-                    format!("{} saved", snap.memories.len())
-                }),
-                true,
-                false,
-                &ob,
-                |this, _| {
-                    let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Memories);
-                },
-                cx,
-            ),
-            ob_inset_row(
-                "openbot-bot-skills-row",
-                IconName::TerminalMcp,
-                tr_str(lang, "技能", "Skills"),
-                Some(if lang.starts_with("zh") {
-                    format!("已分配 {} 个", snap.skills.len())
-                } else {
-                    format!("{} installed", snap.skills.len())
-                }),
-                true,
-                false,
-                &ob,
-                |this, _| {
-                    let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Skills);
-                },
-                cx,
-            ),
-            ob_inset_row(
-                "openbot-bot-files-row",
-                IconName::FileDoc,
-                tr_str(lang, "文件", "Files"),
-                Some(format!("{}", inspector.shared_media.files.len())),
-                true,
-                false,
-                &ob,
-                |this, _| {
-                    this.pending_openbot_action =
-                        Some(OpenBotInspectorAction::OpenSidePanelPane(SidePanelPaneKind::Files));
-                },
-                cx,
-            ),
-            ob_inset_row(
-                "openbot-bot-tables-row",
-                IconName::FolderAll,
-                tr_str(lang, "数据表", "Data Tables"),
-                Some(format!("{}", inspector.bot_data_tables.len())),
-                true,
-                false,
-                &ob,
-                |this, _| {
-                    let _ = this.open_bot_subpage(OpenBotSettingsSubpage::DataTables);
-                },
-                cx,
-            ),
-            ob_inset_row(
-                "bot-open-computers-list-row",
-                IconName::ComputerDesktop,
-                tr_str(lang, "远程电脑", "Remote Computer"),
-                Some(comp_badge),
-                true,
-                false,
-                &ob,
-                |this, _| {
-                    this.subpage = InspectorSubpage::ComputersList;
-                    this.pending_action = Some(InspectorAction::OpenBotComputersSubpage);
-                },
-                cx,
-            ),
-        ],
-    );
-
-    // Group 4: 行为 (Does)
-    let does_group = ob_inset_group(
-        tr_str(lang, "行为", "Does"),
-        &ob,
-        vec![
-            ob_inset_row(
-                "openbot-bot-routines-row",
-                IconName::Play,
-                tr_str(lang, "自动化任务", "Routines"),
-                Some(if lang.starts_with("zh") {
-                    format!("已配置 {} 个", snap.routines.len())
-                } else {
-                    format!("{} configured", snap.routines.len())
-                }),
-                true,
-                false,
-                &ob,
-                |this, _| {
-                    let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Routines);
-                },
-                cx,
-            ),
-            ob_inset_row(
-                "openbot-bot-workflows-row",
-                IconName::Forward,
-                tr_str(lang, "工作流", "Workflows"),
-                Some(format!("{}", snap.workflows.len())),
-                true,
-                false,
-                &ob,
-                |this, _| {
-                    let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Workflows);
-                },
-                cx,
-            ),
-            ob_inset_row(
-                "openbot-bot-usage-row",
-                IconName::SettingsGear,
-                tr_str(lang, "用量", "Usage"),
-                Some(format!("{} steps", snap.recent_steps.len())),
-                true,
-                false,
-                &ob,
-                |this, _| {
-                    let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Usage);
-                },
-                cx,
-            ),
-        ],
-    );
-
-    // Group 5: 规则 (Rules)
-    let access_summary = match layout.permission_level.as_str() {
-        "full" => tr_str(lang, "完全访问", "Full access"),
-        "workspace" => tr_str(lang, "工作区仅限", "Workspace only"),
-        _ => tr_str(lang, "先询问", "Ask first"),
+            ob_inset_group(tr_str(lang, "概览", "Overview"), &ob, overview_rows)
+        }
+        // Tab 1: 能力 (Capabilities)
+        1 => {
+            let cap_rows: Vec<AnyElement> = vec![
+                ob_inset_row(
+                    "openbot-bot-instructions-row",
+                    IconName::FileDoc,
+                    tr_str(lang, "系统指令", "Instructions"),
+                    Some(if inspector.bot_draft_persona.trim().is_empty() {
+                        tr_str(lang, "默认", "Default").to_string()
+                    } else {
+                        format!("{} {}", inspector.bot_draft_persona.chars().count(), tr_str(lang, "字", "chars"))
+                    }),
+                    true,
+                    false,
+                    &ob,
+                    |this, _| {
+                        let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Instructions);
+                    },
+                    cx,
+                ),
+                ob_inset_row(
+                    "openbot-bot-memories-row",
+                    IconName::FolderAll,
+                    tr_str(lang, "长期记忆", "Memories"),
+                    Some(if lang.starts_with("zh") {
+                        format!("{} 条", snap.memories.len())
+                    } else {
+                        format!("{} saved", snap.memories.len())
+                    }),
+                    true,
+                    false,
+                    &ob,
+                    |this, _| {
+                        let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Memories);
+                    },
+                    cx,
+                ),
+                ob_inset_row(
+                    "openbot-bot-skills-row",
+                    IconName::TerminalMcp,
+                    tr_str(lang, "技能与连接器", "Skills"),
+                    Some(if lang.starts_with("zh") {
+                        format!("{} 个", snap.skills.len())
+                    } else {
+                        format!("{} active", snap.skills.len())
+                    }),
+                    true,
+                    false,
+                    &ob,
+                    |this, _| {
+                        let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Skills);
+                    },
+                    cx,
+                ),
+            ];
+            ob_inset_group(tr_str(lang, "助手能力", "Capabilities"), &ob, cap_rows)
+        }
+        // Tab 2: 设置 (Settings)
+        _ => {
+            let media_total = inspector.shared_media.media_items.len()
+                + inspector.shared_media.files.len()
+                + inspector.shared_media.links.len();
+            let access_summary = match layout.permission_level.as_str() {
+                "full" => tr_str(lang, "完全访问", "Full access"),
+                "workspace" => tr_str(lang, "工作区仅限", "Workspace only"),
+                _ => tr_str(lang, "先询问", "Ask first"),
+            };
+            let settings_rows: Vec<AnyElement> = vec![
+                ob_inset_row(
+                    "openbot-bot-permissions-row",
+                    IconName::Lock,
+                    tr_str(lang, "权限控制", "Permissions"),
+                    Some(access_summary.to_string()),
+                    true,
+                    false,
+                    &ob,
+                    |this, _| {
+                        let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Permissions);
+                    },
+                    cx,
+                ),
+                ob_inset_row(
+                    "openbot-bot-folders-row",
+                    IconName::FolderAll,
+                    tr_str(lang, "工作区文件夹", "Folders"),
+                    Some(format!(
+                        "+{} / -{}",
+                        inspector.bot_additional_folders.len(),
+                        inspector.bot_excluded_folders.len()
+                    )),
+                    true,
+                    false,
+                    &ob,
+                    |this, _| {
+                        let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Folders);
+                    },
+                    cx,
+                ),
+                ob_inset_row(
+                    "openbot-bot-backup-models-row",
+                    IconName::Forward,
+                    tr_str(lang, "备用模型", "Backup Models"),
+                    Some(format!("{}/8", inspector.bot_backup_models.len())),
+                    true,
+                    false,
+                    &ob,
+                    |this, _| {
+                        let _ = this.open_bot_subpage(OpenBotSettingsSubpage::BackupModels);
+                    },
+                    cx,
+                ),
+                ob_inset_row(
+                    "openbot-bot-shared-media-row",
+                    IconName::FileDoc,
+                    tr_str(lang, "共享媒体与文件", "Shared Media & Files"),
+                    Some(format!("{media_total}")),
+                    true,
+                    false,
+                    &ob,
+                    |this, _| {
+                        this.openbot_subpage = Some(OpenBotSettingsSubpage::SharedMedia);
+                    },
+                    cx,
+                ),
+                ob_inset_row(
+                    "openbot-bot-advanced-row",
+                    IconName::SettingsGear,
+                    tr_str(lang, "高级行为", "Advanced"),
+                    Some(if inspector.bot_busy_mode == "queue" {
+                        "Queue".to_string()
+                    } else {
+                        "Steer".to_string()
+                    }),
+                    true,
+                    false,
+                    &ob,
+                    |this, _| {
+                        let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Advanced);
+                    },
+                    cx,
+                ),
+            ];
+            ob_inset_group(tr_str(lang, "规则与设置", "Settings"), &ob, settings_rows)
+        }
     };
-    let rules_group = ob_inset_group(
-        tr_str(lang, "规则", "Rules"),
-        &ob,
-        vec![
-            ob_inset_row(
-                "openbot-bot-permissions-row",
-                IconName::Lock,
-                tr_str(lang, "权限", "Permissions"),
-                Some(access_summary.to_string()),
-                true,
-                false,
-                &ob,
-                |this, _| {
-                    let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Permissions);
-                },
-                cx,
-            ),
-            ob_inset_row(
-                "openbot-bot-folders-row",
-                IconName::FolderAll,
-                tr_str(lang, "文件夹", "Folders"),
-                Some(format!(
-                    "+{} / -{}",
-                    inspector.bot_additional_folders.len(),
-                    inspector.bot_excluded_folders.len()
-                )),
-                true,
-                false,
-                &ob,
-                |this, _| {
-                    let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Folders);
-                },
-                cx,
-            ),
-            ob_inset_row(
-                "openbot-bot-advanced-row",
-                IconName::SettingsGear,
-                tr_str(lang, "高级", "Advanced"),
-                Some(if inspector.bot_busy_mode == "queue" {
-                    "Queue".to_string()
-                } else {
-                    "Steer".to_string()
-                }),
-                true,
-                false,
-                &ob,
-                |this, _| {
-                    let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Advanced);
-                },
-                cx,
-            ),
-        ],
-    );
 
     let busy_banner = inspector.bot_busy_toast_message.clone().or_else(|| {
         layout.delete_history_disabled.then(|| {
@@ -5070,7 +5033,7 @@ pub fn render_openbot_bot_settings_root(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(16.0))
+        .gap(px(12.0))
         .when_some(copied_feedback_banner(inspector, pal), |col, b| col.child(b))
         .when_some(busy_banner, |col, msg| {
             col.child(
@@ -5089,12 +5052,9 @@ pub fn render_openbot_bot_settings_root(
             )
         })
         .child(hero_block)
-        .child(identity_section)
-        .child(profile_group)
-        .child(brain_group)
-        .child(knows_group)
-        .child(does_group)
-        .child(rules_group)
+        .when_some(collapsible_identity_form, |col, form| col.child(form))
+        .child(segmented_bar)
+        .child(tab_content)
         .into_any_element()
 }
 

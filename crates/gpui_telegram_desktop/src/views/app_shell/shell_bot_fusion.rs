@@ -48,15 +48,110 @@ use crate::views::openbot::channel_view::{
 };
 use crate::views::openbot::side_panel::{
     CONVERSATION_PANEL_MIN, DRAG_START_PX, LAUNCHER_PRIMARY_PANES, MAX_SIDE_SPLITS,
-    OPENBOT_LAUNCHER_BUTTON_HEIGHT, OPENBOT_LAUNCHER_MAX_WIDTH, OPENBOT_SIDE_PANEL_HEADER_HEIGHT,
-    SETTINGS_PANEL_DEFAULT, SETTINGS_PANEL_MAX, SIDE_MAIN_GROUP_MIN, SIDE_SPLIT_MIN,
-    SidePanelPaneKind, SidePanelSettingsTarget, SidePanelState,
+    OPENBOT_SIDE_PANEL_HEADER_HEIGHT, SETTINGS_PANEL_DEFAULT, SETTINGS_PANEL_MAX,
+    SIDE_MAIN_GROUP_MIN, SIDE_SPLIT_MIN, SidePanelPaneKind, SidePanelSettingsTarget,
+    SidePanelState,
 };
 use crate::views::openbot::WorkflowCanvasState;
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
 use crate::views::stage::openbot_stage_chrome::{
     normalize_fabushi_plush_spec, openbot_stage_icon, render_tab_concave_fillet, OpenBotStageIcon,
 };
+
+/// 3-state floating Bot dock inside fullscreen tab view (`image_8.png`, `image_9.png`, `image_10.png`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullViewBotDockMode {
+    /// Bottom-center floating Bot input pill (`image_8.png`); clicking expands to `ExpandedChat`.
+    ComposerBar,
+    /// Expanded floating Bot chat panel (`image_9.png`) hosting live stage + composer.
+    ExpandedChat,
+    /// Collapsed circular message icon (`image_10.png`) in the bottom-right corner.
+    MinimizedIcon,
+}
+
+/// Interactive workspace tab kinds launchable from the right sidebar's New Tab (`+ 新标签页`) page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceCustomTabKind {
+    Page,
+    Terminal,
+    Presentation,
+}
+
+impl WorkspaceCustomTabKind {
+    pub fn default_title(self, seq: u64, is_zh: bool) -> String {
+        match (self, is_zh) {
+            (Self::Page, true) => format!("未命名页面 {seq}"),
+            (Self::Page, false) => format!("Untitled Page {seq}"),
+            (Self::Terminal, true) => format!("终端 {seq}"),
+            (Self::Terminal, false) => format!("Terminal {seq}"),
+            (Self::Presentation, true) => format!("演示文稿 {seq}"),
+            (Self::Presentation, false) => format!("Presentation {seq}"),
+        }
+    }
+
+    pub fn stage_icon(self) -> OpenBotStageIcon {
+        match self {
+            Self::Page => OpenBotStageIcon::FileText,
+            Self::Terminal => OpenBotStageIcon::Terminal,
+            Self::Presentation => OpenBotStageIcon::Presentation,
+        }
+    }
+}
+
+/// Live state for a custom right-sidebar / fullscreen workspace tab (`Page`, `Terminal`, `Presentation`).
+#[derive(Debug, Clone)]
+pub struct WorkspaceCustomTab {
+    pub id: String,
+    pub kind: WorkspaceCustomTabKind,
+    pub title: String,
+    pub body: String,
+    pub slides: Vec<(String, String)>,
+    pub active_slide_idx: usize,
+    pub terminal_cwd: String,
+    pub terminal_input: String,
+    pub terminal_output: Vec<(String, String)>,
+    pub terminal_running: bool,
+}
+
+impl WorkspaceCustomTab {
+    pub fn new(id: String, kind: WorkspaceCustomTabKind, seq: u64, is_zh: bool, cwd: String) -> Self {
+        let title = kind.default_title(seq, is_zh);
+        let slides = if kind == WorkspaceCustomTabKind::Presentation {
+            vec![
+                (
+                    if is_zh { "封面页".to_string() } else { "Title Slide".to_string() },
+                    if is_zh {
+                        "• 点击输入核心观点或大纲\n• 点击右上角「发送到对话」让助手协助完善".to_string()
+                    } else {
+                        "• Click to type key talking points\n• Click 'Send to Chat' to polish with your assistant".to_string()
+                    },
+                ),
+                (
+                    if is_zh { "核心要点".to_string() } else { "Key Points".to_string() },
+                    if is_zh {
+                        "• 背景与目标\n• 方案拆解\n• 下一步计划".to_string()
+                    } else {
+                        "• Context & Goals\n• Proposed Plan\n• Next Steps".to_string()
+                    },
+                ),
+            ]
+        } else {
+            Vec::new()
+        };
+        Self {
+            id,
+            kind,
+            title,
+            body: String::new(),
+            slides,
+            active_slide_idx: 0,
+            terminal_cwd: cwd,
+            terminal_input: String::new(),
+            terminal_output: Vec::new(),
+            terminal_running: false,
+        }
+    }
+}
 
 /// Unified runtime state for the dockable, resizable, vertically-splittable OpenBot Right `SidePanel`.
 #[derive(Debug, Clone)]
@@ -81,6 +176,15 @@ pub struct OpenBotRightSidePanelState {
     pub unavailable_tabs: BTreeSet<String>,
     pub last_synced_inspector_open: bool,
     pub last_synced_companion_open: bool,
+    // Muse New Tab workspace, custom tabs & Fullscreen 3-state floating Bot dock
+    pub custom_tabs: Vec<WorkspaceCustomTab>,
+    pub active_custom_tab_id: Option<String>,
+    pub new_tab_search_query: String,
+    pub new_tab_search_focused: bool,
+    pub custom_tab_editor_focused: bool,
+    pub custom_tab_seq: u64,
+    pub full_view_bot_dock_mode: FullViewBotDockMode,
+    pub full_view_btn_hovered: bool,
 }
 
 impl Default for OpenBotRightSidePanelState {
@@ -112,6 +216,14 @@ impl Default for OpenBotRightSidePanelState {
             unavailable_tabs: BTreeSet::new(),
             last_synced_inspector_open: false,
             last_synced_companion_open: false,
+            custom_tabs: Vec::new(),
+            active_custom_tab_id: None,
+            new_tab_search_query: String::new(),
+            new_tab_search_focused: false,
+            custom_tab_editor_focused: false,
+            custom_tab_seq: 0,
+            full_view_bot_dock_mode: FullViewBotDockMode::ComposerBar,
+            full_view_btn_hovered: false,
         }
     }
 }
@@ -140,6 +252,117 @@ impl OpenBotRightSidePanelState {
         self.unavailable_tabs.clear();
         self.last_synced_inspector_open = false;
         self.last_synced_companion_open = false;
+        self.custom_tabs.clear();
+        self.active_custom_tab_id = None;
+        self.new_tab_search_query.clear();
+        self.new_tab_search_focused = false;
+        self.custom_tab_editor_focused = false;
+        self.full_view_bot_dock_mode = FullViewBotDockMode::ComposerBar;
+        self.full_view_btn_hovered = false;
+    }
+
+    pub fn is_on_new_tab(&self) -> bool {
+        self.active_top_tab.is_none()
+            && self.active_custom_tab_id.is_none()
+            && self.split_bottom_pane.is_none()
+    }
+
+    pub fn open_new_tab_page(&mut self) {
+        self.state.open = true;
+        self.active_top_tab = None;
+        self.active_custom_tab_id = None;
+        self.split_bottom_pane = None;
+        self.add_menu_open = false;
+        self.more_menu_open = false;
+        self.custom_tab_editor_focused = false;
+        self.sync_active_splits();
+    }
+
+    pub fn open_custom_tab(
+        &mut self,
+        kind: WorkspaceCustomTabKind,
+        is_zh: bool,
+        cwd: String,
+    ) -> String {
+        self.custom_tab_seq = self.custom_tab_seq.saturating_add(1);
+        let seq = self.custom_tab_seq;
+        let id = format!("custom-{seq}");
+        let tab = WorkspaceCustomTab::new(id.clone(), kind, seq, is_zh, cwd);
+        self.custom_tabs.push(tab);
+        self.state.open = true;
+        self.active_top_tab = None;
+        self.split_bottom_pane = None;
+        self.active_custom_tab_id = Some(id.clone());
+        self.add_menu_open = false;
+        self.more_menu_open = false;
+        self.new_tab_search_focused = false;
+        self.custom_tab_editor_focused = true;
+        self.sync_active_splits();
+        id
+    }
+
+    pub fn select_custom_tab(&mut self, id: &str) -> bool {
+        if self.custom_tabs.iter().any(|t| t.id == id) {
+            self.state.open = true;
+            self.active_top_tab = None;
+            self.split_bottom_pane = None;
+            self.active_custom_tab_id = Some(id.to_string());
+            self.add_menu_open = false;
+            self.more_menu_open = false;
+            self.new_tab_search_focused = false;
+            self.sync_active_splits();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn close_custom_tab(&mut self, id: &str) -> bool {
+        let before = self.custom_tabs.len();
+        self.custom_tabs.retain(|t| t.id != id);
+        if self.custom_tabs.len() == before {
+            return false;
+        }
+        if self.active_custom_tab_id.as_deref() == Some(id) {
+            self.custom_tab_editor_focused = false;
+            if let Some(last_custom) = self.custom_tabs.last() {
+                self.active_custom_tab_id = Some(last_custom.id.clone());
+            } else {
+                self.active_custom_tab_id = None;
+                self.active_top_tab = self.open_tabs.last().copied();
+            }
+        }
+        self.sync_active_splits();
+        true
+    }
+
+    pub fn active_custom_tab(&self) -> Option<&WorkspaceCustomTab> {
+        let id = self.active_custom_tab_id.as_deref()?;
+        self.custom_tabs.iter().find(|t| t.id == id)
+    }
+
+    pub fn active_custom_tab_mut(&mut self) -> Option<&mut WorkspaceCustomTab> {
+        let id = self.active_custom_tab_id.clone()?;
+        self.custom_tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn enter_full_view(&mut self) {
+        self.state.open = true;
+        self.state.maximized = true;
+        self.full_view_bot_dock_mode = FullViewBotDockMode::ComposerBar;
+        self.full_view_btn_hovered = false;
+        self.add_menu_open = false;
+        self.more_menu_open = false;
+    }
+
+    pub fn exit_full_view(&mut self) {
+        self.state.maximized = false;
+        self.full_view_bot_dock_mode = FullViewBotDockMode::ComposerBar;
+        self.full_view_btn_hovered = false;
+    }
+
+    pub fn set_full_view_bot_dock_mode(&mut self, mode: FullViewBotDockMode) {
+        self.full_view_bot_dock_mode = mode;
     }
 
     pub fn sync_active_splits(&mut self) {
@@ -158,12 +381,16 @@ impl OpenBotRightSidePanelState {
 
     pub fn is_settings_visible(&self) -> bool {
         self.state.open
+            && self.active_custom_tab_id.is_none()
             && (self.active_top_tab == Some(SidePanelPaneKind::Settings)
                 || self.split_bottom_pane == Some(SidePanelPaneKind::Settings))
     }
 
     pub fn open_pane(&mut self, pane: SidePanelPaneKind) {
         self.state.open = true;
+        self.active_custom_tab_id = None;
+        self.new_tab_search_focused = false;
+        self.custom_tab_editor_focused = false;
         self.add_menu_open = false;
         self.more_menu_open = false;
         if self.split_bottom_pane == Some(pane) {
@@ -194,6 +421,8 @@ impl OpenBotRightSidePanelState {
                 if let Some(bot) = self.split_bottom_pane.take() {
                     self.open_tabs.push(bot);
                     self.active_top_tab = Some(bot);
+                } else if let Some(last_custom) = self.custom_tabs.last() {
+                    self.active_custom_tab_id = Some(last_custom.id.clone());
                 } else {
                     self.state.maximized = false;
                 }
@@ -205,6 +434,7 @@ impl OpenBotRightSidePanelState {
 
     pub fn split_down(&mut self, pane: SidePanelPaneKind) {
         self.state.open = true;
+        self.active_custom_tab_id = None;
         self.add_menu_open = false;
         self.more_menu_open = false;
         if self.active_top_tab.is_none() {
@@ -249,11 +479,15 @@ impl OpenBotRightSidePanelState {
         self.state.open = true;
         self.state.maximized = false;
         self.open_tabs.clear();
+        self.custom_tabs.clear();
+        self.active_custom_tab_id = None;
         self.unavailable_tabs.clear();
         self.active_top_tab = None;
         self.split_bottom_pane = None;
         self.add_menu_open = false;
         self.more_menu_open = false;
+        self.new_tab_search_focused = false;
+        self.custom_tab_editor_focused = false;
         self.sync_active_splits();
     }
 
@@ -3510,12 +3744,62 @@ impl AppShell {
         self.bot_fusion.side_panel.state.open
     }
 
+    /// Opens or closes the Muse-style floating Assistant / Peer Profile card beneath the centered avatar
+    /// without opening or hijacking the right sidebar workspace.
+    pub fn set_floating_profile_card_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.sync_bot_published_creations_to_inspector(cx);
+            self.inspector.update(cx, |insp, icx| {
+                insp.floating_card_mode = true;
+                insp.embedded_in_side_panel = false;
+                insp.is_open = true;
+                insp.active_tab = InspectorTab::Profile;
+                insp.subpage = InspectorSubpage::Main;
+                insp.openbot_subpage = None;
+                insp.bot_identity_editing = false;
+                insp.avatar_editor_open = false;
+                icx.notify();
+            });
+            self.stage.update(cx, |st, scx| {
+                st.profile_popover_open = true;
+                st.side_chats_popover_open = false;
+                st.model_picker_open = false;
+                st.pinned_popover_open = false;
+                st.more_menu_open = false;
+                scx.notify();
+            });
+            self.composer.update(cx, |c, ccx| {
+                c.model_picker_open = false;
+                ccx.notify();
+            });
+        } else {
+            self.stage.update(cx, |st, scx| {
+                if st.profile_popover_open {
+                    st.profile_popover_open = false;
+                    scx.notify();
+                }
+            });
+            self.inspector.update(cx, |insp, icx| {
+                if insp.floating_card_mode {
+                    insp.close_openbot_popovers();
+                    insp.blur_bot_input();
+                    insp.close();
+                    icx.notify();
+                }
+            });
+        }
+        cx.notify();
+    }
+
     /// Reconciles external changes to `inspector.is_open` or `bot_fusion.companion_open`
     /// (e.g. `Cmd+I`, `TopBarUiAction::ViewProfile`, `Escape` in `shell_input_ime.rs`, or tests)
     /// into the single unified Right `SidePanel` so double side-by-side panels (Defect D11)
-    /// can never appear.
+    /// can never appear. Floating profile card mode is intentionally decoupled from the right sidebar.
     pub fn reconcile_unified_side_panel_sync(&mut self, cx: &mut Context<Self>) {
-        let cur_insp = self.inspector.read(cx).is_open;
+        let cur_insp = {
+            let r = self.inspector.read(cx);
+            r.is_open && !r.floating_card_mode
+        };
         let cur_comp = self.bot_fusion.companion_open;
 
         if cur_insp != self.bot_fusion.side_panel.last_synced_inspector_open {
@@ -3524,6 +3808,7 @@ impl AppShell {
             } else if self.bot_fusion.side_panel.is_settings_visible() {
                 self.bot_fusion.side_panel.close_tab(SidePanelPaneKind::Settings);
                 if self.bot_fusion.side_panel.open_tabs.is_empty()
+                    && self.bot_fusion.side_panel.custom_tabs.is_empty()
                     && self.bot_fusion.side_panel.split_bottom_pane.is_none()
                 {
                     self.bot_fusion.side_panel.state.open = false;
@@ -3560,11 +3845,23 @@ impl AppShell {
             self.bot_fusion.companion_open = false;
         }
         let insp_should_open = panel_open && settings_vis;
-        if self.inspector.read(cx).is_open != insp_should_open
-            || !self.inspector.read(cx).embedded_in_side_panel
+        let is_floating_card = self.inspector.read(cx).floating_card_mode;
+        if insp_should_open {
+            if self.inspector.read(cx).is_open != true
+                || !self.inspector.read(cx).embedded_in_side_panel
+                || is_floating_card
+            {
+                self.inspector.update(cx, |insp, icx| {
+                    insp.floating_card_mode = false;
+                    insp.sync_inspector_for_unified_side_panel(true);
+                    icx.notify();
+                });
+            }
+        } else if !is_floating_card
+            && (self.inspector.read(cx).is_open || !self.inspector.read(cx).embedded_in_side_panel)
         {
             self.inspector.update(cx, |insp, icx| {
-                insp.sync_inspector_for_unified_side_panel(insp_should_open);
+                insp.sync_inspector_for_unified_side_panel(false);
                 icx.notify();
             });
         }
@@ -3592,6 +3889,196 @@ impl AppShell {
         cx.notify();
     }
 
+    pub fn open_unified_side_panel_new_tab(&mut self, cx: &mut Context<Self>) {
+        self.bot_fusion.side_panel.open_new_tab_page();
+        self.sync_unified_side_panel_flags(cx);
+        cx.notify();
+    }
+
+    pub fn open_side_panel_custom_tab(
+        &mut self,
+        kind: WorkspaceCustomTabKind,
+        cx: &mut Context<Self>,
+    ) {
+        let is_zh = self.active_lang_id().starts_with("zh");
+        let cwd = std::env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| ".".to_string());
+        self.bot_fusion.side_panel.open_custom_tab(kind, is_zh, cwd);
+        self.sync_unified_side_panel_flags(cx);
+        cx.notify();
+    }
+
+    pub fn select_side_panel_custom_tab(&mut self, id: String, cx: &mut Context<Self>) {
+        self.bot_fusion.side_panel.select_custom_tab(&id);
+        self.sync_unified_side_panel_flags(cx);
+        cx.notify();
+    }
+
+    pub fn close_side_panel_custom_tab(&mut self, id: String, cx: &mut Context<Self>) {
+        self.bot_fusion.side_panel.close_custom_tab(&id);
+        self.sync_unified_side_panel_flags(cx);
+        cx.notify();
+    }
+
+    pub fn submit_side_panel_new_tab_search(&mut self, cx: &mut Context<Self>) {
+        let q = self.bot_fusion.side_panel.new_tab_search_query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        let lower = q.to_ascii_lowercase();
+        let looks_like_url = lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || (lower.contains('.') && !lower.contains(' '));
+        if looks_like_url {
+            let target_url = if lower.starts_with("http://") || lower.starts_with("https://") {
+                q.clone()
+            } else {
+                format!("https://{q}")
+            };
+            self.bot_fusion.side_panel.new_tab_search_query.clear();
+            self.bot_fusion.side_panel.new_tab_search_focused = false;
+            let bw = self.ensure_browser_workspace_background(cx);
+            bw.update(cx, |w, wcx| {
+                let _ = w.open_new_tab(Some(target_url.as_str()), None, false, None, wcx);
+            });
+            self.sync_side_browser_pane_from_workspace(cx);
+            self.open_unified_side_panel_pane(SidePanelPaneKind::Browser, cx);
+            return;
+        }
+        self.bot_fusion.side_panel.new_tab_search_query.clear();
+        self.bot_fusion.side_panel.new_tab_search_focused = false;
+        if lower.contains("term") || q.contains("终端") {
+            self.open_side_panel_custom_tab(WorkspaceCustomTabKind::Terminal, cx);
+        } else if lower.contains("slide") || lower.contains("deck") || lower.contains("pres") || q.contains("演示") {
+            self.open_side_panel_custom_tab(WorkspaceCustomTabKind::Presentation, cx);
+        } else if lower.contains("page") || lower.contains("note") || q.contains("页面") || q.contains("笔记") {
+            self.open_side_panel_custom_tab(WorkspaceCustomTabKind::Page, cx);
+        } else if lower.contains("file") || q.contains("文件") {
+            self.open_unified_side_panel_pane(SidePanelPaneKind::Files, cx);
+        } else if lower.contains("browser") || lower.contains("web") || q.contains("浏览") {
+            self.open_unified_side_panel_pane(SidePanelPaneKind::Browser, cx);
+        } else {
+            self.open_unified_side_panel_pane(SidePanelPaneKind::Files, cx);
+            self.bot_fusion.side_panel.files_filter_draft = q;
+        }
+        cx.notify();
+    }
+
+    pub fn run_side_panel_terminal_command(&mut self, cx: &mut Context<Self>) {
+        let Some((tab_id, cmd, cwd)) = self
+            .bot_fusion
+            .side_panel
+            .active_custom_tab_mut()
+            .filter(|t| t.kind == WorkspaceCustomTabKind::Terminal && !t.terminal_running)
+            .and_then(|t| {
+                let cmd = t.terminal_input.trim().to_string();
+                if cmd.is_empty() {
+                    return None;
+                }
+                t.terminal_input.clear();
+                t.terminal_running = true;
+                Some((t.id.clone(), cmd, t.terminal_cwd.clone()))
+            })
+        else {
+            return;
+        };
+        cx.notify();
+
+        let cmd_for_run = cmd.clone();
+        let cwd_for_run = cwd.clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let output_str = app
+                .background_executor()
+                .spawn(async move {
+                    #[cfg(target_os = "windows")]
+                    let res = std::process::Command::new("cmd")
+                        .args(["/C", &cmd_for_run])
+                        .current_dir(&cwd_for_run)
+                        .output();
+                    #[cfg(not(target_os = "windows"))]
+                    let res = std::process::Command::new("sh")
+                        .args(["-lc", &cmd_for_run])
+                        .current_dir(&cwd_for_run)
+                        .output();
+                    match res {
+                        Ok(out) => {
+                            let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
+                            let err = String::from_utf8_lossy(&out.stderr);
+                            if !err.is_empty() {
+                                if !combined.is_empty() && !combined.ends_with('\n') {
+                                    combined.push('\n');
+                                }
+                                combined.push_str(&err);
+                            }
+                            if combined.trim().is_empty() {
+                                format!("(exit {})", out.status.code().unwrap_or(0))
+                            } else {
+                                combined.chars().take(4000).collect()
+                            }
+                        }
+                        Err(e) => format!("error: {e}"),
+                    }
+                })
+                .await;
+            let _ = weak.update(app, |shell, cx| {
+                if let Some(tab) = shell
+                    .bot_fusion
+                    .side_panel
+                    .custom_tabs
+                    .iter_mut()
+                    .find(|t| t.id == tab_id)
+                {
+                    tab.terminal_running = false;
+                    tab.terminal_output.push((cmd, output_str));
+                    if tab.terminal_output.len() > 60 {
+                        let excess = tab.terminal_output.len() - 60;
+                        tab.terminal_output.drain(0..excess);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn send_active_custom_tab_to_chat(&mut self, cx: &mut Context<Self>) {
+        let Some(payload) = self.bot_fusion.side_panel.active_custom_tab().map(|tab| {
+            match tab.kind {
+                WorkspaceCustomTabKind::Page => {
+                    format!("# {}\n\n{}", tab.title, tab.body.trim())
+                }
+                WorkspaceCustomTabKind::Presentation => {
+                    let mut out = format!("# {}\n", tab.title);
+                    for (idx, (stitle, sbody)) in tab.slides.iter().enumerate() {
+                        out.push_str(&format!("\n## Slide {}: {}\n{}\n", idx + 1, stitle, sbody));
+                    }
+                    out
+                }
+                WorkspaceCustomTabKind::Terminal => {
+                    let mut out = format!("Terminal ({}):\n", tab.terminal_cwd);
+                    for (cmd, res) in tab.terminal_output.iter().rev().take(4).rev() {
+                        out.push_str(&format!("$ {cmd}\n{res}\n"));
+                    }
+                    out
+                }
+            }
+        }) else {
+            return;
+        };
+        self.composer.update(cx, |c, ccx| {
+            c.set_text(payload);
+            c.is_input_focused = true;
+            ccx.notify();
+        });
+        if self.bot_fusion.side_panel.state.maximized {
+            self.bot_fusion
+                .side_panel
+                .set_full_view_bot_dock_mode(FullViewBotDockMode::ExpandedChat);
+        }
+        cx.notify();
+    }
+
     pub fn open_unified_side_panel_pane(
         &mut self,
         pane: SidePanelPaneKind,
@@ -3607,6 +4094,7 @@ impl AppShell {
         } else if pane == SidePanelPaneKind::Settings {
             self.sync_bot_published_creations_to_inspector(cx);
             self.inspector.update(cx, |insp, icx| {
+                insp.floating_card_mode = false;
                 insp.active_tab = InspectorTab::Profile;
                 insp.subpage = InspectorSubpage::Main;
                 insp.openbot_subpage = None;
@@ -3653,15 +4141,21 @@ impl AppShell {
     pub fn close_unified_side_panel(&mut self, cx: &mut Context<Self>) {
         self.bot_fusion.side_panel.state.open = false;
         self.bot_fusion.side_panel.state.maximized = false;
+        self.bot_fusion.side_panel.full_view_bot_dock_mode = FullViewBotDockMode::ComposerBar;
+        self.bot_fusion.side_panel.full_view_btn_hovered = false;
         self.bot_fusion.side_panel.add_menu_open = false;
         self.bot_fusion.side_panel.more_menu_open = false;
+        self.bot_fusion.side_panel.new_tab_search_focused = false;
+        self.bot_fusion.side_panel.custom_tab_editor_focused = false;
         self.bot_fusion.companion_open = false;
-        self.inspector.update(cx, |insp, icx| {
-            insp.close_openbot_popovers();
-            insp.blur_bot_input();
-            insp.close();
-            icx.notify();
-        });
+        if !self.inspector.read(cx).floating_card_mode {
+            self.inspector.update(cx, |insp, icx| {
+                insp.close_openbot_popovers();
+                insp.blur_bot_input();
+                insp.close();
+                icx.notify();
+            });
+        }
         self.sync_unified_side_panel_flags(cx);
         cx.notify();
     }
@@ -3670,10 +4164,7 @@ impl AppShell {
         if self.bot_fusion.side_panel.state.open {
             self.close_unified_side_panel(cx);
         } else {
-            self.bot_fusion.side_panel.state.open = true;
-            self.bot_fusion.side_panel.add_menu_open = false;
-            self.bot_fusion.side_panel.more_menu_open = false;
-            self.bot_fusion.side_panel.sync_active_splits();
+            self.bot_fusion.side_panel.open_new_tab_page();
             self.sync_unified_side_panel_flags(cx);
             cx.notify();
         }
@@ -3715,12 +4206,44 @@ impl AppShell {
     }
 
     pub fn toggle_unified_side_panel_maximize(&mut self, cx: &mut Context<Self>) {
-        if !self.bot_fusion.side_panel.open_tabs.is_empty()
-            || self.bot_fusion.side_panel.split_bottom_pane.is_some()
-        {
-            self.bot_fusion.side_panel.state.toggle_maximize();
-            cx.notify();
+        if !self.bot_fusion.side_panel.state.open {
+            self.bot_fusion.side_panel.open_new_tab_page();
+            self.bot_fusion.side_panel.enter_full_view();
+            self.set_floating_profile_card_open(false, cx);
+        } else if self.bot_fusion.side_panel.state.maximized {
+            self.bot_fusion.side_panel.exit_full_view();
+        } else {
+            self.bot_fusion.side_panel.enter_full_view();
+            self.set_floating_profile_card_open(false, cx);
         }
+        self.sync_unified_side_panel_flags(cx);
+        cx.notify();
+    }
+
+    pub fn set_full_view_bot_dock_mode(
+        &mut self,
+        mode: FullViewBotDockMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.bot_fusion.side_panel.set_full_view_bot_dock_mode(mode);
+        let focus_composer = mode == FullViewBotDockMode::ExpandedChat;
+        self.composer.update(cx, |c, ccx| {
+            c.is_input_focused = focus_composer;
+            ccx.notify();
+        });
+        if mode != FullViewBotDockMode::ExpandedChat {
+            self.stage.update(cx, |st, scx| {
+                if st.model_picker_open {
+                    st.model_picker_open = false;
+                    scx.notify();
+                }
+            });
+            self.composer.update(cx, |c, ccx| {
+                c.model_picker_open = false;
+                ccx.notify();
+            });
+        }
+        cx.notify();
     }
 
     pub fn close_unified_side_panel_popovers(&mut self) -> bool {
@@ -4168,11 +4691,21 @@ impl AppShell {
             .side_panel
             .compute_header_layout(target, width_px, is_zh);
         let open_tabs = self.bot_fusion.side_panel.open_tabs.clone();
+        let custom_tabs: Vec<(String, WorkspaceCustomTabKind, String)> = self
+            .bot_fusion
+            .side_panel
+            .custom_tabs
+            .iter()
+            .map(|t| (t.id.clone(), t.kind, t.title.clone()))
+            .collect();
+        let active_custom_id = self.bot_fusion.side_panel.active_custom_tab_id.clone();
+        let is_on_new_tab = self.bot_fusion.side_panel.is_on_new_tab();
         let active_top = self.bot_fusion.side_panel.active_top_tab;
         let has_split = self.bot_fusion.side_panel.split_bottom_pane.is_some();
         let add_open = self.bot_fusion.side_panel.add_menu_open;
         let more_open = self.bot_fusion.side_panel.more_menu_open;
         let has_tabs = hdr_layout.more_btn_visible;
+        let full_view_hovered = self.bot_fusion.side_panel.full_view_btn_hovered;
         let browser_pane_open = open_tabs.contains(&SidePanelPaneKind::Browser)
             || active_top == Some(SidePanelPaneKind::Browser)
             || self.bot_fusion.side_panel.split_bottom_pane == Some(SidePanelPaneKind::Browser);
@@ -4208,6 +4741,123 @@ impl AppShell {
             .items_end()
             .gap(px(2.0))
             .overflow_hidden();
+
+        // Render custom workspace tabs (Page / Terminal / Presentation)
+        for (cidx, (cid, ckind, ctitle)) in custom_tabs.iter().enumerate() {
+            let is_active = active_custom_id.as_deref() == Some(cid.as_str());
+            let cid_sel = cid.clone();
+            let cid_close = cid.clone();
+            let ctab_el = div()
+                .id(("openbot-sp-custom-tab", cidx))
+                .cursor_pointer()
+                .h(px(if is_active { 32.0 } else { 28.0 }))
+                .max_w(px(154.0))
+                .min_w(px(84.0))
+                .px(px(8.0))
+                .mb(px(if is_active { 0.0 } else { 5.0 }))
+                .when(is_active, |el| {
+                    el.rounded_t(px(8.0))
+                        .bg(ob.bg_canvas())
+                        .border_t_1()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(ob.border_hairline())
+                })
+                .when(!is_active, |el| {
+                    el.rounded(px(8.0)).hover(|s| s.bg(ob.bg_control_hover()))
+                })
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(5.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.select_side_panel_custom_tab(cid_sel.clone(), cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(openbot_stage_icon(
+                            ckind.stage_icon(),
+                            13.0,
+                            if is_active {
+                                ob.text_primary()
+                            } else {
+                                ob.text_muted()
+                            },
+                        ))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .font_weight(if is_active {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_active {
+                                    ob.text_primary()
+                                } else {
+                                    ob.text_secondary()
+                                })
+                                .child(ctitle.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(("openbot-sp-custom-tab-close", cidx))
+                        .cursor_pointer()
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .rounded_full()
+                        .hover(|s| s.bg(ob.hover()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_side_panel_custom_tab(cid_close.clone(), cx);
+                            }),
+                        )
+                        .child(openbot_stage_icon(
+                            OpenBotStageIcon::Close,
+                            10.0,
+                            ob.text_muted(),
+                        )),
+                );
+
+            if is_active {
+                tabs_row = tabs_row.child(
+                    div()
+                        .h_full()
+                        .flex()
+                        .items_end()
+                        .child(render_tab_concave_fillet(
+                            true,
+                            8.0,
+                            ob.bg_canvas(),
+                            ob.border_hairline(),
+                        ))
+                        .child(ctab_el)
+                        .child(render_tab_concave_fillet(
+                            false,
+                            8.0,
+                            ob.bg_canvas(),
+                            ob.border_hairline(),
+                        )),
+                );
+            } else {
+                tabs_row = tabs_row.child(ctab_el);
+            }
+        }
 
         for (idx, pane) in open_tabs
             .iter()
@@ -4471,14 +5121,108 @@ impl AppShell {
             }
         }
 
-        if !has_tabs {
+        // Active "+ 新标签页" tab when on New Tab page (matching image_6.png / image_7.png / image_8.png)
+        if is_on_new_tab {
+            let new_tab_el = div()
+                .id("openbot-sp-new-tab-pill")
+                .cursor_pointer()
+                .h(px(32.0))
+                .min_w(px(110.0))
+                .max_w(px(156.0))
+                .px(px(9.0))
+                .rounded_t(px(8.0))
+                .bg(ob.bg_canvas())
+                .border_t_1()
+                .border_l_1()
+                .border_r_1()
+                .border_color(ob.border_hairline())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(openbot_stage_icon(
+                            OpenBotStageIcon::Plus,
+                            12.5,
+                            ob.text_secondary(),
+                        ))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_primary())
+                                .child(tr_str(&lang, "新标签页", "New Tab")),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("openbot-sp-new-tab-close")
+                        .cursor_pointer()
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .rounded_full()
+                        .hover(|s| s.bg(ob.hover()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(last_c) =
+                                    this.bot_fusion.side_panel.custom_tabs.last().map(|t| t.id.clone())
+                                {
+                                    this.select_side_panel_custom_tab(last_c, cx);
+                                } else if let Some(last_p) =
+                                    this.bot_fusion.side_panel.open_tabs.last().copied()
+                                {
+                                    this.open_unified_side_panel_pane(last_p, cx);
+                                } else {
+                                    this.close_unified_side_panel(cx);
+                                }
+                            }),
+                        )
+                        .child(openbot_stage_icon(
+                            OpenBotStageIcon::Close,
+                            10.0,
+                            ob.text_muted(),
+                        )),
+                );
             tabs_row = tabs_row.child(
                 div()
-                    .flex_1()
                     .h_full()
-                    .window_control_area(WindowControlArea::Drag),
+                    .flex()
+                    .items_end()
+                    .child(render_tab_concave_fillet(
+                        true,
+                        8.0,
+                        ob.bg_canvas(),
+                        ob.border_hairline(),
+                    ))
+                    .child(new_tab_el)
+                    .child(render_tab_concave_fillet(
+                        false,
+                        8.0,
+                        ob.bg_canvas(),
+                        ob.border_hairline(),
+                    )),
             );
         }
+
+        // Fill remaining space with window drag region
+        tabs_row = tabs_row.child(
+            div()
+                .flex_1()
+                .h_full()
+                .window_control_area(WindowControlArea::Drag),
+        );
 
         let add_menu_popover = add_open.then(|| {
             let mut menu = div()
@@ -4770,6 +5514,56 @@ impl AppShell {
             .with_priority(90)
         });
 
+        let (bot_name_crumb, bot_initials_crumb, bot_fab_crumb, bot_chat_id_crumb) = {
+            let st = self.stage.read(cx);
+            (
+                if st.chat_title.trim().is_empty() {
+                    tr_str(&lang, "对话", "Chat").to_string()
+                } else {
+                    st.chat_title.clone()
+                },
+                st.chat_avatar_initials.clone(),
+                st.active_fabushi_bot.clone(),
+                st.active_chat_id.unwrap_or(0),
+            )
+        };
+        let full_view_tooltip = (!maximized && full_view_hovered).then(|| {
+            deferred(
+                div()
+                    .id("openbot-sp-fullview-tooltip")
+                    .absolute()
+                    .top(px(36.0))
+                    .right(px(36.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(8.0))
+                    .bg(ob.bg_surface())
+                    .border_1()
+                    .border_color(ob.border_strong_hairline())
+                    .shadow(pal.popover_shadows())
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_primary())
+                            .child(tr_str(&lang, "进入全屏视图", "Enter full view")),
+                    )
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(px(11.0))
+                            .text_color(ob.text_muted())
+                            .child("⇧⌘F"),
+                    ),
+            )
+            .with_priority(95)
+        });
+
         let mut slot = div()
             .id("openbot-right-panel-top-slot")
             .relative()
@@ -4786,14 +5580,78 @@ impl AppShell {
             slot = slot.w(px(width_px)).flex_shrink_0();
         }
 
-        slot.child(
-            div()
-                .w(px(1.0))
-                .h(px(18.0))
-                .mr(px(2.0))
-                .bg(ob.border_strong_hairline()),
-        )
-        .child(tabs_row.when(hdr_layout.overflow_chevron_visible, |row| {
+        if maximized {
+            let crumb_avatar: AnyElement = if bot_fab_crumb.is_some() {
+                let seed = format!("fullview-crumb-{bot_chat_id_crumb}");
+                crate::views::stage::openbot_stage_chrome::render_fabushi_plush_avatar(
+                    bot_fab_crumb.as_ref(),
+                    &seed,
+                    18.0,
+                    openbot_contracts::avatar::AvatarMood::Idle,
+                    None,
+                )
+                .into_any_element()
+            } else {
+                div()
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .rounded_full()
+                    .bg(rgb(0x0A84FF))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(9.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xFFFFFF))
+                    .child(bot_initials_crumb)
+                    .into_any_element()
+            };
+            slot = slot.child(
+                div()
+                    .id("openbot-sp-fullview-breadcrumb")
+                    .cursor_pointer()
+                    .h(px(28.0))
+                    .px(px(7.0))
+                    .rounded(px(7.0))
+                    .hover(|s| s.bg(ob.bg_control_hover()))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .flex_shrink_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_unified_side_panel_maximize(cx);
+                        }),
+                    )
+                    .child(crumb_avatar)
+                    .child(
+                        div()
+                            .max_w(px(120.0))
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_primary())
+                            .child(bot_name_crumb),
+                    )
+                    .child(openbot_stage_icon(
+                        OpenBotStageIcon::ChevronRight,
+                        12.0,
+                        ob.text_muted(),
+                    )),
+            );
+        } else {
+            slot = slot.child(
+                div()
+                    .w(px(1.0))
+                    .h(px(18.0))
+                    .mr(px(2.0))
+                    .bg(ob.border_strong_hairline()),
+            );
+        }
+
+        slot.child(tabs_row.when(hdr_layout.overflow_chevron_visible, |row| {
             row.child(
                 div()
                     .id("openbot-sp-hdr-overflow-chevron")
@@ -4831,15 +5689,19 @@ impl AppShell {
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.bot_fusion.side_panel.add_menu_open =
-                                    !this.bot_fusion.side_panel.add_menu_open;
-                                this.bot_fusion.side_panel.more_menu_open = false;
-                                cx.notify();
+                                if this.bot_fusion.side_panel.is_on_new_tab() {
+                                    this.bot_fusion.side_panel.add_menu_open =
+                                        !this.bot_fusion.side_panel.add_menu_open;
+                                    this.bot_fusion.side_panel.more_menu_open = false;
+                                    cx.notify();
+                                } else {
+                                    this.open_unified_side_panel_new_tab(cx);
+                                }
                             }),
                         )
                         .child(openbot_stage_icon(OpenBotStageIcon::Plus, 14.0, ob.text_muted())),
                 )
-                .when(has_tabs, |acts| {
+                .when(has_tabs && !maximized, |acts| {
                     acts.child(
                         div()
                             .id("openbot-sp-hdr-more")
@@ -4868,20 +5730,25 @@ impl AppShell {
                                 ob.text_muted(),
                             )),
                     )
-                    .child(
+                })
+                .when(!maximized, |acts| {
+                    acts.child(
                         div()
                             .id("openbot-sp-hdr-maximize")
                             .cursor_pointer()
                             .w(px(28.0))
                             .h(px(28.0))
                             .rounded(px(7.0))
-                            .bg(if maximized { ob.bg_control_active() } else { Rgba::default() })
                             .hover(|s| s.bg(ob.bg_control_hover()))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(12.0))
-                            .text_color(if maximized { ob.text_primary() } else { ob.text_muted() })
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if this.bot_fusion.side_panel.full_view_btn_hovered != *hovered {
+                                    this.bot_fusion.side_panel.full_view_btn_hovered = *hovered;
+                                    cx.notify();
+                                }
+                            }))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -4889,34 +5756,67 @@ impl AppShell {
                                     this.toggle_unified_side_panel_maximize(cx);
                                 }),
                             )
-                            .child(if maximized { "↙" } else { "↗" }),
+                            .child(openbot_stage_icon(
+                                OpenBotStageIcon::MaximizeDiagonal,
+                                14.0,
+                                ob.text_secondary(),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("hdr-side-panel-toggle-right")
+                            .cursor_pointer()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(px(7.0))
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_unified_side_panel(cx);
+                                }),
+                            )
+                            .child(openbot_stage_icon(
+                                OpenBotStageIcon::PanelRight,
+                                15.0,
+                                ob.text_primary(),
+                            )),
                     )
                 })
-                .child(
-                    div()
-                        .id("hdr-side-panel-toggle-right")
-                        .cursor_pointer()
-                        .w(px(28.0))
-                        .h(px(28.0))
-                        .rounded(px(7.0))
-                        .hover(|s| s.bg(ob.bg_control_hover()))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_unified_side_panel(cx);
-                            }),
-                        )
-                        .child(openbot_stage_icon(
-                            OpenBotStageIcon::PanelRight,
-                            15.0,
-                            ob.text_primary(),
-                        )),
-                ),
+                .when(maximized, |acts| {
+                    acts.child(
+                        div()
+                            .id("openbot-sp-hdr-maximize")
+                            .cursor_pointer()
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(ob.bg_control())
+                            .border_1()
+                            .border_color(ob.border_strong_hairline())
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_primary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_unified_side_panel_maximize(cx);
+                                }),
+                            )
+                            .child(tr_str(&lang, "退出全屏视图", "Exit full view")),
+                    )
+                }),
         )
+        .when_some(full_view_tooltip, |el, tip| el.child(tip))
         .when_some(add_menu_popover, |el, pop| el.child(pop))
         .when_some(more_menu_popover, |el, pop| el.child(pop))
         .into_any_element()
@@ -4978,58 +5878,11 @@ impl AppShell {
                 )
         });
 
-        let content_area: AnyElement = if active_top.is_none() && bottom_pane.is_none() {
-            // Exact centered 4-button `SidePanelLauncher` (`image_2.png` 1:1)
-            let mut stack = div()
-                .id("openbot-side-panel-launcher")
-                .w_full()
-                .max_w(px(OPENBOT_LAUNCHER_MAX_WIDTH))
-                .mx_auto()
-                .p(px(24.0))
-                .flex()
-                .flex_col()
-                .gap(px(6.0));
-            for (idx, pane) in LAUNCHER_PRIMARY_PANES.iter().copied().enumerate() {
-                stack = stack.child(
-                    div()
-                        .id(("openbot-launcher-btn", idx))
-                        .w_full()
-                        .h(px(OPENBOT_LAUNCHER_BUTTON_HEIGHT))
-                        .px(px(16.0))
-                        .rounded(px(8.0))
-                        .bg(ob.bg_control_hover())
-                        .hover(|s| s.bg(ob.bg_control_active()))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_start()
-                        .gap(px(12.0))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.open_unified_side_panel_pane(pane, cx);
-                            }),
-                        )
-                        .child(tg_icon_rgba(pane.icon(), 14.0, ob.text_muted()))
-                        .child(
-                            div()
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ob.text_primary())
-                                .child(pane.launcher_label(target, is_zh)),
-                        ),
-                );
-            }
-            div()
-                .flex_1()
-                .w_full()
-                .min_h(px(0.0))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .child(stack)
-                .into_any_element()
+        let active_custom_tab = self.bot_fusion.side_panel.active_custom_tab().cloned();
+        let content_area: AnyElement = if let Some(ctab) = active_custom_tab {
+            self.render_side_panel_custom_tab_body(&ctab, pal, &lang, cx)
+        } else if active_top.is_none() && bottom_pane.is_none() {
+            self.render_side_panel_new_tab_page(maximized, pal, &lang, cx)
         } else {
             let top_kind = active_top.unwrap_or(SidePanelPaneKind::Settings);
             let top_body = self.render_unified_side_pane_body(top_kind, pal, &lang, cx);
@@ -5185,12 +6038,14 @@ impl AppShell {
             split_col.into_any_element()
         };
 
+        let floating_bot_dock = maximized.then(|| self.render_full_view_floating_bot_dock(pal, &lang, cx));
+
         let mut panel = div()
             .id("app-shell-unified-openbot-sidepanel")
+            .relative()
             .h_full()
             .bg(ob.bg_canvas())
-            .border_l_1()
-            .border_color(ob.border_hairline())
+            .when(!maximized, |el| el.border_l_1().border_color(ob.border_hairline()))
             .flex()
             .flex_row()
             .overflow_hidden();
@@ -5214,7 +6069,1206 @@ impl AppShell {
                     .overflow_hidden()
                     .child(content_area),
             )
+            .when_some(floating_bot_dock, |p, dock| p.child(dock))
             .into_any_element()
+    }
+
+    /// Renders the Muse-style New Tab (`+ 新标签页`) workspace (`image_6.png`, `image_8.png`)
+    /// with live search/URL input and `打开` quick-launch card grid.
+    fn render_side_panel_new_tab_page(
+        &mut self,
+        maximized: bool,
+        pal: &TdesktopThemePalette,
+        lang: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ob = pal.openbot_palette();
+        let query = self.bot_fusion.side_panel.new_tab_search_query.clone();
+        let focused = self.bot_fusion.side_panel.new_tab_search_focused;
+        let q_lower = query.trim().to_ascii_lowercase();
+        let looks_like_url = q_lower.starts_with("http://")
+            || q_lower.starts_with("https://")
+            || (q_lower.contains('.') && !q_lower.contains(' '));
+
+        let search_display = if query.is_empty() {
+            if focused {
+                format!("| {}", tr_str(lang, "搜索文件或输入 URL", "Search files or enter URL"))
+            } else {
+                tr_str(lang, "搜索文件或输入 URL", "Search files or enter URL").to_string()
+            }
+        } else if focused {
+            format!("{query}|")
+        } else {
+            query.clone()
+        };
+
+        #[derive(Clone, Copy)]
+        enum NewTabAction {
+            Page,
+            Terminal,
+            Presentation,
+            Browser,
+            Files,
+        }
+
+        let all_cards: &[(&'static str, OpenBotStageIcon, &'static str, &'static str, NewTabAction)] = &[
+            ("newtab-open-page", OpenBotStageIcon::FileText, "新建页面", "New Page", NewTabAction::Page),
+            ("newtab-open-terminal", OpenBotStageIcon::Terminal, "终端", "Terminal", NewTabAction::Terminal),
+            ("newtab-open-presentation", OpenBotStageIcon::Presentation, "新建演示文稿", "New Deck", NewTabAction::Presentation),
+            ("newtab-open-browser", OpenBotStageIcon::Globe, "浏览器", "Browser", NewTabAction::Browser),
+            ("newtab-open-files", OpenBotStageIcon::FileText, "文件", "Files", NewTabAction::Files),
+        ];
+        let is_zh = lang.starts_with("zh");
+        let filtered: Vec<_> = all_cards
+            .iter()
+            .copied()
+            .filter(|(_, _, zh, en, _)| {
+                q_lower.is_empty()
+                    || zh.to_ascii_lowercase().contains(&q_lower)
+                    || en.to_ascii_lowercase().contains(&q_lower)
+            })
+            .collect();
+
+        let cols = if maximized { 3 } else { 2 };
+        let mut grid = div().w_full().flex().flex_col().gap(px(10.0));
+        for chunk in filtered.chunks(cols) {
+            let mut row = div().w_full().flex().items_center().gap(px(10.0));
+            for &(id, icon, zh_lbl, en_lbl, act) in chunk {
+                let lbl = if is_zh { zh_lbl } else { en_lbl };
+                row = row.child(
+                    div()
+                        .id(id)
+                        .flex_1()
+                        .h(px(64.0))
+                        .px(px(14.0))
+                        .rounded(px(12.0))
+                        .bg(ob.bg_surface())
+                        .border_1()
+                        .border_color(ob.border_hairline())
+                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(11.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.bot_fusion.side_panel.new_tab_search_focused = false;
+                                match act {
+                                    NewTabAction::Page => {
+                                        this.open_side_panel_custom_tab(WorkspaceCustomTabKind::Page, cx);
+                                    }
+                                    NewTabAction::Terminal => {
+                                        this.open_side_panel_custom_tab(WorkspaceCustomTabKind::Terminal, cx);
+                                    }
+                                    NewTabAction::Presentation => {
+                                        this.open_side_panel_custom_tab(WorkspaceCustomTabKind::Presentation, cx);
+                                    }
+                                    NewTabAction::Browser => {
+                                        this.open_unified_side_panel_pane(SidePanelPaneKind::Browser, cx);
+                                    }
+                                    NewTabAction::Files => {
+                                        this.open_unified_side_panel_pane(SidePanelPaneKind::Files, cx);
+                                    }
+                                }
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(34.0))
+                                .h(px(34.0))
+                                .rounded(px(9.0))
+                                .bg(ob.bg_control())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .child(openbot_stage_icon(icon, 16.0, ob.text_secondary())),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_primary())
+                                .child(lbl),
+                        ),
+                );
+            }
+            for _ in chunk.len()..cols {
+                row = row.child(div().flex_1().h(px(64.0)));
+            }
+            grid = grid.child(row);
+        }
+
+        let card_col = div()
+            .id("openbot-side-panel-launcher")
+            .w_full()
+            .max_w(px(if maximized { 560.0 } else { 420.0 }))
+            .mx_auto()
+            .px(px(24.0))
+            .pt(px(if maximized { 72.0 } else { 32.0 }))
+            .pb(px(if maximized { 110.0 } else { 32.0 }))
+            .flex()
+            .flex_col()
+            .gap(px(18.0))
+            // Pill Search / URL input box
+            .child(
+                div()
+                    .id("sidepanel-new-tab-search")
+                    .w_full()
+                    .h(px(44.0))
+                    .px(px(14.0))
+                    .rounded_full()
+                    .bg(ob.bg_surface())
+                    .border_1()
+                    .border_color(if focused {
+                        ob.accent()
+                    } else {
+                        ob.border_strong_hairline()
+                    })
+                    .cursor_text()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.bot_fusion.side_panel.new_tab_search_focused = true;
+                            this.composer.update(cx, |c, ccx| {
+                                c.is_input_focused = false;
+                                ccx.notify();
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .child(openbot_stage_icon(
+                        OpenBotStageIcon::Search,
+                        15.0,
+                        ob.text_muted(),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(13.5))
+                            .text_color(if query.is_empty() {
+                                ob.text_dim()
+                            } else {
+                                ob.text_primary()
+                            })
+                            .child(search_display),
+                    )
+                    .when(!query.is_empty(), |box_el| {
+                        box_el.child(
+                            div()
+                                .id("sidepanel-new-tab-search-go")
+                                .cursor_pointer()
+                                .px(px(9.0))
+                                .py(px(3.0))
+                                .rounded_full()
+                                .bg(rgb(0x0A84FF))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xFFFFFF))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.submit_side_panel_new_tab_search(cx);
+                                    }),
+                                )
+                                .child(if looks_like_url {
+                                    tr_str(lang, "访问", "Open")
+                                } else {
+                                    tr_str(lang, "搜索", "Go")
+                                }),
+                        )
+                    }),
+            )
+            .when(looks_like_url, |col| {
+                let url_preview = query.trim().to_string();
+                col.child(
+                    div()
+                        .id("sidepanel-new-tab-open-url")
+                        .cursor_pointer()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(11.0))
+                        .bg(ob.bg_surface())
+                        .border_1()
+                        .border_color(ob.accent())
+                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .flex()
+                        .items_center()
+                        .gap(px(9.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.submit_side_panel_new_tab_search(cx);
+                            }),
+                        )
+                        .child(openbot_stage_icon(OpenBotStageIcon::Globe, 14.5, ob.accent()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(13.0))
+                                .text_color(ob.text_primary())
+                                .child(format!(
+                                    "{}: {}",
+                                    tr_str(lang, "在浏览器中打开", "Open in Browser"),
+                                    url_preview
+                                )),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .px(px(2.0))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_muted())
+                            .child(tr_str(lang, "打开", "Open")),
+                    )
+                    .child(grid),
+            )
+            .when(!maximized, |col| {
+                col.child(
+                    div()
+                        .pt(px(6.0))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("newtab-enter-fullview-cta")
+                                .cursor_pointer()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded_full()
+                                .bg(ob.bg_surface())
+                                .border_1()
+                                .border_color(ob.border_hairline())
+                                .hover(|s| s.bg(ob.bg_control_hover()))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_unified_side_panel_maximize(cx);
+                                    }),
+                                )
+                                .child(openbot_stage_icon(
+                                    OpenBotStageIcon::MaximizeDiagonal,
+                                    12.5,
+                                    ob.text_secondary(),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(ob.text_secondary())
+                                        .child(tr_str(lang, "进入全屏视图", "Enter full view")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(ob.text_dim())
+                                        .child("⇧⌘F"),
+                                ),
+                        ),
+                )
+            });
+
+        div()
+            .id("sidepanel-new-tab-scroll")
+            .flex_1()
+            .w_full()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(card_col)
+            .into_any_element()
+    }
+
+    /// Renders interactive Page, Terminal, and Presentation custom workspace tabs.
+    fn render_side_panel_custom_tab_body(
+        &mut self,
+        tab: &WorkspaceCustomTab,
+        pal: &TdesktopThemePalette,
+        lang: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ob = pal.openbot_palette();
+        let focused = self.bot_fusion.side_panel.custom_tab_editor_focused;
+        let tab_id = tab.id.clone();
+
+        let toolbar = div()
+            .h(px(40.0))
+            .px(px(14.0))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(ob.border_hairline())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(openbot_stage_icon(tab.kind.stage_icon(), 14.0, ob.text_secondary()))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ob.text_primary())
+                            .child(tab.title.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .id("custom-tab-send-to-chat")
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(7.0))
+                    .bg(ob.bg_control())
+                    .border_1()
+                    .border_color(ob.border_hairline())
+                    .hover(|s| s.bg(ob.bg_control_hover()))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ob.text_primary())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.send_active_custom_tab_to_chat(cx);
+                        }),
+                    )
+                    .child(tr_str(lang, "发送到对话", "Send to Chat")),
+            );
+
+        match tab.kind {
+            WorkspaceCustomTabKind::Page => {
+                let body_display = if tab.body.is_empty() {
+                    if focused {
+                        format!("| {}", tr_str(lang, "开始输入页面笔记或文档内容…", "Start typing your page notes…"))
+                    } else {
+                        tr_str(lang, "点击此处开始撰写页面笔记或文档内容…", "Click here to start writing…").to_string()
+                    }
+                } else if focused {
+                    format!("{}|", tab.body)
+                } else {
+                    tab.body.clone()
+                };
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(toolbar)
+                    .child(
+                        div()
+                            .id("custom-page-editor-area")
+                            .flex_1()
+                            .w_full()
+                            .min_h(px(0.0))
+                            .p(px(24.0))
+                            .overflow_y_scroll()
+                            .cursor_text()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.bot_fusion.side_panel.custom_tab_editor_focused = true;
+                                    this.bot_fusion.side_panel.new_tab_search_focused = false;
+                                    this.composer.update(cx, |c, ccx| {
+                                        c.is_input_focused = false;
+                                        ccx.notify();
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(680.0))
+                                    .mx_auto()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(22.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(ob.text_primary())
+                                            .child(tab.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(14.5))
+                                            .line_height(px(23.0))
+                                            .text_color(if tab.body.is_empty() {
+                                                ob.text_dim()
+                                            } else {
+                                                ob.text_primary()
+                                            })
+                                            .child(body_display),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            WorkspaceCustomTabKind::Terminal => {
+                let input_display = if tab.terminal_input.is_empty() {
+                    if focused {
+                        format!("| {}", tr_str(lang, "输入命令并按回车执行…", "Type a command and press Enter…"))
+                    } else {
+                        tr_str(lang, "点击输入终端命令…", "Click to run a shell command…").to_string()
+                    }
+                } else if focused {
+                    format!("{}|", tab.terminal_input)
+                } else {
+                    tab.terminal_input.clone()
+                };
+                let mut log_col = div()
+                    .id("custom-terminal-log")
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .p(px(14.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(ob.text_dim())
+                            .child(format!("cwd: {}", tab.terminal_cwd)),
+                    );
+                for (cmd, out) in &tab.terminal_output {
+                    log_col = log_col.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x34C759))
+                                    .child(format!("$ {cmd}")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .line_height(px(18.0))
+                                    .text_color(ob.text_primary())
+                                    .child(out.clone()),
+                            ),
+                    );
+                }
+                if tab.terminal_running {
+                    log_col = log_col.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(ob.text_muted())
+                            .child(tr_str(lang, "正在执行…", "Running…")),
+                    );
+                }
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(toolbar)
+                    .child(log_col)
+                    .child(
+                        div()
+                            .id("custom-terminal-input-bar")
+                            .px(px(14.0))
+                            .py(px(10.0))
+                            .pb(px(if self.bot_fusion.side_panel.state.maximized { 86.0 } else { 12.0 }))
+                            .border_t_1()
+                            .border_color(ob.border_hairline())
+                            .bg(ob.bg_surface())
+                            .cursor_text()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.bot_fusion.side_panel.custom_tab_editor_focused = true;
+                                    this.bot_fusion.side_panel.new_tab_search_focused = false;
+                                    this.composer.update(cx, |c, ccx| {
+                                        c.is_input_focused = false;
+                                        ccx.notify();
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0x34C759))
+                                    .child("$"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(13.0))
+                                    .text_color(if tab.terminal_input.is_empty() {
+                                        ob.text_dim()
+                                    } else {
+                                        ob.text_primary()
+                                    })
+                                    .child(input_display),
+                            )
+                            .child(
+                                div()
+                                    .id("custom-terminal-run-btn")
+                                    .cursor_pointer()
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(0x0A84FF))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.run_side_panel_terminal_command(cx);
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "运行", "Run")),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            WorkspaceCustomTabKind::Presentation => {
+                let slide_idx = tab
+                    .active_slide_idx
+                    .min(tab.slides.len().saturating_sub(1));
+                let (slide_title, slide_body) = tab
+                    .slides
+                    .get(slide_idx)
+                    .cloned()
+                    .unwrap_or_else(|| (tab.title.clone(), String::new()));
+                let body_display = if focused {
+                    format!("{slide_body}|")
+                } else {
+                    slide_body
+                };
+                let slide_strip = div()
+                    .w(px(132.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .border_r_1()
+                    .border_color(ob.border_hairline())
+                    .p(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .children(tab.slides.iter().enumerate().map(|(sidx, (stitle, _))| {
+                        let sel = sidx == slide_idx;
+                        let tid = tab_id.clone();
+                        div()
+                            .id(("custom-pres-slide-thumb", sidx))
+                            .cursor_pointer()
+                            .w_full()
+                            .p(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(if sel { ob.bg_control_active() } else { ob.bg_surface() })
+                            .border_1()
+                            .border_color(if sel { rgb(0x0A84FF).into() } else { ob.border_hairline() })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(t) = this
+                                        .bot_fusion
+                                        .side_panel
+                                        .custom_tabs
+                                        .iter_mut()
+                                        .find(|t| t.id == tid)
+                                    {
+                                        t.active_slide_idx = sidx;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(ob.text_muted())
+                                    .child(format!("#{}", sidx + 1)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ob.text_primary())
+                                    .child(stitle.clone()),
+                            )
+                    }))
+                    .child({
+                        let tid = tab_id.clone();
+                        let is_zh = lang.starts_with("zh");
+                        div()
+                            .id("custom-pres-add-slide")
+                            .cursor_pointer()
+                            .w_full()
+                            .h(px(30.0))
+                            .rounded(px(7.0))
+                            .bg(ob.bg_control())
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .text_color(ob.text_secondary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(t) = this
+                                        .bot_fusion
+                                        .side_panel
+                                        .custom_tabs
+                                        .iter_mut()
+                                        .find(|t| t.id == tid)
+                                    {
+                                        let n = t.slides.len() + 1;
+                                        t.slides.push((
+                                            if is_zh { format!("幻灯片 {n}") } else { format!("Slide {n}") },
+                                            String::new(),
+                                        ));
+                                        t.active_slide_idx = t.slides.len() - 1;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tr_str(lang, "+ 新建幻灯片", "+ New Slide"))
+                    });
+
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(toolbar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .min_h(px(0.0))
+                            .flex()
+                            .flex_row()
+                            .child(slide_strip)
+                            .child(
+                                div()
+                                    .id("custom-pres-slide-canvas")
+                                    .flex_1()
+                                    .h_full()
+                                    .p(px(24.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_text()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.bot_fusion.side_panel.custom_tab_editor_focused = true;
+                                            this.bot_fusion.side_panel.new_tab_search_focused = false;
+                                            this.composer.update(cx, |c, ccx| {
+                                                c.is_input_focused = false;
+                                                ccx.notify();
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .max_w(px(620.0))
+                                            .min_h(px(320.0))
+                                            .p(px(28.0))
+                                            .rounded(px(16.0))
+                                            .bg(ob.bg_surface())
+                                            .border_1()
+                                            .border_color(if focused {
+                                                ob.accent()
+                                            } else {
+                                                ob.border_strong_hairline()
+                                            })
+                                            .shadow(pal.popover_shadows())
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(16.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(24.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(ob.text_primary())
+                                                    .child(slide_title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(15.0))
+                                                    .line_height(px(25.0))
+                                                    .text_color(ob.text_secondary())
+                                                    .child(body_display),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
+    /// Renders the 3-state Floating Bot Dock inside Fullscreen Tab View (`image_8.png`, `image_9.png`, `image_10.png`):
+    /// - `ComposerBar`: bottom-center floating Bot input pill (click expands to `ExpandedChat`, `−` collapses to `MinimizedIcon`),
+    /// - `ExpandedChat`: live floating Bot chat panel (`self.stage` + `self.composer`) with click-outside dismiss and `−` minimize,
+    /// - `MinimizedIcon`: bottom-right circular message icon (`💬`) to restore the Bot input dock.
+    fn render_full_view_floating_bot_dock(
+        &mut self,
+        pal: &TdesktopThemePalette,
+        lang: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ob = pal.openbot_palette();
+        let mode = self.bot_fusion.side_panel.full_view_bot_dock_mode;
+        let (bot_name, bot_initials, bot_fab, bot_chat_id, is_working) = {
+            let st = self.stage.read(cx);
+            let working = !st.bot_activity_state.trim().is_empty()
+                && !st.bot_activity_state.eq_ignore_ascii_case("idle");
+            (
+                if st.chat_title.trim().is_empty() {
+                    tr_str(lang, "AI 助手", "Assistant").to_string()
+                } else {
+                    st.chat_title.clone()
+                },
+                st.chat_avatar_initials.clone(),
+                st.active_fabushi_bot.clone(),
+                st.active_chat_id.unwrap_or(0),
+                working,
+            )
+        };
+        let (model_lbl, effort_lbl) = {
+            let c = self.composer.read(cx);
+            (c.active_model_label.clone(), c.active_thinking_effort.clone())
+        };
+
+        let make_small_avatar = |size: f32| -> AnyElement {
+            if bot_fab.is_some() {
+                let seed = format!("fullview-dock-{bot_chat_id}");
+                let mood = if is_working {
+                    openbot_contracts::avatar::AvatarMood::Working
+                } else {
+                    openbot_contracts::avatar::AvatarMood::Idle
+                };
+                crate::views::stage::openbot_stage_chrome::render_fabushi_plush_avatar(
+                    bot_fab.as_ref(),
+                    &seed,
+                    size,
+                    mood,
+                    None,
+                )
+                .into_any_element()
+            } else {
+                div()
+                    .w(px(size))
+                    .h(px(size))
+                    .rounded_full()
+                    .bg(rgb(0x0A84FF))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px((size * 0.48).max(9.0)))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xFFFFFF))
+                    .child(bot_initials.clone())
+                    .into_any_element()
+            }
+        };
+
+        match mode {
+            // State 3: Bottom-right circular message icon (`image_10.png`)
+            FullViewBotDockMode::MinimizedIcon => {
+                let icon_btn = div()
+                    .id("fullview-bot-dock-minimized-icon")
+                    .cursor_pointer()
+                    .w(px(46.0))
+                    .h(px(46.0))
+                    .rounded_full()
+                    .bg(ob.bg_surface())
+                    .border_1()
+                    .border_color(ob.border_strong_hairline())
+                    .shadow(pal.popover_shadows())
+                    .hover(|s| s.bg(ob.bg_control_hover()))
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_full_view_bot_dock_mode(FullViewBotDockMode::ComposerBar, cx);
+                        }),
+                    )
+                    .child(openbot_stage_icon(
+                        OpenBotStageIcon::MessageCircle,
+                        20.0,
+                        ob.text_primary(),
+                    ))
+                    .when(is_working, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(7.0))
+                                .right(px(7.0))
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .rounded_full()
+                                .bg(rgb(0x0A84FF)),
+                        )
+                    });
+
+                div()
+                    .absolute()
+                    .right(px(20.0))
+                    .bottom(px(20.0))
+                    .child(deferred(icon_btn).with_priority(60))
+                    .into_any_element()
+            }
+            // State 1: Bottom-center floating Bot input pill (`image_8.png`)
+            FullViewBotDockMode::ComposerBar => {
+                let placeholder = if lang.starts_with("zh") {
+                    format!("发消息给 {bot_name}…")
+                } else {
+                    format!("Message {bot_name}…")
+                };
+                let bar = div()
+                    .id("fullview-bot-dock-composer-bar")
+                    .w(px(540.0))
+                    .max_w(px(620.0))
+                    .h(px(50.0))
+                    .px(px(12.0))
+                    .rounded_full()
+                    .bg(ob.bg_surface())
+                    .border_1()
+                    .border_color(ob.border_strong_hairline())
+                    .shadow(pal.popover_shadows())
+                    .hover(|s| s.bg(ob.bg_control()))
+                    .cursor_pointer()
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_full_view_bot_dock_mode(FullViewBotDockMode::ExpandedChat, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(make_small_avatar(26.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(14.0))
+                                    .text_color(ob.text_dim())
+                                    .child(placeholder),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .when(!model_lbl.trim().is_empty(), |row| {
+                                let short = model_lbl
+                                    .trim()
+                                    .rsplit('/')
+                                    .next()
+                                    .unwrap_or(model_lbl.trim())
+                                    .to_string();
+                                let eff = crate::views::stage::stage_bars::format_thinking_effort_pill(
+                                    &effort_lbl,
+                                    lang,
+                                );
+                                row.child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .bg(ob.bg_control())
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(openbot_stage_icon(
+                                            OpenBotStageIcon::Sparkles,
+                                            11.5,
+                                            ob.text_muted(),
+                                        ))
+                                        .child(
+                                            div()
+                                                .max_w(px(110.0))
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(ob.text_secondary())
+                                                .child(short),
+                                        )
+                                        .when_some(eff, |pill, e| {
+                                            pill.child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(ob.text_muted())
+                                                    .child(e),
+                                            )
+                                        }),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("fullview-bot-dock-collapse-btn")
+                                    .cursor_pointer()
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded_full()
+                                    .hover(|s| s.bg(ob.bg_control_hover()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.set_full_view_bot_dock_mode(
+                                                FullViewBotDockMode::MinimizedIcon,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(openbot_stage_icon(
+                                        OpenBotStageIcon::MinimizeBar,
+                                        14.0,
+                                        ob.text_muted(),
+                                    )),
+                            ),
+                    );
+
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(18.0))
+                    .flex()
+                    .justify_center()
+                    .child(deferred(bar).with_priority(60))
+                    .into_any_element()
+            }
+            // State 2: Expanded floating Bot chat panel (`image_9.png`)
+            FullViewBotDockMode::ExpandedChat => {
+                let chat_card = div()
+                    .id("fullview-bot-dock-expanded-chat")
+                    .w(px(620.0))
+                    .h(px(520.0))
+                    .rounded(px(18.0))
+                    .bg(ob.bg_canvas())
+                    .border_1()
+                    .border_color(ob.border_strong_hairline())
+                    .shadow(pal.popover_shadows())
+                    .overflow_hidden()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("fullview-bot-dock-expanded-header")
+                            .h(px(42.0))
+                            .px(px(14.0))
+                            .flex_shrink_0()
+                            .border_b_1()
+                            .border_color(ob.border_hairline())
+                            .bg(ob.bg_surface())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(make_small_avatar(22.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ob.text_primary())
+                                            .child(bot_name),
+                                    )
+                                    .when(is_working, |row| {
+                                        row.child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.5))
+                                                .rounded_full()
+                                                .bg(ob.bg_control())
+                                                .text_size(px(10.5))
+                                                .text_color(ob.text_muted())
+                                                .child(tr_str(lang, "正在思考", "Thinking")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .id("fullview-bot-dock-shrink-bar-btn")
+                                            .cursor_pointer()
+                                            .w(px(26.0))
+                                            .h(px(26.0))
+                                            .rounded_full()
+                                            .hover(|s| s.bg(ob.bg_control_hover()))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.set_full_view_bot_dock_mode(
+                                                        FullViewBotDockMode::ComposerBar,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(openbot_stage_icon(
+                                                OpenBotStageIcon::ChevronDown,
+                                                14.0,
+                                                ob.text_muted(),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fullview-bot-dock-minimize-btn")
+                                            .cursor_pointer()
+                                            .w(px(26.0))
+                                            .h(px(26.0))
+                                            .rounded_full()
+                                            .hover(|s| s.bg(ob.bg_control_hover()))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.set_full_view_bot_dock_mode(
+                                                        FullViewBotDockMode::MinimizedIcon,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(openbot_stage_icon(
+                                                OpenBotStageIcon::MinimizeBar,
+                                                14.0,
+                                                ob.text_muted(),
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(self.stage.clone()),
+                    )
+                    .child(self.composer.clone());
+
+                div()
+                    .id("fullview-bot-dock-expanded-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_full_view_bot_dock_mode(FullViewBotDockMode::ComposerBar, cx);
+                        }),
+                    )
+                    .child(
+                        deferred(
+                            div()
+                                .absolute()
+                                .left(px(0.0))
+                                .right(px(0.0))
+                                .bottom(px(18.0))
+                                .flex()
+                                .justify_center()
+                                .child(chat_card),
+                        )
+                        .with_priority(62),
+                    )
+                    .into_any_element()
+            }
+        }
     }
 
     fn render_unified_side_pane_body(

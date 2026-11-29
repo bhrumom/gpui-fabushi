@@ -1,0 +1,68 @@
+name: Deploy Fabushi Connect HTTPS Gateway (connect.ombhrum.com)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "infra/cloudflare-connect-gateway/**"
+      - ".github/workflows/deploy-connect-gateway.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fabushi-connect-gateway-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy-connect-https-gateway:
+    name: Deploy https://connect.ombhrum.com (Cloudflare Workers Custom Domain)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Deploy fabushi-connect-gateway & Bind Custom Domain connect.ombhrum.com
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
+            echo "CLOUDFLARE_API_TOKEN is not configured." >&2
+            exit 1
+          fi
+
+          zone_resp="$(curl -sS "https://api.cloudflare.com/client/v4/zones?name=ombhrum.com&status=active" \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            -H "Content-Type: application/json")"
+          if [ "$(jq -r '.success // false' <<< "${zone_resp}")" != "true" ]; then
+            echo "Failed to resolve ombhrum.com zone:" >&2
+            jq '{success,errors,messages}' <<< "${zone_resp}" >&2
+            exit 1
+          fi
+          account_id="$(jq -r '.result[0].account.id // empty' <<< "${zone_resp}")"
+          test -n "${account_id}"
+          echo "Resolved Cloudflare account for ombhrum.com."
+
+          export CLOUDFLARE_ACCOUNT_ID="${account_id}"
+          cd infra/cloudflare-connect-gateway
+          npx --yes wrangler@4 deploy
+
+          for i in $(seq 1 18); do
+            if cimd="$(curl -fsS --max-time 10 "https://connect.ombhrum.com/oauth/mcp-client.json" 2>/dev/null)"; then
+              echo "LIVE HTTPS CIMD OK on attempt ${i}:"
+              echo "${cimd}"
+              jq -e '.client_name == "Fabushi"' <<< "${cimd}" >/dev/null
+              echo "--- LIVE HTTPS /api/v1/status ---"
+              curl -fsS --max-time 10 "https://connect.ombhrum.com/api/v1/status" || true
+              echo ""
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Timed out waiting for https://connect.ombhrum.com/oauth/mcp-client.json." >&2
+          exit 1

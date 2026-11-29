@@ -846,6 +846,7 @@ pub struct TailnetEngine {
 
 impl TailnetEngine {
     pub fn new(identity: TailnetIdentity) -> Arc<Self> {
+        crate::ensure_rustls_crypto_provider();
         let frag_seed = u64::from_le_bytes(random_bytes::<8>()).max(1);
         Arc::new(Self {
             identity: RwLock::new(identity),

@@ -17,7 +17,7 @@ pub mod session_persistence;
 pub mod sync;
 
 pub use cache::{CachedChatHistorySnapshot, CachedMediaEntry, LocalStore};
-pub use client::TelegramClient;
+pub use client::{ensure_rustls_crypto_provider, TelegramClient};
 pub use client_dispatch::ClientDomainEvent;
 pub use community_runtime::{
     CommunityClientFacade, CommunityRuntimeMode, LocalCommunityRuntime, COMMUNITY_DB_FILENAME,

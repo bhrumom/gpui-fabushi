@@ -11,6 +11,7 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Json, Response},
 };
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use chrono::Utc;
 use gpui_telegram_core::types::UserId;
 use gpui_telegram_proto::remote_control_contracts::{
@@ -54,6 +55,7 @@ pub struct PendingOAuthTx {
     pub client_id: String,
     pub client_name: String,
     pub redirect_uri: String,
+    pub issuer: String,
     pub resource: String,
     pub code_challenge: String,
     pub code_challenge_method: String,
@@ -87,23 +89,50 @@ impl McpOAuthRuntimeState {
     }
 }
 
+fn parse_cf_visitor_scheme(headers: &HeaderMap) -> Option<&'static str> {
+    let raw = headers.get("cf-visitor")?.to_str().ok()?;
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    match parsed.get("scheme")?.as_str()? {
+        "https" => Some("https"),
+        "http" => Some("http"),
+        _ => None,
+    }
+}
+
 pub fn resolve_public_base_url(headers: &HeaderMap, state: &AppState) -> String {
+    // Prefer X-Fabushi-Forwarded-Proto because Cloudflare Workers overwrites X-Forwarded-Proto
+    // when fetching a plaintext HTTP origin.
+    let forwarded_proto = headers
+        .get("x-fabushi-forwarded-proto")
+        .or_else(|| headers.get("x-forwarded-proto"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| matches!(*s, "http" | "https"))
+        .or_else(|| parse_cf_visitor_scheme(headers));
+
+    let forwarded_host = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('/') && !s.chars().any(char::is_whitespace));
+
+    if let Some(fh) = forwarded_host {
+        let proto = forwarded_proto.unwrap_or("http");
+        return format!("{proto}://{fh}");
+    }
+
     if let Ok(env_val) = std::env::var("MCP_PUBLIC_BASE_URL") {
         let trimmed = env_val.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
     }
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| matches!(*s, "http" | "https"))
-        .unwrap_or("http");
+
+    let proto = forwarded_proto.unwrap_or("http");
     let host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get(header::HOST))
+        .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split(',').next())
         .map(str::trim)
@@ -266,6 +295,7 @@ async fn resolve_oauth_client(
         }
 
         let client = reqwest::Client::builder()
+            .user_agent("Fabushi-MCP-OAuth/1.0")
             .timeout(std::time::Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -309,6 +339,23 @@ async fn resolve_oauth_client(
         }
         if redirect_uris.is_empty() {
             return Err("CIMD metadata must specify at least one redirect_uri".to_string());
+        }
+        // MCP SEP-3149: support plural token_endpoint_auth_methods_supported (e.g. ChatGPT CIMD)
+        // alongside legacy singular token_endpoint_auth_method.
+        let allows_none = meta
+            .get("token_endpoint_auth_methods_supported")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().any(|m| m.as_str() == Some("none")))
+            .unwrap_or_else(|| {
+                meta.get("token_endpoint_auth_method")
+                    .and_then(|v| v.as_str())
+                    .map(|m| m == "none")
+                    .unwrap_or(true)
+            });
+        if !allows_none {
+            return Err(
+                "CIMD client does not permit token_endpoint_auth_method=none".to_string(),
+            );
         }
         let rec = McpOAuthClientRecord {
             client_id: trimmed.to_string(),
@@ -366,9 +413,10 @@ pub async fn oauth_authorization_server_metadata(
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
-        "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+        "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
         "code_challenge_methods_supported": ["S256"],
         "client_id_metadata_document_supported": true,
+        "authorization_response_iss_parameter_supported": true,
     });
     (
         StatusCode::OK,
@@ -419,11 +467,11 @@ pub async fn oauth_register(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("none");
-    if !matches!(auth_method, "none" | "client_secret_post") {
+    if !matches!(auth_method, "none" | "client_secret_post" | "client_secret_basic") {
         return oauth_json_error(
             StatusCode::BAD_REQUEST,
             "invalid_client_metadata",
-            "token_endpoint_auth_method must be 'none' or 'client_secret_post'",
+            "token_endpoint_auth_method must be 'none', 'client_secret_post', or 'client_secret_basic'",
         );
     }
 
@@ -439,13 +487,14 @@ pub async fn oauth_register(
 
     let now_ms = Utc::now().timestamp_millis();
     let client_id = format!("fbmcp_cli_{}", random_hex(12));
-    let (plain_secret, secret_hash) = if auth_method == "client_secret_post" {
-        let sec = format!("fbmcp_cs_{}", random_b64url(24));
-        let h = sha256_hex(&sec);
-        (Some(sec), Some(h))
-    } else {
-        (None, None)
-    };
+    let (plain_secret, secret_hash) =
+        if matches!(auth_method, "client_secret_post" | "client_secret_basic") {
+            let sec = format!("fbmcp_cs_{}", random_b64url(24));
+            let h = sha256_hex(&sec);
+            (Some(sec), Some(h))
+        } else {
+            (None, None)
+        };
 
     let rec = McpOAuthClientRecord {
         client_id: client_id.clone(),
@@ -542,6 +591,7 @@ fn redirect_with_oauth_error(
     error: &str,
     description: &str,
     state_param: Option<&str>,
+    issuer: &str,
 ) -> Response {
     let Ok(mut url) = Url::parse(redirect_uri) else {
         return oauth_json_error(StatusCode::BAD_REQUEST, error, description);
@@ -552,6 +602,9 @@ fn redirect_with_oauth_error(
         qp.append_pair("error_description", description);
         if let Some(st) = state_param.filter(|s| !s.is_empty()) {
             qp.append_pair("state", st);
+        }
+        if !issuer.is_empty() {
+            qp.append_pair("iss", issuer);
         }
     }
     (
@@ -564,7 +617,12 @@ fn redirect_with_oauth_error(
         .into_response()
 }
 
-fn redirect_with_code(redirect_uri: &str, code: &str, state_param: Option<&str>) -> Response {
+fn redirect_with_code(
+    redirect_uri: &str,
+    code: &str,
+    state_param: Option<&str>,
+    issuer: &str,
+) -> Response {
     let Ok(mut url) = Url::parse(redirect_uri) else {
         return oauth_json_error(StatusCode::BAD_REQUEST, "invalid_redirect_uri", "Bad redirect_uri");
     };
@@ -573,6 +631,9 @@ fn redirect_with_code(redirect_uri: &str, code: &str, state_param: Option<&str>)
         qp.append_pair("code", code);
         if let Some(st) = state_param.filter(|s| !s.is_empty()) {
             qp.append_pair("state", st);
+        }
+        if !issuer.is_empty() {
+            qp.append_pair("iss", issuer);
         }
     }
     (
@@ -621,6 +682,7 @@ pub async fn oauth_authorize_get(
             "unsupported_response_type",
             "Only response_type=code is supported",
             q.state.as_deref(),
+            &base_url,
         );
     }
 
@@ -630,6 +692,7 @@ pub async fn oauth_authorize_get(
             "invalid_request",
             "PKCE with code_challenge_method=S256 is mandatory",
             q.state.as_deref(),
+            &base_url,
         );
     }
 
@@ -641,6 +704,7 @@ pub async fn oauth_authorize_get(
                 "invalid_scope",
                 &reason,
                 q.state.as_deref(),
+                &base_url,
             );
         }
     };
@@ -656,6 +720,7 @@ pub async fn oauth_authorize_get(
                 "invalid_target",
                 &reason,
                 q.state.as_deref(),
+                &base_url,
             );
         }
     };
@@ -689,6 +754,7 @@ pub async fn oauth_authorize_get(
         client_id: client.client_id.clone(),
         client_name: client.client_name.clone(),
         redirect_uri: redirect_uri.to_string(),
+        issuer: base_url.clone(),
         resource,
         code_challenge: q.code_challenge.trim().to_string(),
         code_challenge_method: "S256".to_string(),
@@ -1091,6 +1157,7 @@ pub async fn oauth_authorize_approve(
             "access_denied",
             "User denied the authorization request",
             tx.state_param.as_deref(),
+            &tx.issuer,
         );
     }
 
@@ -1172,15 +1239,43 @@ pub async fn oauth_authorize_approve(
             "server_error",
             &format!("Failed to persist authorization code: {e}"),
             tx.state_param.as_deref(),
+            &tx.issuer,
         );
     }
 
-    redirect_with_code(&tx.redirect_uri, &raw_code, tx.state_param.as_deref())
+    redirect_with_code(
+        &tx.redirect_uri,
+        &raw_code,
+        tx.state_param.as_deref(),
+        &tx.issuer,
+    )
 }
 
 // ============================================================================
 // Token Exchange, Refresh Rotation & Revocation (RFC 6749, 7009, 7636, 8707)
 // ============================================================================
+
+fn decode_basic_component(raw: &str) -> String {
+    url::form_urlencoded::parse(format!("v={raw}").as_bytes())
+        .next()
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_else(|| raw.to_string())
+}
+
+fn extract_basic_auth_client(headers: &HeaderMap) -> Option<(String, String)> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let b64 = raw
+        .strip_prefix("Basic ")
+        .or_else(|| raw.strip_prefix("basic "))?
+        .trim();
+    if b64.is_empty() {
+        return None;
+    }
+    let bytes = BASE64_STANDARD.decode(b64).ok()?;
+    let decoded = String::from_utf8(bytes).ok()?;
+    let (id, secret) = decoded.split_once(':')?;
+    Some((decode_basic_component(id), decode_basic_component(secret)))
+}
 
 pub async fn oauth_token(
     headers: HeaderMap,
@@ -1190,10 +1285,14 @@ pub async fn oauth_token(
     let now_ms = Utc::now().timestamp_millis();
     let base_url = resolve_public_base_url(&headers, &state);
     let params = parse_form_or_json_map(&headers, &body);
+    let basic_creds = extract_basic_auth_client(&headers);
 
     let grant_type = first_param(&params, "grant_type").unwrap_or("");
-    let client_id = first_param(&params, "client_id").unwrap_or("");
-    let client_secret = first_param(&params, "client_secret");
+    let client_id = first_param(&params, "client_id")
+        .or_else(|| basic_creds.as_ref().map(|(id, _)| id.as_str()))
+        .unwrap_or("");
+    let client_secret = first_param(&params, "client_secret")
+        .or_else(|| basic_creds.as_ref().map(|(_, sec)| sec.as_str()));
 
     match grant_type {
         "authorization_code" => {
@@ -1210,7 +1309,10 @@ pub async fn oauth_token(
                     return oauth_json_error(StatusCode::UNAUTHORIZED, "invalid_client", &msg);
                 }
             };
-            if client.token_endpoint_auth_method == "client_secret_post" {
+            if matches!(
+                client.token_endpoint_auth_method.as_str(),
+                "client_secret_post" | "client_secret_basic"
+            ) {
                 let expected = client.client_secret_hash.as_deref().unwrap_or("");
                 let provided_hash = client_secret.map(sha256_hex).unwrap_or_default();
                 if expected.is_empty() || !ct_str_eq(&provided_hash, expected) {
@@ -1301,7 +1403,10 @@ pub async fn oauth_token(
             };
             if !client_id.is_empty() {
                 if let Ok(client) = resolve_oauth_client(&state, client_id).await {
-                    if client.token_endpoint_auth_method == "client_secret_post" {
+                    if matches!(
+                        client.token_endpoint_auth_method.as_str(),
+                        "client_secret_post" | "client_secret_basic"
+                    ) {
                         let expected = client.client_secret_hash.as_deref().unwrap_or("");
                         let provided_hash = client_secret.map(sha256_hex).unwrap_or_default();
                         if expected.is_empty() || !ct_str_eq(&provided_hash, expected) {

@@ -32,7 +32,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
-pub const SUPPORTED_MCP_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
+pub const SUPPORTED_MCP_VERSIONS: &[&str] = &[
+    "2026-07-28",
+    "2026-06-18",
+    "2026-03-26",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
 pub const DEFAULT_MCP_VERSION: &str = "2025-11-25";
 
 #[derive(Debug, Clone)]
@@ -345,7 +353,20 @@ pub async fn mcp_post(
     body: axum::body::Bytes,
 ) -> Response {
     let base_url = resolve_public_base_url(&headers, &state);
-    let payload: Value = match serde_json::from_slice(&body) {
+    let parsed_body = serde_json::from_slice::<Value>(&body);
+    let rpc_id = parsed_body
+        .as_ref()
+        .ok()
+        .and_then(|v| v.get("id"))
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    let verified = match authenticate_mcp_bearer(&headers, &state, &base_url, rpc_id.clone()) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let payload: Value = match parsed_body {
         Ok(v) => v,
         Err(e) => {
             return jsonrpc_err(
@@ -355,12 +376,6 @@ pub async fn mcp_post(
                 &format!("Parse error: {e}"),
             );
         }
-    };
-    let rpc_id = payload.get("id").cloned().unwrap_or(Value::Null);
-
-    let verified = match authenticate_mcp_bearer(&headers, &state, &base_url, rpc_id.clone()) {
-        Ok(v) => v,
-        Err(resp) => return resp,
     };
 
     if let Some(hdr_ver) = header_str(&headers, "MCP-Protocol-Version") {
@@ -468,7 +483,7 @@ pub async fn mcp_post(
                 Some(&sess.session_id),
             )
         }
-        "notifications/initialized" | "notifications/cancelled" => {
+        m if m.starts_with("notifications/") => {
             (StatusCode::ACCEPTED, HeaderMap::new()).into_response()
         }
         "ping" => {

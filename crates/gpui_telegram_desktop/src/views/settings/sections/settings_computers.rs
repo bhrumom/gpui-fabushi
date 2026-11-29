@@ -3616,25 +3616,62 @@ impl SettingsComputersSections {
                                 )
                                 .child(
                                     div()
-                                        .id("sc-mcp-refresh-grants-btn")
-                                        .cursor_pointer()
-                                        .px(px(10.0))
-                                        .py(px(6.0))
-                                        .rounded(px(8.0))
-                                        .bg(rgb(pal.input_bg))
-                                        .border_1()
-                                        .border_color(rgb(pal.border_fg))
-                                        .text_size(px(12.0))
-                                        .text_color(rgb(pal.text_primary))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.pending_event =
-                                                    Some(SettingsComputersEvent::RefreshMcpGrants);
-                                                cx.notify();
-                                            }),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .id("sc-mcp-copy-url-btn")
+                                                .cursor_pointer()
+                                                .px(px(10.0))
+                                                .py(px(6.0))
+                                                .rounded(px(8.0))
+                                                .bg(rgb(pal.accent))
+                                                .hover(|s| s.bg(rgb(pal.accent_hover)))
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(pal.active_button_fg))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.pending_event = Some(
+                                                            SettingsComputersEvent::CopyMcpClientConfig {
+                                                                client_name: "ChatGPT / MCP URL"
+                                                                    .to_string(),
+                                                                config_json: this
+                                                                    .mcp_endpoint_url
+                                                                    .clone(),
+                                                            },
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(tr_str(lang, "复制 URL", "Copy URL")),
                                         )
-                                        .child(tr_str(lang, "刷新授权", "Refresh Grants")),
+                                        .child(
+                                            div()
+                                                .id("sc-mcp-refresh-grants-btn")
+                                                .cursor_pointer()
+                                                .px(px(10.0))
+                                                .py(px(6.0))
+                                                .rounded(px(8.0))
+                                                .bg(rgb(pal.input_bg))
+                                                .border_1()
+                                                .border_color(rgb(pal.border_fg))
+                                                .text_size(px(12.0))
+                                                .text_color(rgb(pal.text_primary))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.pending_event = Some(
+                                                            SettingsComputersEvent::RefreshMcpGrants,
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(tr_str(lang, "刷新授权", "Refresh Grants")),
+                                        ),
                                 ),
                         )
                         .child(

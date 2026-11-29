@@ -438,6 +438,24 @@ fn test_settings_computers_four_tabs_assist_mcp_and_cli() {
     let vs_json = build_mcp_client_config_json(McpClientPreset::VsCode, "");
     assert!(vs_json.contains("\"servers\""));
     assert!(vs_json.contains("https://mcp.ombhrum.com/mcp"));
+
+    use gpui_telegram_desktop::views::app_shell::shell_computers_sync::resolve_official_mcp_endpoint_url;
+    assert_eq!(
+        resolve_official_mcp_endpoint_url("http://34.46.77.133:8080"),
+        "https://mcp.ombhrum.com/mcp"
+    );
+    assert_eq!(
+        resolve_official_mcp_endpoint_url("http://133.77.46.34.bc.googleusercontent.com:8080"),
+        "https://mcp.ombhrum.com/mcp"
+    );
+    assert_eq!(
+        resolve_official_mcp_endpoint_url("https://connect.ombhrum.com"),
+        "https://connect.ombhrum.com/mcp"
+    );
+    assert_eq!(
+        resolve_official_mcp_endpoint_url("http://127.0.0.1:8080"),
+        "http://127.0.0.1:8080/mcp"
+    );
 }
 
 #[test]

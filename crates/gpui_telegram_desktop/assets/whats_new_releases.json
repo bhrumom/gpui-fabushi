@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.0.23",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.23",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "右侧工作区「终端」标签页全面升级为原生交互式本地 OS PTY 终端：直接启动本机登录 Shell（默认工作目录为用户主目录 `~` 并自动补全 Homebrew / Cargo 等常用 PATH），完整支持 ANSI / 256 / TrueColor 色彩、`Ctrl+C/D/L`、方向键、Tab 补全、滚轮回看、`vim` 与命令行交互工具、一键清屏、重启会话与输出发送至对话。",
+            "增强全屏视图多标签与助手自由切换体验：全屏顶部栏支持在助手聊天标签与「+ 新标签页」/ 终端 / 页面 / 演示文稿 / 浏览器等标签之间自由往返切换；点击「退出全屏视图」（或 `⇧⌘F` / `Esc`）时保留所有已打开标签并平滑恢复左右分屏视图。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复点击聊天顶部居中助手头像无法弹出悬浮资料卡的问题：彻底解除状态观察器双向回写冲突与悬浮层布局遮挡，点击头像即可在正下方顺畅弹出助手资料悬浮卡片，点击空白处或再次点击头像即可干净关闭。",
+            "优化旁聊新建流程与空白对话页视觉：点击旁聊 `+` 按钮仅打开简洁空白草稿页，页面仅保留顶部单一居中头像与名称胶囊（移除重复的中间大头像欢迎卡），直到用户实际发送第一条消息时才正式创建旁聊话题并自动提炼标题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Upgraded the right-sidebar Terminal tab to a genuine interactive local OS PTY terminal (`SpawnedPty` + ANSI/VT100 `RemoteTerminalView`): launches your interactive login shell in `$HOME` with Homebrew/Cargo PATH support, 16/256/TrueColor rendering, `Ctrl+C/D/L`, arrow keys, Tab completion, scrollback, Clear, Restart, and Send-to-Chat.",
+            "Enhanced Fullscreen View switching and exit behavior: click the assistant pill or any workspace tab in the top bar to switch freely between full-width Bot chat and tabs while staying in Full View; clicking \"Exit full view\" (or `⇧⌘F` / `Esc`) preserves open tabs and cleanly restores Split View."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed clicking the centered assistant avatar failing to open the floating Profile Card: resolved observer state clobbering and deferred backdrop layout bounds so clicking the avatar reliably opens the card beneath it and clicking outside or toggling closes it cleanly.",
+            "Refined Side Chat creation and blank draft canvas: clicking `+` next to Side Chats opens a clean single-avatar draft chat (removing the duplicate center splash avatar) without prematurely creating an empty side-chat entry—the topic is materialized and auto-titled only once the first outgoing message is sent."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.0.22",
     "date": "2026-11-29",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.22",

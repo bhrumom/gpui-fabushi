@@ -4664,7 +4664,8 @@ impl Render for AppShell {
         let rail_w_for_frame = self.apple_sidebar.read(cx).effective_width();
         let legacy_comp_open = self.bot_fusion.companion_open
             && self.stage.read(cx).active_fabushi_bot.is_some();
-        let legacy_insp_open = self.inspector.read(cx).is_open;
+        let legacy_insp_open =
+            self.inspector.read(cx).is_open && !self.inspector.read(cx).floating_card_mode;
         let effective_vp_h = if vp_h > 0.0 { vp_h } else { 800.0 };
         let frame_input = crate::views::app_shell::openbot_shell_layout::OpenBotShellFrameInput {
             viewport_w: effective_vp_w,
@@ -4707,9 +4708,14 @@ impl Render for AppShell {
         let workspace_avail_px = shell_frame.workspace_avail_px.max(456.0);
         let panel_height_px = shell_frame.canvas_card_rect.height.max(480.0);
         let unified_maximized = shell_frame.right_drawer.unified_maximized;
+        let full_view_showing_bot =
+            unified_maximized && self.bot_fusion.side_panel.full_view_showing_bot;
+        let show_chat_pane = !unified_maximized || full_view_showing_bot;
+        let show_side_panel_pane = use_unified_openbot_side_panel && !full_view_showing_bot;
         let right_panel_slot_w = shell_frame.right_drawer.slot_width_px;
         let active_side_panel_w = shell_frame.side_panel_rect.width;
         let want_compact_stage = unified_maximized
+            && !full_view_showing_bot
             && self.bot_fusion.side_panel.full_view_bot_dock_mode
                 == crate::views::app_shell::shell_bot_fusion::FullViewBotDockMode::ExpandedChat;
         {
@@ -4739,13 +4745,12 @@ impl Render for AppShell {
             }
         }
         let show_floating_profile_card = !is_apple_compose_mode
-            && !unified_maximized
+            && show_chat_pane
             && self.stage.read(cx).profile_popover_open
             && self.inspector.read(cx).floating_card_mode
             && self.inspector.read(cx).is_open;
-        let unified_side_panel = shell_frame
-            .right_drawer
-            .mount_unified_side_panel
+        let unified_side_panel = (shell_frame.right_drawer.mount_unified_side_panel
+            && !full_view_showing_bot)
             .then(|| {
                 self.render_unified_openbot_side_panel(
                     &pal,
@@ -4865,7 +4870,7 @@ impl Render for AppShell {
             })
             .when(show_chat_sidebar, |row| {
                 row.when(!sidebar_is_closed, |r| r.child(self.sidebar.clone()))
-                    .when(!unified_maximized, |r| {
+                    .when(show_chat_pane, |r| {
                         r.child(
                             div()
                                 .flex()
@@ -4910,33 +4915,25 @@ impl Render for AppShell {
                                                 .flex_col()
                                                 .child(self.inspector.clone());
                                             el.child(
-                                                deferred(
-                                                    div()
-                                                        .id("muse-floating-profile-backdrop")
-                                                        .absolute()
-                                                        .inset_0()
-                                                        .occlude()
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(|this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.set_floating_profile_card_open(
-                                                                    false, cx,
-                                                                );
-                                                            }),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .absolute()
-                                                                .top(px(94.0))
-                                                                .left(px(0.0))
-                                                                .right(px(0.0))
-                                                                .flex()
-                                                                .justify_center()
-                                                                .child(profile_card),
-                                                        ),
-                                                )
-                                                .with_priority(52),
+                                                div()
+                                                    .id("muse-floating-profile-backdrop")
+                                                    .absolute()
+                                                    .inset_0()
+                                                    .flex()
+                                                    .justify_center()
+                                                    .items_start()
+                                                    .pt(px(94.0))
+                                                    .occlude()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.set_floating_profile_card_open(
+                                                                false, cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(deferred(profile_card).with_priority(52)),
                                             )
                                         })
                                         .when(!has_blocking_overlay, |el| {
@@ -4961,7 +4958,7 @@ impl Render for AppShell {
                                 .into_any_element(),
                         )
                     })
-                    .when(use_unified_openbot_side_panel, |r| {
+                    .when(show_side_panel_pane, |r| {
                         r.when_some(unified_side_panel, |r2, panel| r2.child(panel))
                     })
                     .when(!use_unified_openbot_side_panel, |r| {
@@ -5051,6 +5048,7 @@ impl Render for AppShell {
                             return;
                         }
                         if this.bot_fusion.side_panel.state.maximized
+                            && !this.bot_fusion.side_panel.full_view_showing_bot
                             && this.bot_fusion.side_panel.full_view_bot_dock_mode
                                 == crate::views::app_shell::shell_bot_fusion::FullViewBotDockMode::ExpandedChat
                         {
@@ -5058,6 +5056,20 @@ impl Render for AppShell {
                                 crate::views::app_shell::shell_bot_fusion::FullViewBotDockMode::ComposerBar,
                                 cx,
                             );
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if this.active_focused_side_terminal_id(cx).is_some()
+                            && this.handle_side_terminal_key_stroke(
+                                "escape",
+                                mods.shift,
+                                mods.control,
+                                mods.alt,
+                                mods.platform,
+                                None,
+                                cx,
+                            )
+                        {
                             cx.stop_propagation();
                             return;
                         }
@@ -5131,7 +5143,7 @@ impl Render for AppShell {
                     if this.active_panel == ActiveWorkspacePanel::Chats
                         && this.bot_fusion.side_panel.state.maximized
                     {
-                        this.toggle_unified_side_panel_maximize(cx);
+                        this.exit_unified_side_panel_full_view(cx);
                         cx.stop_propagation();
                         return;
                     }

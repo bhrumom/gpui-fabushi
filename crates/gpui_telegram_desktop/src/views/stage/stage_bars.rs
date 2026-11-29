@@ -3534,6 +3534,7 @@ pub fn render_muse_apple_stage_header<V: 'static>(
 #[allow(clippy::too_many_arguments)]
 pub fn render_side_chats_popover<V: 'static>(
     active_thread_id: Option<&str>,
+    draft_side_chat: bool,
     thread_tabs: &[(String, String)],
     collapsed: bool,
     search_query: &str,
@@ -3555,7 +3556,7 @@ pub fn render_side_chats_popover<V: 'static>(
     let hover_bg = ob.hover();
     let active_bg = ob.bg_control_active();
     let control_hover = ob.bg_control_hover();
-    let main_selected = active_thread_id.is_none();
+    let main_selected = active_thread_id.is_none() && !draft_side_chat;
     let q_lower = search_query.trim().to_ascii_lowercase();
     let filtered: Vec<&(String, String)> = thread_tabs
         .iter()

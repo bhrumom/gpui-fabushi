@@ -7,9 +7,19 @@
 //! 6. Right Sidebar New Tab (`+ 新标签页`), custom tabs (`Page` / `Terminal` / `Presentation`),
 //!    Fullscreen View entry from New Tab, and 3-state Floating Bot Dock transitions.
 
-use gpui_telegram_desktop::theme::{TdesktopThemeMode, TdesktopThemePalette};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
+
+use fabushi_remote_engine::terminal::pty_os::SpawnedPty;
+use gpui::{App, AppContext, Application, Entity};
+use gpui_telegram_client::{ClientConfig, TelegramClient};
+use gpui_telegram_desktop::theme::{TdesktopThemeMode, TdesktopThemePalette, TelegramAssetSource};
 use gpui_telegram_desktop::views::app_shell::shell_bot_fusion::{
     FullViewBotDockMode, OpenBotRightSidePanelState, WorkspaceCustomTabKind,
+    resolve_local_interactive_shell, resolve_user_home_dir,
 };
 use gpui_telegram_desktop::views::canonical_composer::CanonicalComposer;
 use gpui_telegram_desktop::views::context_inspector::{
@@ -20,9 +30,12 @@ use gpui_telegram_desktop::views::conversation_stage::{
 };
 use gpui_telegram_desktop::views::drawer::bot_computer_inspector::compute_openbot_bot_settings_layout;
 use gpui_telegram_desktop::views::openbot::side_panel::SidePanelPaneKind;
+use gpui_telegram_desktop::views::remote_terminal_view::RemoteTerminalView;
+use gpui_telegram_desktop::views::shell::AppShell;
 use gpui_telegram_desktop::views::stage::stage_bars::{
-    compute_openbot_header_layout, OpenBotHeaderProps,
+    OpenBotHeaderProps, TopBarUiAction, compute_openbot_header_layout,
 };
+use tempfile::TempDir;
 
 fn sample_text_msg(id: u64, out: bool, text: &str) -> MessageItemModel {
     MessageItemModel {
@@ -156,6 +169,54 @@ fn side_chats_isolation_auto_titling_and_chat_switch_persistence() {
 }
 
 #[test]
+fn lazy_draft_side_chat_only_materializes_on_first_outgoing_message() {
+    let mut stage = ConversationStage::new();
+    stage.set_chat(10, "Muse Bot", "online", "MB", 0x0A84FF);
+    stage.add_message(sample_text_msg(1, true, "Main chat hello"));
+    stage.add_message(sample_text_msg(2, false, "Main chat reply"));
+    assert_eq!(stage.messages.len(), 2);
+
+    // Clicking `+` opens a blank draft canvas WITHOUT creating a side-chat entry yet
+    stage.begin_draft_side_chat();
+    assert!(stage.draft_side_chat);
+    assert!(stage.active_thread_id.is_none());
+    assert!(
+        stage.thread_tabs.is_empty(),
+        "clicking + must NOT prematurely create a side chat tab"
+    );
+    assert!(stage.messages.is_empty(), "draft side chat must open a clean blank canvas");
+
+    // Incoming background message while in blank draft routes safely to Main Chat without polluting draft
+    stage.add_message(sample_text_msg(3, false, "Background main reply"));
+    assert!(stage.draft_side_chat);
+    assert!(stage.messages.is_empty());
+    assert!(stage.thread_tabs.is_empty());
+    assert_eq!(stage.chat_histories.get(&10).map(Vec::len), Some(3));
+
+    // Switching back to Main Chat without sending leaves ZERO empty side-chat entries
+    stage.select_thread_with_messages(None);
+    assert!(!stage.draft_side_chat);
+    assert!(stage.thread_tabs.is_empty());
+    assert_eq!(stage.messages.len(), 3);
+
+    // Opening draft again and sending first outgoing message materializes & auto-titles the side chat
+    stage.begin_draft_side_chat();
+    assert!(stage.draft_side_chat);
+    assert!(stage.thread_tabs.is_empty());
+
+    stage.add_message(sample_text_msg(101, true, "重构实时终端模块"));
+    assert!(!stage.draft_side_chat);
+    assert_eq!(stage.thread_tabs.len(), 1);
+    assert!(stage.active_thread_id.is_some());
+    assert_eq!(stage.active_thread_label(), Some("重构实时终端模块"));
+    assert_eq!(stage.messages.len(), 1);
+
+    // Main Chat history remains intact with its 3 messages
+    stage.select_thread_with_messages(None);
+    assert_eq!(stage.messages.len(), 3);
+}
+
+#[test]
 fn composer_inline_model_selector_and_side_chat_placeholder_sync() {
     let mut composer = CanonicalComposer::new();
     assert!(!composer.model_selector_visible);
@@ -264,10 +325,12 @@ fn right_sidebar_new_tab_custom_tabs_and_fullscreen_three_state_bot_dock() {
     assert!(sp.close_custom_tab(&page_id));
     assert!(sp.is_on_new_tab());
 
-    // Exiting full view resets maximized & dock mode cleanly
+    // Exiting full view resets maximized & dock mode cleanly while keeping Split View open
     sp.set_full_view_bot_dock_mode(FullViewBotDockMode::MinimizedIcon);
     sp.exit_full_view();
+    assert!(sp.state.open, "exiting full view must restore split view");
     assert!(!sp.state.maximized);
+    assert!(!sp.full_view_showing_bot);
     assert_eq!(sp.full_view_bot_dock_mode, FullViewBotDockMode::ComposerBar);
 }
 
@@ -500,4 +563,328 @@ fn selectable_text_word_ranges_and_non_overlapping_highlight_merging() {
     }
 }
 
+#[test]
+fn fullscreen_view_switches_between_bot_and_tabs_and_exits_to_split_view() {
+    let mut sp = OpenBotRightSidePanelState::default();
+    sp.open_new_tab_page();
+    let term_id = sp.open_custom_tab(WorkspaceCustomTabKind::Terminal, true, resolve_user_home_dir());
+    sp.enter_full_view();
+    assert!(sp.state.open);
+    assert!(sp.state.maximized);
+    assert!(!sp.full_view_showing_bot);
+
+    // Clicking Bot tab in Full View switches to full-width Bot chat while staying maximized
+    sp.switch_full_view_to_bot();
+    assert!(sp.state.open);
+    assert!(sp.state.maximized);
+    assert!(sp.full_view_showing_bot);
+
+    // Clicking active tab switches back to workspace tab while staying maximized
+    sp.switch_full_view_to_tabs();
+    assert!(sp.state.maximized);
+    assert!(!sp.full_view_showing_bot);
+    assert_eq!(sp.active_custom_tab_id.as_deref(), Some(term_id.as_str()));
+
+    // From Bot tab in Full View, opening New Tab switches back to New Tab in Full View
+    sp.switch_full_view_to_bot();
+    assert!(sp.full_view_showing_bot);
+    sp.open_new_tab_page();
+    assert!(sp.state.maximized);
+    assert!(!sp.full_view_showing_bot);
+    assert!(sp.is_on_new_tab());
+
+    // From Bot tab in Full View, clicking Terminal tab activates Terminal in Full View
+    sp.switch_full_view_to_bot();
+    assert!(sp.full_view_showing_bot);
+    assert!(sp.select_custom_tab(&term_id));
+    assert!(sp.state.maximized);
+    assert!(!sp.full_view_showing_bot);
+    assert_eq!(sp.active_custom_tab_id.as_deref(), Some(term_id.as_str()));
+
+    // Clicking "退出全屏视图" restores Split View (side panel stays open with the Terminal tab)
+    sp.switch_full_view_to_bot();
+    sp.exit_full_view();
+    assert!(sp.state.open, "Split View must stay open after exiting Full View");
+    assert!(!sp.state.maximized);
+    assert!(!sp.full_view_showing_bot);
+    assert_eq!(sp.active_custom_tab_id.as_deref(), Some(term_id.as_str()));
+}
+
+#[test]
+fn real_os_pty_terminal_executes_interactive_shell_commands() {
+    let home = resolve_user_home_dir();
+    assert!(!home.is_empty());
+    let shell = resolve_local_interactive_shell();
+    assert!(!shell.is_empty());
+
+    let output_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let exited = Arc::new(AtomicBool::new(false));
+    let buf_cb = Arc::clone(&output_buf);
+    let exited_cb = Arc::clone(&exited);
+
+    let test_shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+    let pty = SpawnedPty::spawn(
+        test_shell,
+        80,
+        24,
+        Some(&home),
+        Arc::new(move |chunk: &[u8]| {
+            if let Ok(mut b) = buf_cb.lock() {
+                b.extend_from_slice(chunk);
+            }
+        }),
+        Arc::new(move |_code| {
+            exited_cb.store(true, Ordering::Release);
+        }),
+    )
+    .expect("spawn genuine local OS PTY");
+
+    assert!(pty.is_alive(), "OS PTY child shell should be running");
+    pty.write_all(b"echo REAL_MUSE_PTY_OK\r")
+        .expect("write command into OS PTY");
+
+    let pal = TdesktopThemePalette::build_openbot(TdesktopThemeMode::Night, 0, 15, 16);
+    let mut view = RemoteTerminalView::new_local_pty(
+        pal,
+        "zh-CN",
+        "test-pty-1".to_string(),
+        "终端",
+        test_shell.to_string(),
+        home,
+        80,
+        24,
+    );
+    assert!(view.embedded_single_tab);
+    assert!(view.is_focused);
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut found = false;
+    while Instant::now() < deadline {
+        let bytes = {
+            let mut b = output_buf.lock().unwrap();
+            std::mem::take(&mut *b)
+        };
+        if !bytes.is_empty() {
+            view.feed_session_output("test-pty-1", &bytes);
+            if view.extract_recent_screen_text(20).contains("REAL_MUSE_PTY_OK") {
+                found = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let _ = pty.kill();
+    assert!(
+        found,
+        "expected genuine OS PTY stdout in RemoteTerminalView, got:\n{}",
+        view.extract_recent_screen_text(24)
+    );
+}
+
+const MUSE_HEADLESS_CHILD_ENV: &str = "MUSE_UI_ALIGN_HEADLESS_CHILD";
+const MUSE_HEADLESS_TARGET_ENV: &str = "MUSE_UI_ALIGN_HEADLESS_TARGET";
+
+fn dispatch_muse_headless_target(target: &str) -> ! {
+    let target_owned = target.to_string();
+    let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Application::headless()
+            .with_assets(TelegramAssetSource::new())
+            .run(move |cx: &mut App| {
+                let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    match target_owned.as_str() {
+                        "headless_appshell_floating_profile_card_lazy_sidechat_and_fullview_pty" => {
+                            body_headless_muse_v2018_end_to_end(cx);
+                        }
+                        other => panic!("unknown muse headless target: {other}"),
+                    }
+                }));
+                match inner {
+                    Ok(()) => std::process::exit(0),
+                    Err(payload) => {
+                        let msg = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("panic");
+                        eprintln!("[muse headless panic] {target_owned}: {msg}");
+                        std::process::exit(101);
+                    }
+                }
+            });
+    }));
+    if let Err(payload) = outer {
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("panic");
+        eprintln!("[muse headless outer panic] {target}: {msg}");
+        std::process::exit(101);
+    }
+    std::process::exit(0);
+}
+
+#[cfg(target_os = "macos")]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static MACOS_MUSE_ALIGN_HEADLESS_ENTRY: extern "C" fn() = macos_muse_align_headless_entry;
+
+#[cfg(target_os = "macos")]
+extern "C" fn macos_muse_align_headless_entry() {
+    if std::env::var(MUSE_HEADLESS_CHILD_ENV).as_deref() == Ok("1") {
+        if let Ok(target) = std::env::var(MUSE_HEADLESS_TARGET_ENV) {
+            dispatch_muse_headless_target(&target);
+        }
+    }
+}
+
+fn run_muse_headless_subprocess(test_fn_name: &str) {
+    if std::env::var(MUSE_HEADLESS_CHILD_ENV).as_deref() == Ok("1") {
+        dispatch_muse_headless_target(test_fn_name);
+    }
+    let cfg_dir = TempDir::new().expect("muse headless config tempdir");
+    let exe = std::env::current_exe().expect("current_exe");
+    let output = std::process::Command::new(exe)
+        .env(MUSE_HEADLESS_CHILD_ENV, "1")
+        .env(MUSE_HEADLESS_TARGET_ENV, test_fn_name)
+        .env("GPUI_TELEGRAM_CONFIG_DIR", cfg_dir.path())
+        .env("GPUI_OFFLINE_TEST", "1")
+        .arg("--exact")
+        .arg(test_fn_name)
+        .arg("--nocapture")
+        .output()
+        .expect("spawn muse headless gpui child");
+    assert!(
+        output.status.success(),
+        "muse headless gpui child failed for {test_fn_name}:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn headless_appshell_floating_profile_card_lazy_sidechat_and_fullview_pty() {
+    run_muse_headless_subprocess(
+        "headless_appshell_floating_profile_card_lazy_sidechat_and_fullview_pty",
+    );
+}
+
+fn body_headless_muse_v2018_end_to_end(cx: &mut App) {
+    let mut cfg = ClientConfig::default();
+    cfg.server_url = "http://127.0.0.1:9".to_string();
+    let client = Arc::new(TelegramClient::new(cfg));
+    let _rt = client.runtime().enter();
+
+    let shell: Entity<AppShell> = cx.new(|cx| {
+        let mut s = AppShell::new_with_client(client.clone(), cx);
+        s.is_authenticated = true;
+        s
+    });
+
+    // Seed a Bot conversation on stage + inspector
+    let stage_ent = shell.read(cx).stage.clone();
+    let insp_ent = shell.read(cx).inspector.clone();
+    stage_ent.update(cx, |st, scx| {
+        st.set_chat(777, "Muse", "online", "MU", 0x0A84FF);
+        st.is_bot_chat = true;
+        st.add_message(sample_text_msg(1, true, "Main message"));
+        scx.notify();
+    });
+    insp_ent.update(cx, |insp, icx| {
+        insp.profile.is_bot = true;
+        insp.profile.name = "Muse".to_string();
+        insp.profile.username = "@muse_bot".to_string();
+        icx.notify();
+    });
+
+    // 1. Clicking centered Muse avatar (`ToggleProfilePopover`) MUST open & keep floating profile card open
+    //    even after `observe(&self.stage)` runs (regression guard for v2.0.17 observer clobber bug).
+    stage_ent.update(cx, |st, scx| {
+        st.handle_topbar_action(TopBarUiAction::ToggleProfilePopover, scx);
+    });
+    assert!(
+        stage_ent.read(cx).profile_popover_open,
+        "stage.profile_popover_open must remain true after stage observer runs"
+    );
+    assert!(
+        insp_ent.read(cx).floating_card_mode,
+        "inspector.floating_card_mode must remain true"
+    );
+    assert!(
+        insp_ent.read(cx).is_open,
+        "inspector.is_open must NOT be clobbered to false by stage observer"
+    );
+    assert!(
+        !shell.read(cx).is_unified_side_panel_open(),
+        "floating profile card must not hijack right sidebar"
+    );
+
+    // Clicking avatar again closes floating profile card cleanly
+    stage_ent.update(cx, |st, scx| {
+        st.handle_topbar_action(TopBarUiAction::ToggleProfilePopover, scx);
+    });
+    assert!(!stage_ent.read(cx).profile_popover_open);
+    assert!(!insp_ent.read(cx).is_open);
+    assert!(!insp_ent.read(cx).floating_card_mode);
+
+    // 2. Clicking `+` in 旁聊 (`TopBarUiAction::NewThread`) opens blank lazy draft without creating a tab
+    stage_ent.update(cx, |st, scx| {
+        st.handle_topbar_action(TopBarUiAction::NewThread, scx);
+    });
+    assert!(stage_ent.read(cx).draft_side_chat);
+    assert!(stage_ent.read(cx).thread_tabs.is_empty());
+    assert!(stage_ent.read(cx).messages.is_empty());
+
+    // First outgoing message materializes the side chat automatically
+    stage_ent.update(cx, |st, scx| {
+        st.add_message(sample_text_msg(2, true, "新话题第一条消息"));
+        scx.notify();
+    });
+    assert!(!stage_ent.read(cx).draft_side_chat);
+    assert_eq!(stage_ent.read(cx).thread_tabs.len(), 1);
+    assert_eq!(
+        stage_ent.read(cx).active_thread_label(),
+        Some("新话题第一条消息")
+    );
+
+    // 3. Real OS PTY Terminal tab + Fullscreen Bot <-> Tabs switching + Exit -> Split View
+    shell.update(cx, |s, cx| {
+        s.open_side_panel_custom_tab(WorkspaceCustomTabKind::Terminal, cx);
+        assert_eq!(s.bot_fusion.side_terminal_sessions.len(), 1);
+        assert!(s.active_focused_side_terminal_id(cx).is_some());
+
+        // Enter Full View -> switch to Bot -> switch back to Terminal tab -> Exit to Split View
+        s.toggle_unified_side_panel_maximize(cx);
+        assert!(s.bot_fusion.side_panel.state.maximized);
+        assert!(!s.bot_fusion.side_panel.full_view_showing_bot);
+
+        s.switch_full_view_to_bot(cx);
+        assert!(s.bot_fusion.side_panel.state.maximized);
+        assert!(s.bot_fusion.side_panel.full_view_showing_bot);
+        assert!(
+            s.active_focused_side_terminal_id(cx).is_none(),
+            "terminal must blur when switching to Bot in Full View"
+        );
+
+        s.switch_full_view_to_tabs(cx);
+        assert!(s.bot_fusion.side_panel.state.maximized);
+        assert!(!s.bot_fusion.side_panel.full_view_showing_bot);
+        assert!(
+            s.active_focused_side_terminal_id(cx).is_some(),
+            "terminal must refocus when switching back to Terminal tab in Full View"
+        );
+
+        s.exit_unified_side_panel_full_view(cx);
+        assert!(
+            s.is_unified_side_panel_open(),
+            "exiting Full View must restore Split View with right sidebar open"
+        );
+        assert!(!s.bot_fusion.side_panel.state.maximized);
+        assert!(!s.bot_fusion.side_panel.full_view_showing_bot);
+
+        // Clean up spawned PTY before process exit
+        s.bot_fusion.kill_all_side_terminals();
+    });
+}
 

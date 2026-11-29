@@ -1330,6 +1330,7 @@ impl AppShell {
         }
         self.client.local_store.set_last_active_chat_id(Some(chat_id));
         if prev_chat_id != Some(chat_id) {
+            self.set_floating_profile_card_open(false, cx);
             let _ = self.client.subscribe_chat(chat_id as i64);
             if let Some(prev) = prev_chat_id {
                 if self.window_runtime.controller.clear_toasts_for_chat(prev) {
@@ -2649,33 +2650,17 @@ impl AppShell {
                     }
                 }
                 StageAction::NewThread => {
-                    let next_idx = self.stage.read(cx).next_thread_tab_number();
-                    let label = if lang.starts_with("zh") {
-                        format!("旁聊 #{next_idx}")
-                    } else {
-                        format!("Side chat #{next_idx}")
-                    };
-                    let active_label = self.stage.update(cx, |st, scx| {
-                        st.append_and_focus_thread_tab(label);
-                        st.side_chats_popover_open = false;
-                        let lbl = st.active_thread_label().map(str::to_string);
+                    self.stage.update(cx, |st, scx| {
+                        st.begin_draft_side_chat();
                         scx.notify();
-                        lbl
                     });
                     self.composer.update(cx, |c, ccx| {
                         c.clear();
-                        c.set_side_chat_placeholder(active_label);
+                        c.set_side_chat_placeholder(None);
                         c.is_input_focused = true;
                         ccx.notify();
                     });
-                    if let Some(cid) = active_chat {
-                        self.show_chat_toast(
-                            cid,
-                            tr_str(lang, "已创建新旁聊", "Created new side chat").to_string(),
-                            1800,
-                            cx,
-                        );
-                    }
+                    self.blur_side_terminals(cx);
                 }
                 StageAction::DeleteThread { label, .. } => {
                     let active_label = self

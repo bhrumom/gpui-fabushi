@@ -51,6 +51,7 @@ pub(crate) enum ShellInputTarget {
     StageSearch,
     StageModelPickerSearch,
     StageSideChatsSearch,
+    SidePanelTerminal,
     SidePanelNewTabSearch,
     SidePanelCustomTabEditor,
     Composer,
@@ -336,6 +337,9 @@ impl AppShell {
             }
         }
         if self.bot_fusion.side_panel.state.open {
+            if self.active_focused_side_terminal_id(cx).is_some() {
+                return ShellInputTarget::SidePanelTerminal;
+            }
             if self.bot_fusion.side_panel.is_on_new_tab()
                 && self.bot_fusion.side_panel.new_tab_search_focused
             {
@@ -603,6 +607,14 @@ impl AppShell {
                 }
             });
         }
+        for handle in self.bot_fusion.side_terminal_sessions.values() {
+            if handle.view.read(cx).ime_preedit.is_some() {
+                handle.view.update(cx, |t, tcx| {
+                    t.ime_preedit = None;
+                    tcx.notify();
+                });
+            }
+        }
         self.settings_router.update(cx, |sr, scx| {
             sr.clear_all_preedits(scx);
         });
@@ -810,6 +822,13 @@ impl AppShell {
                 self.stage.read(cx).side_chats_search_query.clone(),
                 pre(),
             ),
+            ShellInputTarget::SidePanelTerminal => {
+                let term_pre = self
+                    .active_focused_side_terminal_id(cx)
+                    .and_then(|tid| self.bot_fusion.side_terminal_sessions.get(&tid))
+                    .and_then(|h| h.view.read(cx).ime_preedit.clone());
+                (String::new(), term_pre.or_else(pre))
+            }
             ShellInputTarget::SidePanelNewTabSearch => (
                 self.bot_fusion.side_panel.new_tab_search_query.clone(),
                 pre(),
@@ -1010,6 +1029,7 @@ impl AppShell {
                     stcx.notify();
                 });
             }
+            ShellInputTarget::SidePanelTerminal => {}
             ShellInputTarget::SidePanelNewTabSearch => {
                 self.bot_fusion.side_panel.new_tab_search_query.clear();
             }
@@ -1019,9 +1039,7 @@ impl AppShell {
                         crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page => {
                             tab.body.clear();
                         }
-                        crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Terminal => {
-                            tab.terminal_input.clear();
-                        }
+                        crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Terminal => {}
                         crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Presentation => {
                             let idx = tab.active_slide_idx;
                             if let Some((_, body)) = tab.slides.get_mut(idx) {
@@ -1055,6 +1073,7 @@ impl AppShell {
                 | ShellInputTarget::OrcaBotsInput
                 | ShellInputTarget::OrcaIdeInput
                 | ShellInputTarget::OpenBotInput
+                | ShellInputTarget::SidePanelTerminal
         ) && !raw_text.is_empty();
         if clean.is_empty() && clean_multiline.is_empty() && !raw_passthrough {
             if target == ShellInputTarget::Composer
@@ -1306,6 +1325,12 @@ impl AppShell {
                     });
                 }
             }
+            ShellInputTarget::SidePanelTerminal => {
+                if !raw_text.is_empty() {
+                    let normalized = raw_text.replace("\r\n", "\r").replace('\n', "\r");
+                    let _ = self.handle_side_terminal_text_input(&normalized, cx);
+                }
+            }
             ShellInputTarget::SidePanelNewTabSearch => {
                 if !clean.is_empty() {
                     self.bot_fusion.side_panel.new_tab_search_query.push_str(&clean);
@@ -1319,11 +1344,7 @@ impl AppShell {
                                 tab.body.push_str(&clean_multiline);
                             }
                         }
-                        crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Terminal => {
-                            if !clean.is_empty() {
-                                tab.terminal_input.push_str(&clean);
-                            }
-                        }
+                        crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Terminal => {}
                         crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Presentation => {
                             if !clean_multiline.is_empty() {
                                 let idx = tab.active_slide_idx;
@@ -2971,6 +2992,67 @@ impl AppShell {
                 }
                 _ => false,
             },
+            ShellInputTarget::SidePanelTerminal => {
+                if key == "backspace"
+                    && (self.ime.has_preedit() || self.has_active_ime_preedit(cx))
+                {
+                    self.clear_all_ime_preedits(cx);
+                    cx.notify();
+                    return true;
+                }
+                if key == "enter"
+                    && (self.take_ime_preedit_commit(cx) || self.ime.take_just_committed())
+                {
+                    return true;
+                }
+                let is_pty_non_char = matches!(
+                    key,
+                    "enter"
+                        | "return"
+                        | "backspace"
+                        | "tab"
+                        | "escape"
+                        | "esc"
+                        | "up"
+                        | "down"
+                        | "left"
+                        | "right"
+                        | "home"
+                        | "end"
+                        | "insert"
+                        | "delete"
+                        | "pageup"
+                        | "pagedown"
+                        | "f1"
+                        | "f2"
+                        | "f3"
+                        | "f4"
+                        | "f5"
+                        | "f6"
+                        | "f7"
+                        | "f8"
+                        | "f9"
+                        | "f10"
+                        | "f11"
+                        | "f12"
+                );
+                if !is_pty_non_char {
+                    return false;
+                }
+                let handled = self.handle_side_terminal_key_stroke(
+                    key,
+                    is_shift,
+                    false,
+                    is_alt,
+                    false,
+                    None,
+                    cx,
+                );
+                if handled {
+                    cx.notify();
+                }
+                handled
+            }
             ShellInputTarget::SidePanelNewTabSearch => match key {
                 "backspace" => {
                     if self.ime.ime_preedit.take().is_none() {
@@ -2996,9 +3078,7 @@ impl AppShell {
                                 crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page => {
                                     backspace_string(&mut tab.body, is_alt);
                                 }
-                                crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Terminal => {
-                                    backspace_string(&mut tab.terminal_input, is_alt);
-                                }
+                                crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Terminal => {}
                                 crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Presentation => {
                                     let idx = tab.active_slide_idx;
                                     if let Some((_, body)) = tab.slides.get_mut(idx) {
@@ -3015,9 +3095,7 @@ impl AppShell {
                     if !(self.take_ime_preedit_commit(cx) || self.ime.take_just_committed()) {
                         let kind = self.bot_fusion.side_panel.active_custom_tab().map(|t| t.kind);
                         match kind {
-                            Some(crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Terminal) => {
-                                self.run_side_panel_terminal_command(cx);
-                            }
+                            Some(crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Terminal) => {}
                             Some(crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page) => {
                                 if let Some(tab) = self.bot_fusion.side_panel.active_custom_tab_mut() {
                                     tab.body.push('\n');
@@ -3379,6 +3457,18 @@ impl AppShell {
                     cw.update(cx, |w, wcx| w.set_ime_preedit(Some(new_text), wcx));
                 }
             }
+            ShellInputTarget::SidePanelTerminal => {
+                self.ime.ime_preedit = Some(new_text.to_string());
+                self.ime.clear_commit_fence();
+                if let Some(tid) = self.active_focused_side_terminal_id(cx) {
+                    if let Some(handle) = self.bot_fusion.side_terminal_sessions.get(&tid) {
+                        handle.view.update(cx, |v, vcx| {
+                            v.ime_preedit = Some(new_text.to_string());
+                            vcx.notify();
+                        });
+                    }
+                }
+            }
             ShellInputTarget::PasscodeLock
             | ShellInputTarget::OrcaJumpPalette
             | ShellInputTarget::OrcaBotsInput
@@ -3566,6 +3656,7 @@ impl EntityInputHandler for AppShell {
             ShellInputTarget::StageSearch
             | ShellInputTarget::StageModelPickerSearch
             | ShellInputTarget::StageSideChatsSearch
+            | ShellInputTarget::SidePanelTerminal
             | ShellInputTarget::SidePanelNewTabSearch
             | ShellInputTarget::SidePanelCustomTabEditor => {
                 let apple_w = self.apple_sidebar.read(cx).effective_width();

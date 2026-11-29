@@ -152,6 +152,9 @@ impl ConversationStage {
         self.scroll_handle.set_offset(Point::default());
         self.is_anchored_to_bottom = true;
         self.is_loading_history = false;
+        self.draft_side_chat = false;
+        self.side_chats_popover_open = false;
+        self.profile_popover_open = false;
         self.row_height_cache.measured_heights.clear();
         self.row_height_cache.rebuild_prefix_sums(&self.messages);
     }
@@ -272,6 +275,26 @@ impl ConversationStage {
         }
 
         let is_outgoing = message.direction == MessageDirection::Outgoing;
+        if self.draft_side_chat {
+            if !is_outgoing {
+                // Keep background incoming Main Chat messages from polluting an unsent blank draft side chat.
+                if let Some(cid) = self.active_chat_id {
+                    let hist = self.chat_histories.entry(cid).or_default();
+                    if let Some(hpos) = hist.iter().position(|m| m.id == message.id) {
+                        merge_message_in_place(&mut hist[hpos], &message);
+                    } else {
+                        hist.push(message);
+                    }
+                }
+                return;
+            }
+            let title_seed = match &message.content {
+                MessageContent::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            };
+            self.materialize_draft_side_chat(title_seed);
+        }
+
         let was_at_bottom = self.is_at_bottom();
         if !is_outgoing && !was_at_bottom && self.unread_anchor_msg_id.is_none() {
             self.unread_anchor_msg_id = Some(message.id);

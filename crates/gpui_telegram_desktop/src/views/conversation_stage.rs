@@ -772,6 +772,7 @@ pub struct ConversationStage {
     pub side_chats_search_focused: bool,
     pub profile_popover_open: bool,
     pub compact_floating_overlay: bool,
+    pub draft_side_chat: bool,
     pub chat_thread_tabs: HashMap<u64, Vec<(String, String)>>,
     pub thread_messages: HashMap<(u64, String), Vec<MessageItemModel>>,
 }
@@ -949,6 +950,7 @@ impl ConversationStage {
             side_chats_search_focused: false,
             profile_popover_open: false,
             compact_floating_overlay: false,
+            draft_side_chat: false,
             chat_thread_tabs: HashMap::new(),
             thread_messages: HashMap::new(),
         };
@@ -1003,10 +1005,69 @@ impl ConversationStage {
         }
     }
 
+    /// Opens a clean blank draft side-chat canvas without creating a side-chat list entry yet.
+    /// The side chat is only materialized in `thread_tabs` once the user sends their first message.
+    pub fn begin_draft_side_chat(&mut self) {
+        if let Some(cid) = self.active_chat_id {
+            if !self.draft_side_chat {
+                if let Some(prev_tid) = self.active_thread_id.clone() {
+                    self.thread_messages
+                        .insert((cid, prev_tid), self.messages.clone());
+                } else {
+                    self.chat_histories.insert(cid, self.messages.clone());
+                }
+            }
+        }
+        self.active_thread_id = None;
+        self.draft_side_chat = true;
+        self.clear_text_selection();
+        self.messages.clear();
+        self.unread_incoming_count = 0;
+        self.unread_anchor_msg_id = None;
+        self.thread_tab_menu_id = None;
+        self.side_chats_popover_open = false;
+        self.side_chats_search_focused = false;
+        self.row_height_cache.mark_dirty();
+        self.scroll_to_bottom();
+    }
+
+    /// Materializes a pending draft side chat into `thread_tabs` when the first outgoing message is sent.
+    pub fn materialize_draft_side_chat(&mut self, first_text: Option<&str>) -> String {
+        let next_num = self.next_thread_tab_number();
+        self.thread_tab_seq = next_num as u64;
+        let tid = format!("thread-{next_num}");
+        let derived_title = first_text
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|trimmed| {
+                let first_line = trimmed.lines().next().unwrap_or(trimmed).trim();
+                let mut short: String = first_line.chars().take(24).collect();
+                if first_line.chars().count() > 24 {
+                    short.push('…');
+                }
+                short
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if self.lang_id.starts_with("zh") {
+                    format!("旁聊 #{next_num}")
+                } else {
+                    format!("Side chat #{next_num}")
+                }
+            });
+        self.thread_tabs.push((tid.clone(), derived_title));
+        if let Some(cid) = self.active_chat_id {
+            self.chat_thread_tabs.insert(cid, self.thread_tabs.clone());
+        }
+        self.draft_side_chat = false;
+        self.active_thread_id = Some(tid.clone());
+        tid
+    }
+
     /// Persists the current thread's messages and switches the visible timeline to `next_thread_id`
     /// (`None` = Main Chat, `Some(tid)` = Side Chat).
     pub fn select_thread_with_messages(&mut self, next_thread_id: Option<String>) {
-        if self.active_thread_id == next_thread_id {
+        if !self.draft_side_chat && self.active_thread_id == next_thread_id {
             return;
         }
         self.hovered_message_id = None;
@@ -1020,12 +1081,15 @@ impl ConversationStage {
         self.clear_text_selection();
         self.measured_text_runs.borrow_mut().clear();
         if let Some(cid) = self.active_chat_id {
-            if let Some(prev_tid) = self.active_thread_id.clone() {
-                self.thread_messages
-                    .insert((cid, prev_tid), self.messages.clone());
-            } else {
-                self.chat_histories.insert(cid, self.messages.clone());
+            if !self.draft_side_chat {
+                if let Some(prev_tid) = self.active_thread_id.clone() {
+                    self.thread_messages
+                        .insert((cid, prev_tid), self.messages.clone());
+                } else {
+                    self.chat_histories.insert(cid, self.messages.clone());
+                }
             }
+            self.draft_side_chat = false;
             self.active_thread_id = next_thread_id.clone();
             self.messages = if let Some(tid) = next_thread_id {
                 self.thread_messages
@@ -1038,6 +1102,7 @@ impl ConversationStage {
             self.row_height_cache.mark_dirty();
             self.scroll_to_bottom();
         } else {
+            self.draft_side_chat = false;
             self.active_thread_id = next_thread_id;
         }
     }
@@ -1783,11 +1848,13 @@ impl ConversationStage {
 
     pub fn set_chat(&mut self, chat_id: u64, title: &str, subtitle: &str, initials: &str, color: u32) {
         if let Some(prev_id) = self.active_chat_id {
-            if let Some(prev_tid) = self.active_thread_id.clone() {
-                self.thread_messages
-                    .insert((prev_id, prev_tid), self.messages.clone());
-            } else {
-                self.chat_histories.insert(prev_id, self.messages.clone());
+            if !self.draft_side_chat {
+                if let Some(prev_tid) = self.active_thread_id.clone() {
+                    self.thread_messages
+                        .insert((prev_id, prev_tid), self.messages.clone());
+                } else {
+                    self.chat_histories.insert(prev_id, self.messages.clone());
+                }
             }
             if !self.thread_tabs.is_empty() {
                 self.chat_thread_tabs.insert(prev_id, self.thread_tabs.clone());
@@ -1826,6 +1893,7 @@ impl ConversationStage {
             self.group_member_briefs.clear();
             self.permission_dock.sync_requests(Vec::new());
             self.active_thread_id = None;
+            self.draft_side_chat = false;
             self.thread_tabs = self
                 .chat_thread_tabs
                 .get(&chat_id)
@@ -2944,70 +3012,74 @@ impl Render for ConversationStage {
             }
         }
 
-        let bot_desc_card = self.bot_description_card.as_ref().map(|desc| {
-            let card_bg = if is_apple {
-                self.palette.card_surface_rgba()
-            } else {
-                TdesktopThemePalette::rgba_with_alpha(self.palette.card_bg, 0.96)
-            };
-            let body_text = if desc.trim().is_empty() {
-                crate::i18n::tr_str(
-                    &self.lang_id,
-                    "点击下方开始使用此机器人。",
-                    "Tap Start below to begin.",
-                )
-                .to_string()
-            } else {
-                desc.clone()
-            };
-            let mut card = div()
-                .w(px(340.0))
-                .max_w(px(380.0))
-                .px(px(18.0))
-                .py(px(14.0))
-                .rounded(px(14.0))
-                .bg(card_bg)
-                .border_1()
-                .border_color(if is_apple {
-                    self.palette.separator_rgba()
+        let bot_desc_card = if self.draft_side_chat || self.active_thread_id.is_some() {
+            None
+        } else {
+            self.bot_description_card.as_ref().map(|desc| {
+                let card_bg = if is_apple {
+                    self.palette.card_surface_rgba()
                 } else {
-                    rgb(self.palette.border_fg).into()
-                })
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(self.palette.text_primary))
-                        .child(crate::i18n::tr_str(
-                            &self.lang_id,
-                            "它能做什么？",
-                            "What can this bot do?",
-                        )),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .line_height(relative(1.45))
-                        .text_color(rgb(self.palette.text_primary))
-                        .child(body_text),
-                );
-            card = if is_apple {
-                card.shadow(self.palette.popover_shadows())
-            } else {
-                card.shadow_sm()
-            };
-            div()
-                .id("stage-bot-description-card")
-                .w_full()
-                .my(px(16.0))
-                .flex()
-                .justify_center()
-                .child(card)
-                .into_any_element()
-        });
+                    TdesktopThemePalette::rgba_with_alpha(self.palette.card_bg, 0.96)
+                };
+                let body_text = if desc.trim().is_empty() {
+                    crate::i18n::tr_str(
+                        &self.lang_id,
+                        "点击下方开始使用此机器人。",
+                        "Tap Start below to begin.",
+                    )
+                    .to_string()
+                } else {
+                    desc.clone()
+                };
+                let mut card = div()
+                    .w(px(340.0))
+                    .max_w(px(380.0))
+                    .px(px(18.0))
+                    .py(px(14.0))
+                    .rounded(px(14.0))
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(if is_apple {
+                        self.palette.separator_rgba()
+                    } else {
+                        rgb(self.palette.border_fg).into()
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(self.palette.text_primary))
+                            .child(crate::i18n::tr_str(
+                                &self.lang_id,
+                                "它能做什么？",
+                                "What can this bot do?",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .line_height(relative(1.45))
+                            .text_color(rgb(self.palette.text_primary))
+                            .child(body_text),
+                    );
+                card = if is_apple {
+                    card.shadow(self.palette.popover_shadows())
+                } else {
+                    card.shadow_sm()
+                };
+                div()
+                    .id("stage-bot-description-card")
+                    .w_full()
+                    .my(px(16.0))
+                    .flex()
+                    .justify_center()
+                    .child(card)
+                    .into_any_element()
+            })
+        };
 
         let transcript = div()
             .relative()
@@ -3069,6 +3141,10 @@ impl Render for ConversationStage {
                     .when(has_active_chat && total_msgs == 0 && bot_desc_card.is_none(), |el| {
                         if self.is_loading_history {
                             el.child(render_loading_history_skeleton(&self.palette, &self.lang_id))
+                        } else if is_apple && !self.compact_floating_overlay {
+                            // Muse / Apple Messages style already renders the single centered floating avatar
+                            // at the top of the canvas; keep empty chats and draft side chats cleanly blank.
+                            el
                         } else if is_apple && is_group_chat {
                             let header_tiles = (!self.group_member_tiles.is_empty())
                                 .then_some(self.group_member_tiles.as_slice());
@@ -3744,6 +3820,7 @@ impl Render for ConversationStage {
         if is_apple && self.side_chats_popover_open && has_active_chat {
             root = root.child(render_side_chats_popover(
                 self.active_thread_id.as_deref(),
+                self.draft_side_chat,
                 &self.thread_tabs,
                 self.side_chats_collapsed,
                 &self.side_chats_search_query,

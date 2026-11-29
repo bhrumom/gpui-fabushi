@@ -148,7 +148,15 @@ mod unix_impl {
             on_exit: ExitCallback,
         ) -> EngineResult<Self> {
             let exe_cstr = resolve_executable(shell)?;
-            let arg0_cstr = exe_cstr.clone();
+            let base_name = Path::new(exe_cstr.to_str().unwrap_or(shell))
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let arg0_cstr = if matches!(base_name, "zsh" | "bash" | "fish") {
+                CString::new(format!("-{base_name}")).unwrap_or_else(|_| exe_cstr.clone())
+            } else {
+                exe_cstr.clone()
+            };
             let cwd_cstr = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(dir) => Some(CString::new(dir).map_err(|_| {
                     RemoteEngineError::InvalidArgument("cwd contains NUL".into())
@@ -158,19 +166,63 @@ mod unix_impl {
 
             let mut env_cstrings: Vec<CString> = Vec::new();
             let mut has_term = false;
+            let mut has_colorterm = false;
+            let mut has_lang = false;
+            let mut has_path = false;
+            let home_env = std::env::var("HOME").unwrap_or_default();
             for (k, v) in std::env::vars() {
                 if k == "TMUX" || k == "TMUX_PANE" || k == crate::terminal::FABUSHI_IN_MUX_ENV {
                     continue;
                 }
                 if k == "TERM" {
                     has_term = true;
+                } else if k == "COLORTERM" {
+                    has_colorterm = true;
+                } else if k == "LANG" {
+                    has_lang = true;
+                } else if k == "PATH" {
+                    has_path = true;
+                    let mut path_val = v;
+                    let mut extra: Vec<String> = vec![
+                        "/opt/homebrew/bin".to_string(),
+                        "/opt/homebrew/sbin".to_string(),
+                        "/usr/local/bin".to_string(),
+                    ];
+                    if !home_env.is_empty() {
+                        extra.push(format!("{home_env}/.local/bin"));
+                        extra.push(format!("{home_env}/.cargo/bin"));
+                    }
+                    for dir in extra {
+                        if Path::new(&dir).is_dir()
+                            && !path_val.split(':').any(|p| p == dir)
+                        {
+                            if !path_val.is_empty() {
+                                path_val.push(':');
+                            }
+                            path_val.push_str(&dir);
+                        }
+                    }
+                    if let Ok(entry) = CString::new(format!("PATH={path_val}")) {
+                        env_cstrings.push(entry);
+                    }
+                    continue;
                 }
                 if let Ok(entry) = CString::new(format!("{k}={v}")) {
                     env_cstrings.push(entry);
                 }
             }
+            if !has_path {
+                let default_path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+                env_cstrings.push(CString::new(format!("PATH={default_path}")).expect("valid cstr"));
+            }
             if !has_term {
                 env_cstrings.push(CString::new("TERM=xterm-256color").expect("valid cstr"));
+            }
+            if !has_colorterm {
+                env_cstrings.push(CString::new("COLORTERM=truecolor").expect("valid cstr"));
+            }
+            if !has_lang {
+                env_cstrings.push(CString::new("LANG=en_US.UTF-8").expect("valid cstr"));
             }
             env_cstrings.push(
                 CString::new(format!("{}=1", crate::terminal::FABUSHI_IN_MUX_ENV))

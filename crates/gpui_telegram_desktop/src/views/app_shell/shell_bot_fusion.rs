@@ -185,6 +185,7 @@ pub struct OpenBotRightSidePanelState {
     pub custom_tab_seq: u64,
     pub full_view_bot_dock_mode: FullViewBotDockMode,
     pub full_view_btn_hovered: bool,
+    pub full_view_showing_bot: bool,
 }
 
 impl Default for OpenBotRightSidePanelState {
@@ -224,6 +225,7 @@ impl Default for OpenBotRightSidePanelState {
             custom_tab_seq: 0,
             full_view_bot_dock_mode: FullViewBotDockMode::ComposerBar,
             full_view_btn_hovered: false,
+            full_view_showing_bot: false,
         }
     }
 }
@@ -259,6 +261,7 @@ impl OpenBotRightSidePanelState {
         self.custom_tab_editor_focused = false;
         self.full_view_bot_dock_mode = FullViewBotDockMode::ComposerBar;
         self.full_view_btn_hovered = false;
+        self.full_view_showing_bot = false;
     }
 
     pub fn is_on_new_tab(&self) -> bool {
@@ -269,6 +272,7 @@ impl OpenBotRightSidePanelState {
 
     pub fn open_new_tab_page(&mut self) {
         self.state.open = true;
+        self.full_view_showing_bot = false;
         self.active_top_tab = None;
         self.active_custom_tab_id = None;
         self.split_bottom_pane = None;
@@ -290,13 +294,14 @@ impl OpenBotRightSidePanelState {
         let tab = WorkspaceCustomTab::new(id.clone(), kind, seq, is_zh, cwd);
         self.custom_tabs.push(tab);
         self.state.open = true;
+        self.full_view_showing_bot = false;
         self.active_top_tab = None;
         self.split_bottom_pane = None;
         self.active_custom_tab_id = Some(id.clone());
         self.add_menu_open = false;
         self.more_menu_open = false;
         self.new_tab_search_focused = false;
-        self.custom_tab_editor_focused = true;
+        self.custom_tab_editor_focused = kind != WorkspaceCustomTabKind::Terminal;
         self.sync_active_splits();
         id
     }
@@ -304,6 +309,7 @@ impl OpenBotRightSidePanelState {
     pub fn select_custom_tab(&mut self, id: &str) -> bool {
         if self.custom_tabs.iter().any(|t| t.id == id) {
             self.state.open = true;
+            self.full_view_showing_bot = false;
             self.active_top_tab = None;
             self.split_bottom_pane = None;
             self.active_custom_tab_id = Some(id.to_string());
@@ -349,14 +355,36 @@ impl OpenBotRightSidePanelState {
     pub fn enter_full_view(&mut self) {
         self.state.open = true;
         self.state.maximized = true;
+        self.full_view_showing_bot = false;
         self.full_view_bot_dock_mode = FullViewBotDockMode::ComposerBar;
         self.full_view_btn_hovered = false;
         self.add_menu_open = false;
         self.more_menu_open = false;
     }
 
+    /// Switches full-view content to the full-width Bot chat while keeping Full View & top tabs active.
+    pub fn switch_full_view_to_bot(&mut self) {
+        if self.state.maximized {
+            self.full_view_showing_bot = true;
+            self.add_menu_open = false;
+            self.more_menu_open = false;
+            self.new_tab_search_focused = false;
+            self.custom_tab_editor_focused = false;
+        }
+    }
+
+    /// Switches full-view content from the Bot chat back to the active workspace tab while staying in Full View.
+    pub fn switch_full_view_to_tabs(&mut self) {
+        self.full_view_showing_bot = false;
+        self.add_menu_open = false;
+        self.more_menu_open = false;
+    }
+
+    /// Exits Full View and restores Split View (keeping the right sidebar open with all open tabs).
     pub fn exit_full_view(&mut self) {
+        self.state.open = true;
         self.state.maximized = false;
+        self.full_view_showing_bot = false;
         self.full_view_bot_dock_mode = FullViewBotDockMode::ComposerBar;
         self.full_view_btn_hovered = false;
     }
@@ -388,6 +416,7 @@ impl OpenBotRightSidePanelState {
 
     pub fn open_pane(&mut self, pane: SidePanelPaneKind) {
         self.state.open = true;
+        self.full_view_showing_bot = false;
         self.active_custom_tab_id = None;
         self.new_tab_search_focused = false;
         self.custom_tab_editor_focused = false;
@@ -425,6 +454,7 @@ impl OpenBotRightSidePanelState {
                     self.active_custom_tab_id = Some(last_custom.id.clone());
                 } else {
                     self.state.maximized = false;
+                    self.full_view_showing_bot = false;
                 }
             }
         }
@@ -434,6 +464,7 @@ impl OpenBotRightSidePanelState {
 
     pub fn split_down(&mut self, pane: SidePanelPaneKind) {
         self.state.open = true;
+        self.full_view_showing_bot = false;
         self.active_custom_tab_id = None;
         self.add_menu_open = false;
         self.more_menu_open = false;
@@ -478,6 +509,7 @@ impl OpenBotRightSidePanelState {
     pub fn return_to_launcher(&mut self) {
         self.state.open = true;
         self.state.maximized = false;
+        self.full_view_showing_bot = false;
         self.open_tabs.clear();
         self.custom_tabs.clear();
         self.active_custom_tab_id = None;
@@ -720,6 +752,82 @@ pub struct SidePanelLayoutSnapshot {
     pub header: SidePanelHeaderLayoutSnapshot,
 }
 
+/// Resolves the user's real home directory (never falling back to `/` when launched from a macOS `.app` bundle).
+pub fn resolve_user_home_dir() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let trimmed = profile.trim();
+            if !trimmed.is_empty() && std::path::Path::new(trimmed).is_dir() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() && trimmed != "/" && std::path::Path::new(trimmed).is_dir() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let s = cwd.display().to_string();
+        if s != "/" && !s.is_empty() {
+            return s;
+        }
+    }
+    "/tmp".to_string()
+}
+
+/// Resolves the user's preferred interactive login shell for local OS PTY sessions.
+pub fn resolve_local_interactive_shell() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(comspec) = std::env::var("COMSPEC") {
+            if !comspec.trim().is_empty() {
+                return comspec;
+            }
+        }
+        return "powershell.exe".to_string();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(sh) = std::env::var("SHELL") {
+            let trimmed = sh.trim();
+            if !trimmed.is_empty() && std::path::Path::new(trimmed).is_file() {
+                return trimmed.to_string();
+            }
+        }
+        for cand in ["/bin/zsh", "/bin/bash", "/usr/bin/zsh", "/usr/bin/bash", "/bin/sh"] {
+            if std::path::Path::new(cand).is_file() {
+                return cand.to_string();
+            }
+        }
+        "/bin/sh".to_string()
+    }
+}
+
+/// Live local OS PTY session backing a Right Sidebar Terminal tab (`SpawnedPty` + `RemoteTerminalView`).
+pub struct LocalSideTerminalHandle {
+    pub session_id: String,
+    pub shell: String,
+    pub cwd: String,
+    pub view: Entity<crate::views::remote_terminal_view::RemoteTerminalView>,
+    pub pty: Option<Arc<fabushi_remote_engine::terminal::pty_os::SpawnedPty>>,
+    pub output_buf: Arc<std::sync::Mutex<Vec<u8>>>,
+    pub exit_code: Arc<std::sync::Mutex<Option<i32>>>,
+    pub dirty: Arc<std::sync::atomic::AtomicBool>,
+    pub last_cols: u16,
+    pub last_rows: u16,
+}
+
+impl LocalSideTerminalHandle {
+    pub fn kill_pty(&mut self) {
+        if let Some(pty) = self.pty.take() {
+            let _ = pty.kill();
+        }
+    }
+}
+
 /// Grouped state for Native Bot Fusion stored on `AppShell`.
 #[derive(Default)]
 pub struct ShellBotFusionState {
@@ -744,10 +852,19 @@ pub struct ShellBotFusionState {
     pub open_waits_count: usize,
     // M4 Unified OpenBot Right `SidePanel` state (`UI-F15`)
     pub side_panel: OpenBotRightSidePanelState,
+    /// Live local OS PTY terminal sessions keyed by custom workspace tab ID.
+    pub side_terminal_sessions: HashMap<String, LocalSideTerminalHandle>,
 }
 
 impl ShellBotFusionState {
+    pub fn kill_all_side_terminals(&mut self) {
+        for (_, mut handle) in self.side_terminal_sessions.drain() {
+            handle.kill_pty();
+        }
+    }
+
     pub fn reset_ui(&mut self) {
+        self.kill_all_side_terminals();
         self.snapshot = BotFusionSnapshot::default();
         self.companion_open = false;
         self.selected_workflow_id = None;
@@ -3748,6 +3865,7 @@ impl AppShell {
     /// without opening or hijacking the right sidebar workspace.
     pub fn set_floating_profile_card_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if open {
+            self.blur_side_terminals(cx);
             self.sync_bot_published_creations_to_inspector(cx);
             self.sync_side_browser_pane_from_workspace(cx);
             self.inspector.update(cx, |insp, icx| {
@@ -3885,13 +4003,21 @@ impl AppShell {
     }
 
     pub fn open_unified_side_panel_launcher(&mut self, cx: &mut Context<Self>) {
+        self.bot_fusion.kill_all_side_terminals();
         self.bot_fusion.side_panel.return_to_launcher();
         self.sync_unified_side_panel_flags(cx);
         cx.notify();
     }
 
     pub fn open_unified_side_panel_new_tab(&mut self, cx: &mut Context<Self>) {
+        self.blur_side_terminals(cx);
+        if let Some(ref bw) = self.browser_workspace {
+            bw.update(cx, |w, wcx| {
+                w.set_side_panel_preview_active(false, wcx);
+            });
+        }
         self.bot_fusion.side_panel.open_new_tab_page();
+        self.set_floating_profile_card_open(false, cx);
         self.sync_unified_side_panel_flags(cx);
         cx.notify();
     }
@@ -3901,25 +4027,449 @@ impl AppShell {
         kind: WorkspaceCustomTabKind,
         cx: &mut Context<Self>,
     ) {
+        if let Some(ref bw) = self.browser_workspace {
+            bw.update(cx, |w, wcx| {
+                w.set_side_panel_preview_active(false, wcx);
+            });
+        }
         let is_zh = self.active_lang_id().starts_with("zh");
-        let cwd = std::env::current_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| ".".to_string());
-        self.bot_fusion.side_panel.open_custom_tab(kind, is_zh, cwd);
+        let cwd = resolve_user_home_dir();
+        let tab_id = self.bot_fusion.side_panel.open_custom_tab(kind, is_zh, cwd);
+        self.set_floating_profile_card_open(false, cx);
+        self.composer.update(cx, |c, ccx| {
+            c.is_input_focused = false;
+            ccx.notify();
+        });
+        if kind == WorkspaceCustomTabKind::Terminal {
+            let title = self
+                .bot_fusion
+                .side_panel
+                .custom_tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .map(|t| t.title.clone())
+                .unwrap_or_else(|| tr_str(self.active_lang_id(), "终端", "Terminal").to_string());
+            self.spawn_side_panel_pty_terminal(&tab_id, &title, cx);
+        } else {
+            self.blur_side_terminals(cx);
+        }
         self.sync_unified_side_panel_flags(cx);
         cx.notify();
     }
 
     pub fn select_side_panel_custom_tab(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Some(ref bw) = self.browser_workspace {
+            bw.update(cx, |w, wcx| {
+                w.set_side_panel_preview_active(false, wcx);
+            });
+        }
         self.bot_fusion.side_panel.select_custom_tab(&id);
+        self.set_floating_profile_card_open(false, cx);
+        let is_term = self
+            .bot_fusion
+            .side_panel
+            .custom_tabs
+            .iter()
+            .find(|t| t.id == id)
+            .is_some_and(|t| t.kind == WorkspaceCustomTabKind::Terminal);
+        if is_term {
+            self.bot_fusion.side_panel.custom_tab_editor_focused = false;
+            self.bot_fusion.side_panel.new_tab_search_focused = false;
+            self.composer.update(cx, |c, ccx| {
+                c.is_input_focused = false;
+                ccx.notify();
+            });
+            for (tid, handle) in &self.bot_fusion.side_terminal_sessions {
+                let focus_this = tid == &id;
+                handle.view.update(cx, |v, vcx| {
+                    v.is_focused = focus_this;
+                    vcx.notify();
+                });
+            }
+        } else {
+            self.blur_side_terminals(cx);
+        }
         self.sync_unified_side_panel_flags(cx);
         cx.notify();
     }
 
     pub fn close_side_panel_custom_tab(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Some(mut handle) = self.bot_fusion.side_terminal_sessions.remove(&id) {
+            handle.kill_pty();
+        }
         self.bot_fusion.side_panel.close_custom_tab(&id);
         self.sync_unified_side_panel_flags(cx);
         cx.notify();
+    }
+
+    /// Blurs all embedded local PTY terminal views so keyboard/IME input routes cleanly to chat/editors.
+    pub fn blur_side_terminals(&mut self, cx: &mut Context<Self>) {
+        for handle in self.bot_fusion.side_terminal_sessions.values() {
+            handle.view.update(cx, |v, vcx| {
+                if v.is_focused {
+                    v.is_focused = false;
+                    v.ime_preedit = None;
+                    vcx.notify();
+                }
+            });
+        }
+    }
+
+    /// Returns the active side-panel Terminal tab ID if it is currently visible and focused for live PTY input.
+    pub fn active_focused_side_terminal_id(&self, cx: &App) -> Option<String> {
+        if self.active_panel != ActiveWorkspacePanel::Chats {
+            return None;
+        }
+        let sp = &self.bot_fusion.side_panel;
+        if !sp.state.open {
+            return None;
+        }
+        if sp.state.maximized
+            && (sp.full_view_showing_bot
+                || sp.full_view_bot_dock_mode == FullViewBotDockMode::ExpandedChat)
+        {
+            return None;
+        }
+        let tab = sp.active_custom_tab()?;
+        if tab.kind != WorkspaceCustomTabKind::Terminal {
+            return None;
+        }
+        let handle = self.bot_fusion.side_terminal_sessions.get(&tab.id)?;
+        handle.view.read(cx).is_focused.then(|| tab.id.clone())
+    }
+
+    /// Spawns a genuine OS PTY shell (`SpawnedPty` + `RemoteTerminalView`) for a Right Sidebar Terminal tab.
+    pub fn spawn_side_panel_pty_terminal(
+        &mut self,
+        tab_id: &str,
+        title: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mut old) = self.bot_fusion.side_terminal_sessions.remove(tab_id) {
+            old.kill_pty();
+        }
+        self.blur_side_terminals(cx);
+
+        let shell = resolve_local_interactive_shell();
+        let cwd = resolve_user_home_dir();
+        let cols: u16 = if self.bot_fusion.side_panel.state.maximized {
+            116
+        } else {
+            72
+        };
+        let rows: u16 = 28;
+        let pal = self.theme_state.palette;
+        let lang = self.active_lang_id().to_string();
+        let sid = format!("side-pty-{tab_id}");
+        let view = cx.new(|_| {
+            crate::views::remote_terminal_view::RemoteTerminalView::new_local_pty(
+                pal,
+                &lang,
+                sid.clone(),
+                title,
+                shell.clone(),
+                cwd.clone(),
+                cols,
+                rows,
+            )
+        });
+
+        let output_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let exit_code = Arc::new(std::sync::Mutex::new(None::<i32>));
+        let dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let out_cb_buf = Arc::clone(&output_buf);
+        let out_cb_dirty = Arc::clone(&dirty);
+        let on_output: fabushi_remote_engine::terminal::pty_os::OutputCallback =
+            Arc::new(move |chunk: &[u8]| {
+                if let Ok(mut buf) = out_cb_buf.lock() {
+                    buf.extend_from_slice(chunk);
+                    if buf.len() > 2 * 1024 * 1024 {
+                        let excess = buf.len() - 1024 * 1024;
+                        buf.drain(0..excess);
+                    }
+                }
+                out_cb_dirty.store(true, std::sync::atomic::Ordering::Release);
+            });
+
+        let exit_cb_code = Arc::clone(&exit_code);
+        let exit_cb_dirty = Arc::clone(&dirty);
+        let on_exit: fabushi_remote_engine::terminal::pty_os::ExitCallback =
+            Arc::new(move |code: Option<i32>| {
+                if let Ok(mut ec) = exit_cb_code.lock() {
+                    *ec = Some(code.unwrap_or(0));
+                }
+                exit_cb_dirty.store(true, std::sync::atomic::Ordering::Release);
+            });
+
+        let pty = match fabushi_remote_engine::terminal::pty_os::SpawnedPty::spawn(
+            &shell,
+            cols,
+            rows,
+            Some(&cwd),
+            on_output,
+            on_exit,
+        ) {
+            Ok(p) => Some(Arc::new(p)),
+            Err(err) => {
+                view.update(cx, |v, vcx| {
+                    v.feed_session_output(
+                        &sid,
+                        format!("\x1b[31mFailed to spawn local PTY ({shell}): {err}\x1b[0m\r\n")
+                            .as_bytes(),
+                    );
+                    v.mark_session_exited(&sid, 1);
+                    vcx.notify();
+                });
+                None
+            }
+        };
+
+        let is_spawned = pty.is_some();
+        self.bot_fusion.side_terminal_sessions.insert(
+            tab_id.to_string(),
+            LocalSideTerminalHandle {
+                session_id: sid.clone(),
+                shell,
+                cwd,
+                view,
+                pty,
+                output_buf,
+                exit_code,
+                dirty,
+                last_cols: cols,
+                last_rows: rows,
+            },
+        );
+
+        if is_spawned {
+            let tab_id_owned = tab_id.to_string();
+            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                loop {
+                    app.background_executor()
+                        .timer(std::time::Duration::from_millis(25))
+                        .await;
+                    let keep_polling = weak
+                        .update(app, |shell, cx| {
+                            shell.poll_side_panel_pty_terminal(&tab_id_owned, cx)
+                        })
+                        .unwrap_or(false);
+                    if !keep_polling {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// Drains buffered PTY stdout bytes, exit notifications, and terminal actions into `RemoteTerminalView`.
+    fn poll_side_panel_pty_terminal(&mut self, tab_id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(handle) = self.bot_fusion.side_terminal_sessions.get(tab_id) else {
+            return false;
+        };
+        let sid = handle.session_id.clone();
+        let view = handle.view.clone();
+        let pty_opt = handle.pty.clone();
+        let was_dirty = handle
+            .dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
+
+        let drained_bytes = if was_dirty {
+            handle
+                .output_buf
+                .lock()
+                .map(|mut b| std::mem::take(&mut *b))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let exit_opt = if was_dirty {
+            handle.exit_code.lock().ok().and_then(|mut ec| ec.take())
+        } else {
+            None
+        };
+
+        let mut needs_notify = false;
+        if !drained_bytes.is_empty() || exit_opt.is_some() {
+            view.update(cx, |v, vcx| {
+                if !drained_bytes.is_empty() {
+                    v.feed_session_output(&sid, &drained_bytes);
+                }
+                if let Some(code) = exit_opt {
+                    v.mark_session_exited(&sid, code);
+                }
+                vcx.notify();
+            });
+            needs_notify = true;
+        }
+
+        let actions = view.update(cx, |v, _| v.take_actions());
+        for act in actions {
+            match act {
+                crate::views::remote_terminal_view::RemoteTerminalAction::SendInput {
+                    data,
+                    ..
+                } => {
+                    if let Some(ref pty) = pty_opt {
+                        let _ = pty.write_all(data.as_bytes());
+                    }
+                }
+                crate::views::remote_terminal_view::RemoteTerminalAction::CopyToClipboard(txt) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                }
+                crate::views::remote_terminal_view::RemoteTerminalAction::Resize {
+                    cols,
+                    rows,
+                    ..
+                } => {
+                    if let Some(ref pty) = pty_opt {
+                        let _ = pty.resize(cols, rows);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if needs_notify {
+            cx.notify();
+        }
+        pty_opt.as_ref().is_some_and(|p| p.is_alive())
+            || self
+                .bot_fusion
+                .side_terminal_sessions
+                .get(tab_id)
+                .is_some_and(|h| h.dirty.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Synchronizes the PTY and `RemoteTerminalView` grid dimensions with the current sidebar / fullscreen size.
+    pub fn sync_side_terminal_size(
+        &mut self,
+        tab_id: &str,
+        width_px: f32,
+        height_px: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let cols = ((width_px - 28.0) / 7.35).floor().clamp(36.0, 220.0) as u16;
+        let dock_reserve = if self.bot_fusion.side_panel.state.maximized {
+            152.0
+        } else {
+            88.0
+        };
+        let rows = ((height_px - dock_reserve) / 16.0)
+            .floor()
+            .clamp(10.0, 80.0) as u16;
+        if let Some(handle) = self.bot_fusion.side_terminal_sessions.get_mut(tab_id) {
+            if handle.last_cols != cols || handle.last_rows != rows {
+                handle.last_cols = cols;
+                handle.last_rows = rows;
+                let view = handle.view.clone();
+                let pty_opt = handle.pty.clone();
+                view.update(cx, |v, _| {
+                    v.resize_active_screen(cols, rows);
+                });
+                if let Some(pty) = pty_opt {
+                    let _ = pty.resize(cols, rows);
+                }
+            }
+        }
+    }
+
+    pub fn restart_side_panel_pty_terminal(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let title = self
+            .bot_fusion
+            .side_panel
+            .custom_tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| tr_str(self.active_lang_id(), "终端", "Terminal").to_string());
+        self.spawn_side_panel_pty_terminal(tab_id, &title, cx);
+        cx.notify();
+    }
+
+    /// Writes keystroke bytes synchronously to the active focused side-panel PTY terminal.
+    pub fn handle_side_terminal_key_stroke(
+        &mut self,
+        key: &str,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+        platform: bool,
+        key_char: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tab_id) = self.active_focused_side_terminal_id(cx) else {
+            return false;
+        };
+        let Some((view, pty_opt)) = self
+            .bot_fusion
+            .side_terminal_sessions
+            .get(&tab_id)
+            .map(|h| (h.view.clone(), h.pty.clone()))
+        else {
+            return false;
+        };
+        let (handled, actions) = view.update(cx, |v, vcx| {
+            let ok = v.handle_key_stroke(key, shift, ctrl, alt, platform, key_char);
+            let acts = v.take_actions();
+            if ok {
+                vcx.notify();
+            }
+            (ok, acts)
+        });
+        for act in actions {
+            match act {
+                crate::views::remote_terminal_view::RemoteTerminalAction::SendInput {
+                    data,
+                    ..
+                } => {
+                    if let Some(ref pty) = pty_opt {
+                        let _ = pty.write_all(data.as_bytes());
+                    }
+                }
+                crate::views::remote_terminal_view::RemoteTerminalAction::CopyToClipboard(txt) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                }
+                _ => {}
+            }
+        }
+        handled
+    }
+
+    /// Writes committed printable/IME text synchronously to the active focused side-panel PTY terminal.
+    pub fn handle_side_terminal_text_input(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let Some(tab_id) = self.active_focused_side_terminal_id(cx) else {
+            return false;
+        };
+        let Some((view, pty_opt)) = self
+            .bot_fusion
+            .side_terminal_sessions
+            .get(&tab_id)
+            .map(|h| (h.view.clone(), h.pty.clone()))
+        else {
+            return false;
+        };
+        let (handled, actions) = view.update(cx, |v, vcx| {
+            let ok = v.push_committed_text(text);
+            let acts = v.take_actions();
+            if ok {
+                vcx.notify();
+            }
+            (ok, acts)
+        });
+        for act in actions {
+            if let crate::views::remote_terminal_view::RemoteTerminalAction::SendInput {
+                data,
+                ..
+            } = act
+            {
+                if let Some(ref pty) = pty_opt {
+                    let _ = pty.write_all(data.as_bytes());
+                }
+            }
+        }
+        handled
     }
 
     pub fn submit_side_panel_new_tab_search(&mut self, cx: &mut Context<Self>) {
@@ -3966,113 +4516,44 @@ impl AppShell {
         cx.notify();
     }
 
-    pub fn run_side_panel_terminal_command(&mut self, cx: &mut Context<Self>) {
-        let Some((tab_id, cmd, cwd)) = self
-            .bot_fusion
-            .side_panel
-            .active_custom_tab_mut()
-            .filter(|t| t.kind == WorkspaceCustomTabKind::Terminal && !t.terminal_running)
-            .and_then(|t| {
-                let cmd = t.terminal_input.trim().to_string();
-                if cmd.is_empty() {
-                    return None;
-                }
-                t.terminal_input.clear();
-                t.terminal_running = true;
-                Some((t.id.clone(), cmd, t.terminal_cwd.clone()))
-            })
-        else {
+    pub fn send_active_custom_tab_to_chat(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.bot_fusion.side_panel.active_custom_tab().cloned() else {
             return;
         };
-        cx.notify();
-
-        let cmd_for_run = cmd.clone();
-        let cwd_for_run = cwd.clone();
-        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            let output_str = app
-                .background_executor()
-                .spawn(async move {
-                    #[cfg(target_os = "windows")]
-                    let res = std::process::Command::new("cmd")
-                        .args(["/C", &cmd_for_run])
-                        .current_dir(&cwd_for_run)
-                        .output();
-                    #[cfg(not(target_os = "windows"))]
-                    let res = std::process::Command::new("sh")
-                        .args(["-lc", &cmd_for_run])
-                        .current_dir(&cwd_for_run)
-                        .output();
-                    match res {
-                        Ok(out) => {
-                            let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
-                            let err = String::from_utf8_lossy(&out.stderr);
-                            if !err.is_empty() {
-                                if !combined.is_empty() && !combined.ends_with('\n') {
-                                    combined.push('\n');
-                                }
-                                combined.push_str(&err);
-                            }
-                            if combined.trim().is_empty() {
-                                format!("(exit {})", out.status.code().unwrap_or(0))
-                            } else {
-                                combined.chars().take(4000).collect()
-                            }
-                        }
-                        Err(e) => format!("error: {e}"),
-                    }
-                })
-                .await;
-            let _ = weak.update(app, |shell, cx| {
-                if let Some(tab) = shell
+        let payload = match tab.kind {
+            WorkspaceCustomTabKind::Page => {
+                format!("# {}\n\n{}", tab.title, tab.body.trim())
+            }
+            WorkspaceCustomTabKind::Presentation => {
+                let mut out = format!("# {}\n", tab.title);
+                for (idx, (stitle, sbody)) in tab.slides.iter().enumerate() {
+                    out.push_str(&format!("\n## Slide {}: {}\n{}\n", idx + 1, stitle, sbody));
+                }
+                out
+            }
+            WorkspaceCustomTabKind::Terminal => {
+                let screen_txt = self
                     .bot_fusion
-                    .side_panel
-                    .custom_tabs
-                    .iter_mut()
-                    .find(|t| t.id == tab_id)
-                {
-                    tab.terminal_running = false;
-                    tab.terminal_output.push((cmd, output_str));
-                    if tab.terminal_output.len() > 60 {
-                        let excess = tab.terminal_output.len() - 60;
-                        tab.terminal_output.drain(0..excess);
-                    }
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn send_active_custom_tab_to_chat(&mut self, cx: &mut Context<Self>) {
-        let Some(payload) = self.bot_fusion.side_panel.active_custom_tab().map(|tab| {
-            match tab.kind {
-                WorkspaceCustomTabKind::Page => {
-                    format!("# {}\n\n{}", tab.title, tab.body.trim())
-                }
-                WorkspaceCustomTabKind::Presentation => {
-                    let mut out = format!("# {}\n", tab.title);
-                    for (idx, (stitle, sbody)) in tab.slides.iter().enumerate() {
-                        out.push_str(&format!("\n## Slide {}: {}\n{}\n", idx + 1, stitle, sbody));
-                    }
-                    out
-                }
-                WorkspaceCustomTabKind::Terminal => {
-                    let mut out = format!("Terminal ({}):\n", tab.terminal_cwd);
-                    for (cmd, res) in tab.terminal_output.iter().rev().take(4).rev() {
-                        out.push_str(&format!("$ {cmd}\n{res}\n"));
-                    }
-                    out
+                    .side_terminal_sessions
+                    .get(&tab.id)
+                    .map(|h| h.view.read(cx).extract_recent_screen_text(32))
+                    .unwrap_or_default();
+                if screen_txt.trim().is_empty() {
+                    format!("Terminal ({})", tab.terminal_cwd)
+                } else {
+                    format!("```sh\n{screen_txt}\n```")
                 }
             }
-        }) else {
-            return;
         };
+        self.blur_side_terminals(cx);
         self.composer.update(cx, |c, ccx| {
             c.set_text(payload);
             c.is_input_focused = true;
             ccx.notify();
         });
-        if self.bot_fusion.side_panel.state.maximized {
+        if self.bot_fusion.side_panel.state.maximized
+            && !self.bot_fusion.side_panel.full_view_showing_bot
+        {
             self.bot_fusion
                 .side_panel
                 .set_full_view_bot_dock_mode(FullViewBotDockMode::ExpandedChat);
@@ -4085,7 +4566,9 @@ impl AppShell {
         pane: SidePanelPaneKind,
         cx: &mut Context<Self>,
     ) {
+        self.blur_side_terminals(cx);
         self.bot_fusion.side_panel.open_pane(pane);
+        self.set_floating_profile_card_open(false, cx);
         if pane == SidePanelPaneKind::Browser {
             let bw = self.ensure_browser_workspace_background(cx);
             let show_live = self.bot_fusion.side_panel.browser_page_tabs_shown
@@ -4163,8 +4646,10 @@ impl AppShell {
     }
 
     pub fn close_unified_side_panel(&mut self, cx: &mut Context<Self>) {
+        self.blur_side_terminals(cx);
         self.bot_fusion.side_panel.state.open = false;
         self.bot_fusion.side_panel.state.maximized = false;
+        self.bot_fusion.side_panel.full_view_showing_bot = false;
         self.bot_fusion.side_panel.full_view_bot_dock_mode = FullViewBotDockMode::ComposerBar;
         self.bot_fusion.side_panel.full_view_btn_hovered = false;
         self.bot_fusion.side_panel.add_menu_open = false;
@@ -4243,6 +4728,56 @@ impl AppShell {
         cx.notify();
     }
 
+    /// Switches full-view main canvas to the full-width Bot chat while staying in Full View (`image_4.png`).
+    pub fn switch_full_view_to_bot(&mut self, cx: &mut Context<Self>) {
+        self.blur_side_terminals(cx);
+        if let Some(ref bw) = self.browser_workspace {
+            bw.update(cx, |w, wcx| {
+                w.set_side_panel_preview_active(false, wcx);
+            });
+        }
+        self.bot_fusion.side_panel.switch_full_view_to_bot();
+        self.composer.update(cx, |c, ccx| {
+            c.is_input_focused = true;
+            ccx.notify();
+        });
+        self.sync_unified_side_panel_flags(cx);
+        cx.notify();
+    }
+
+    /// Switches full-view main canvas from Bot chat back to the active workspace tab while staying in Full View.
+    pub fn switch_full_view_to_tabs(&mut self, cx: &mut Context<Self>) {
+        self.set_floating_profile_card_open(false, cx);
+        self.bot_fusion.side_panel.switch_full_view_to_tabs();
+        if let Some(tid) = self
+            .bot_fusion
+            .side_panel
+            .active_custom_tab()
+            .filter(|t| t.kind == WorkspaceCustomTabKind::Terminal)
+            .map(|t| t.id.clone())
+        {
+            self.composer.update(cx, |c, ccx| {
+                c.is_input_focused = false;
+                ccx.notify();
+            });
+            if let Some(handle) = self.bot_fusion.side_terminal_sessions.get(&tid) {
+                handle.view.update(cx, |v, vcx| {
+                    v.is_focused = true;
+                    vcx.notify();
+                });
+            }
+        }
+        self.sync_unified_side_panel_flags(cx);
+        cx.notify();
+    }
+
+    /// Exits Full View and restores Split View (Bot chat on left, right sidebar tabs preserved on right, `image_5.png`).
+    pub fn exit_unified_side_panel_full_view(&mut self, cx: &mut Context<Self>) {
+        self.bot_fusion.side_panel.exit_full_view();
+        self.sync_unified_side_panel_flags(cx);
+        cx.notify();
+    }
+
     pub fn toggle_unified_side_panel_maximize(&mut self, cx: &mut Context<Self>) {
         if !self.bot_fusion.side_panel.state.open {
             self.bot_fusion.side_panel.open_new_tab_page();
@@ -4265,6 +4800,9 @@ impl AppShell {
     ) {
         self.bot_fusion.side_panel.set_full_view_bot_dock_mode(mode);
         let focus_composer = mode == FullViewBotDockMode::ExpandedChat;
+        if focus_composer {
+            self.blur_side_terminals(cx);
+        }
         self.composer.update(cx, |c, ccx| {
             c.is_input_focused = focus_composer;
             ccx.notify();
@@ -4782,6 +5320,8 @@ impl AppShell {
             Vec::new()
         };
 
+        let showing_bot = maximized && self.bot_fusion.side_panel.full_view_showing_bot;
+
         let mut tabs_row = div()
             .id("openbot-sidepanel-header-tabs")
             .flex_1()
@@ -4794,7 +5334,7 @@ impl AppShell {
 
         // Render custom workspace tabs (Page / Terminal / Presentation)
         for (cidx, (cid, ckind, ctitle)) in custom_tabs.iter().enumerate() {
-            let is_active = active_custom_id.as_deref() == Some(cid.as_str());
+            let is_active = !showing_bot && active_custom_id.as_deref() == Some(cid.as_str());
             let cid_sel = cid.clone();
             let cid_close = cid.clone();
             let ctab_el = div()
@@ -4917,7 +5457,8 @@ impl AppShell {
         {
             if pane == SidePanelPaneKind::Browser && page_tabs_shown && !browser_header_tabs.is_empty() {
                 for (bidx, (btab_id, btitle, bis_selected)) in browser_header_tabs.iter().enumerate() {
-                    let is_active = active_top == Some(SidePanelPaneKind::Browser) && *bis_selected;
+                    let is_active =
+                        !showing_bot && active_top == Some(SidePanelPaneKind::Browser) && *bis_selected;
                     let tid_open = btab_id.clone();
                     let tid_close = btab_id.clone();
                     let btab_el = div()
@@ -5046,7 +5587,7 @@ impl AppShell {
                 }
                 continue;
             }
-            let is_active = active_top == Some(pane);
+            let is_active = !showing_bot && active_top == Some(pane);
             let tab_unavailable = self.bot_fusion.side_panel.is_tab_unavailable(pane.as_str())
                 || (pane == SidePanelPaneKind::Files && hdr_layout.unavailable_tab_flagged);
             let label = pane.localized_tab_label(target, is_zh);
@@ -5171,25 +5712,41 @@ impl AppShell {
             }
         }
 
-        // Active "+ 新标签页" tab when on New Tab page (matching image_6.png / image_7.png / image_8.png)
+        // "+ 新标签页" tab when on New Tab page (clickable to switch back from Bot in Full View, image_4.png)
         if is_on_new_tab {
+            let new_tab_active = !showing_bot;
             let new_tab_el = div()
                 .id("openbot-sp-new-tab-pill")
                 .cursor_pointer()
-                .h(px(32.0))
+                .h(px(if new_tab_active { 32.0 } else { 28.0 }))
                 .min_w(px(110.0))
                 .max_w(px(156.0))
                 .px(px(9.0))
-                .rounded_t(px(8.0))
-                .bg(ob.bg_canvas())
-                .border_t_1()
-                .border_l_1()
-                .border_r_1()
-                .border_color(ob.border_hairline())
+                .mb(px(if new_tab_active { 0.0 } else { 5.0 }))
+                .when(new_tab_active, |el| {
+                    el.rounded_t(px(8.0))
+                        .bg(ob.bg_canvas())
+                        .border_t_1()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(ob.border_hairline())
+                })
+                .when(!new_tab_active, |el| {
+                    el.rounded(px(8.0))
+                        .bg(ob.bg_control())
+                        .hover(|s| s.bg(ob.bg_control_hover()))
+                })
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(6.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.switch_full_view_to_tabs(cx);
+                    }),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -5200,14 +5757,26 @@ impl AppShell {
                         .child(openbot_stage_icon(
                             OpenBotStageIcon::Plus,
                             12.5,
-                            ob.text_secondary(),
+                            if new_tab_active {
+                                ob.text_secondary()
+                            } else {
+                                ob.text_muted()
+                            },
                         ))
                         .child(
                             div()
                                 .truncate()
                                 .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ob.text_primary())
+                                .font_weight(if new_tab_active {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if new_tab_active {
+                                    ob.text_primary()
+                                } else {
+                                    ob.text_secondary()
+                                })
                                 .child(tr_str(&lang, "新标签页", "New Tab")),
                         ),
                 )
@@ -5245,25 +5814,29 @@ impl AppShell {
                             ob.text_muted(),
                         )),
                 );
-            tabs_row = tabs_row.child(
-                div()
-                    .h_full()
-                    .flex()
-                    .items_end()
-                    .child(render_tab_concave_fillet(
-                        true,
-                        8.0,
-                        ob.bg_canvas(),
-                        ob.border_hairline(),
-                    ))
-                    .child(new_tab_el)
-                    .child(render_tab_concave_fillet(
-                        false,
-                        8.0,
-                        ob.bg_canvas(),
-                        ob.border_hairline(),
-                    )),
-            );
+            if new_tab_active {
+                tabs_row = tabs_row.child(
+                    div()
+                        .h_full()
+                        .flex()
+                        .items_end()
+                        .child(render_tab_concave_fillet(
+                            true,
+                            8.0,
+                            ob.bg_canvas(),
+                            ob.border_hairline(),
+                        ))
+                        .child(new_tab_el)
+                        .child(render_tab_concave_fillet(
+                            false,
+                            8.0,
+                            ob.bg_canvas(),
+                            ob.border_hairline(),
+                        )),
+                );
+            } else {
+                tabs_row = tabs_row.child(new_tab_el);
+            }
         }
 
         // Fill remaining space with window drag region
@@ -5656,41 +6229,88 @@ impl AppShell {
                     .child(bot_initials_crumb)
                     .into_any_element()
             };
-            slot = slot.child(
-                div()
-                    .id("openbot-sp-fullview-breadcrumb")
-                    .cursor_pointer()
-                    .h(px(28.0))
-                    .px(px(7.0))
-                    .rounded(px(7.0))
-                    .hover(|s| s.bg(ob.bg_control_hover()))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .flex_shrink_0()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle_unified_side_panel_maximize(cx);
-                        }),
-                    )
-                    .child(crumb_avatar)
-                    .child(
-                        div()
-                            .max_w(px(120.0))
-                            .truncate()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ob.text_primary())
-                            .child(bot_name_crumb),
-                    )
-                    .child(openbot_stage_icon(
-                        OpenBotStageIcon::ChevronRight,
-                        12.0,
-                        ob.text_muted(),
-                    )),
-            );
+            let bot_pill = div()
+                .id("openbot-sp-fullview-breadcrumb")
+                .cursor_pointer()
+                .h(px(if showing_bot { 32.0 } else { 28.0 }))
+                .px(px(9.0))
+                .mb(px(if showing_bot { 0.0 } else { 0.0 }))
+                .when(showing_bot, |el| {
+                    el.rounded_t(px(8.0))
+                        .bg(ob.bg_canvas())
+                        .border_t_1()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(ob.border_hairline())
+                })
+                .when(!showing_bot, |el| {
+                    el.rounded(px(8.0)).hover(|s| s.bg(ob.bg_control_hover()))
+                })
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .flex_shrink_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.switch_full_view_to_bot(cx);
+                    }),
+                )
+                .child(crumb_avatar)
+                .child(
+                    div()
+                        .max_w(px(120.0))
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(if showing_bot {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if showing_bot {
+                            ob.text_primary()
+                        } else {
+                            ob.text_secondary()
+                        })
+                        .child(bot_name_crumb),
+                );
+            slot = slot
+                .child(if showing_bot {
+                    div()
+                        .h_full()
+                        .flex()
+                        .items_end()
+                        .flex_shrink_0()
+                        .child(render_tab_concave_fillet(
+                            true,
+                            8.0,
+                            ob.bg_canvas(),
+                            ob.border_hairline(),
+                        ))
+                        .child(bot_pill)
+                        .child(render_tab_concave_fillet(
+                            false,
+                            8.0,
+                            ob.bg_canvas(),
+                            ob.border_hairline(),
+                        ))
+                        .into_any_element()
+                } else {
+                    bot_pill.into_any_element()
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(2.0))
+                        .flex()
+                        .items_center()
+                        .child(openbot_stage_icon(
+                            OpenBotStageIcon::ChevronRight,
+                            12.0,
+                            ob.text_muted(),
+                        )),
+                );
         } else {
             slot = slot.child(
                 div()
@@ -5739,7 +6359,9 @@ impl AppShell {
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
-                                if this.bot_fusion.side_panel.is_on_new_tab() {
+                                if this.bot_fusion.side_panel.full_view_showing_bot {
+                                    this.open_unified_side_panel_new_tab(cx);
+                                } else if this.bot_fusion.side_panel.is_on_new_tab() {
                                     this.bot_fusion.side_panel.add_menu_open =
                                         !this.bot_fusion.side_panel.add_menu_open;
                                     this.bot_fusion.side_panel.more_menu_open = false;
@@ -5859,7 +6481,7 @@ impl AppShell {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.toggle_unified_side_panel_maximize(cx);
+                                    this.exit_unified_side_panel_full_view(cx);
                                 }),
                             )
                             .child(tr_str(&lang, "退出全屏视图", "Exit full view")),
@@ -5930,7 +6552,14 @@ impl AppShell {
 
         let active_custom_tab = self.bot_fusion.side_panel.active_custom_tab().cloned();
         let content_area: AnyElement = if let Some(ctab) = active_custom_tab {
-            self.render_side_panel_custom_tab_body(&ctab, pal, &lang, cx)
+            self.render_side_panel_custom_tab_body(
+                &ctab,
+                clamped_w,
+                panel_height_px,
+                pal,
+                &lang,
+                cx,
+            )
         } else if active_top.is_none() && bottom_pane.is_none() {
             self.render_side_panel_new_tab_page(maximized, pal, &lang, cx)
         } else {
@@ -6288,6 +6917,7 @@ impl AppShell {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
+                            this.blur_side_terminals(cx);
                             this.bot_fusion.side_panel.new_tab_search_focused = true;
                             this.composer.update(cx, |c, ccx| {
                                 c.is_input_focused = false;
@@ -6458,10 +7088,12 @@ impl AppShell {
             .into_any_element()
     }
 
-    /// Renders interactive Page, Terminal, and Presentation custom workspace tabs.
+    /// Renders interactive Page, real OS PTY Terminal, and Presentation custom workspace tabs.
     fn render_side_panel_custom_tab_body(
         &mut self,
         tab: &WorkspaceCustomTab,
+        panel_w_px: f32,
+        panel_h_px: f32,
         pal: &TdesktopThemePalette,
         lang: &str,
         cx: &mut Context<Self>,
@@ -6551,6 +7183,7 @@ impl AppShell {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
+                                    this.blur_side_terminals(cx);
                                     this.bot_fusion.side_panel.custom_tab_editor_focused = true;
                                     this.bot_fusion.side_panel.new_tab_search_focused = false;
                                     this.composer.update(cx, |c, ccx| {
@@ -6591,138 +7224,220 @@ impl AppShell {
                     .into_any_element()
             }
             WorkspaceCustomTabKind::Terminal => {
-                let input_display = if tab.terminal_input.is_empty() {
-                    if focused {
-                        format!("| {}", tr_str(lang, "输入命令并按回车执行…", "Type a command and press Enter…"))
-                    } else {
-                        tr_str(lang, "点击输入终端命令…", "Click to run a shell command…").to_string()
-                    }
-                } else if focused {
-                    format!("{}|", tab.terminal_input)
+                if !self.bot_fusion.side_terminal_sessions.contains_key(&tab.id) {
+                    self.spawn_side_panel_pty_terminal(&tab.id, &tab.title, cx);
+                }
+                self.sync_side_terminal_size(&tab.id, panel_w_px, panel_h_px, cx);
+                let (term_view_opt, shell_name, cwd_display, is_alive) = self
+                    .bot_fusion
+                    .side_terminal_sessions
+                    .get(&tab.id)
+                    .map(|h| {
+                        let sh = std::path::Path::new(&h.shell)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&h.shell)
+                            .to_string();
+                        let alive = h.pty.as_ref().is_some_and(|p| p.is_alive());
+                        (Some(h.view.clone()), sh, h.cwd.clone(), alive)
+                    })
+                    .unwrap_or_else(|| (None, "sh".to_string(), tab.terminal_cwd.clone(), false));
+                let home = resolve_user_home_dir();
+                let short_cwd = if cwd_display == home {
+                    "~".to_string()
+                } else if let Some(rest) = cwd_display.strip_prefix(&format!("{home}/")) {
+                    format!("~/{rest}")
                 } else {
-                    tab.terminal_input.clone()
+                    cwd_display
                 };
-                let mut log_col = div()
-                    .id("custom-terminal-log")
-                    .flex_1()
-                    .w_full()
-                    .min_h(px(0.0))
-                    .p(px(14.0))
-                    .overflow_y_scroll()
+                let tid_clear = tab_id.clone();
+                let tid_restart = tab_id.clone();
+                let tid_focus = tab_id.clone();
+                let maximized = self.bot_fusion.side_panel.state.maximized;
+
+                let term_toolbar = div()
+                    .h(px(40.0))
+                    .px(px(14.0))
+                    .flex_shrink_0()
+                    .bg(ob.bg_canvas())
+                    .border_b_1()
+                    .border_color(ob.border_hairline())
                     .flex()
-                    .flex_col()
-                    .gap(px(10.0))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .text_size(px(11.5))
-                            .text_color(ob.text_dim())
-                            .child(format!("cwd: {}", tab.terminal_cwd)),
-                    );
-                for (cmd, out) in &tab.terminal_output {
-                    log_col = log_col.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x34C759))
-                                    .child(format!("$ {cmd}")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .line_height(px(18.0))
-                                    .text_color(ob.text_primary())
-                                    .child(out.clone()),
-                            ),
-                    );
-                }
-                if tab.terminal_running {
-                    log_col = log_col.child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(ob.text_muted())
-                            .child(tr_str(lang, "正在执行…", "Running…")),
-                    );
-                }
-                div()
-                    .flex_1()
-                    .w_full()
-                    .min_h(px(0.0))
-                    .flex()
-                    .flex_col()
-                    .child(toolbar)
-                    .child(log_col)
-                    .child(
-                        div()
-                            .id("custom-terminal-input-bar")
-                            .px(px(14.0))
-                            .py(px(10.0))
-                            .pb(px(if self.bot_fusion.side_panel.state.maximized { 86.0 } else { 12.0 }))
-                            .border_t_1()
-                            .border_color(ob.border_hairline())
-                            .bg(ob.bg_surface())
-                            .cursor_text()
+                            .flex_1()
+                            .min_w(px(0.0))
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.bot_fusion.side_panel.custom_tab_editor_focused = true;
-                                    this.bot_fusion.side_panel.new_tab_search_focused = false;
-                                    this.composer.update(cx, |c, ccx| {
-                                        c.is_input_focused = false;
-                                        ccx.notify();
-                                    });
-                                    cx.notify();
-                                }),
-                            )
+                            .gap(px(7.0))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0x34C759))
-                                    .child("$"),
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(rgb(if is_alive { 0x22C55E } else { 0xF59E0B })),
                             )
+                            .child(openbot_stage_icon(
+                                OpenBotStageIcon::Terminal,
+                                14.0,
+                                ob.text_secondary(),
+                            ))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
                                     .truncate()
-                                    .text_size(px(13.0))
-                                    .text_color(if tab.terminal_input.is_empty() {
-                                        ob.text_dim()
-                                    } else {
-                                        ob.text_primary()
-                                    })
-                                    .child(input_display),
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ob.text_primary())
+                                    .child(format!("{shell_name} · {short_cwd}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id("custom-terminal-clear-btn")
+                                    .cursor_pointer()
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(7.0))
+                                    .bg(ob.bg_control())
+                                    .border_1()
+                                    .border_color(ob.border_hairline())
+                                    .hover(|s| s.bg(ob.bg_control_hover()))
+                                    .text_size(px(11.5))
+                                    .text_color(ob.text_secondary())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(h) = this
+                                                .bot_fusion
+                                                .side_terminal_sessions
+                                                .get(&tid_clear)
+                                            {
+                                                let v = h.view.clone();
+                                                let pty = h.pty.clone();
+                                                v.update(cx, |tv, tvcx| {
+                                                    tv.clear_active_screen();
+                                                    tv.is_focused = true;
+                                                    tvcx.notify();
+                                                });
+                                                if let Some(p) = pty {
+                                                    let _ = p.write_all(b"\x0c");
+                                                }
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "清屏", "Clear")),
                             )
                             .child(
                                 div()
-                                    .id("custom-terminal-run-btn")
+                                    .id("custom-terminal-restart-btn")
+                                    .cursor_pointer()
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(7.0))
+                                    .bg(ob.bg_control())
+                                    .border_1()
+                                    .border_color(ob.border_hairline())
+                                    .hover(|s| s.bg(ob.bg_control_hover()))
+                                    .text_size(px(11.5))
+                                    .text_color(ob.text_secondary())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.restart_side_panel_pty_terminal(&tid_restart, cx);
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "重启", "Restart")),
+                            )
+                            .child(
+                                div()
+                                    .id("custom-tab-send-to-chat")
                                     .cursor_pointer()
                                     .px(px(10.0))
                                     .py(px(4.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgb(0x0A84FF))
+                                    .rounded(px(7.0))
+                                    .bg(ob.bg_control())
+                                    .border_1()
+                                    .border_color(ob.border_hairline())
+                                    .hover(|s| s.bg(ob.bg_control_hover()))
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(0xFFFFFF))
+                                    .text_color(ob.text_primary())
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.run_side_panel_terminal_command(cx);
+                                            this.send_active_custom_tab_to_chat(cx);
                                         }),
                                     )
-                                    .child(tr_str(lang, "运行", "Run")),
+                                    .child(tr_str(lang, "发送到对话", "Send to Chat")),
                             ),
+                    );
+
+                let term_bg = match pal.mode {
+                    crate::views::tdesktop_theme::TdesktopThemeMode::Day => 0x0F172A,
+                    _ => 0x0B1120,
+                };
+                div()
+                    .id("custom-terminal-pty-root")
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(term_bg))
+                    .child(term_toolbar)
+                    .child(
+                        div()
+                            .id("custom-terminal-pty-surface")
+                            .flex_1()
+                            .w_full()
+                            .min_h(px(0.0))
+                            .overflow_hidden()
+                            .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                                this.bot_fusion.side_panel.new_tab_search_focused = false;
+                                this.bot_fusion.side_panel.custom_tab_editor_focused = false;
+                                this.composer.update(cx, |c, ccx| {
+                                    if c.is_input_focused {
+                                        c.is_input_focused = false;
+                                        ccx.notify();
+                                    }
+                                });
+                                this.sidebar.update(cx, |sb, scx| {
+                                    if sb.search_focused {
+                                        sb.search_focused = false;
+                                        scx.notify();
+                                    }
+                                });
+                                if let Some(h) = this
+                                    .bot_fusion
+                                    .side_terminal_sessions
+                                    .get(&tid_focus)
+                                {
+                                    h.view.update(cx, |tv, tvcx| {
+                                        tv.is_focused = true;
+                                        tvcx.notify();
+                                    });
+                                }
+                                cx.notify();
+                            }))
+                            .when_some(term_view_opt, |el, tv| el.child(tv)),
                     )
+                    .when(maximized, |el| {
+                        el.child(div().h(px(76.0)).w_full().flex_shrink_0().bg(rgb(0x0F172A)))
+                    })
                     .into_any_element()
             }
             WorkspaceCustomTabKind::Presentation => {
@@ -6861,6 +7576,7 @@ impl AppShell {
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
+                                            this.blur_side_terminals(cx);
                                             this.bot_fusion.side_panel.custom_tab_editor_focused = true;
                                             this.bot_fusion.side_panel.new_tab_search_focused = false;
                                             this.composer.update(cx, |c, ccx| {

@@ -715,33 +715,58 @@ impl AppShell {
         if !self.is_authenticated || self.overlays.is_passcode_locked {
             return false;
         }
-        let Some(ov) = self
+        let m = event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        let is_ctrl_combo = m.control && !m.platform;
+        let is_cmd_copy = m.platform && key.eq_ignore_ascii_case("c");
+        let is_cmd_paste = m.platform && !m.control && !m.alt && key.eq_ignore_ascii_case("v");
+
+        if let Some(ov) = self
             .overlays
             .computer_overlay
             .as_ref()
             .filter(|ov| ov.read(cx).is_interactive_pty_focused(cx))
             .cloned()
-        else {
+        {
+            if is_ctrl_combo || is_cmd_copy {
+                return ov.update(cx, |wb, wcx| {
+                    wb.handle_terminal_key_stroke(
+                        key,
+                        m.shift,
+                        m.control,
+                        m.alt,
+                        m.platform,
+                        event.keystroke.key_char.as_deref(),
+                        wcx,
+                    )
+                });
+            }
             return false;
-        };
-        let m = event.keystroke.modifiers;
-        let key = event.keystroke.key.as_str();
-        // Forward Control combinations (Ctrl+C, Ctrl+D, etc.), Cmd+C selection copy,
-        // and non-printable navigation/control keys to RemoteTerminalView.
-        let is_ctrl_combo = m.control && !m.platform;
-        let is_cmd_copy = m.platform && key.eq_ignore_ascii_case("c");
-        if is_ctrl_combo || is_cmd_copy {
-            return ov.update(cx, |wb, wcx| {
-                wb.handle_terminal_key_stroke(
+        }
+
+        if self.active_panel == ActiveWorkspacePanel::Chats
+            && self.active_focused_side_terminal_id(cx).is_some()
+        {
+            if is_cmd_paste {
+                if let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    let normalized = clip.replace("\r\n", "\r").replace('\n', "\r");
+                    if !normalized.is_empty() {
+                        let _ = self.handle_side_terminal_text_input(&normalized, cx);
+                    }
+                }
+                return true;
+            }
+            if is_ctrl_combo || is_cmd_copy {
+                return self.handle_side_terminal_key_stroke(
                     key,
                     m.shift,
                     m.control,
                     m.alt,
                     m.platform,
                     event.keystroke.key_char.as_deref(),
-                    wcx,
-                )
-            });
+                    cx,
+                );
+            }
         }
         false
     }

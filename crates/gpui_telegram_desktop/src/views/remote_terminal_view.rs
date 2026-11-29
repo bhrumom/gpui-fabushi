@@ -942,11 +942,12 @@ impl TerminalTabSession {
     }
 }
 
-/// Interactive multi-tab terminal widget ready to embed inside `ComputerWorkbench`.
+/// Interactive multi-tab terminal widget ready to embed inside `ComputerWorkbench` or Right Sidebar tabs.
 pub struct RemoteTerminalView {
     pub tabs: Vec<TerminalTabSession>,
     pub active_tab_index: usize,
     pub is_focused: bool,
+    pub embedded_single_tab: bool,
     pub ime_preedit: Option<String>,
     pub renaming_tab_index: Option<usize>,
     pub rename_draft: String,
@@ -970,6 +971,7 @@ impl RemoteTerminalView {
             tabs: vec![init_tab],
             active_tab_index: 0,
             is_focused: false,
+            embedded_single_tab: false,
             ime_preedit: None,
             renaming_tab_index: None,
             rename_draft: String::new(),
@@ -980,6 +982,78 @@ impl RemoteTerminalView {
             pending_actions: VecDeque::new(),
             next_local_seq: 2,
         }
+    }
+
+    /// Creates a clean, single-session local interactive PTY terminal view embedded inside a workspace tab.
+    pub fn new_local_pty(
+        palette: TdesktopThemePalette,
+        lang: &str,
+        session_id: impl Into<String>,
+        title: impl Into<String>,
+        shell: impl Into<String>,
+        cwd: impl Into<String>,
+        cols: u16,
+        rows: u16,
+    ) -> Self {
+        let mut tab = TerminalTabSession::new(session_id, title, shell);
+        tab.cwd = cwd.into();
+        tab.screen = TerminalScreen::new(cols.max(20), rows.max(6));
+        Self {
+            tabs: vec![tab],
+            active_tab_index: 0,
+            is_focused: true,
+            embedded_single_tab: true,
+            ime_preedit: None,
+            renaming_tab_index: None,
+            rename_draft: String::new(),
+            selection: None,
+            dragging_selection: false,
+            palette,
+            language_id: lang.to_string(),
+            pending_actions: VecDeque::new(),
+            next_local_seq: 2,
+        }
+    }
+
+    pub fn resize_active_screen(&mut self, cols: u16, rows: u16) -> bool {
+        let cols = cols.max(20);
+        let rows = rows.max(6);
+        if let Some(tab) = self.active_tab_mut() {
+            if tab.screen.cols != cols || tab.screen.rows != rows {
+                tab.screen.resize(cols, rows);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn clear_active_screen(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            let cols = tab.screen.cols;
+            let rows = tab.screen.rows;
+            tab.screen = TerminalScreen::new(cols, rows);
+        }
+    }
+
+    pub fn extract_recent_screen_text(&self, max_lines: usize) -> String {
+        let Some(tab) = self.active_tab() else {
+            return String::new();
+        };
+        let mut lines: Vec<String> = Vec::new();
+        for r in 0..tab.screen.rows as usize {
+            if let Some(row) = tab.screen.visible_row(r) {
+                let s: String = row.iter().map(|c| c.ch).collect();
+                let trimmed = s.trim_end();
+                if !trimmed.is_empty() {
+                    lines.push(trimmed.to_string());
+                }
+            }
+        }
+        if lines.len() > max_lines {
+            let start = lines.len() - max_lines;
+            lines.drain(0..start);
+        }
+        lines.join("\n")
     }
 
     pub fn active_tab(&self) -> Option<&TerminalTabSession> {
@@ -1509,32 +1583,36 @@ impl Render for RemoteTerminalView {
             })
             .unwrap_or_default();
 
+        let embedded = self.embedded_single_tab;
         div()
             .id("remote-terminal-view-root")
             .size_full()
-            .rounded(px(10.0))
+            .when(!embedded, |el| {
+                el.rounded(px(10.0))
+                    .border_1()
+                    .border_color(rgb(if self.is_focused {
+                        pal.accent
+                    } else {
+                        0x1E293B
+                    }))
+            })
             .bg(rgb(term_bg))
-            .border_1()
-            .border_color(rgb(if self.is_focused {
-                pal.accent
-            } else {
-                0x1E293B
-            }))
             .overflow_hidden()
             .flex()
             .flex_col()
-            .child(tab_bar)
+            .when(!embedded, |el| el.child(tab_bar))
             .child(
                 div()
                     .id("rtv-viewport")
                     .flex_1()
                     .min_h(px(0.0))
-                    .p(px(10.0))
+                    .p(px(12.0))
                     .overflow_hidden()
                     .cursor_text()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
                             this.is_focused = true;
                             cx.notify();
                         }),
@@ -1592,11 +1670,19 @@ impl Render for RemoteTerminalView {
                         div()
                             .text_size(px(10.5))
                             .text_color(rgb(0x64748B))
-                            .child(tr_str(
-                                &lang,
-                                "支持 ANSI/TrueColor · 滚轮回看 · Ctrl+C/D · OSC 52 剪贴板",
-                                "ANSI/TrueColor · Scrollback · Ctrl+C/D · OSC 52 Clipboard",
-                            )),
+                            .child(if self.is_focused {
+                                tr_str(
+                                    &lang,
+                                    "PTY 已聚焦 · 直接键入命令 · Ctrl+C/D · 滚轮回看",
+                                    "PTY Focused · Type directly · Ctrl+C/D · Scrollback",
+                                )
+                            } else {
+                                tr_str(
+                                    &lang,
+                                    "点击终端聚焦输入 · 支持 ANSI/TrueColor",
+                                    "Click terminal to type · ANSI/TrueColor",
+                                )
+                            }),
                     ),
             )
     }

@@ -1248,7 +1248,7 @@ impl AppShell {
             shell.handle_stage_pending_actions(cx);
             let insp_open = st.read(cx).is_inspector_open;
             shell.inspector.update(cx, |insp, insp_cx| {
-                if insp.is_open != insp_open {
+                if !insp.floating_card_mode && insp.is_open != insp_open {
                     insp.is_open = insp_open;
                     insp_cx.notify();
                 }
@@ -1319,6 +1319,9 @@ impl AppShell {
                         hcx.notify();
                     });
                 }
+                shell.blur_side_terminals(cx);
+                shell.bot_fusion.side_panel.new_tab_search_focused = false;
+                shell.bot_fusion.side_panel.custom_tab_editor_focused = false;
                 shell.clear_all_ime_preedits(cx);
             } else if composer_falling_edge && comp.read(cx).ime_machine.is_composing() {
                 comp.update(cx, |c, ccx| {
@@ -1421,7 +1424,7 @@ impl AppShell {
                     i.profile.bot_id,
                 ));
                 (
-                    i.is_open,
+                    i.is_open && !i.floating_card_mode,
                     focus,
                     i.pending_media_open.take(),
                     i.take_action(),

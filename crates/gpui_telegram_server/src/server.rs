@@ -1949,7 +1949,15 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
             get(routes::mcp_oauth::oauth_authorization_server_metadata),
         )
         .route(
+            "/.well-known/oauth-authorization-server/mcp",
+            get(routes::mcp_oauth::oauth_authorization_server_metadata),
+        )
+        .route(
             "/.well-known/openid-configuration",
+            get(routes::mcp_oauth::oauth_authorization_server_metadata),
+        )
+        .route(
+            "/.well-known/openid-configuration/mcp",
             get(routes::mcp_oauth::oauth_authorization_server_metadata),
         )
         .route("/oauth/register", post(routes::mcp_oauth::oauth_register))

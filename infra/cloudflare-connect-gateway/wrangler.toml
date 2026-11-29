@@ -4,5 +4,6 @@ compatibility_date = "2025-02-01"
 workers_dev = false
 
 routes = [
-  { pattern = "connect.ombhrum.com", custom_domain = true }
+  { pattern = "connect.ombhrum.com", custom_domain = true },
+  { pattern = "mcp.ombhrum.com", custom_domain = true }
 ]

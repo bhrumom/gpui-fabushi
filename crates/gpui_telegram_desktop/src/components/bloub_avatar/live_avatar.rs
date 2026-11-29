@@ -13,12 +13,13 @@
 //!   explicit `Window::drop_image` retirement and zero-CPU static caching when idle
 //! - Live 60fps `Working3Balls` hopping plush felt badge (`960ms` cycle, `0/130/260ms` stagger)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, Corners, DispatchPhase, Div,
+    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, Corners, DispatchPhase, Div, EntityId,
     HitboxBehavior, MouseMoveEvent, ObjectFit, ParentElement, Pixels, RenderImage, Styled,
     StyledImage, Window, canvas, div, fill, img, point, px, rgb, size,
 };
@@ -49,35 +50,91 @@ const MORPH_SETTLE_SEC: f64 = 0.85;
 const MAX_LIVE_AVATAR_INSTANCES: usize = 512;
 const STALE_LIVE_AVATAR_TTL_SEC: f64 = 60.0;
 
-static AVATAR_CLOCK_EPOCH: OnceLock<Instant> = OnceLock::new();
-static THROTTLED_WINDOW_TICKS: OnceLock<Mutex<HashSet<AnyWindowHandle>>> = OnceLock::new();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ThrottledViewTick {
+    generation: u64,
+    interval_ms: u64,
+}
 
-/// Schedules at most one delayed `window.request_animation_frame()` per window at `target_fps`,
+static AVATAR_CLOCK_EPOCH: OnceLock<Instant> = OnceLock::new();
+static THROTTLED_VIEW_TICKS: OnceLock<Mutex<HashMap<(AnyWindowHandle, EntityId), ThrottledViewTick>>> =
+    OnceLock::new();
+static NEXT_THROTTLED_TICK_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn throttled_frame_interval_ms(target_fps: u32) -> u64 {
+    let fps = target_fps.clamp(1, AVATAR_FPS);
+    (1000 / u64::from(fps)).max(33)
+}
+
+fn register_throttled_tick<K: Eq + std::hash::Hash>(
+    ticks: &mut HashMap<K, ThrottledViewTick>,
+    key: K,
+    interval_ms: u64,
+) -> Option<u64> {
+    if let Some(existing) = ticks.get(&key) {
+        if existing.interval_ms <= interval_ms {
+            return None;
+        }
+    }
+    let generation = NEXT_THROTTLED_TICK_GEN.fetch_add(1, Ordering::Relaxed);
+    ticks.insert(
+        key,
+        ThrottledViewTick {
+            generation,
+            interval_ms,
+        },
+    );
+    Some(generation)
+}
+
+fn consume_throttled_tick<K: Eq + std::hash::Hash>(
+    ticks: &mut HashMap<K, ThrottledViewTick>,
+    key: &K,
+    generation: u64,
+) -> bool {
+    match ticks.get(key) {
+        Some(existing) if existing.generation == generation => {
+            ticks.remove(key);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Schedules at most one delayed view notification per `(window, view)` at `target_fps`,
 /// avoiding 120Hz ProMotion full-window redraws and immediately halting ticks when unfocused.
+///
+/// Captures `window.current_view()` synchronously during paint and notifies that `EntityId`
+/// inside `app.update_window(...)` instead of calling `win.request_animation_frame()`
+/// asynchronously: GPUI 0.2.2's `Window::request_animation_frame()` unconditionally calls
+/// `self.current_view()`, which panics (and aborts in release builds) outside `Window::draw()`.
 pub(crate) fn schedule_throttled_window_frame(window: &Window, cx: &mut App, target_fps: u32) {
     if !window.is_window_active() && !window.is_window_hovered() {
         return;
     }
     let win_handle = window.window_handle();
-    let fps = target_fps.clamp(1, AVATAR_FPS);
-    let interval_ms = (1000 / u64::from(fps)).max(33);
-    let scheduled = THROTTLED_WINDOW_TICKS.get_or_init(|| Mutex::new(HashSet::new()));
-    {
-        let mut guard = scheduled.lock();
-        if !guard.insert(win_handle) {
-            return;
-        }
-    }
+    let view_id = window.current_view();
+    let interval_ms = throttled_frame_interval_ms(target_fps);
+    let key = (win_handle, view_id);
+    let scheduled = THROTTLED_VIEW_TICKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let Some(generation) = register_throttled_tick(&mut scheduled.lock(), key, interval_ms) else {
+        return;
+    };
     cx.spawn(async move |app: &mut AsyncApp| {
         app.background_executor()
             .timer(Duration::from_millis(interval_ms))
             .await;
-        if let Some(set) = THROTTLED_WINDOW_TICKS.get() {
-            set.lock().remove(&win_handle);
+        let should_fire = THROTTLED_VIEW_TICKS
+            .get()
+            .map(|map| consume_throttled_tick(&mut map.lock(), &key, generation))
+            .unwrap_or(false);
+        if !should_fire {
+            return;
         }
-        let _ = app.update_window(win_handle, |_, win, _| {
+        let _ = app.update_window(win_handle, |_, win, cx| {
             if win.is_window_active() || win.is_window_hovered() {
-                win.request_animation_frame();
+                cx.notify(view_id);
             }
         });
     })
@@ -1349,5 +1406,48 @@ mod tests {
             10.0,
             10.0 + MORPH_SETTLE_SEC + 0.05
         ));
+    }
+
+    #[test]
+    fn throttled_view_tick_dedup_upgrades_faster_fps_and_isolates_views() {
+        assert_eq!(throttled_frame_interval_ms(0), 1000);
+        assert_eq!(throttled_frame_interval_ms(10), 100);
+        assert_eq!(throttled_frame_interval_ms(20), 50);
+        assert_eq!(throttled_frame_interval_ms(AVATAR_FPS), 33);
+        assert_eq!(throttled_frame_interval_ms(120), 33);
+
+        let mut ticks: HashMap<(u64, u64), ThrottledViewTick> = HashMap::new();
+        let win1_view_a = (1, 10);
+        let win1_view_b = (1, 20);
+
+        // Backdrop schedules 10 FPS (100ms) on view A.
+        let gen_slow = register_throttled_tick(&mut ticks, win1_view_a, 100)
+            .expect("initial tick should register");
+        // Duplicate equal or slower tick on same view is coalesced.
+        assert_eq!(register_throttled_tick(&mut ticks, win1_view_a, 100), None);
+        assert_eq!(register_throttled_tick(&mut ticks, win1_view_a, 200), None);
+
+        // Another view in the same window is scheduled independently (no cross-view starvation).
+        let gen_view_b = register_throttled_tick(&mut ticks, win1_view_b, 50)
+            .expect("distinct view should schedule independently");
+        assert_ne!(gen_slow, gen_view_b);
+
+        // Hovered avatar on view A requests faster 30 FPS (33ms): upgrades generation.
+        let gen_fast = register_throttled_tick(&mut ticks, win1_view_a, 33)
+            .expect("faster interval should supersede slower pending tick");
+        assert_ne!(gen_fast, gen_slow);
+
+        // Stale slower timer firing later must be ignored and not clear the faster entry.
+        assert!(!consume_throttled_tick(&mut ticks, &win1_view_a, gen_slow));
+        assert!(ticks.contains_key(&win1_view_a));
+
+        // Faster timer consumes cleanly and frees the slot for the next frame.
+        assert!(consume_throttled_tick(&mut ticks, &win1_view_a, gen_fast));
+        assert!(!ticks.contains_key(&win1_view_a));
+        assert!(!consume_throttled_tick(&mut ticks, &win1_view_a, gen_fast));
+
+        // View B's pending tick remained intact and consumes independently.
+        assert!(consume_throttled_tick(&mut ticks, &win1_view_b, gen_view_b));
+        assert!(ticks.is_empty());
     }
 }

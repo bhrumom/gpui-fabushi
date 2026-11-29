@@ -58,6 +58,20 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::runtime::Runtime;
 
+/// Installs the process-level `rustls` `ring` `CryptoProvider` once if none is installed yet.
+///
+/// Workspace dependencies compile `rustls 0.23` with both `ring` and `aws-lc-rs` enabled, which
+/// causes `rustls::ClientConfig::builder()` (e.g. inside `tokio-tungstenite` for `wss://`) to
+/// panic (and abort in release builds) unless a default provider has been explicitly installed.
+pub fn ensure_rustls_crypto_provider() {
+    static INIT_RUSTLS: std::sync::Once = std::sync::Once::new();
+    INIT_RUSTLS.call_once(|| {
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
+    });
+}
+
 fn shared_client_runtime() -> Arc<Runtime> {
     static CLIENT_RT: OnceLock<Arc<Runtime>> = OnceLock::new();
     CLIENT_RT
@@ -111,6 +125,7 @@ impl TelegramClient {
     }
 
     fn try_with_store(config: ClientConfig, local_store: LocalStore) -> Result<Self> {
+        ensure_rustls_crypto_provider();
         let runtime = shared_client_runtime();
 
         let tailnet_identity = if let Some(dir) = local_store.cache_dir() {

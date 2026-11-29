@@ -52,11 +52,48 @@ pub struct ShellContentHubState {
     pub music_tick_gen: u64,
     pub game_tick_gen: u64,
     pub creator_bot_chat_in_flight: bool,
+    pub marketplace_oauth_cancel:
+        std::sync::Arc<std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    pub marketplace_oauth_manual_cb:
+        std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<String>>>>,
 }
 
 impl ShellContentHubState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn cancel_active_marketplace_oauth(&self) {
+        if let Ok(mut guard) = self.marketplace_oauth_cancel.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(true);
+            }
+        }
+        if let Ok(mut guard) = self.marketplace_oauth_manual_cb.lock() {
+            guard.take();
+        }
+    }
+
+    pub fn set_marketplace_oauth_cancel(&self, tx: tokio::sync::watch::Sender<bool>) {
+        self.cancel_active_marketplace_oauth();
+        if let Ok(mut guard) = self.marketplace_oauth_cancel.lock() {
+            *guard = Some(tx);
+        }
+    }
+
+    pub fn set_marketplace_oauth_manual_cb(&self, tx: tokio::sync::oneshot::Sender<String>) {
+        if let Ok(mut guard) = self.marketplace_oauth_manual_cb.lock() {
+            *guard = Some(tx);
+        }
+    }
+
+    pub fn submit_marketplace_oauth_manual_cb(&self, url: String) -> bool {
+        if let Ok(mut guard) = self.marketplace_oauth_manual_cb.lock() {
+            if let Some(tx) = guard.take() {
+                return tx.send(url).is_ok();
+            }
+        }
+        false
     }
 
     pub fn bump_creations_gen(&mut self) -> u64 {
@@ -124,6 +161,7 @@ impl ShellContentHubState {
     }
 
     pub fn reset_generations(&mut self) {
+        self.cancel_active_marketplace_oauth();
         self.bump_creations_gen();
         self.bump_catalog_gen_for(ContentHubSection::Books);
         self.bump_catalog_gen_for(ContentHubSection::Music);
@@ -1279,6 +1317,41 @@ impl AppShell {
             }
             ContentHubEvent::MarketplaceStartOAuth { slug, override_url } => {
                 self.handle_marketplace_start_oauth(slug.clone(), override_url.clone(), cx);
+            }
+            ContentHubEvent::MarketplaceStartGitHubDeviceFlow => {
+                self.handle_marketplace_start_github_device_flow(cx);
+            }
+            ContentHubEvent::MarketplaceCancelConnectorWizard => {
+                self.handle_marketplace_cancel_connector_wizard(cx);
+            }
+            ContentHubEvent::MarketplaceStartConnectorOAuth {
+                connector_id,
+                place,
+                custom_client_id,
+                custom_client_secret,
+            } => {
+                self.handle_marketplace_start_connector_oauth(
+                    connector_id.clone(),
+                    place.clone(),
+                    custom_client_id.clone(),
+                    custom_client_secret.clone(),
+                    cx,
+                );
+            }
+            ContentHubEvent::MarketplaceSubmitOAuthCallbackUrl { url } => {
+                self.handle_marketplace_submit_oauth_callback_url(url.clone(), cx);
+            }
+            ContentHubEvent::MarketplaceProbeVaultCli { connector_id } => {
+                self.handle_marketplace_probe_vault_cli(connector_id.clone(), cx);
+            }
+            ContentHubEvent::MarketplaceStartProtonPassBrowserLogin => {
+                self.handle_marketplace_start_proton_pass_browser_login(cx);
+            }
+            ContentHubEvent::MarketplaceSetupXConnector => {
+                self.handle_marketplace_setup_x_connector(cx);
+            }
+            ContentHubEvent::MarketplaceCopyText { text, label } => {
+                self.handle_marketplace_copy_text(text.clone(), label.clone(), cx);
             }
             ContentHubEvent::MarketplaceProbeApp { app_id } => {
                 self.handle_marketplace_probe_app(app_id.clone(), cx);

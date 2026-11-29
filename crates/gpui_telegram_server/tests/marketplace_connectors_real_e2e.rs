@@ -704,3 +704,136 @@ async fn native_connector_live_verification_rejects_bad_token_and_executes_real_
     assert_eq!(st_repos, StatusCode::OK, "github_list_repos: {repos_val}");
     assert!(repos_val.to_string().contains("bhrumom/gpui-telegram"));
 }
+
+#[tokio::test]
+async fn test_openbot_oauth_broker_cimd_and_browser_redirect_flows_e2e() {
+    let (_tmp, _db_path, _media_dir, _state, router) = boot_temp_server();
+    let (_uid1, tok1) = register_user(&router, "oauth_alice", "Alice").await;
+    let (_uid2, tok2) = register_user(&router, "oauth_bob", "Bob").await;
+
+    // 1. Verify CIMD metadata document (`GET /oauth/mcp-client.json`)
+    let (st_cimd, cimd_val) = http_json(&router, "GET", "/oauth/mcp-client.json", None, None).await;
+    assert_eq!(st_cimd, StatusCode::OK, "cimd: {cimd_val}");
+    assert_eq!(cimd_val["client_name"], "Fabushi");
+    assert_eq!(cimd_val["application_type"], "native");
+    assert_eq!(cimd_val["token_endpoint_auth_method"], "none");
+    let redirect_uris = cimd_val["redirect_uris"]
+        .as_array()
+        .expect("redirect_uris array");
+    assert!(
+        redirect_uris
+            .iter()
+            .any(|v| v.as_str() == Some("http://127.0.0.1:28417/mcp-auth")),
+        "CIMD must advertise OpenBot loopback redirect URI: {cimd_val}"
+    );
+
+    // 2. Verify MCP OAuth callback relay (`GET /oauth/mcp-callback?code=...&state=...`)
+    let relay_req = Request::builder()
+        .method("GET")
+        .uri("/oauth/mcp-callback?code=real-code-42&state=st-99")
+        .body(Body::empty())
+        .unwrap();
+    let relay_resp = router.clone().oneshot(relay_req).await.expect("relay");
+    assert_eq!(relay_resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        relay_resp
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("http://127.0.0.1:28417/mcp-auth?code=real-code-42&state=st-99")
+    );
+
+    // 3. Verify OAuth config endpoint (`GET /api/v1/marketplace/oauth/config`)
+    let (st_cfg, cfg_val) = http_json(
+        &router,
+        "GET",
+        "/api/v1/marketplace/oauth/config",
+        Some(&tok1),
+        None,
+    )
+    .await;
+    assert_eq!(st_cfg, StatusCode::OK, "oauth config: {cfg_val}");
+    assert!(!cfg_val["githubClientId"].as_str().unwrap_or("").is_empty());
+    assert!(!cfg_val["githubAppSlug"].as_str().unwrap_or("").is_empty());
+
+    // 4. Start Slack OAuth with custom app credentials & verify user-scoped attempt polling
+    let (st_slack_start, slack_start) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/oauth/slack/start",
+        Some(&tok1),
+        Some(json!({
+            "customClientId": "111.222",
+            "customClientSecret": "sec_333"
+        })),
+    )
+    .await;
+    assert_eq!(st_slack_start, StatusCode::OK, "slack start: {slack_start}");
+    let attempt_id = slack_start["attemptId"].as_str().expect("attemptId");
+    let auth_url = slack_start["authorizeUrl"].as_str().expect("authorizeUrl");
+    assert!(auth_url.starts_with("https://slack.com/oauth/v2/authorize?"));
+    assert!(auth_url.contains("client_id=111.222"));
+    assert!(auth_url.contains(&format!("state={attempt_id}")));
+    assert!(auth_url.contains("app_mentions"));
+
+    // Owner sees pending attempt; another user MUST get 404!
+    let (st_own, own_val) = http_json(
+        &router,
+        "GET",
+        &format!("/api/v1/marketplace/oauth/attempts/{attempt_id}"),
+        Some(&tok1),
+        None,
+    )
+    .await;
+    assert_eq!(st_own, StatusCode::OK, "owner poll: {own_val}");
+    assert_eq!(own_val["status"], "pending");
+
+    let (st_other, _other_val) = http_json(
+        &router,
+        "GET",
+        &format!("/api/v1/marketplace/oauth/attempts/{attempt_id}"),
+        Some(&tok2),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_other,
+        StatusCode::NOT_FOUND,
+        "cross-user attempt polling must be blocked with 404"
+    );
+
+    // 5. Start Discord OAuth with custom credentials
+    let (st_dc_start, dc_start) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/oauth/discord/start",
+        Some(&tok1),
+        Some(json!({
+            "customClientId": "9876543210",
+            "customClientSecret": "dc_secret"
+        })),
+    )
+    .await;
+    assert_eq!(st_dc_start, StatusCode::OK, "discord start: {dc_start}");
+    let dc_url = dc_start["authorizeUrl"].as_str().expect("discord auth url");
+    assert!(dc_url.starts_with("https://discord.com/oauth2/authorize?"));
+    assert!(dc_url.contains("permissions=274878024768"));
+
+    // 6. Connect X in OpenBot Agent Assistant mode (zero paid X API token required!)
+    let (st_x, x_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/connections/connect",
+        Some(&tok1),
+        Some(json!({
+            "appId": "connector:x",
+            "accountLabel": "X Assistant",
+            "metadata": { "mode": "agent_assistant" },
+            "verifyLive": true
+        })),
+    )
+    .await;
+    assert_eq!(st_x, StatusCode::OK, "x assistant connect: {x_val}");
+    assert_eq!(x_val["connection"]["status"], "connected");
+}
+

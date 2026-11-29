@@ -208,6 +208,41 @@ impl TelegramClient {
             .await
     }
 
+    pub async fn get_marketplace_oauth_config_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+    ) -> std::result::Result<gpui_telegram_proto::MarketplaceOAuthConfigResponse, HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client.get_marketplace_oauth_config(token).await
+    }
+
+    pub async fn start_marketplace_connector_oauth_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        connector_id: &str,
+        req: &gpui_telegram_proto::StartConnectorOAuthRequest,
+    ) -> std::result::Result<gpui_telegram_proto::StartConnectorOAuthResponse, HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client
+            .start_marketplace_connector_oauth(token, connector_id, req)
+            .await
+    }
+
+    pub async fn poll_marketplace_oauth_attempt_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        attempt_id: &str,
+    ) -> std::result::Result<gpui_telegram_proto::ConnectorOAuthAttemptStatusResponse, HttpClientError>
+    {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client
+            .poll_marketplace_oauth_attempt(token, attempt_id)
+            .await
+    }
+
     pub async fn delete_mcp_server_with_token(
         &self,
         token: &str,

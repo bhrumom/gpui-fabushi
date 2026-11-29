@@ -310,3 +310,74 @@ pub struct MarketplaceInstallResponse {
     pub slug: String,
     pub install_count: u64,
 }
+
+/// Live server-advertised OAuth & deep-link capability configuration returned by
+/// `GET /api/v1/marketplace/oauth/config`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketplaceOAuthConfigResponse {
+    pub github_client_id: String,
+    pub github_app_slug: String,
+    pub slack_oauth_enabled: bool,
+    pub discord_oauth_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telegram_bot_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_client_metadata_url: Option<String>,
+    pub public_base_url: String,
+}
+
+/// Request body for `POST /api/v1/marketplace/oauth/{connector}/start` (Slack, Discord, Telegram).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartConnectorOAuthRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_url: Option<String>,
+    /// For Telegram deep-link pairing: `"private"` or `"group"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    /// Optional user-supplied Slack/Discord OAuth app credentials when server env vars are unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_client_secret: Option<String>,
+}
+
+/// Response body for `POST /api/v1/marketplace/oauth/{connector}/start`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartConnectorOAuthResponse {
+    pub attempt_id: String,
+    pub connector_id: String,
+    pub authorize_url: String,
+    pub expires_in_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_code: Option<String>,
+}
+
+/// Response body for `GET /api/v1/marketplace/oauth/attempts/{attempt_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorOAuthAttemptStatusResponse {
+    pub attempt_id: String,
+    pub connector_id: String,
+    /// `"pending"`, `"connected"`, `"error"`, or `"expired"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<MarketplaceConnectionDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Summary of a connected GitHub repository shown in the OpenBot GitHub connector detail panel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubRepoSummaryDto {
+    pub full_name: String,
+    pub private: bool,
+}
+

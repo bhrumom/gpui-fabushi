@@ -1235,11 +1235,18 @@ pub struct McpProbeOutcome {
     pub www_authenticate: Option<String>,
 }
 
-/// RFC 9728 + RFC 8414 OAuth 2.0 discovery metadata resolved from a live MCP server.
+/// Preferred loopback port matching OpenBot `MCP_OAUTH_REDIRECT_PORT` (`28417`).
+pub const MCP_OAUTH_PREFERRED_PORT: u16 = 28_417;
+/// Canonical loopback callback path matching OpenBot `MCP_OAUTH_REDIRECT_PATH` (`/mcp-auth`).
+pub const MCP_OAUTH_REDIRECT_PATH: &str = "/mcp-auth";
+
+/// RFC 9728 + RFC 8414 OAuth 2.1 discovery metadata resolved from a live MCP server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpOAuthDiscovery {
     pub resource_url: String,
+    #[serde(default)]
+    pub canonical_resource: String,
     pub authorization_server: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
@@ -1247,6 +1254,34 @@ pub struct McpOAuthDiscovery {
     pub registration_endpoint: Option<String>,
     #[serde(default)]
     pub scopes_supported: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub www_authenticate_scope: Option<String>,
+    #[serde(default)]
+    pub client_id_metadata_document_supported: bool,
+    #[serde(default)]
+    pub token_endpoint_auth_methods_supported: Vec<String>,
+}
+
+/// Dynamic Client Registration (RFC 7591) result supporting both public (`none`) and
+/// confidential (`client_secret_post` / `client_secret_basic`) registered clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpOAuthRegisteredClient {
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint_auth_method: Option<String>,
+}
+
+/// Active loopback OAuth 2.1 session returned by [`McpGateway::start_loopback_oauth_session`],
+/// enabling browser launch, URL copy, mid-flight cancellation, and manual redirect URL paste.
+pub struct McpLoopbackOAuthSession {
+    pub authorize_url: String,
+    pub redirect_uri: String,
+    pub cancel_tx: tokio::sync::watch::Sender<bool>,
+    pub manual_callback_tx: tokio::sync::oneshot::Sender<String>,
+    pub result_handle: tokio::task::JoinHandle<RuntimeResult<McpOAuthTokenResponse>>,
 }
 
 /// OAuth 2.0 token response returned from a live MCP authorization server.
@@ -1304,6 +1339,16 @@ struct McpOAuthRecord {
     refresh_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token_endpoint_auth_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resource: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     updated_at: Option<String>,
 }
@@ -1607,6 +1652,25 @@ impl McpGateway {
         redirect_uri: &str,
         scope: Option<&str>,
     ) -> RuntimeResult<(String, PkceS256Challenge)> {
+        self.build_oauth_authorize_url_with_resource(
+            server_id,
+            authorization_endpoint,
+            client_id,
+            redirect_uri,
+            scope,
+            None,
+        )
+    }
+
+    pub fn build_oauth_authorize_url_with_resource(
+        &self,
+        server_id: &str,
+        authorization_endpoint: &str,
+        client_id: &str,
+        redirect_uri: &str,
+        scope: Option<&str>,
+        resource: Option<&str>,
+    ) -> RuntimeResult<(String, PkceS256Challenge)> {
         let mut url = Url::parse(authorization_endpoint).map_err(|e| {
             OpenBotRuntimeError::Validation(format!("Invalid OAuth authorization_endpoint: {e}"))
         })?;
@@ -1633,6 +1697,9 @@ impl McpGateway {
             if let Some(sc) = scope.map(str::trim).filter(|s| !s.is_empty()) {
                 pairs.append_pair("scope", sc);
             }
+            if let Some(res) = resource.map(str::trim).filter(|s| !s.is_empty()) {
+                pairs.append_pair("resource", res);
+            }
         }
 
         let mut oauth = self.oauth_lock.lock();
@@ -1654,6 +1721,32 @@ impl McpGateway {
         refresh_token: Option<&str>,
         expires_at_ms: Option<u64>,
     ) -> RuntimeResult<()> {
+        self.store_oauth_token_full(
+            server_id,
+            access_token,
+            refresh_token,
+            expires_at_ms,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_oauth_token_full(
+        &self,
+        server_id: &str,
+        access_token: &str,
+        refresh_token: Option<&str>,
+        expires_at_ms: Option<u64>,
+        token_endpoint: Option<&str>,
+        client_id: Option<&str>,
+        client_secret: Option<&str>,
+        token_endpoint_auth_method: Option<&str>,
+        resource: Option<&str>,
+    ) -> RuntimeResult<()> {
         if access_token.trim().is_empty() {
             return Err(OpenBotRuntimeError::Validation(
                 "OAuth access_token must not be empty.".to_string(),
@@ -1663,8 +1756,25 @@ impl McpGateway {
         oauth.version = 1;
         let rec = oauth.records.entry(server_id.to_string()).or_default();
         rec.access_token = Some(access_token.to_string());
-        rec.refresh_token = refresh_token.map(str::to_string);
+        if let Some(rt) = refresh_token {
+            rec.refresh_token = Some(rt.to_string());
+        }
         rec.expires_at_ms = expires_at_ms;
+        if let Some(ep) = token_endpoint {
+            rec.token_endpoint = Some(ep.to_string());
+        }
+        if let Some(cid) = client_id {
+            rec.client_id = Some(cid.to_string());
+        }
+        if let Some(csec) = client_secret {
+            rec.client_secret = Some(csec.to_string());
+        }
+        if let Some(am) = token_endpoint_auth_method {
+            rec.token_endpoint_auth_method = Some(am.to_string());
+        }
+        if let Some(res) = resource {
+            rec.resource = Some(res.to_string());
+        }
         rec.pending_verifier = None;
         rec.pending_state = None;
         rec.updated_at = Some(now_rfc3339_millis());
@@ -1679,6 +1789,57 @@ impl McpGateway {
             .records
             .get(server_id)
             .and_then(|r| r.access_token.clone())
+    }
+
+    /// Transparently refreshes an expired (or expiring within 60s) OAuth access token when a
+    /// refresh token + token endpoint were persisted during sign-in.
+    pub async fn oauth_access_token_fresh(&self, server_id: &str) -> Option<String> {
+        let snapshot = {
+            let oauth = self.oauth_lock.lock();
+            oauth.records.get(server_id).cloned()
+        }?;
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        let needs_refresh = snapshot
+            .expires_at_ms
+            .is_some_and(|exp| exp <= now_ms.saturating_add(60_000));
+        if !needs_refresh {
+            return snapshot.access_token;
+        }
+        if let (Some(refresh_tok), Some(token_ep), Some(client_id)) = (
+            snapshot.refresh_token.as_deref(),
+            snapshot.token_endpoint.as_deref(),
+            snapshot.client_id.as_deref(),
+        ) {
+            if let Ok(refreshed) = refresh_mcp_oauth_token(
+                &self.http_client,
+                token_ep,
+                client_id,
+                snapshot.client_secret.as_deref(),
+                snapshot.token_endpoint_auth_method.as_deref(),
+                refresh_tok,
+                snapshot.resource.as_deref(),
+            )
+            .await
+            {
+                let expires_at_ms = refreshed.expires_in.map(|secs| {
+                    let t = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                    t.saturating_add(secs.saturating_mul(1000))
+                });
+                let _ = self.store_oauth_token_full(
+                    server_id,
+                    &refreshed.access_token,
+                    refreshed.refresh_token.as_deref(),
+                    expires_at_ms,
+                    Some(token_ep),
+                    Some(client_id),
+                    snapshot.client_secret.as_deref(),
+                    snapshot.token_endpoint_auth_method.as_deref(),
+                    snapshot.resource.as_deref(),
+                );
+                return Some(refreshed.access_token);
+            }
+        }
+        snapshot.access_token
     }
 
     pub fn oauth_state(&self, server_id: &str) -> Option<McpOAuthState> {
@@ -2227,119 +2388,297 @@ impl McpGateway {
         }
     }
 
-    /// Starts a live RFC 9728 / RFC 8414 / RFC 7591 + PKCE S256 OAuth 2.0 flow with an ephemeral
-    /// loopback callback listener on `127.0.0.1`. Returns the real vendor `authorize_url` to open
-    /// in the user's browser and a join handle that resolves once the callback exchanges the token.
-    pub async fn start_loopback_oauth_flow(
+    /// Starts a live RFC 9728 / RFC 8414 / RFC 7591 (or CIMD) + RFC 8707 + PKCE S256 OAuth 2.1
+    /// flow with a loopback callback listener (preferring `127.0.0.1:28417/mcp-auth`, falling back
+    /// to an ephemeral port). Supports cancellation, manual callback URL paste, and ignores noisy
+    /// browser `/favicon.ico` requests.
+    pub async fn start_loopback_oauth_session(
         self: &Arc<Self>,
         server_id: &str,
         mcp_url: &str,
         www_authenticate: Option<&str>,
-    ) -> RuntimeResult<(String, tokio::task::JoinHandle<RuntimeResult<McpOAuthTokenResponse>>)> {
+        cimd_client_id_url: Option<&str>,
+    ) -> RuntimeResult<McpLoopbackOAuthSession> {
         let discovery = discover_mcp_oauth(&self.http_client, mcp_url, www_authenticate).await?;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+
+        // Prefer OpenBot's canonical loopback port 28417 (/mcp-auth) so CIMD metadata documents
+        // match redirect_uri out of the box, falling back gracefully to an ephemeral port if busy.
+        let (listener, redirect_uri) = match tokio::net::TcpListener::bind((
+            "127.0.0.1",
+            MCP_OAUTH_PREFERRED_PORT,
+        ))
+        .await
+        {
+            Ok(l) => (
+                l,
+                format!("http://127.0.0.1:{MCP_OAUTH_PREFERRED_PORT}{MCP_OAUTH_REDIRECT_PATH}"),
+            ),
+            Err(_) => {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .map_err(|e| {
+                        OpenBotRuntimeError::Execution(format!("OAuth loopback bind failed: {e}"))
+                    })?;
+                let port = l
+                    .local_addr()
+                    .map_err(|e| {
+                        OpenBotRuntimeError::Execution(format!("OAuth local_addr failed: {e}"))
+                    })?
+                    .port();
+                (l, format!("http://127.0.0.1:{port}{MCP_OAUTH_REDIRECT_PATH}"))
+            }
+        };
+
+        let is_canonical_loopback =
+            redirect_uri == format!("http://127.0.0.1:{MCP_OAUTH_PREFERRED_PORT}{MCP_OAUTH_REDIRECT_PATH}");
+
+        // Resolve OAuth client credentials:
+        // 1. RFC 7591 Dynamic Client Registration when registration_endpoint is present (works on any loopback port).
+        // 2. Client ID Metadata Document (CIMD) URL when server advertises support & canonical port is bound.
+        // 3. Fallback public client identifier.
+        let registered = if let Some(reg_ep) = discovery.registration_endpoint.as_deref() {
+            match register_mcp_oauth_client_full(
+                &self.http_client,
+                reg_ep,
+                &redirect_uri,
+                &discovery.token_endpoint_auth_methods_supported,
+            )
             .await
-            .map_err(|e| OpenBotRuntimeError::Execution(format!("OAuth loopback bind failed: {e}")))?;
-        let local_port = listener
-            .local_addr()
-            .map_err(|e| OpenBotRuntimeError::Execution(format!("OAuth local_addr failed: {e}")))?
-            .port();
-        let redirect_uri = format!("http://127.0.0.1:{local_port}/callback");
-
-        let client_id = if let Some(reg_ep) = discovery.registration_endpoint.as_deref() {
-            register_mcp_oauth_client(&self.http_client, reg_ep, &redirect_uri).await?
+            {
+                Ok(c) => c,
+                Err(reg_err) => {
+                    if discovery.client_id_metadata_document_supported && is_canonical_loopback {
+                        if let Some(cimd) = cimd_client_id_url
+                            .map(str::trim)
+                            .filter(|s| s.starts_with("https://"))
+                        {
+                            McpOAuthRegisteredClient {
+                                client_id: cimd.to_string(),
+                                client_secret: None,
+                                token_endpoint_auth_method: Some("none".to_string()),
+                            }
+                        } else {
+                            return Err(reg_err);
+                        }
+                    } else {
+                        return Err(reg_err);
+                    }
+                }
+            }
+        } else if discovery.client_id_metadata_document_supported {
+            if let Some(cimd) = cimd_client_id_url
+                .map(str::trim)
+                .filter(|s| s.starts_with("https://"))
+            {
+                McpOAuthRegisteredClient {
+                    client_id: cimd.to_string(),
+                    client_secret: None,
+                    token_endpoint_auth_method: Some("none".to_string()),
+                }
+            } else {
+                return Err(OpenBotRuntimeError::Unauthorized(format!(
+                    "OAuth server for '{mcp_url}' requires a Client ID Metadata Document (CIMD) HTTPS URL or a custom OAuth App."
+                )));
+            }
         } else {
-            "fabushi-openbot-desktop".to_string()
+            McpOAuthRegisteredClient {
+                client_id: "fabushi-openbot-desktop".to_string(),
+                client_secret: None,
+                token_endpoint_auth_method: Some("none".to_string()),
+            }
         };
 
-        let scope = if discovery.scopes_supported.is_empty() {
-            None
+        // Smart scope selection matching MCP 2025-11-25 & OpenBot:
+        // prefer WWW-Authenticate scope, then PRM scopes_supported (skipping huge/internal AS lists).
+        let scope = discovery
+            .www_authenticate_scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                if !discovery.scopes_supported.is_empty() && discovery.scopes_supported.len() <= 24 {
+                    Some(discovery.scopes_supported.join(" "))
+                } else {
+                    None
+                }
+            });
+
+        let canonical_resource = if discovery.canonical_resource.trim().is_empty() {
+            mcp_url.to_string()
         } else {
-            Some(discovery.scopes_supported.join(" "))
+            discovery.canonical_resource.clone()
         };
-        let (authorize_url, pkce) = self.build_oauth_authorize_url(
+
+        let (authorize_url, pkce) = self.build_oauth_authorize_url_with_resource(
             server_id,
             &discovery.authorization_endpoint,
-            &client_id,
+            &registered.client_id,
             &redirect_uri,
             scope.as_deref(),
+            Some(&canonical_resource),
         )?;
 
         let gw = Arc::clone(self);
         let server_id_owned = server_id.to_string();
         let token_endpoint = discovery.token_endpoint.clone();
         let expected_state = pkce.state;
+        let redirect_uri_task = redirect_uri.clone();
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let (manual_callback_tx, mut manual_callback_rx) = tokio::sync::oneshot::channel::<String>();
 
-        let handle = tokio::spawn(async move {
+        let result_handle = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-            let accept_res = tokio::time::timeout(Duration::from_secs(180), listener.accept())
-                .await
-                .map_err(|_| {
-                    OpenBotRuntimeError::Execution(
-                        "OAuth sign-in timed out after 180 seconds.".to_string(),
-                    )
-                })?
-                .map_err(|e| {
-                    OpenBotRuntimeError::Execution(format!("OAuth loopback accept failed: {e}"))
-                })?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+            let mut active_stream: Option<tokio::net::TcpStream> = None;
 
-            let (mut stream, _) = accept_res;
-            let mut buf = [0u8; 8192];
-            let n = stream.read(&mut buf).await.unwrap_or(0);
-            let req_text = String::from_utf8_lossy(&buf[..n]);
-            let req_line = req_text.lines().next().unwrap_or("");
-            let req_path = req_line.split_whitespace().nth(1).unwrap_or("/");
-            let parsed = Url::parse(&format!("http://127.0.0.1{req_path}")).map_err(|e| {
-                OpenBotRuntimeError::Execution(format!("Invalid OAuth callback URL: {e}"))
-            })?;
+            let callback_url = loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(OpenBotRuntimeError::Execution(
+                        "OAuth sign-in timed out after 5 minutes.".to_string(),
+                    ));
+                }
+
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            return Err(OpenBotRuntimeError::Execution(
+                                "OAuth sign-in cancelled by user.".to_string(),
+                            ));
+                        }
+                    }
+                    manual = &mut manual_callback_rx => {
+                        match manual {
+                            Ok(raw) => {
+                                let trimmed = raw.trim();
+                                let parsed = Url::parse(trimmed).map_err(|e| {
+                                    OpenBotRuntimeError::Validation(format!(
+                                        "Invalid pasted callback URL: {e}"
+                                    ))
+                                })?;
+                                break parsed;
+                            }
+                            Err(_) => {
+                                // Sender dropped while still listening on TCP; create a pending future by sleeping.
+                                tokio::time::sleep(remaining).await;
+                            }
+                        }
+                    }
+                    accept_res = tokio::time::timeout(remaining, listener.accept()) => {
+                        let (mut stream, _) = accept_res
+                            .map_err(|_| {
+                                OpenBotRuntimeError::Execution(
+                                    "OAuth sign-in timed out after 5 minutes.".to_string(),
+                                )
+                            })?
+                            .map_err(|e| {
+                                OpenBotRuntimeError::Execution(format!(
+                                    "OAuth loopback accept failed: {e}"
+                                ))
+                            })?;
+
+                        let mut buf = [0u8; 8192];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req_text = String::from_utf8_lossy(&buf[..n]);
+                        let req_line = req_text.lines().next().unwrap_or("");
+                        let req_path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                        let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{req_path}")) else {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                                .await;
+                            continue;
+                        };
+                        let path = parsed.path();
+                        if path != MCP_OAUTH_REDIRECT_PATH && path != "/callback" {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                                .await;
+                            continue;
+                        }
+                        active_stream = Some(stream);
+                        break parsed;
+                    }
+                }
+            };
 
             let mut code: Option<String> = None;
             let mut state: Option<String> = None;
             let mut oauth_err: Option<String> = None;
-            for (k, v) in parsed.query_pairs() {
+            let mut oauth_err_desc: Option<String> = None;
+            for (k, v) in callback_url.query_pairs() {
                 match k.as_ref() {
                     "code" => code = Some(v.into_owned()),
                     "state" => state = Some(v.into_owned()),
                     "error" => oauth_err = Some(v.into_owned()),
+                    "error_description" => oauth_err_desc = Some(v.into_owned()),
                     _ => {}
                 }
             }
 
             if let Some(err_code) = oauth_err {
-                let html = format!(
-                    "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><body style=\"font-family:system-ui;padding:32px\"><h2>Authorization failed</h2><p>{err_code}</p></body></html>"
-                );
-                let _ = stream.write_all(html.as_bytes()).await;
+                let detail = oauth_err_desc
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|d| format!("{err_code}: {d}"))
+                    .unwrap_or(err_code);
+                if let Some(mut stream) = active_stream {
+                    let html = build_oauth_callback_html(
+                        400,
+                        "Authorization Failed",
+                        &gw.redact_secrets(&detail),
+                        false,
+                    );
+                    let _ = stream.write_all(html.as_bytes()).await;
+                }
                 return Err(OpenBotRuntimeError::Unauthorized(format!(
-                    "OAuth authorization rejected: {err_code}"
+                    "OAuth authorization rejected: {detail}"
                 )));
             }
 
             let Some(code_val) = code.filter(|s| !s.trim().is_empty()) else {
-                let html = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><body style=\"font-family:system-ui;padding:32px\"><h2>Missing authorization code</h2></body></html>";
-                let _ = stream.write_all(html.as_bytes()).await;
+                if let Some(mut stream) = active_stream {
+                    let html = build_oauth_callback_html(
+                        400,
+                        "Missing Authorization Code",
+                        "The callback URL did not include an OAuth authorization code.",
+                        false,
+                    );
+                    let _ = stream.write_all(html.as_bytes()).await;
+                }
                 return Err(OpenBotRuntimeError::Unauthorized(
                     "OAuth callback did not include an authorization code.".to_string(),
                 ));
             };
             let state_val = state.unwrap_or_default();
             if state_val != expected_state {
-                let html = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><body style=\"font-family:system-ui;padding:32px\"><h2>State mismatch</h2></body></html>";
-                let _ = stream.write_all(html.as_bytes()).await;
+                if let Some(mut stream) = active_stream {
+                    let html = build_oauth_callback_html(
+                        400,
+                        "Session State Mismatch",
+                        "This sign-in link has expired or belongs to another session. Please try again in Fabushi.",
+                        false,
+                    );
+                    let _ = stream.write_all(html.as_bytes()).await;
+                }
                 return Err(OpenBotRuntimeError::Unauthorized(
                     "OAuth callback state mismatch.".to_string(),
                 ));
             }
 
             let verifier = gw.verify_oauth_callback(&server_id_owned, &state_val)?;
-            let tok = exchange_mcp_oauth_code(
+            let tok = exchange_mcp_oauth_code_full(
                 &gw.http_client,
                 &token_endpoint,
-                &client_id,
+                &registered.client_id,
+                registered.client_secret.as_deref(),
+                registered.token_endpoint_auth_method.as_deref(),
                 &code_val,
                 &verifier,
-                &redirect_uri,
+                &redirect_uri_task,
+                Some(&canonical_resource),
             )
             .await;
 
@@ -2349,27 +2688,77 @@ impl McpGateway {
                         let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
                         now_ms.saturating_add(secs.saturating_mul(1000))
                     });
-                    gw.store_oauth_token(
+                    gw.store_oauth_token_full(
                         &server_id_owned,
                         &resp.access_token,
                         resp.refresh_token.as_deref(),
                         expires_at_ms,
+                        Some(&token_endpoint),
+                        Some(&registered.client_id),
+                        registered.client_secret.as_deref(),
+                        registered.token_endpoint_auth_method.as_deref(),
+                        Some(&canonical_resource),
                     )?;
-                    let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><body style=\"font-family:system-ui;padding:32px;text-align:center\"><h2>Connected to Fabushi</h2><p>Authorization succeeded. You may close this tab and return to Fabushi.</p></body></html>";
-                    let _ = stream.write_all(html.as_bytes()).await;
+                    if let Some(mut stream) = active_stream {
+                        let html = build_oauth_callback_html(
+                            200,
+                            "已连接到 Fabushi · Connected",
+                            "授权已完成，您可以关闭此浏览器标签页并返回 Fabushi。",
+                            true,
+                        );
+                        let _ = stream.write_all(html.as_bytes()).await;
+                    }
                     Ok(resp)
                 }
                 Err(err) => {
-                    let html = format!(
-                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><body style=\"font-family:system-ui;padding:32px\"><h2>Token exchange failed</h2><p>{}</p></body></html>",
-                        gw.redact_secrets(&err.to_string())
-                    );
-                    let _ = stream.write_all(html.as_bytes()).await;
+                    if let Some(mut stream) = active_stream {
+                        let html = build_oauth_callback_html(
+                            500,
+                            "Token Exchange Failed",
+                            &gw.redact_secrets(&err.to_string()),
+                            false,
+                        );
+                        let _ = stream.write_all(html.as_bytes()).await;
+                    }
                     Err(err)
                 }
             }
         });
 
+        Ok(McpLoopbackOAuthSession {
+            authorize_url,
+            redirect_uri,
+            cancel_tx,
+            manual_callback_tx,
+            result_handle,
+        })
+    }
+
+    /// Backward-compatible wrapper around [`Self::start_loopback_oauth_session`].
+    pub async fn start_loopback_oauth_flow(
+        self: &Arc<Self>,
+        server_id: &str,
+        mcp_url: &str,
+        www_authenticate: Option<&str>,
+    ) -> RuntimeResult<(String, tokio::task::JoinHandle<RuntimeResult<McpOAuthTokenResponse>>)> {
+        let session = self
+            .start_loopback_oauth_session(server_id, mcp_url, www_authenticate, None)
+            .await?;
+        let authorize_url = session.authorize_url;
+        let _cancel = session.cancel_tx;
+        let _manual = session.manual_callback_tx;
+        // Keep channels alive until the task completes so the loop does not observe dropped senders.
+        let handle = tokio::spawn(async move {
+            let res = session.result_handle.await;
+            drop(_cancel);
+            drop(_manual);
+            match res {
+                Ok(inner) => inner,
+                Err(join_err) => Err(OpenBotRuntimeError::Execution(format!(
+                    "OAuth callback task error: {join_err}"
+                ))),
+            }
+        });
         Ok((authorize_url, handle))
     }
 
@@ -2489,7 +2878,7 @@ impl McpGateway {
             .iter()
             .any(|p| p.key.eq_ignore_ascii_case("authorization"));
         if !has_auth_header {
-            if let Some(token) = self.oauth_access_token(&server.id) {
+            if let Some(token) = self.oauth_access_token_fresh(&server.id).await {
                 headers.push(McpKeyValue {
                     key: "Authorization".to_string(),
                     value: if token.to_ascii_lowercase().starts_with("bearer ") {
@@ -2799,22 +3188,78 @@ pub async fn probe_http_mcp_endpoint(
     }
 }
 
-fn parse_www_authenticate_resource_metadata(header: &str) -> Option<String> {
-    let lower = header.to_ascii_lowercase();
-    let idx = lower.find("resource_metadata=")?;
-    let rest = &header[idx + "resource_metadata=".len()..];
-    if let Some(quoted) = rest.strip_prefix('"') {
-        let end = quoted.find('"')?;
-        Some(quoted[..end].to_string())
-    } else {
-        let end = rest.find(|c: char| c == ',' || c.is_whitespace()).unwrap_or(rest.len());
-        let val = rest[..end].trim();
-        (!val.is_empty()).then(|| val.to_string())
-    }
+fn html_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
-/// Discovers OAuth 2.0 endpoints for a live MCP server using RFC 9728 (`oauth-protected-resource`)
-/// and RFC 8414 (`oauth-authorization-server` / `openid-configuration`).
+fn build_oauth_callback_html(status: u16, heading: &str, body: &str, success: bool) -> String {
+    let status_line = match status {
+        200 => "200 OK",
+        400 => "400 Bad Request",
+        _ => "500 Internal Server Error",
+    };
+    let accent = if success { "#22c55e" } else { "#ef4444" };
+    let glyph = if success { "✓" } else { "✕" };
+    let h = html_escape(heading);
+    let b = html_escape(body);
+    let doc = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{h}</title>\
+        <style>body{{margin:0;min-height:100vh;display:grid;place-items:center;\
+        background:#0d0d10;color:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;}}\
+        .card{{width:min(420px,90vw);padding:32px;border-radius:16px;background:#18181b;\
+        border:1px solid rgba(255,255,255,.1);text-align:center;box-shadow:0 24px 64px rgba(0,0,0,.45);}}\
+        .badge{{width:48px;height:48px;margin:0 auto 16px;border-radius:999px;display:grid;\
+        place-items:center;font-size:22px;font-weight:700;background:{accent}22;color:{accent};\
+        border:1px solid {accent}55;}}h2{{margin:0 0 8px;font-size:18px;font-weight:600;}}\
+        p{{margin:0;font-size:13.5px;line-height:1.6;color:#a1a1aa;}}</style></head>\
+        <body><div class=\"card\"><div class=\"badge\">{glyph}</div><h2>{h}</h2><p>{b}</p></div></body></html>"
+    );
+    format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{doc}",
+        doc.len()
+    )
+}
+
+fn parse_www_authenticate_param(header: &str, key: &str) -> Option<String> {
+    let lower = header.to_ascii_lowercase();
+    let needle = format!("{}=", key.to_ascii_lowercase());
+    let mut search_start = 0usize;
+    while let Some(rel_idx) = lower[search_start..].find(&needle) {
+        let idx = search_start + rel_idx;
+        let boundary_ok = idx == 0
+            || matches!(
+                header.as_bytes()[idx - 1],
+                b' ' | b',' | b'\t'
+            );
+        search_start = idx + needle.len();
+        if !boundary_ok {
+            continue;
+        }
+        let rest = &header[search_start..];
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let end = quoted.find('"')?;
+            let val = quoted[..end].trim();
+            return (!val.is_empty()).then(|| val.to_string());
+        } else {
+            let end = rest
+                .find(|c: char| c == ',' || c.is_whitespace())
+                .unwrap_or(rest.len());
+            let val = rest[..end].trim();
+            return (!val.is_empty()).then(|| val.to_string());
+        }
+    }
+    None
+}
+
+/// Discovers OAuth 2.1 endpoints for a live MCP server using:
+/// 1. Live unauthenticated 401 `WWW-Authenticate` probe (when not already supplied)
+/// 2. RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource/...`)
+/// 3. RFC 8414 §3 Authorization Server Metadata (including path-bearing issuers such as
+///    `https://access.stripe.com/mcp` and `https://auth.atlassian.com/<tenant>`) and OIDC fallback.
 pub async fn discover_mcp_oauth(
     http_client: &reqwest::Client,
     mcp_url: &str,
@@ -2825,35 +3270,85 @@ pub async fn discover_mcp_oauth(
     })?;
     let origin = parsed.origin().ascii_serialization();
 
+    // 0. If caller did not pass a WWW-Authenticate challenge, perform a fast unauthenticated
+    // MCP `initialize` probe so servers that return a custom `resource_metadata` URL or narrow
+    // `scope` (e.g. Linear, Notion, Atlassian, Stripe, Todoist) are discovered accurately.
+    let probed_www_auth: Option<String> = if www_authenticate.is_some() {
+        www_authenticate.map(str::to_string)
+    } else {
+        let init_body = frame_jsonrpc_request(
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "fabushi-openbot",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }),
+        );
+        match http_client
+            .post(mcp_url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .json(&init_body)
+            .send()
+            .await
+        {
+            Ok(resp) => resp
+                .headers()
+                .get("www-authenticate")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+            Err(_) => None,
+        }
+    };
+
+    let www_authenticate_scope = probed_www_auth
+        .as_deref()
+        .and_then(|hdr| parse_www_authenticate_param(hdr, "scope"));
+
     // 1. Try RFC 9728 Protected Resource Metadata
     let mut prm_candidates: Vec<String> = Vec::new();
-    if let Some(hdr) = www_authenticate {
-        if let Some(rm) = parse_www_authenticate_resource_metadata(hdr) {
+    if let Some(hdr) = probed_www_auth.as_deref() {
+        if let Some(rm) = parse_www_authenticate_param(hdr, "resource_metadata") {
             prm_candidates.push(rm);
         }
     }
     let path_suffix = parsed.path().trim_matches('/');
     if !path_suffix.is_empty() {
-        prm_candidates.push(format!("{origin}/.well-known/oauth-protected-resource/{path_suffix}"));
+        prm_candidates.push(format!(
+            "{origin}/.well-known/oauth-protected-resource/{path_suffix}"
+        ));
     }
     prm_candidates.push(format!("{origin}/.well-known/oauth-protected-resource"));
 
-    let mut auth_server_origin = origin.clone();
-    let mut scopes_supported: Vec<String> = Vec::new();
+    let mut auth_server_url = origin.clone();
+    let mut canonical_resource = mcp_url.to_string();
+    let mut prm_scopes: Vec<String> = Vec::new();
     for prm_url in prm_candidates {
         if let Ok(resp) = http_client.get(&prm_url).send().await {
             if resp.status().is_success() {
                 if let Ok(val) = resp.json::<JsonValue>().await {
+                    if let Some(res) = val
+                        .get("resource")
+                        .and_then(JsonValue::as_str)
+                        .map(str::trim)
+                        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                    {
+                        canonical_resource = res.to_string();
+                    }
                     if let Some(first_as) = val
                         .get("authorization_servers")
                         .and_then(JsonValue::as_array)
                         .and_then(|arr| arr.first())
                         .and_then(JsonValue::as_str)
                     {
-                        auth_server_origin = first_as.trim_end_matches('/').to_string();
+                        auth_server_url = first_as.trim_end_matches('/').to_string();
                     }
                     if let Some(scopes) = val.get("scopes_supported").and_then(JsonValue::as_array) {
-                        scopes_supported = scopes
+                        prm_scopes = scopes
                             .iter()
                             .filter_map(JsonValue::as_str)
                             .map(str::to_string)
@@ -2865,11 +3360,34 @@ pub async fn discover_mcp_oauth(
         }
     }
 
-    // 2. Try RFC 8414 Authorization Server Metadata (and OpenID Configuration fallback)
-    let as_candidates = [
-        format!("{auth_server_origin}/.well-known/oauth-authorization-server"),
-        format!("{auth_server_origin}/.well-known/openid-configuration"),
-    ];
+    // 2. Try RFC 8414 §3 Authorization Server Metadata (inserting `.well-known` before path
+    // for path-bearing issuers like `https://access.stripe.com/mcp` and `https://auth.atlassian.com/<id>`),
+    // plus OpenID Configuration fallbacks.
+    let mut as_candidates: Vec<String> = Vec::new();
+    if let Ok(as_parsed) = Url::parse(&auth_server_url) {
+        let as_origin = as_parsed.origin().ascii_serialization();
+        let as_path = as_parsed.path().trim_end_matches('/');
+        if !as_path.is_empty() && as_path != "/" {
+            as_candidates.push(format!(
+                "{as_origin}/.well-known/oauth-authorization-server{as_path}"
+            ));
+            as_candidates.push(format!(
+                "{as_origin}/.well-known/openid-configuration{as_path}"
+            ));
+            as_candidates.push(format!("{auth_server_url}/.well-known/openid-configuration"));
+            as_candidates.push(format!(
+                "{auth_server_url}/.well-known/oauth-authorization-server"
+            ));
+        }
+        as_candidates.push(format!("{as_origin}/.well-known/oauth-authorization-server"));
+        as_candidates.push(format!("{as_origin}/.well-known/openid-configuration"));
+    } else {
+        as_candidates.push(format!(
+            "{auth_server_url}/.well-known/oauth-authorization-server"
+        ));
+        as_candidates.push(format!("{auth_server_url}/.well-known/openid-configuration"));
+    }
+
     for as_url in as_candidates {
         if let Ok(resp) = http_client.get(&as_url).send().await {
             if resp.status().is_success() {
@@ -2888,23 +3406,31 @@ pub async fn discover_mcp_oauth(
                             .get("registration_endpoint")
                             .and_then(JsonValue::as_str)
                             .map(str::to_string);
-                        if scopes_supported.is_empty() {
-                            if let Some(sc) = val.get("scopes_supported").and_then(JsonValue::as_array)
-                            {
-                                scopes_supported = sc
-                                    .iter()
+                        let client_id_metadata_document_supported = val
+                            .get("client_id_metadata_document_supported")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false);
+                        let token_endpoint_auth_methods_supported = val
+                            .get("token_endpoint_auth_methods_supported")
+                            .and_then(JsonValue::as_array)
+                            .map(|arr| {
+                                arr.iter()
                                     .filter_map(JsonValue::as_str)
                                     .map(str::to_string)
-                                    .collect();
-                            }
-                        }
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
                         return Ok(McpOAuthDiscovery {
                             resource_url: mcp_url.to_string(),
-                            authorization_server: auth_server_origin,
+                            canonical_resource,
+                            authorization_server: auth_server_url,
                             authorization_endpoint,
                             token_endpoint,
                             registration_endpoint,
-                            scopes_supported,
+                            scopes_supported: prm_scopes,
+                            www_authenticate_scope,
+                            client_id_metadata_document_supported,
+                            token_endpoint_auth_methods_supported,
                         });
                     }
                 }
@@ -2913,53 +3439,159 @@ pub async fn discover_mcp_oauth(
     }
 
     Err(OpenBotRuntimeError::Unauthorized(format!(
-        "Could not discover OAuth 2.0 metadata for '{mcp_url}'. You may paste a Bearer token directly."
+        "Could not discover OAuth 2.1 metadata for '{mcp_url}'. You may paste a Bearer token directly."
     )))
 }
 
-/// Performs RFC 7591 OAuth 2.0 Dynamic Client Registration against an MCP authorization server.
+/// Performs RFC 7591 OAuth 2.0 Dynamic Client Registration against an MCP authorization server,
+/// returning both `client_id` and any server-issued `client_secret` / auth method.
+pub async fn register_mcp_oauth_client_full(
+    http_client: &reqwest::Client,
+    registration_endpoint: &str,
+    redirect_uri: &str,
+    supported_auth_methods: &[String],
+) -> RuntimeResult<McpOAuthRegisteredClient> {
+    let prefer_none = supported_auth_methods.is_empty()
+        || supported_auth_methods.iter().any(|m| m == "none");
+    let preferred_method = if prefer_none {
+        "none"
+    } else if supported_auth_methods
+        .iter()
+        .any(|m| m == "client_secret_post")
+    {
+        "client_secret_post"
+    } else {
+        "client_secret_basic"
+    };
+
+    let mut attempts = vec![Some(preferred_method)];
+    if preferred_method == "none" {
+        attempts.push(Some("client_secret_post"));
+    }
+
+    let mut last_err: Option<OpenBotRuntimeError> = None;
+    for auth_method in attempts {
+        let mut body = json!({
+            "client_name": "Fabushi",
+            "client_uri": "https://api.ombhrum.com",
+            "redirect_uris": [redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "application_type": "native",
+        });
+        if let Some(m) = auth_method {
+            body["token_endpoint_auth_method"] = JsonValue::String(m.to_string());
+        }
+        let resp = http_client
+            .post(registration_endpoint)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                OpenBotRuntimeError::Http(format!("OAuth client registration failed: {e}"))
+            })?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            last_err = Some(OpenBotRuntimeError::Unauthorized(format!(
+                "OAuth dynamic registration returned HTTP {}: {}",
+                status.as_u16(),
+                redact_secrets(text.trim())
+            )));
+            continue;
+        }
+        let val: JsonValue = serde_json::from_str(&text).map_err(|e| {
+            OpenBotRuntimeError::Execution(format!("Invalid OAuth registration JSON: {e}"))
+        })?;
+        let client_id = val
+            .get("client_id")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                OpenBotRuntimeError::Execution(
+                    "OAuth registration response missing client_id.".to_string(),
+                )
+            })?;
+        let client_secret = val
+            .get("client_secret")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string)
+            .filter(|s| !s.trim().is_empty());
+        let token_endpoint_auth_method = val
+            .get("token_endpoint_auth_method")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string)
+            .or_else(|| auth_method.map(str::to_string));
+        return Ok(McpOAuthRegisteredClient {
+            client_id,
+            client_secret,
+            token_endpoint_auth_method,
+        });
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        OpenBotRuntimeError::Unauthorized("OAuth dynamic registration failed.".to_string())
+    }))
+}
+
+/// Backward-compatible RFC 7591 client registration returning only `client_id`.
 pub async fn register_mcp_oauth_client(
     http_client: &reqwest::Client,
     registration_endpoint: &str,
     redirect_uri: &str,
 ) -> RuntimeResult<String> {
-    let body = json!({
-        "client_name": "Fabushi OpenBot",
-        "redirect_uris": [redirect_uri],
-        "grant_types": ["authorization_code", "refresh_token"],
-        "response_types": ["code"],
-        "token_endpoint_auth_method": "none"
-    });
-    let resp = http_client
-        .post(registration_endpoint)
-        .json(&body)
-        .send()
+    register_mcp_oauth_client_full(http_client, registration_endpoint, redirect_uri, &[])
         .await
-        .map_err(|e| OpenBotRuntimeError::Http(format!("OAuth client registration failed: {e}")))?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(OpenBotRuntimeError::Unauthorized(format!(
-            "OAuth dynamic registration returned HTTP {}: {}",
-            status.as_u16(),
-            text.trim()
-        )));
-    }
-    let val: JsonValue = serde_json::from_str(&text).map_err(|e| {
-        OpenBotRuntimeError::Execution(format!("Invalid OAuth registration JSON: {e}"))
-    })?;
-    val.get("client_id")
-        .and_then(JsonValue::as_str)
-        .map(str::to_string)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            OpenBotRuntimeError::Execution(
-                "OAuth registration response missing client_id.".to_string(),
-            )
-        })
+        .map(|c| c.client_id)
 }
 
-/// Exchanges an OAuth 2.0 authorization code + PKCE `code_verifier` for a live access token.
+/// Exchanges an OAuth 2.1 authorization code + PKCE `code_verifier` (+ optional `client_secret`
+/// and RFC 8707 `resource`) for a live access token.
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_mcp_oauth_code_full(
+    http_client: &reqwest::Client,
+    token_endpoint: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    token_endpoint_auth_method: Option<&str>,
+    code: &str,
+    code_verifier: &str,
+    redirect_uri: &str,
+    resource: Option<&str>,
+) -> RuntimeResult<McpOAuthTokenResponse> {
+    let mut form: Vec<(&str, String)> = vec![
+        ("grant_type", "authorization_code".to_string()),
+        ("code", code.to_string()),
+        ("code_verifier", code_verifier.to_string()),
+        ("redirect_uri", redirect_uri.to_string()),
+    ];
+    if let Some(res) = resource.map(str::trim).filter(|s| !s.is_empty()) {
+        form.push(("resource", res.to_string()));
+    }
+    let use_basic = client_secret.is_some()
+        && token_endpoint_auth_method
+            .is_some_and(|m| m.eq_ignore_ascii_case("client_secret_basic"));
+    let mut req = http_client
+        .post(token_endpoint)
+        .header("Accept", "application/json");
+    if use_basic {
+        req = req.basic_auth(client_id, client_secret);
+    } else {
+        form.push(("client_id", client_id.to_string()));
+        if let Some(sec) = client_secret.filter(|s| !s.is_empty()) {
+            form.push(("client_secret", sec.to_string()));
+        }
+    }
+    let resp = req
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| OpenBotRuntimeError::Http(format!("OAuth token exchange failed: {e}")))?;
+    parse_oauth_token_http_response(resp).await
+}
+
+/// Backward-compatible OAuth code exchange helper.
 pub async fn exchange_mcp_oauth_code(
     http_client: &reqwest::Client,
     token_endpoint: &str,
@@ -2968,18 +3600,62 @@ pub async fn exchange_mcp_oauth_code(
     code_verifier: &str,
     redirect_uri: &str,
 ) -> RuntimeResult<McpOAuthTokenResponse> {
-    let resp = http_client
+    exchange_mcp_oauth_code_full(
+        http_client,
+        token_endpoint,
+        client_id,
+        None,
+        None,
+        code,
+        code_verifier,
+        redirect_uri,
+        None,
+    )
+    .await
+}
+
+/// Refreshes an expired MCP OAuth 2.1 access token using a persisted `refresh_token`.
+pub async fn refresh_mcp_oauth_token(
+    http_client: &reqwest::Client,
+    token_endpoint: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    token_endpoint_auth_method: Option<&str>,
+    refresh_token: &str,
+    resource: Option<&str>,
+) -> RuntimeResult<McpOAuthTokenResponse> {
+    let mut form: Vec<(&str, String)> = vec![
+        ("grant_type", "refresh_token".to_string()),
+        ("refresh_token", refresh_token.to_string()),
+    ];
+    if let Some(res) = resource.map(str::trim).filter(|s| !s.is_empty()) {
+        form.push(("resource", res.to_string()));
+    }
+    let use_basic = client_secret.is_some()
+        && token_endpoint_auth_method
+            .is_some_and(|m| m.eq_ignore_ascii_case("client_secret_basic"));
+    let mut req = http_client
         .post(token_endpoint)
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("client_id", client_id),
-            ("code", code),
-            ("code_verifier", code_verifier),
-            ("redirect_uri", redirect_uri),
-        ])
+        .header("Accept", "application/json");
+    if use_basic {
+        req = req.basic_auth(client_id, client_secret);
+    } else {
+        form.push(("client_id", client_id.to_string()));
+        if let Some(sec) = client_secret.filter(|s| !s.is_empty()) {
+            form.push(("client_secret", sec.to_string()));
+        }
+    }
+    let resp = req
+        .form(&form)
         .send()
         .await
-        .map_err(|e| OpenBotRuntimeError::Http(format!("OAuth token exchange failed: {e}")))?;
+        .map_err(|e| OpenBotRuntimeError::Http(format!("OAuth token refresh failed: {e}")))?;
+    parse_oauth_token_http_response(resp).await
+}
+
+async fn parse_oauth_token_http_response(
+    resp: reqwest::Response,
+) -> RuntimeResult<McpOAuthTokenResponse> {
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -3246,4 +3922,94 @@ mod tests {
         let parsed = parse_jsonrpc_response(sse).unwrap();
         assert_eq!(parsed["ok"], true);
     }
+
+    #[tokio::test]
+    async fn test_rfc8414_path_bearing_issuer_discovery_and_rfc8707_resource() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let base_srv = base.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let b = base_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let (status, extra_hdr, body) = if path == "/mcp" {
+                        (
+                            "401 Unauthorized",
+                            format!(
+                                "WWW-Authenticate: Bearer resource_metadata=\"{b}/.well-known/oauth-protected-resource/mcp\", scope=\"mcp:read mcp:write\"\r\n"
+                            ),
+                            r#"{"error":"unauthorized"}"#.to_string(),
+                        )
+                    } else if path == "/.well-known/oauth-protected-resource/mcp" {
+                        (
+                            "200 OK",
+                            String::new(),
+                            format!(
+                                r#"{{"resource":"{b}/mcp","authorization_servers":["{b}/tenant/v1"]}}"#
+                            ),
+                        )
+                    } else if path == "/.well-known/oauth-authorization-server/tenant/v1" {
+                        (
+                            "200 OK",
+                            String::new(),
+                            format!(
+                                r#"{{"issuer":"{b}/tenant/v1","authorization_endpoint":"{b}/tenant/v1/authorize","token_endpoint":"{b}/tenant/v1/token","registration_endpoint":"{b}/tenant/v1/register","client_id_metadata_document_supported":true,"token_endpoint_auth_methods_supported":["none","client_secret_post"]}}"#
+                            ),
+                        )
+                    } else {
+                        ("404 Not Found", String::new(), "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let http = reqwest::Client::new();
+        let disc = discover_mcp_oauth(&http, &format!("{base}/mcp"), None)
+            .await
+            .expect("path-bearing RFC 8414 §3 discovery must succeed");
+        assert_eq!(disc.authorization_endpoint, format!("{base}/tenant/v1/authorize"));
+        assert_eq!(disc.token_endpoint, format!("{base}/tenant/v1/token"));
+        assert_eq!(
+            disc.registration_endpoint.as_deref(),
+            Some(format!("{base}/tenant/v1/register").as_str())
+        );
+        assert_eq!(disc.canonical_resource, format!("{base}/mcp"));
+        assert_eq!(disc.www_authenticate_scope.as_deref(), Some("mcp:read mcp:write"));
+        assert!(disc.client_id_metadata_document_supported);
+
+        let (dir, db) = test_db_and_dir();
+        let gw = McpGateway::open(db, dir.path()).unwrap();
+        let (auth_url, _pkce) = gw
+            .build_oauth_authorize_url_with_resource(
+                "srv-rfc8707",
+                &disc.authorization_endpoint,
+                "https://fabushi.example/oauth/mcp-client.json",
+                "http://127.0.0.1:28417/mcp-auth",
+                disc.www_authenticate_scope.as_deref(),
+                Some(disc.canonical_resource.as_str()),
+            )
+            .unwrap();
+        assert!(auth_url.contains("resource="));
+        assert!(auth_url.contains("code_challenge_method=S256"));
+    }
 }
+

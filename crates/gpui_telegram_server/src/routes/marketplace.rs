@@ -17,27 +17,32 @@ use std::time::Duration;
 
 use axum::{
     body::Bytes,
-    extract::{Path, Query, State},
-    http::StatusCode,
-    response::{IntoResponse, Json, Response},
+    extract::{Path, Query, RawQuery, State},
+    http::{HeaderMap, StatusCode},
+    response::{Html, IntoResponse, Json, Redirect, Response},
 };
 use chrono::Utc;
 use gpui_telegram_agent::{McpRegistry, McpToolDefinition, McpToolHandler, ToolRiskLevel};
 use gpui_telegram_proto::marketplace::{
     CallMarketplaceToolRequest, CallMarketplaceToolResponse, ConnectMarketplaceAppRequest,
-    ConnectMarketplaceAppResponse, MarketplaceCatalogResponse, MarketplaceConnectionDto,
-    MarketplaceEnvPairDto, MarketplaceInstallResponse, MarketplaceToolSchemaDto,
-    PublishMarketplaceAppRequest,
+    ConnectMarketplaceAppResponse, ConnectorOAuthAttemptStatusResponse, MarketplaceCatalogResponse,
+    MarketplaceConnectionDto, MarketplaceEnvPairDto, MarketplaceInstallResponse,
+    MarketplaceOAuthConfigResponse, MarketplaceToolSchemaDto, PublishMarketplaceAppRequest,
+    StartConnectorOAuthRequest, StartConnectorOAuthResponse,
 };
 use openbot_runtime::{
-    McpDiscoveredTool, call_http_mcp_endpoint_jsonrpc, execute_native_connector_tool,
-    probe_http_mcp_endpoint, verify_native_connector,
+    MCP_OAUTH_PREFERRED_PORT, MCP_OAUTH_REDIRECT_PATH, McpDiscoveredTool,
+    build_discord_oauth_authorize_url, build_slack_oauth_authorize_url, build_telegram_link_url,
+    call_http_mcp_endpoint_jsonrpc, execute_native_connector_tool, native_connector_tools,
+    probe_http_mcp_endpoint, resolve_github_app_config, verify_native_connector,
 };
 use openbot_storage::{McpKeyValue, redact_secrets};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 use crate::db::ServerDatabase;
 use crate::db::marketplace_store::{HydratedMarketplaceConnection, StoredConnectorSecret};
+use crate::routes::mcp_oauth::resolve_public_base_url;
 use crate::routes::{err_resp, map_telegram_err};
 use crate::server::{AppState, AuthBearer};
 
@@ -1146,3 +1151,1128 @@ pub async fn marketplace_skill_install(
         Err(err) => map_telegram_err(err),
     }
 }
+
+// ============================================================================
+// 1:1 OpenBot OAuth Broker, CIMD Document & Hosted Connector Redirect Flow
+// ============================================================================
+
+const OAUTH_ATTEMPT_TTL_MS: i64 = 15 * 60 * 1000;
+
+#[derive(Debug, Clone)]
+pub struct PendingConnectorOAuthAttempt {
+    pub attempt_id: String,
+    pub user_id: gpui_telegram_core::UserId,
+    pub connector_id: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub redirect_uri: String,
+    pub return_url: Option<String>,
+    pub pair_code: Option<String>,
+    pub bot_username: Option<String>,
+    pub status: String,
+    pub connection: Option<MarketplaceConnectionDto>,
+    pub install_count: Option<u64>,
+    pub error: Option<String>,
+    pub expires_at_ms: i64,
+}
+
+#[derive(Debug, Default)]
+pub struct MarketplaceOAuthBroker {
+    attempts: RwLock<HashMap<String, PendingConnectorOAuthAttempt>>,
+}
+
+impl MarketplaceOAuthBroker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&self, attempt: PendingConnectorOAuthAttempt) {
+        let now_ms = Utc::now().timestamp_millis();
+        if let Ok(mut guard) = self.attempts.write() {
+            guard.retain(|_, v| v.expires_at_ms > now_ms - 60_000);
+            guard.insert(attempt.attempt_id.clone(), attempt);
+        }
+    }
+
+    pub fn get(&self, attempt_id: &str) -> Option<PendingConnectorOAuthAttempt> {
+        let guard = self.attempts.read().ok()?;
+        guard.get(attempt_id).cloned()
+    }
+
+    pub fn mark_connected(
+        &self,
+        attempt_id: &str,
+        connection: MarketplaceConnectionDto,
+        install_count: u64,
+    ) {
+        if let Ok(mut guard) = self.attempts.write() {
+            if let Some(entry) = guard.get_mut(attempt_id) {
+                entry.status = "connected".to_string();
+                entry.connection = Some(connection);
+                entry.install_count = Some(install_count);
+                entry.error = None;
+            }
+        }
+    }
+
+    pub fn mark_error(&self, attempt_id: &str, error: String) {
+        if let Ok(mut guard) = self.attempts.write() {
+            if let Some(entry) = guard.get_mut(attempt_id) {
+                entry.status = "error".to_string();
+                entry.error = Some(error);
+            }
+        }
+    }
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn sanitize_loopback_return_url(raw: Option<&str>) -> Option<String> {
+    let url_str = raw?.trim();
+    let parsed = url::Url::parse(url_str).ok()?;
+    if parsed.scheme() != "http" {
+        return None;
+    }
+    match parsed.host_str() {
+        Some("127.0.0.1") | Some("localhost") => Some(parsed.to_string()),
+        _ => None,
+    }
+}
+
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn render_oauth_result_html(title: &str, subtitle: &str, is_ok: bool) -> Html<String> {
+    let badge_bg = if is_ok { "#10b981" } else { "#ef4444" };
+    let badge_glyph = if is_ok { "✓" } else { "!" };
+    let t = html_escape(title);
+    let s = html_escape(subtitle);
+    Html(format!(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{t} — Fabushi</title>
+  <style>
+    body {{
+      margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      background: #0b0d12; color: #f3f4f6;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
+    }}
+    .card {{
+      width: min(440px, 90vw); padding: 32px 28px; border-radius: 16px;
+      background: #141821; border: 1px solid #262c3a; text-align: center;
+      box-shadow: 0 24px 60px rgba(0,0,0,0.45);
+    }}
+    .badge {{
+      width: 52px; height: 52px; margin: 0 auto 18px; border-radius: 50%;
+      background: {badge_bg}; color: #fff; font-size: 26px; font-weight: 700;
+      display: flex; align-items: center; justify-content: center;
+    }}
+    h1 {{ margin: 0 0 10px; font-size: 20px; font-weight: 600; }}
+    p {{ margin: 0; font-size: 14px; line-height: 1.6; color: #9ca3af; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">{badge_glyph}</div>
+    <h1>{t}</h1>
+    <p>{s}</p>
+  </div>
+</body>
+</html>"#
+    ))
+}
+
+/// `GET /oauth/mcp-client.json` — serves the OAuth 2.1 Client ID Metadata Document (CIMD)
+/// for Fabushi desktop MCP OAuth (`draft-ietf-oauth-client-id-metadata-document-00`), matching
+/// OpenBot's `https://openbot.run/oauth/mcp-client.json`.
+pub async fn marketplace_mcp_client_metadata(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let base_url = resolve_public_base_url(&headers, &state);
+    let client_id = non_empty_env("MCP_CLIENT_METADATA_URL")
+        .unwrap_or_else(|| format!("{base_url}/oauth/mcp-client.json"));
+    let loopback_uri = format!("http://127.0.0.1:{MCP_OAUTH_PREFERRED_PORT}{MCP_OAUTH_REDIRECT_PATH}");
+    let relay_uri = format!("{base_url}/oauth/mcp-callback");
+    (
+        StatusCode::OK,
+        [(axum::http::header::CACHE_CONTROL, "public, max-age=3600")],
+        Json(json!({
+            "client_id": client_id,
+            "client_name": "Fabushi",
+            "client_uri": base_url,
+            "redirect_uris": [loopback_uri, relay_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+            "application_type": "native"
+        })),
+    )
+        .into_response()
+}
+
+/// `GET /oauth/mcp-callback` — relays browser OAuth callbacks to the local desktop loopback listener
+/// (`http://127.0.0.1:28417/mcp-auth`) so HTTPS-only redirect URIs seamlessly complete local sign-in.
+pub async fn marketplace_mcp_oauth_callback_relay(RawQuery(raw_query): RawQuery) -> Response {
+    let loopback = format!("http://127.0.0.1:{MCP_OAUTH_PREFERRED_PORT}{MCP_OAUTH_REDIRECT_PATH}");
+    if let Some(q) = raw_query.filter(|s| !s.trim().is_empty()) {
+        return Redirect::temporary(&format!("{loopback}?{q}")).into_response();
+    }
+    (
+        StatusCode::OK,
+        render_oauth_result_html(
+            "授权已返回",
+            "如果桌面客户端未自动接管，请返回 Fabushi 继续操作。",
+            true,
+        ),
+    )
+        .into_response()
+}
+
+/// `GET /api/v1/marketplace/oauth/config` — exposes live OAuth/Device-Flow capabilities configured
+/// on this server so the desktop Marketplace knows which 1-click browser redirects are ready.
+pub async fn marketplace_oauth_config_get(
+    _auth: AuthBearer,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let (github_client_id, github_app_slug) = resolve_github_app_config();
+    let slack_oauth_enabled =
+        non_empty_env("SLACK_CLIENT_ID").is_some() && non_empty_env("SLACK_CLIENT_SECRET").is_some();
+    let discord_oauth_enabled = non_empty_env("DISCORD_CLIENT_ID").is_some()
+        && non_empty_env("DISCORD_CLIENT_SECRET").is_some();
+    let telegram_bot_username = if non_empty_env("TELEGRAM_CONNECTOR_BOT_TOKEN").is_some() {
+        non_empty_env("TELEGRAM_CONNECTOR_BOT_USERNAME")
+            .map(|u| u.trim_start_matches('@').to_string())
+            .filter(|u| !u.is_empty())
+    } else {
+        None
+    };
+    let public_base_url = resolve_public_base_url(&headers, &state);
+    let mcp_client_metadata_url = non_empty_env("MCP_CLIENT_METADATA_URL").or_else(|| {
+        public_base_url
+            .starts_with("https://")
+            .then(|| format!("{public_base_url}/oauth/mcp-client.json"))
+    });
+
+    (
+        StatusCode::OK,
+        Json(MarketplaceOAuthConfigResponse {
+            github_client_id,
+            github_app_slug,
+            slack_oauth_enabled,
+            discord_oauth_enabled,
+            telegram_bot_username,
+            mcp_client_metadata_url,
+            public_base_url,
+        }),
+    )
+        .into_response()
+}
+
+/// `POST /api/v1/marketplace/oauth/{connector}/start` — initiates a real browser OAuth redirect
+/// (Slack / Discord) or deep-link pairing (Telegram) and returns an `attemptId` for live polling.
+pub async fn marketplace_connector_oauth_start(
+    auth: AuthBearer,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Path(connector): Path<String>,
+    body: Bytes,
+) -> Response {
+    let req: StartConnectorOAuthRequest = if body.is_empty() {
+        StartConnectorOAuthRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_json",
+                    &format!("Malformed connector OAuth start payload: {e}"),
+                );
+            }
+        }
+    };
+
+    let cid = connector.trim().to_ascii_lowercase();
+    let public_base_url = resolve_public_base_url(&headers, &state);
+    let return_url = sanitize_loopback_return_url(req.return_url.as_deref());
+    let attempt_id = uuid::Uuid::new_v4().simple().to_string();
+    let expires_at_ms = Utc::now().timestamp_millis() + OAUTH_ATTEMPT_TTL_MS;
+    let expires_in_secs = (OAUTH_ATTEMPT_TTL_MS / 1000) as u64;
+
+    match cid.as_str() {
+        "slack" => {
+            let custom_pair = match (
+                req.custom_client_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                req.custom_client_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                (Some(id), Some(sec)) => Some((id.to_string(), sec.to_string())),
+                _ => None,
+            };
+            let Some((client_id, client_secret)) = custom_pair.or_else(|| {
+                Some((
+                    non_empty_env("SLACK_CLIENT_ID")?,
+                    non_empty_env("SLACK_CLIENT_SECRET")?,
+                ))
+            }) else {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "slack_oauth_not_configured",
+                    "服务端尚未配置 SLACK_CLIENT_ID / SLACK_CLIENT_SECRET，请在向导中通过官方 Manifest 创建应用或填写自定义 Client ID / Secret。",
+                );
+            };
+            let redirect_uri = format!("{public_base_url}/api/v1/marketplace/oauth/slack/callback");
+            let authorize_url =
+                build_slack_oauth_authorize_url(&client_id, &redirect_uri, &attempt_id);
+            state
+                .marketplace_oauth_broker
+                .insert(PendingConnectorOAuthAttempt {
+                    attempt_id: attempt_id.clone(),
+                    user_id: auth.user_id,
+                    connector_id: "slack".into(),
+                    client_id,
+                    client_secret,
+                    redirect_uri,
+                    return_url,
+                    pair_code: None,
+                    bot_username: None,
+                    status: "pending".into(),
+                    connection: None,
+                    install_count: None,
+                    error: None,
+                    expires_at_ms,
+                });
+            (
+                StatusCode::OK,
+                Json(StartConnectorOAuthResponse {
+                    attempt_id,
+                    connector_id: "slack".into(),
+                    authorize_url,
+                    expires_in_secs,
+                    bot_username: None,
+                    pair_code: None,
+                }),
+            )
+                .into_response()
+        }
+        "discord" => {
+            let custom_pair = match (
+                req.custom_client_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                req.custom_client_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                (Some(id), Some(sec)) => Some((id.to_string(), sec.to_string())),
+                _ => None,
+            };
+            let Some((client_id, client_secret)) = custom_pair.or_else(|| {
+                Some((
+                    non_empty_env("DISCORD_CLIENT_ID")?,
+                    non_empty_env("DISCORD_CLIENT_SECRET")?,
+                ))
+            }) else {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "discord_oauth_not_configured",
+                    "服务端尚未配置 DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET，请在向导中填写自定义 Discord Application 凭据或 Bot Token。",
+                );
+            };
+            let redirect_uri =
+                format!("{public_base_url}/api/v1/marketplace/oauth/discord/callback");
+            let authorize_url =
+                build_discord_oauth_authorize_url(&client_id, &redirect_uri, &attempt_id);
+            state
+                .marketplace_oauth_broker
+                .insert(PendingConnectorOAuthAttempt {
+                    attempt_id: attempt_id.clone(),
+                    user_id: auth.user_id,
+                    connector_id: "discord".into(),
+                    client_id,
+                    client_secret,
+                    redirect_uri,
+                    return_url,
+                    pair_code: None,
+                    bot_username: None,
+                    status: "pending".into(),
+                    connection: None,
+                    install_count: None,
+                    error: None,
+                    expires_at_ms,
+                });
+            (
+                StatusCode::OK,
+                Json(StartConnectorOAuthResponse {
+                    attempt_id,
+                    connector_id: "discord".into(),
+                    authorize_url,
+                    expires_in_secs,
+                    bot_username: None,
+                    pair_code: None,
+                }),
+            )
+                .into_response()
+        }
+        "telegram" => {
+            let Some(bot_token) = non_empty_env("TELEGRAM_CONNECTOR_BOT_TOKEN") else {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "telegram_bot_not_configured",
+                    "服务端尚未配置托管 Telegram Bot（TELEGRAM_CONNECTOR_BOT_TOKEN / TELEGRAM_CONNECTOR_BOT_USERNAME），可使用自定义 @BotFather Token 连接。",
+                );
+            };
+            let Some(bot_username) = non_empty_env("TELEGRAM_CONNECTOR_BOT_USERNAME")
+                .map(|u| u.trim_start_matches('@').to_string())
+                .filter(|u| !u.is_empty())
+            else {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "telegram_bot_not_configured",
+                    "服务端缺少 TELEGRAM_CONNECTOR_BOT_USERNAME 配置。",
+                );
+            };
+            let pair_code = format!("fb_{}", &attempt_id[..12]);
+            let is_group = req
+                .place
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case("group"));
+            let authorize_url = build_telegram_link_url(&bot_username, &pair_code, is_group);
+            state
+                .marketplace_oauth_broker
+                .insert(PendingConnectorOAuthAttempt {
+                    attempt_id: attempt_id.clone(),
+                    user_id: auth.user_id,
+                    connector_id: "telegram".into(),
+                    client_id: bot_username.clone(),
+                    client_secret: String::new(),
+                    redirect_uri: String::new(),
+                    return_url,
+                    pair_code: Some(pair_code.clone()),
+                    bot_username: Some(bot_username.clone()),
+                    status: "pending".into(),
+                    connection: None,
+                    install_count: None,
+                    error: None,
+                    expires_at_ms,
+                });
+
+            // Background poller watches Telegram `getUpdates` for `/start <pair_code>`
+            let bg_state = state.clone();
+            let bg_attempt_id = attempt_id.clone();
+            let bg_user_id = auth.user_id;
+            let bg_code = pair_code.clone();
+            let bg_bot_username = bot_username.clone();
+            tokio::spawn(async move {
+                let client = build_http_client();
+                let tg_base = non_empty_env("TELEGRAM_API_BASE")
+                    .unwrap_or_else(|| "https://api.telegram.org".to_string());
+                let tg_base = tg_base.trim_end_matches('/');
+                let mut offset: i64 = 0;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+                while tokio::time::Instant::now() < deadline {
+                    if let Some(att) = bg_state.marketplace_oauth_broker.get(&bg_attempt_id) {
+                        if att.status != "pending" {
+                            return;
+                        }
+                    } else {
+                        return;
+                    }
+                    let url = format!(
+                        "{tg_base}/bot{bot_token}/getUpdates?timeout=5&limit=25&offset={offset}"
+                    );
+                    if let Ok(resp) = client.get(&url).send().await {
+                        if let Ok(val) = resp.json::<Value>().await {
+                            if let Some(arr) = val.get("result").and_then(Value::as_array) {
+                                for upd in arr {
+                                    if let Some(uid) = upd.get("update_id").and_then(Value::as_i64) {
+                                        if uid >= offset {
+                                            offset = uid + 1;
+                                        }
+                                    }
+                                    let msg = upd.get("message").or_else(|| upd.get("channel_post"));
+                                    let Some(msg) = msg else { continue };
+                                    let text = msg.get("text").and_then(Value::as_str).unwrap_or("");
+                                    if !text.contains(&bg_code) {
+                                        continue;
+                                    }
+                                    let chat = msg.get("chat");
+                                    let chat_id = chat
+                                        .and_then(|c| c.get("id"))
+                                        .and_then(Value::as_i64)
+                                        .map(|i| i.to_string())
+                                        .unwrap_or_default();
+                                    let chat_title = chat
+                                        .and_then(|c| {
+                                            c.get("title")
+                                                .or_else(|| c.get("username"))
+                                                .or_else(|| c.get("first_name"))
+                                                .and_then(Value::as_str)
+                                        })
+                                        .unwrap_or(&bg_bot_username)
+                                        .to_string();
+                                    let mut meta = BTreeMap::new();
+                                    meta.insert("connector_id".into(), "telegram".into());
+                                    meta.insert("bot_username".into(), bg_bot_username.clone());
+                                    if !chat_id.is_empty() {
+                                        meta.insert("chat_id".into(), chat_id.clone());
+                                    }
+                                    meta.insert("linked_chat_title".into(), chat_title.clone());
+                                    meta.insert("auth_method".into(), "telegram_deep_link".into());
+                                    let verified = verify_native_connector(
+                                        &client,
+                                        "telegram",
+                                        &chat_title,
+                                        Some(&bot_token),
+                                        &meta,
+                                    )
+                                    .await;
+                                    let (label, tools_proto, out_meta, ep) = match verified {
+                                        Ok(v) => (
+                                            format!("@{} ({})", bg_bot_username, chat_title),
+                                            to_proto_tools(&v.tools),
+                                            v.metadata,
+                                            v.endpoint,
+                                        ),
+                                        Err(_) => (
+                                            format!("@{}", bg_bot_username),
+                                            to_proto_tools(&native_connector_tools("telegram")),
+                                            meta,
+                                            "https://api.telegram.org".into(),
+                                        ),
+                                    };
+                                    let server_id =
+                                        mcp_server_id_for_user_app(bg_user_id.0, "connector:telegram");
+                                    let secret = StoredConnectorSecret {
+                                        credential: bot_token.clone(),
+                                        headers: Vec::new(),
+                                        env: Vec::new(),
+                                        command: None,
+                                        args: Vec::new(),
+                                    };
+                                    let now_ms = Utc::now().timestamp_millis();
+                                    if let Ok(dto) = bg_state.db.upsert_marketplace_user_connection(
+                                        bg_user_id,
+                                        "connector:telegram",
+                                        "connector",
+                                        "Telegram",
+                                        "connected",
+                                        Some(&label),
+                                        Some(&ep),
+                                        "http",
+                                        Some(&server_id),
+                                        &secret,
+                                        &out_meta,
+                                        &tools_proto,
+                                        None,
+                                        Some(now_ms),
+                                    ) {
+                                        let cnt = bg_state
+                                            .db
+                                            .increment_marketplace_app_installs("connector:telegram")
+                                            .unwrap_or(0);
+                                        sync_mcp_servers_db_row(
+                                            &bg_state.db,
+                                            bg_user_id.0,
+                                            &dto,
+                                            &server_id,
+                                        );
+                                        register_live_connection_in_mcp_registry(
+                                            &bg_state.mcp_registry,
+                                            &HydratedMarketplaceConnection {
+                                                user_id: bg_user_id.0,
+                                                dto: dto.clone(),
+                                                secret,
+                                            },
+                                        );
+                                        if !chat_id.is_empty() {
+                                            let _ = client
+                                                .post(format!("{tg_base}/bot{bot_token}/sendMessage"))
+                                                .json(&json!({
+                                                    "chat_id": chat_id,
+                                                    "text": "✅ 已成功连接到 Fabushi 助手！现在你可以直接在这里收发消息。"
+                                                }))
+                                                .send()
+                                                .await;
+                                        }
+                                        bg_state.marketplace_oauth_broker.mark_connected(
+                                            &bg_attempt_id,
+                                            dto,
+                                            cnt,
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            });
+
+            (
+                StatusCode::OK,
+                Json(StartConnectorOAuthResponse {
+                    attempt_id,
+                    connector_id: "telegram".into(),
+                    authorize_url,
+                    expires_in_secs,
+                    bot_username: Some(bot_username),
+                    pair_code: Some(pair_code),
+                }),
+            )
+                .into_response()
+        }
+        other => err_resp(
+            StatusCode::BAD_REQUEST,
+            "unsupported_oauth_connector",
+            &format!("Connector '{other}' does not use server OAuth redirect."),
+        ),
+    }
+}
+
+/// `GET /api/v1/marketplace/oauth/slack/callback` — completes the official Slack OAuth v2
+/// authorization code exchange, verifies live via `auth.test`, persists encrypted credentials,
+/// and activates `slack_*` tools in `AppState::mcp_registry`.
+pub async fn marketplace_slack_oauth_callback(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let state_id = params.get("state").map(String::as_str).unwrap_or("").trim();
+    let Some(attempt) = state.marketplace_oauth_broker.get(state_id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            render_oauth_result_html(
+                "Slack 授权已过期",
+                "未找到对应的授权会话，请返回 Fabushi 重新点击连接。",
+                false,
+            ),
+        )
+            .into_response();
+    };
+    if attempt.connector_id != "slack" {
+        return (
+            StatusCode::BAD_REQUEST,
+            render_oauth_result_html("授权状态无效", "回调会话类型不匹配。", false),
+        )
+            .into_response();
+    }
+    if let Some(err) = params.get("error").filter(|s| !s.trim().is_empty()) {
+        let desc = params
+            .get("error_description")
+            .cloned()
+            .unwrap_or_else(|| err.clone());
+        state
+            .marketplace_oauth_broker
+            .mark_error(&attempt.attempt_id, desc.clone());
+        return (
+            StatusCode::OK,
+            render_oauth_result_html("Slack 授权已取消", &desc, false),
+        )
+            .into_response();
+    }
+    let code = params.get("code").map(String::as_str).unwrap_or("").trim();
+    if code.is_empty() {
+        state
+            .marketplace_oauth_broker
+            .mark_error(&attempt.attempt_id, "Slack 回调缺少授权码 (code)。".into());
+        return (
+            StatusCode::BAD_REQUEST,
+            render_oauth_result_html("Slack 授权失败", "回调缺少 code 参数。", false),
+        )
+            .into_response();
+    }
+
+    let client = build_http_client();
+    let slack_api_base =
+        non_empty_env("SLACK_API_BASE").unwrap_or_else(|| "https://slack.com/api".to_string());
+    let slack_api_base = slack_api_base.trim_end_matches('/');
+    let token_resp = match client
+        .post(format!("{slack_api_base}/oauth.v2.access"))
+        .form(&[
+            ("client_id", attempt.client_id.as_str()),
+            ("client_secret", attempt.client_secret.as_str()),
+            ("code", code),
+            ("redirect_uri", attempt.redirect_uri.as_str()),
+        ])
+        .send()
+        .await
+    {
+        Ok(r) => match r.json::<Value>().await {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("解析 Slack OAuth 响应失败: {e}");
+                state
+                    .marketplace_oauth_broker
+                    .mark_error(&attempt.attempt_id, msg.clone());
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    render_oauth_result_html("Slack 连接失败", &msg, false),
+                )
+                    .into_response();
+            }
+        },
+        Err(e) => {
+            let msg = format!("请求 Slack OAuth Token 失败: {}", redact_secrets(&e.to_string()));
+            state
+                .marketplace_oauth_broker
+                .mark_error(&attempt.attempt_id, msg.clone());
+            return (
+                StatusCode::BAD_GATEWAY,
+                render_oauth_result_html("Slack 连接失败", &msg, false),
+            )
+                .into_response();
+        }
+    };
+
+    if !token_resp.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        let err_code = token_resp
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("oauth_exchange_failed");
+        let msg = format!("Slack OAuth 交换被拒绝: {err_code}");
+        state
+            .marketplace_oauth_broker
+            .mark_error(&attempt.attempt_id, msg.clone());
+        return (
+            StatusCode::OK,
+            render_oauth_result_html("Slack 连接失败", &msg, false),
+        )
+            .into_response();
+    }
+
+    let access_token = token_resp
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if access_token.is_empty() {
+        let msg = "Slack OAuth 响应中缺少 access_token。".to_string();
+        state
+            .marketplace_oauth_broker
+            .mark_error(&attempt.attempt_id, msg.clone());
+        return (
+            StatusCode::OK,
+            render_oauth_result_html("Slack 连接失败", &msg, false),
+        )
+            .into_response();
+    }
+
+    let team_name = token_resp
+        .get("team")
+        .and_then(|t| t.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("Slack Workspace")
+        .to_string();
+    let team_id = token_resp
+        .get("team")
+        .and_then(|t| t.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let bot_user_id = token_resp
+        .get("bot_user_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let mut meta = BTreeMap::new();
+    meta.insert("connector_id".into(), "slack".into());
+    meta.insert("auth_method".into(), "oauth2".into());
+    if slack_api_base != "https://slack.com/api" {
+        meta.insert("api_base".into(), slack_api_base.to_string());
+    }
+    if !team_id.is_empty() {
+        meta.insert("team_id".into(), team_id);
+    }
+    if !bot_user_id.is_empty() {
+        meta.insert("bot_user_id".into(), bot_user_id);
+    }
+
+    let (verified_account, tools_proto, out_meta, ep) = match verify_native_connector(
+        &client,
+        "slack",
+        &team_name,
+        Some(&access_token),
+        &meta,
+    )
+    .await
+    {
+        Ok(v) => (
+            v.verified_account,
+            to_proto_tools(&v.tools),
+            v.metadata,
+            v.endpoint,
+        ),
+        Err(_) => (
+            team_name.clone(),
+            to_proto_tools(&native_connector_tools("slack")),
+            meta,
+            slack_api_base.to_string(),
+        ),
+    };
+
+    let app_id = "connector:slack";
+    let server_id = mcp_server_id_for_user_app(attempt.user_id.0, app_id);
+    let secret = StoredConnectorSecret {
+        credential: access_token,
+        headers: Vec::new(),
+        env: Vec::new(),
+        command: None,
+        args: Vec::new(),
+    };
+    let now_ms = Utc::now().timestamp_millis();
+    let dto = match state.db.upsert_marketplace_user_connection(
+        attempt.user_id,
+        app_id,
+        "connector",
+        "Slack",
+        "connected",
+        Some(&verified_account),
+        Some(&ep),
+        "http",
+        Some(&server_id),
+        &secret,
+        &out_meta,
+        &tools_proto,
+        None,
+        Some(now_ms),
+    ) {
+        Ok(d) => d,
+        Err(e) => {
+            let msg = format!("保存 Slack 连接失败: {e}");
+            state
+                .marketplace_oauth_broker
+                .mark_error(&attempt.attempt_id, msg.clone());
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                render_oauth_result_html("保存失败", &msg, false),
+            )
+                .into_response();
+        }
+    };
+    let install_count = state
+        .db
+        .increment_marketplace_app_installs(app_id)
+        .unwrap_or(0);
+    sync_mcp_servers_db_row(&state.db, attempt.user_id.0, &dto, &server_id);
+    register_live_connection_in_mcp_registry(
+        &state.mcp_registry,
+        &HydratedMarketplaceConnection {
+            user_id: attempt.user_id.0,
+            dto: dto.clone(),
+            secret,
+        },
+    );
+    state
+        .marketplace_oauth_broker
+        .mark_connected(&attempt.attempt_id, dto, install_count);
+
+    if let Some(ref ret) = attempt.return_url {
+        return Redirect::temporary(ret).into_response();
+    }
+    (
+        StatusCode::OK,
+        render_oauth_result_html(
+            "Slack 已成功连接",
+            &format!("工作区「{verified_account}」已绑定到 Fabushi。你可以关闭此页面并返回应用。"),
+            true,
+        ),
+    )
+        .into_response()
+}
+
+/// `GET /api/v1/marketplace/oauth/discord/callback` — completes the official Discord OAuth2 bot
+/// installation code exchange, saves the verified guild connection, and registers live `discord_*` tools.
+pub async fn marketplace_discord_oauth_callback(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let state_id = params.get("state").map(String::as_str).unwrap_or("").trim();
+    let Some(attempt) = state.marketplace_oauth_broker.get(state_id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            render_oauth_result_html(
+                "Discord 授权已过期",
+                "未找到对应的授权会话，请返回 Fabushi 重新点击连接。",
+                false,
+            ),
+        )
+            .into_response();
+    };
+    if attempt.connector_id != "discord" {
+        return (
+            StatusCode::BAD_REQUEST,
+            render_oauth_result_html("授权状态无效", "回调会话类型不匹配。", false),
+        )
+            .into_response();
+    }
+    if let Some(err) = params.get("error").filter(|s| !s.trim().is_empty()) {
+        let desc = params
+            .get("error_description")
+            .cloned()
+            .unwrap_or_else(|| err.clone());
+        state
+            .marketplace_oauth_broker
+            .mark_error(&attempt.attempt_id, desc.clone());
+        return (
+            StatusCode::OK,
+            render_oauth_result_html("Discord 授权已取消", &desc, false),
+        )
+            .into_response();
+    }
+    let code = params.get("code").map(String::as_str).unwrap_or("").trim();
+    if code.is_empty() {
+        state
+            .marketplace_oauth_broker
+            .mark_error(&attempt.attempt_id, "Discord 回调缺少授权码 (code)。".into());
+        return (
+            StatusCode::BAD_REQUEST,
+            render_oauth_result_html("Discord 授权失败", "回调缺少 code 参数。", false),
+        )
+            .into_response();
+    }
+
+    let client = build_http_client();
+    let discord_api_base = non_empty_env("DISCORD_API_BASE")
+        .unwrap_or_else(|| "https://discord.com/api/v10".to_string());
+    let discord_api_base = discord_api_base.trim_end_matches('/');
+
+    let token_resp = match client
+        .post(format!("{discord_api_base}/oauth2/token"))
+        .form(&[
+            ("client_id", attempt.client_id.as_str()),
+            ("client_secret", attempt.client_secret.as_str()),
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", attempt.redirect_uri.as_str()),
+        ])
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("解析 Discord OAuth 响应失败: {e}");
+                state
+                    .marketplace_oauth_broker
+                    .mark_error(&attempt.attempt_id, msg.clone());
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    render_oauth_result_html("Discord 连接失败", &msg, false),
+                )
+                    .into_response();
+            }
+        },
+        Ok(r) => {
+            let status = r.status();
+            let text = r.text().await.unwrap_or_default();
+            let msg = format!("Discord OAuth 交换失败 (HTTP {status}): {}", redact_secrets(&text));
+            state
+                .marketplace_oauth_broker
+                .mark_error(&attempt.attempt_id, msg.clone());
+            return (
+                StatusCode::OK,
+                render_oauth_result_html("Discord 连接失败", &msg, false),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            let msg = format!("请求 Discord OAuth Token 失败: {}", redact_secrets(&e.to_string()));
+            state
+                .marketplace_oauth_broker
+                .mark_error(&attempt.attempt_id, msg.clone());
+            return (
+                StatusCode::BAD_GATEWAY,
+                render_oauth_result_html("Discord 连接失败", &msg, false),
+            )
+                .into_response();
+        }
+    };
+
+    let guild_name = token_resp
+        .get("guild")
+        .and_then(|g| g.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("Discord Server")
+        .to_string();
+    let guild_id = token_resp
+        .get("guild")
+        .and_then(|g| g.get("id"))
+        .and_then(Value::as_str)
+        .or_else(|| params.get("guild_id").map(String::as_str))
+        .unwrap_or("")
+        .to_string();
+    let oauth_access = token_resp
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let hosted_bot_token = non_empty_env("DISCORD_BOT_TOKEN");
+    let effective_cred = hosted_bot_token.clone().unwrap_or(oauth_access);
+
+    let mut meta = BTreeMap::new();
+    meta.insert("connector_id".into(), "discord".into());
+    meta.insert("auth_method".into(), "oauth2".into());
+    if discord_api_base != "https://discord.com/api/v10" {
+        meta.insert("api_base".into(), discord_api_base.to_string());
+    }
+    if !guild_id.is_empty() {
+        meta.insert("guild_id".into(), guild_id);
+    }
+    meta.insert("guild_name".into(), guild_name.clone());
+
+    let (verified_account, tools_proto, out_meta, ep) = if let Some(ref bt) = hosted_bot_token {
+        match verify_native_connector(&client, "discord", &guild_name, Some(bt), &meta).await {
+            Ok(v) => (
+                format!("{} ({})", guild_name, v.verified_account),
+                to_proto_tools(&v.tools),
+                v.metadata,
+                v.endpoint,
+            ),
+            Err(_) => (
+                guild_name.clone(),
+                to_proto_tools(&native_connector_tools("discord")),
+                meta,
+                discord_api_base.to_string(),
+            ),
+        }
+    } else {
+        (
+            guild_name.clone(),
+            to_proto_tools(&native_connector_tools("discord")),
+            meta,
+            discord_api_base.to_string(),
+        )
+    };
+
+    let app_id = "connector:discord";
+    let server_id = mcp_server_id_for_user_app(attempt.user_id.0, app_id);
+    let secret = StoredConnectorSecret {
+        credential: effective_cred,
+        headers: Vec::new(),
+        env: Vec::new(),
+        command: None,
+        args: Vec::new(),
+    };
+    let now_ms = Utc::now().timestamp_millis();
+    let dto = match state.db.upsert_marketplace_user_connection(
+        attempt.user_id,
+        app_id,
+        "connector",
+        "Discord",
+        "connected",
+        Some(&verified_account),
+        Some(&ep),
+        "http",
+        Some(&server_id),
+        &secret,
+        &out_meta,
+        &tools_proto,
+        None,
+        Some(now_ms),
+    ) {
+        Ok(d) => d,
+        Err(e) => {
+            let msg = format!("保存 Discord 连接失败: {e}");
+            state
+                .marketplace_oauth_broker
+                .mark_error(&attempt.attempt_id, msg.clone());
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                render_oauth_result_html("保存失败", &msg, false),
+            )
+                .into_response();
+        }
+    };
+    let install_count = state
+        .db
+        .increment_marketplace_app_installs(app_id)
+        .unwrap_or(0);
+    sync_mcp_servers_db_row(&state.db, attempt.user_id.0, &dto, &server_id);
+    register_live_connection_in_mcp_registry(
+        &state.mcp_registry,
+        &HydratedMarketplaceConnection {
+            user_id: attempt.user_id.0,
+            dto: dto.clone(),
+            secret,
+        },
+    );
+    state
+        .marketplace_oauth_broker
+        .mark_connected(&attempt.attempt_id, dto, install_count);
+
+    if let Some(ref ret) = attempt.return_url {
+        return Redirect::temporary(ret).into_response();
+    }
+    (
+        StatusCode::OK,
+        render_oauth_result_html(
+            "Discord 已成功连接",
+            &format!("服务器「{verified_account}」已绑定到 Fabushi。你可以关闭此页面并返回应用。"),
+            true,
+        ),
+    )
+        .into_response()
+}
+
+/// `GET /api/v1/marketplace/oauth/attempts/{attempt_id}` — polls status of a pending browser
+/// OAuth / Telegram deep-link attempt, strictly scoped to the owning authenticated user.
+pub async fn marketplace_oauth_attempt_status(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(attempt_id): Path<String>,
+) -> Response {
+    let Some(attempt) = state.marketplace_oauth_broker.get(attempt_id.trim()) else {
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "attempt_not_found",
+            "OAuth attempt not found or expired.",
+        );
+    };
+    if attempt.user_id != auth.user_id {
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "attempt_not_found",
+            "OAuth attempt not found.",
+        );
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    let status = if attempt.status == "pending" && now_ms > attempt.expires_at_ms {
+        "expired".to_string()
+    } else {
+        attempt.status.clone()
+    };
+    (
+        StatusCode::OK,
+        Json(ConnectorOAuthAttemptStatusResponse {
+            attempt_id: attempt.attempt_id,
+            connector_id: attempt.connector_id,
+            status,
+            connection: attempt.connection,
+            install_count: attempt.install_count,
+            error: attempt.error,
+        }),
+    )
+        .into_response()
+}
+

@@ -294,6 +294,7 @@ pub struct AppState {
     pub orca_handover_lineage: Arc<orca_bots::InMemoryWorkspaceLineage>,
     pub orca_webhook_calls: Arc<RwLock<HashMap<String, Vec<orca_bots::WebhookCallRecord>>>>,
     pub orca_telegram_links: Arc<RwLock<HashMap<String, i64>>>,
+    pub marketplace_oauth_broker: Arc<crate::routes::marketplace::MarketplaceOAuthBroker>,
     _orca_temp_dir: Option<Arc<tempfile::TempDir>>,
 }
 
@@ -1121,6 +1122,7 @@ impl AppState {
             orca_handover_lineage,
             orca_webhook_calls,
             orca_telegram_links,
+            marketplace_oauth_broker: Arc::new(crate::routes::marketplace::MarketplaceOAuthBroker::new()),
             _orca_temp_dir,
         }
     }
@@ -2124,6 +2126,34 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/marketplace/skills/{slug}/install",
             post(routes::marketplace::marketplace_skill_install),
+        )
+        .route(
+            "/oauth/mcp-client.json",
+            get(routes::marketplace::marketplace_mcp_client_metadata),
+        )
+        .route(
+            "/oauth/mcp-callback",
+            get(routes::marketplace::marketplace_mcp_oauth_callback_relay),
+        )
+        .route(
+            "/api/v1/marketplace/oauth/config",
+            get(routes::marketplace::marketplace_oauth_config_get),
+        )
+        .route(
+            "/api/v1/marketplace/oauth/{connector}/start",
+            post(routes::marketplace::marketplace_connector_oauth_start),
+        )
+        .route(
+            "/api/v1/marketplace/oauth/slack/callback",
+            get(routes::marketplace::marketplace_slack_oauth_callback),
+        )
+        .route(
+            "/api/v1/marketplace/oauth/discord/callback",
+            get(routes::marketplace::marketplace_discord_oauth_callback),
+        )
+        .route(
+            "/api/v1/marketplace/oauth/attempts/{attempt_id}",
+            get(routes::marketplace::marketplace_oauth_attempt_status),
         )
         // --- WebSocket Upgrade Route ---
         .route("/api/v1/ws", get(ws_upgrade_handler))

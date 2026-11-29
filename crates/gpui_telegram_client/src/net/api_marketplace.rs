@@ -2,8 +2,10 @@
 
 use gpui_telegram_proto::marketplace::{
     CallMarketplaceToolRequest, CallMarketplaceToolResponse, ConnectMarketplaceAppRequest,
-    ConnectMarketplaceAppResponse, MarketplaceAppListingDto, MarketplaceCatalogResponse,
-    MarketplaceConnectionDto, MarketplaceInstallResponse, PublishMarketplaceAppRequest,
+    ConnectMarketplaceAppResponse, ConnectorOAuthAttemptStatusResponse, MarketplaceAppListingDto,
+    MarketplaceCatalogResponse, MarketplaceConnectionDto, MarketplaceInstallResponse,
+    MarketplaceOAuthConfigResponse, PublishMarketplaceAppRequest, StartConnectorOAuthRequest,
+    StartConnectorOAuthResponse,
 };
 use reqwest::Method;
 
@@ -129,6 +131,46 @@ impl HttpClient {
             percent_encode_rfc3986(slug)
         );
         self.request_json(Method::POST, &path, Some(token), Option::<&()>::None)
+            .await
+    }
+
+    pub async fn get_marketplace_oauth_config(
+        &self,
+        token: &str,
+    ) -> Result<MarketplaceOAuthConfigResponse, HttpClientError> {
+        self.request_json(
+            Method::GET,
+            "/api/v1/marketplace/oauth/config",
+            Some(token),
+            Option::<&()>::None,
+        )
+        .await
+    }
+
+    pub async fn start_marketplace_connector_oauth(
+        &self,
+        token: &str,
+        connector_id: &str,
+        req: &StartConnectorOAuthRequest,
+    ) -> Result<StartConnectorOAuthResponse, HttpClientError> {
+        let path = format!(
+            "/api/v1/marketplace/oauth/{}/start",
+            percent_encode_rfc3986(connector_id)
+        );
+        self.request_json(Method::POST, &path, Some(token), Some(req))
+            .await
+    }
+
+    pub async fn poll_marketplace_oauth_attempt(
+        &self,
+        token: &str,
+        attempt_id: &str,
+    ) -> Result<ConnectorOAuthAttemptStatusResponse, HttpClientError> {
+        let path = format!(
+            "/api/v1/marketplace/oauth/attempts/{}",
+            percent_encode_rfc3986(attempt_id)
+        );
+        self.request_json(Method::GET, &path, Some(token), Option::<&()>::None)
             .await
     }
 

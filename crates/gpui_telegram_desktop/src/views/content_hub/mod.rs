@@ -12,6 +12,7 @@ pub mod game_runtime_sheet;
 pub mod games_view;
 pub mod marketplace_state;
 pub mod marketplace_view;
+pub mod marketplace_wizard_modal;
 pub mod music_player_bar;
 pub mod music_view;
 pub mod publish_review_modal;
@@ -46,9 +47,10 @@ pub use creations_view::{
 };
 pub use game_runtime_sheet::{extract_game_payload, ActiveGameSession};
 pub use marketplace_state::{
-    ConnectorSetupDraft, CustomServerFormDraft, MarketplaceAppEntry, MarketplaceBotSummary,
-    MarketplaceHubState, MarketplaceNavTab, MarketplaceRoute, MarketplaceSkillSortMode,
-    MarketplaceSourceChoice,
+    ConnectorOAuthPhase, ConnectorSetupDraft, ConnectorWizardModal, CustomServerFormDraft,
+    GitHubDevicePhase, MarketplaceAppEntry, MarketplaceBotSummary, MarketplaceHubState,
+    MarketplaceNavTab, MarketplaceRoute, MarketplaceSkillSortMode, MarketplaceSourceChoice,
+    McpOAuthPhase,
 };
 pub use music_player_bar::{build_music_track_entries_from_creation, synthesize_entry_from_track};
 pub use publish_review_modal::{
@@ -135,6 +137,10 @@ pub enum ContentHubInputTarget {
     MarketplaceCustomWorkDir,
     MarketplaceCustomUrl,
     MarketplaceCustomHeaders,
+    MarketplaceWizardPrimary,
+    MarketplaceWizardSecondary,
+    MarketplaceWizardCallback,
+    MarketplaceGitHubRepoFilter,
 }
 
 /// Typed events emitted by `ContentHubWorkspace` to `AppShell` (`shell_content_hub.rs`).
@@ -226,6 +232,26 @@ pub enum ContentHubEvent {
     MarketplaceStartOAuth {
         slug: String,
         override_url: Option<String>,
+    },
+    MarketplaceStartGitHubDeviceFlow,
+    MarketplaceCancelConnectorWizard,
+    MarketplaceStartConnectorOAuth {
+        connector_id: String,
+        place: Option<String>,
+        custom_client_id: Option<String>,
+        custom_client_secret: Option<String>,
+    },
+    MarketplaceSubmitOAuthCallbackUrl {
+        url: String,
+    },
+    MarketplaceProbeVaultCli {
+        connector_id: String,
+    },
+    MarketplaceStartProtonPassBrowserLogin,
+    MarketplaceSetupXConnector,
+    MarketplaceCopyText {
+        text: String,
+        label: String,
     },
     MarketplaceProbeApp {
         app_id: String,
@@ -516,7 +542,11 @@ impl ContentHubWorkspace {
             | ContentHubInputTarget::MarketplaceCustomEnv
             | ContentHubInputTarget::MarketplaceCustomWorkDir
             | ContentHubInputTarget::MarketplaceCustomUrl
-            | ContentHubInputTarget::MarketplaceCustomHeaders => in_content_hub,
+            | ContentHubInputTarget::MarketplaceCustomHeaders
+            | ContentHubInputTarget::MarketplaceWizardPrimary
+            | ContentHubInputTarget::MarketplaceWizardSecondary
+            | ContentHubInputTarget::MarketplaceWizardCallback
+            | ContentHubInputTarget::MarketplaceGitHubRepoFilter => in_content_hub,
         }
     }
 
@@ -570,6 +600,18 @@ impl ContentHubWorkspace {
             ContentHubInputTarget::MarketplaceCustomHeaders => {
                 Some(&self.marketplace.custom_form.header_lines)
             }
+            ContentHubInputTarget::MarketplaceWizardPrimary => {
+                Some(&self.marketplace.wizard_primary)
+            }
+            ContentHubInputTarget::MarketplaceWizardSecondary => {
+                Some(&self.marketplace.wizard_secondary)
+            }
+            ContentHubInputTarget::MarketplaceWizardCallback => {
+                Some(&self.marketplace.wizard_callback)
+            }
+            ContentHubInputTarget::MarketplaceGitHubRepoFilter => {
+                Some(&self.marketplace.github_repo_filter)
+            }
         }
     }
 
@@ -611,6 +653,18 @@ impl ContentHubWorkspace {
             }
             ContentHubInputTarget::MarketplaceCustomHeaders => {
                 Some(&mut self.marketplace.custom_form.header_lines)
+            }
+            ContentHubInputTarget::MarketplaceWizardPrimary => {
+                Some(&mut self.marketplace.wizard_primary)
+            }
+            ContentHubInputTarget::MarketplaceWizardSecondary => {
+                Some(&mut self.marketplace.wizard_secondary)
+            }
+            ContentHubInputTarget::MarketplaceWizardCallback => {
+                Some(&mut self.marketplace.wizard_callback)
+            }
+            ContentHubInputTarget::MarketplaceGitHubRepoFilter => {
+                Some(&mut self.marketplace.github_repo_filter)
             }
         }
     }

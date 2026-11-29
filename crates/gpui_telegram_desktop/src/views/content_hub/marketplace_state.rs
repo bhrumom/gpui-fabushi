@@ -4,7 +4,12 @@
 use std::collections::{BTreeMap, HashSet};
 
 use gpui_telegram_proto::marketplace::{
-    MarketplaceAppListingDto, MarketplaceConnectionDto, MarketplaceToolSchemaDto,
+    MarketplaceAppListingDto, MarketplaceConnectionDto, MarketplaceOAuthConfigResponse,
+    MarketplaceToolSchemaDto,
+};
+use openbot_runtime::platform::connector_driver::{
+    DEFAULT_GITHUB_APP_SLUG, DEFAULT_GITHUB_DEVICE_CLIENT_ID, GitHubRepoSummary,
+    VaultCliProbeStatus,
 };
 use openbot_runtime::platform::marketplace::{
     ConnectedAppRecord, OpenBotAgentCatalogItem, OpenBotCatalog, OpenBotConnectorCatalogItem,
@@ -385,6 +390,135 @@ pub fn parse_key_value_lines(raw: &str, sep: char) -> Vec<McpKeyValue> {
     out
 }
 
+/// Phase of the OpenBot 1:1 GitHub Device Activation modal (`github.com/login/device`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitHubDevicePhase {
+    RequestingCode,
+    CodeReady,
+    Connected,
+    Error,
+}
+
+/// Phase of the OpenBot 1:1 MCP OAuth 2.1 browser sign-in modal (`McpSignInDialog`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpOAuthPhase {
+    Discovering,
+    WaitingBrowser,
+    VerifyingTools,
+    Connected,
+    Error,
+}
+
+/// Phase of server-brokered Slack/Discord OAuth or Telegram deep-link modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectorOAuthPhase {
+    Idle,
+    WaitingBrowser,
+    Connected,
+    Error,
+}
+
+/// Centered OpenBot 1:1 connector wizard dialog rendered over the Marketplace canvas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectorWizardModal {
+    GitHubDevice {
+        phase: GitHubDevicePhase,
+        user_code: String,
+        verification_uri: String,
+        copied: bool,
+        login: Option<String>,
+        repo_count: usize,
+        error: Option<String>,
+        show_pat_fallback: bool,
+    },
+    McpOAuthSignIn {
+        app_id: String,
+        slug: String,
+        name: String,
+        brand_hex: String,
+        phase: McpOAuthPhase,
+        authorize_url: Option<String>,
+        copied_link: bool,
+        show_paste_callback: bool,
+        show_token_fallback: bool,
+        tool_count: usize,
+        error: Option<String>,
+    },
+    McpKeySetup {
+        app_id: String,
+        slug: String,
+        name: String,
+        brand_hex: String,
+        field1_id: String,
+        field1_label: String,
+        field1_placeholder: String,
+        field1_hint: Option<String>,
+        field2_id: Option<String>,
+        field2_label: Option<String>,
+        field2_placeholder: Option<String>,
+        docs_url: Option<String>,
+        docs_label: Option<String>,
+        busy: bool,
+        error: Option<String>,
+    },
+    McpLocalSetup {
+        app_id: String,
+        slug: String,
+        name: String,
+        brand_hex: String,
+        steps: Vec<String>,
+        note: Option<String>,
+        default_url: String,
+        busy: bool,
+        error: Option<String>,
+    },
+    SlackOAuth {
+        phase: ConnectorOAuthPhase,
+        server_oauth_ready: bool,
+        authorize_url: Option<String>,
+        show_custom_oauth: bool,
+        show_token_fallback: bool,
+        workspace_name: Option<String>,
+        error: Option<String>,
+    },
+    DiscordOAuth {
+        phase: ConnectorOAuthPhase,
+        server_oauth_ready: bool,
+        authorize_url: Option<String>,
+        show_custom_oauth: bool,
+        show_token_fallback: bool,
+        guild_name: Option<String>,
+        error: Option<String>,
+    },
+    TelegramLink {
+        phase: ConnectorOAuthPhase,
+        hosted_bot_username: Option<String>,
+        link_url: Option<String>,
+        place_group: bool,
+        show_botfather_token: bool,
+        bot_label: Option<String>,
+        error: Option<String>,
+    },
+    WhatsAppLink {
+        busy: bool,
+        error: Option<String>,
+    },
+    VaultCli {
+        connector_id: String,
+        name: String,
+        brand_hex: String,
+        probe: Option<VaultCliProbeStatus>,
+        busy: bool,
+        show_token_fallback: bool,
+        error: Option<String>,
+    },
+    XSetup {
+        busy: bool,
+        show_api_token: bool,
+        error: Option<String>,
+    },
+}
+
 /// Complete OpenBot Marketplace state owned by `ContentHubWorkspace`.
 #[derive(Debug, Clone)]
 pub struct MarketplaceHubState {
@@ -410,6 +544,13 @@ pub struct MarketplaceHubState {
     pub server_synced: bool,
     pub server_sync_loading: bool,
     pub server_total_apps: usize,
+    pub oauth_config: Option<MarketplaceOAuthConfigResponse>,
+    pub wizard_modal: Option<ConnectorWizardModal>,
+    pub wizard_primary: EditableFieldState,
+    pub wizard_secondary: EditableFieldState,
+    pub wizard_callback: EditableFieldState,
+    pub github_repo_filter: EditableFieldState,
+    pub vault_probes: BTreeMap<String, VaultCliProbeStatus>,
     pub connecting_app_id: Option<String>,
     pub probing_app_id: Option<String>,
     pub notice_banner: Option<String>,
@@ -447,6 +588,13 @@ impl MarketplaceHubState {
             server_synced: false,
             server_sync_loading: false,
             server_total_apps: 0,
+            oauth_config: None,
+            wizard_modal: None,
+            wizard_primary: EditableFieldState::default(),
+            wizard_secondary: EditableFieldState::default(),
+            wizard_callback: EditableFieldState::default(),
+            github_repo_filter: EditableFieldState::default(),
+            vault_probes: BTreeMap::new(),
             connecting_app_id: None,
             probing_app_id: None,
             notice_banner: None,
@@ -462,11 +610,72 @@ impl MarketplaceHubState {
         self.stack.last().unwrap_or(&MarketplaceRoute::Browse)
     }
 
+    pub fn close_wizard_modal(&mut self) {
+        self.wizard_modal = None;
+        self.wizard_primary.clear();
+        self.wizard_secondary.clear();
+        self.wizard_callback.clear();
+        self.wizard_primary.set_ime_preedit(None);
+        self.wizard_secondary.set_ime_preedit(None);
+        self.wizard_callback.set_ime_preedit(None);
+    }
+
+    pub fn github_client_id(&self) -> String {
+        self.oauth_config
+            .as_ref()
+            .map(|c| c.github_client_id.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| DEFAULT_GITHUB_DEVICE_CLIENT_ID.to_string())
+    }
+
+    pub fn github_app_slug(&self) -> String {
+        self.oauth_config
+            .as_ref()
+            .map(|c| c.github_app_slug.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| DEFAULT_GITHUB_APP_SLUG.to_string())
+    }
+
+    pub fn connector_metadata(&self, app_id: &str) -> BTreeMap<String, String> {
+        let mut merged = BTreeMap::new();
+        if let Some(sc) = self.server_connections.get(app_id) {
+            for (k, v) in &sc.metadata {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(rec) = self.connected_record(app_id) {
+            for (k, v) in &rec.metadata {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        merged
+    }
+
+    pub fn github_login_for_connected(&self) -> Option<String> {
+        let meta = self.connector_metadata("connector:github");
+        if let Some(login) = meta.get("github_login").filter(|s| !s.trim().is_empty()) {
+            return Some(login.trim().trim_start_matches('@').to_string());
+        }
+        self.connection_account_label("connector:github")
+            .map(|s| s.trim().trim_start_matches('@').to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn github_repos_for_connected(&self) -> Vec<GitHubRepoSummary> {
+        let meta = self.connector_metadata("connector:github");
+        meta.get("github_repos_json")
+            .and_then(|raw| serde_json::from_str::<Vec<GitHubRepoSummary>>(raw).ok())
+            .unwrap_or_default()
+    }
+
     pub fn select_tab(&mut self, tab: MarketplaceNavTab) {
         self.active_tab = tab;
         self.stack = vec![MarketplaceRoute::Browse];
         self.skill_picker_slug = None;
         self.setup_draft = None;
+        self.close_wizard_modal();
         self.error_banner = None;
     }
 
@@ -496,6 +705,10 @@ impl MarketplaceHubState {
 
     pub fn has_any_preedit(&self) -> bool {
         self.search.ime_preedit.is_some()
+            || self.wizard_primary.ime_preedit.is_some()
+            || self.wizard_secondary.ime_preedit.is_some()
+            || self.wizard_callback.ime_preedit.is_some()
+            || self.github_repo_filter.ime_preedit.is_some()
             || self.setup_draft.as_ref().is_some_and(|d| {
                 d.primary.ime_preedit.is_some()
                     || d.secondary.ime_preedit.is_some()
@@ -513,6 +726,10 @@ impl MarketplaceHubState {
 
     pub fn clear_all_preedits(&mut self) {
         self.search.set_ime_preedit(None);
+        self.wizard_primary.set_ime_preedit(None);
+        self.wizard_secondary.set_ime_preedit(None);
+        self.wizard_callback.set_ime_preedit(None);
+        self.github_repo_filter.set_ime_preedit(None);
         if let Some(ref mut d) = self.setup_draft {
             d.primary.set_ime_preedit(None);
             d.secondary.set_ime_preedit(None);

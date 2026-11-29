@@ -1,5 +1,64 @@
 [
   {
+    "version": "2.0.16",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.16",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "1:1 全面对齐 OpenBot 真实浏览器跳转登录连接器体验：点击市场中的「+ 连接」不再弹出手动粘贴 Token 表单或报错横幅，而是直接启动居中连接向导并自动跳转官方授权页。",
+            "GitHub 真实 OAuth 2.0 Device Flow 设备激活体验：自动打开 github.com/login/device、居中展示 8 位字符验证码方格（支持一键复制）、双图标步骤条、轮询自动完成登录，并在连接后 1:1 呈现「账号 (@login)」与「仓库 + 选择仓库 ↗」面板。",
+            "全量 228 个 OAuth MCP 插件升级至完整 OAuth 2.1（RFC 9728 PRM、RFC 8414 §3 路径型 Issuer 发现修复 Atlassian/Stripe 等服务端、RFC 8707 resource 参数、RFC 7591 DCR + 客户端元数据 CIMD /oauth/mcp-client.json、127.0.0.1:28417/mcp-auth 回调与自动令牌刷新），支持手动粘贴回调链接回退与取消。",
+            "新增服务端 OAuth Broker（Slack / Discord 浏览器 OAuth 跳转与回调、Telegram t.me 深度链接自动配对、1Password / Bitwarden / Proton Pass 本机 CLI 实时检测与浏览器登录、X 助手免 Key 一键启用），全部 266 个市场连接器真实上架、真实可用。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "重构所有原生连接器与 MCP 插件详情页：移除未连接状态下的冗长手动令牌输入框和重复错误横幅，统一为 OpenBot 风格的顶部「连接」主按钮与「● 已连接」绿点状态徽章；Token 回退入口优雅收纳于连接向导底部可展开抽屉中。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复 MCP OAuth 回调监听收到浏览器 /favicon.ico 请求时提前中断授权的问题。",
+            "修复路径型 OAuth Authorization Server（如 Atlassian、Stripe）元数据发现 404 以及过量 scope 请求导致授权页被拒的问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Full 1:1 OpenBot real browser-redirect connector experience: clicking \"+ Connect\" in the Marketplace now launches centered OpenBot wizard dialogs and redirects directly to official provider sign-in instead of manual token paste forms.",
+            "Authentic GitHub OAuth 2.0 Device Flow activation: automatically opens github.com/login/device, displays the 8-character code tiles with one-click copy, dual-logo bridge, (1)-(2) stepper, background polling, and the 1:1 OpenBot Account (@login) + Repositories (\"Choose repositories ↗\") connected panel.",
+            "Upgraded all 228 OAuth MCP plugins to full OAuth 2.1 (RFC 9728 PRM, RFC 8414 §3 path-bearing issuer discovery for Atlassian/Stripe, RFC 8707 resource indicator, RFC 7591 DCR + CIMD /oauth/mcp-client.json, 127.0.0.1:28417/mcp-auth loopback listener, transparent refresh token rotation, cancellation, and manual callback paste).",
+            "Added server OAuth broker routes for Slack & Discord browser OAuth redirects/callbacks, Telegram deep-link pairing, local CLI probing & Proton Pass browser login for password vaults, and zero-key X Assistant setup — making all 266 Marketplace connectors genuinely listed and usable."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Redesigned native connector and MCP plugin detail pages to match OpenBot 1:1 with a clean header Connect CTA, green-dot Connected status badge, and collapsible manual token fallback tucked cleanly inside each wizard dialog."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed local MCP OAuth loopback server aborting early when browsers request /favicon.ico before the OAuth redirect.",
+            "Fixed RFC 8414 path-bearing issuer 404s and overly broad Authorization Server scope lists rejecting MCP OAuth sign-in."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.0.15",
     "date": "2026-11-28",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.15",

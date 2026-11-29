@@ -18,7 +18,7 @@ use std::time::Duration;
 use gpui::{AsyncApp, ClipboardItem, Context, WeakEntity};
 use gpui_telegram_proto::marketplace::{
     ConnectMarketplaceAppRequest, MarketplaceAppListingDto, MarketplaceEnvPairDto,
-    MarketplaceToolSchemaDto, PublishMarketplaceAppRequest,
+    MarketplaceToolSchemaDto, PublishMarketplaceAppRequest, StartConnectorOAuthRequest,
 };
 use gpui_telegram_proto::miniapp_contracts::CreateFabushiBotRequest;
 use openbot_contracts::avatar::AvatarHue;
@@ -26,6 +26,10 @@ use openbot_contracts::routines::{
     RoutineLimitPolicy, RoutineMissedPolicy, RoutineRunPlace, RoutineSchedule,
 };
 use openbot_runtime::agent_lifecycle::CreateAgentRequest;
+use openbot_runtime::platform::connector_driver::{
+    poll_github_device_token, probe_vault_cli_status, request_github_device_code,
+    run_proton_pass_browser_login,
+};
 use openbot_runtime::platform::marketplace::{
     MarketplaceTab, OpenBotAgentRoutineSpec, openbot_marketplace_catalog,
 };
@@ -38,8 +42,8 @@ use openbot_storage::{McpKeyValue, McpServerConfig, McpTransport, mcp_config_err
 use crate::i18n::tr_str;
 use crate::views::apple_sidebar::AppleSidebarSection;
 use crate::views::content_hub::{
-    ContentHubInputTarget, ContentHubSection, MarketplaceBotSummary, MarketplaceNavTab,
-    MarketplaceRoute,
+    ConnectorOAuthPhase, ConnectorWizardModal, ContentHubInputTarget, ContentHubSection,
+    GitHubDevicePhase, MarketplaceBotSummary, MarketplaceNavTab, MarketplaceRoute, McpOAuthPhase,
 };
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
 
@@ -202,7 +206,13 @@ impl AppShell {
             let token = fence.token.clone();
             let epoch = fence.client_epoch;
             let result = tokio_rt
-                .spawn(async move { client.get_marketplace_catalog_with_token(&token, epoch).await })
+                .spawn(async move {
+                    let (cat_res, oauth_res) = tokio::join!(
+                        client.get_marketplace_catalog_with_token(&token, epoch),
+                        client.get_marketplace_oauth_config_with_token(&token, epoch),
+                    );
+                    (cat_res, oauth_res.ok())
+                })
                 .await;
 
             let _ = weak.update(app, |shell, cx| {
@@ -210,7 +220,7 @@ impl AppShell {
                     return;
                 }
                 match result {
-                    Ok(Ok(resp)) => {
+                    Ok((Ok(resp), oauth_cfg)) => {
                         let static_cat = openbot_marketplace_catalog();
                         let static_ids: HashSet<&str> = static_cat
                             .connectors
@@ -248,12 +258,24 @@ impl AppShell {
                             h.marketplace.live_skill_install_counts = skill_counts;
                             h.marketplace.server_connections = server_conns;
                             h.marketplace.server_total_apps = resp.total_apps;
+                            if oauth_cfg.is_some() {
+                                h.marketplace.oauth_config = oauth_cfg;
+                            }
                             h.marketplace.server_synced = true;
                             h.marketplace.server_sync_loading = false;
                             hcx.notify();
                         });
                     }
-                    _ => {
+                    Ok((Err(_), oauth_cfg)) => {
+                        shell.content_hub.update(cx, |h, hcx| {
+                            if oauth_cfg.is_some() {
+                                h.marketplace.oauth_config = oauth_cfg;
+                            }
+                            h.marketplace.server_sync_loading = false;
+                            hcx.notify();
+                        });
+                    }
+                    Err(_) => {
                         shell.content_hub.update(cx, |h, hcx| {
                             h.marketplace.server_sync_loading = false;
                             hcx.notify();
@@ -500,6 +522,16 @@ impl AppShell {
                                     d.error = None;
                                     d.notice = Some(msg.clone());
                                 }
+                                if matches!(
+                                    h.marketplace.wizard_modal,
+                                    Some(
+                                        ConnectorWizardModal::McpKeySetup { .. }
+                                            | ConnectorWizardModal::McpLocalSetup { .. }
+                                            | ConnectorWizardModal::McpOAuthSignIn { .. }
+                                    )
+                                ) {
+                                    h.marketplace.close_wizard_modal();
+                                }
                                 hcx.notify();
                             });
                             shell.show_non_chat_toast(msg, 3000, cx);
@@ -508,12 +540,12 @@ impl AppShell {
                     } else if probe.status == "needs_sign_in" {
                         let notice = if lang.starts_with("zh") {
                             format!(
-                                "{} 需要浏览器 OAuth 2.0 授权（HTTP 401）。请点击「浏览器 OAuth 登录」完成授权，或粘贴有效访问令牌。",
+                                "{} 需要浏览器 OAuth 2.0 授权（HTTP 401）。请点击「继续登录」完成授权，或粘贴有效访问令牌。",
                                 rec.name
                             )
                         } else {
                             format!(
-                                "{} requires OAuth 2.0 browser sign-in (HTTP 401). Click \"Sign in with Browser (OAuth)\" or paste a valid Bearer token.",
+                                "{} requires OAuth 2.0 browser sign-in (HTTP 401). Sign in via browser or paste a valid Bearer token.",
                                 rec.name
                             )
                         };
@@ -522,7 +554,32 @@ impl AppShell {
                             shell.content_hub.update(cx, |h, hcx| {
                                 h.marketplace.connecting_app_id = None;
                                 h.marketplace.notice_banner = None;
-                                h.marketplace.error_banner = Some(notice.clone());
+                                match h.marketplace.wizard_modal {
+                                    Some(ConnectorWizardModal::McpKeySetup {
+                                        ref mut busy,
+                                        ref mut error,
+                                        ..
+                                    })
+                                    | Some(ConnectorWizardModal::McpLocalSetup {
+                                        ref mut busy,
+                                        ref mut error,
+                                        ..
+                                    }) => {
+                                        *busy = false;
+                                        *error = Some(notice.clone());
+                                    }
+                                    Some(ConnectorWizardModal::McpOAuthSignIn {
+                                        ref mut phase,
+                                        ref mut error,
+                                        ..
+                                    }) => {
+                                        *phase = McpOAuthPhase::Error;
+                                        *error = Some(notice.clone());
+                                    }
+                                    _ => {
+                                        h.marketplace.error_banner = Some(notice.clone());
+                                    }
+                                }
                                 if let Some(ref mut d) = h.marketplace.setup_draft {
                                     d.error = Some(notice.clone());
                                     d.notice = None;
@@ -545,7 +602,32 @@ impl AppShell {
                             shell.content_hub.update(cx, |h, hcx| {
                                 h.marketplace.connecting_app_id = None;
                                 h.marketplace.notice_banner = None;
-                                h.marketplace.error_banner = Some(detail.clone());
+                                match h.marketplace.wizard_modal {
+                                    Some(ConnectorWizardModal::McpKeySetup {
+                                        ref mut busy,
+                                        ref mut error,
+                                        ..
+                                    })
+                                    | Some(ConnectorWizardModal::McpLocalSetup {
+                                        ref mut busy,
+                                        ref mut error,
+                                        ..
+                                    }) => {
+                                        *busy = false;
+                                        *error = Some(detail.clone());
+                                    }
+                                    Some(ConnectorWizardModal::McpOAuthSignIn {
+                                        ref mut phase,
+                                        ref mut error,
+                                        ..
+                                    }) => {
+                                        *phase = McpOAuthPhase::Error;
+                                        *error = Some(detail.clone());
+                                    }
+                                    _ => {
+                                        h.marketplace.error_banner = Some(detail.clone());
+                                    }
+                                }
                                 if let Some(ref mut d) = h.marketplace.setup_draft {
                                     d.error = Some(detail);
                                     d.notice = None;
@@ -562,7 +644,32 @@ impl AppShell {
                         shell.content_hub.update(cx, |h, hcx| {
                             h.marketplace.connecting_app_id = None;
                             h.marketplace.notice_banner = None;
-                            h.marketplace.error_banner = Some(err_msg.clone());
+                            match h.marketplace.wizard_modal {
+                                Some(ConnectorWizardModal::McpKeySetup {
+                                    ref mut busy,
+                                    ref mut error,
+                                    ..
+                                })
+                                | Some(ConnectorWizardModal::McpLocalSetup {
+                                    ref mut busy,
+                                    ref mut error,
+                                    ..
+                                }) => {
+                                    *busy = false;
+                                    *error = Some(err_msg.clone());
+                                }
+                                Some(ConnectorWizardModal::McpOAuthSignIn {
+                                    ref mut phase,
+                                    ref mut error,
+                                    ..
+                                }) => {
+                                    *phase = McpOAuthPhase::Error;
+                                    *error = Some(err_msg.clone());
+                                }
+                                _ => {
+                                    h.marketplace.error_banner = Some(err_msg.clone());
+                                }
+                            }
                             if let Some(ref mut d) = h.marketplace.setup_draft {
                                 d.error = Some(err_msg);
                             }
@@ -756,9 +863,10 @@ impl AppShell {
         .detach();
     }
 
-    /// Runs the real OAuth 2.0 RFC 9728 + RFC 8414 + RFC 7591 DCR + PKCE S256 loopback callback
-    /// flow (`127.0.0.1:0/callback`), opens the vendor sign-in URL in the OS browser, exchanges
-    /// the real authorization code, probes `tools/list`, and syncs the verified token to the server.
+    /// Runs the 1:1 OpenBot OAuth 2.1 RFC 9728 + RFC 8414 §3 + RFC 7591 DCR / CIMD + PKCE S256
+    /// loopback callback flow (`127.0.0.1:28417/mcp-auth` with ephemeral fallback), opens the
+    /// centered `McpOAuthSignIn` wizard modal, launches the real vendor sign-in page in the browser,
+    /// exchanges the code, probes `tools/list`, and syncs the verified token & tools to the server.
     pub fn handle_marketplace_start_oauth(
         &mut self,
         slug: String,
@@ -794,13 +902,14 @@ impl AppShell {
             return;
         };
 
-        // Ensure a local MCP server registration exists so OAuth tokens bind to a real server_id.
+        // Cancel any prior OAuth/Device flow before starting this one.
+        self.content_hub_state.cancel_active_marketplace_oauth();
+
         let server_id = match rt
             .marketplace()
             .connect_plugin_via_mcp(rt.mcp(), &slug, &BTreeMap::new(), Some(&mcp_url))
         {
             Ok((rec, srv)) => {
-                // Keep status as `needs_sign_in` until OAuth actually completes & verifies!
                 let _ = rt.marketplace().update_connection_probe_state(
                     &rec.app_id,
                     "needs_sign_in",
@@ -820,20 +929,36 @@ impl AppShell {
 
         let app_id = plugin.id.clone();
         let app_name = plugin.name.clone();
+        let brand_hex = plugin.brand_hex.clone();
+        let cimd_url = self
+            .content_hub
+            .read(cx)
+            .marketplace
+            .oauth_config
+            .as_ref()
+            .and_then(|c| c.mcp_client_metadata_url.clone());
         let tokio_rt = Arc::clone(self.client.runtime());
         let fence = self.capture_client_fence();
 
         self.content_hub.update(cx, |h, hcx| {
             h.marketplace.connecting_app_id = Some(app_id.clone());
             h.marketplace.error_banner = None;
-            h.marketplace.notice_banner = Some(
-                tr_str(
-                    &lang,
-                    "正在发现 OAuth 2.0 授权端点并启动本地回调服务…",
-                    "Discovering OAuth 2.0 endpoints and starting loopback callback…",
-                )
-                .to_string(),
-            );
+            h.marketplace.notice_banner = None;
+            h.marketplace.wizard_primary.clear();
+            h.marketplace.wizard_callback.clear();
+            h.marketplace.wizard_modal = Some(ConnectorWizardModal::McpOAuthSignIn {
+                app_id: app_id.clone(),
+                slug: slug.clone(),
+                name: app_name.clone(),
+                brand_hex: brand_hex.clone(),
+                phase: McpOAuthPhase::Discovering,
+                authorize_url: None,
+                copied_link: false,
+                show_paste_callback: false,
+                show_token_fallback: false,
+                tool_count: 0,
+                error: None,
+            });
             hcx.notify();
         });
 
@@ -841,25 +966,39 @@ impl AppShell {
             let mcp_arc = Arc::clone(rt.mcp());
             let sid = server_id.clone();
             let url_for_oauth = mcp_url.clone();
+            let cimd_for_oauth = cimd_url.clone();
             let started = tokio_rt
                 .spawn(async move {
                     mcp_arc
-                        .start_loopback_oauth_flow(&sid, &url_for_oauth, None)
+                        .start_loopback_oauth_session(
+                            &sid,
+                            &url_for_oauth,
+                            None,
+                            cimd_for_oauth.as_deref(),
+                        )
                         .await
                 })
                 .await;
 
-            let (authorize_url, callback_handle) = match started {
-                Ok(Ok(pair)) => pair,
+            let session = match started {
+                Ok(Ok(sess)) => sess,
                 Ok(Err(err)) => {
                     let msg = err.to_string();
                     let _ = weak.update(app, |shell, cx| {
                         shell.content_hub.update(cx, |h, hcx| {
                             h.marketplace.connecting_app_id = None;
-                            h.marketplace.notice_banner = None;
-                            h.marketplace.error_banner = Some(msg.clone());
-                            if let Some(ref mut d) = h.marketplace.setup_draft {
-                                d.error = Some(msg);
+                            if let Some(ConnectorWizardModal::McpOAuthSignIn {
+                                ref mut phase,
+                                ref mut error,
+                                ref mut show_token_fallback,
+                                ..
+                            }) = h.marketplace.wizard_modal
+                            {
+                                *phase = McpOAuthPhase::Error;
+                                *error = Some(msg.clone());
+                                *show_token_fallback = true;
+                            } else {
+                                h.marketplace.error_banner = Some(msg.clone());
                             }
                             hcx.notify();
                         });
@@ -872,7 +1011,17 @@ impl AppShell {
                     let _ = weak.update(app, |shell, cx| {
                         shell.content_hub.update(cx, |h, hcx| {
                             h.marketplace.connecting_app_id = None;
-                            h.marketplace.error_banner = Some(msg);
+                            if let Some(ConnectorWizardModal::McpOAuthSignIn {
+                                ref mut phase,
+                                ref mut error,
+                                ..
+                            }) = h.marketplace.wizard_modal
+                            {
+                                *phase = McpOAuthPhase::Error;
+                                *error = Some(msg);
+                            } else {
+                                h.marketplace.error_banner = Some(msg);
+                            }
                             hcx.notify();
                         });
                         cx.notify();
@@ -881,29 +1030,50 @@ impl AppShell {
                 }
             };
 
-            // Open the real vendor authorization URL in the user's browser.
-            let auth_url_open = authorize_url.clone();
-            let waiting_msg = if lang.starts_with("zh") {
-                format!("已在浏览器打开 {app_name} OAuth 授权页，等待回调完成…")
-            } else {
-                format!("Opened {app_name} OAuth sign-in in browser — waiting for callback…")
-            };
+            let auth_url_open = session.authorize_url.clone();
+            let cancel_tx = session.cancel_tx;
+            let manual_cb_tx = session.manual_callback_tx;
+            let result_handle = session.result_handle;
+
             let _ = weak.update(app, |shell, cx| {
+                shell.content_hub_state.set_marketplace_oauth_cancel(cancel_tx);
+                shell.content_hub_state.set_marketplace_oauth_manual_cb(manual_cb_tx);
                 shell.open_external_url_with_toast(&auth_url_open, cx);
                 shell.content_hub.update(cx, |h, hcx| {
-                    h.marketplace.notice_banner = Some(waiting_msg.clone());
-                    if let Some(ref mut d) = h.marketplace.setup_draft {
-                        d.notice = Some(waiting_msg);
+                    if let Some(ConnectorWizardModal::McpOAuthSignIn {
+                        ref mut phase,
+                        ref mut authorize_url,
+                        ref mut error,
+                        ..
+                    }) = h.marketplace.wizard_modal
+                    {
+                        *phase = McpOAuthPhase::WaitingBrowser;
+                        *authorize_url = Some(auth_url_open.clone());
+                        *error = None;
                     }
                     hcx.notify();
                 });
                 cx.notify();
             });
 
-            // Await the real OAuth loopback callback + PKCE token exchange.
-            let token_res = callback_handle.await;
+            // Await the real OAuth loopback callback + PKCE S256 token exchange.
+            let token_res = result_handle.await;
             match token_res {
                 Ok(Ok(tok_resp)) => {
+                    let _ = weak.update(app, |shell, cx| {
+                        shell.content_hub.update(cx, |h, hcx| {
+                            if let Some(ConnectorWizardModal::McpOAuthSignIn {
+                                ref mut phase,
+                                ..
+                            }) = h.marketplace.wizard_modal
+                            {
+                                *phase = McpOAuthPhase::VerifyingTools;
+                            }
+                            hcx.notify();
+                        });
+                        cx.notify();
+                    });
+
                     let rt_probe = Arc::clone(&rt);
                     let sid_probe = server_id.clone();
                     let probe_res = tokio_rt
@@ -918,7 +1088,6 @@ impl AppShell {
                                 probe.tool_defs.clone(),
                                 None,
                             );
-                            // Sync verified OAuth token & discovered tools to cloud backend so bots can call it!
                             let mut server_conn_opt = None;
                             let mut server_installs = None;
                             if let Some(ref f) = fence {
@@ -987,6 +1156,17 @@ impl AppShell {
                                     }
                                     h.marketplace.error_banner = None;
                                     h.marketplace.notice_banner = Some(msg.clone());
+                                    if let Some(ConnectorWizardModal::McpOAuthSignIn {
+                                        ref mut phase,
+                                        ref mut tool_count,
+                                        ref mut error,
+                                        ..
+                                    }) = h.marketplace.wizard_modal
+                                    {
+                                        *phase = McpOAuthPhase::Connected;
+                                        *tool_count = probe.tool_count;
+                                        *error = None;
+                                    }
                                     hcx.notify();
                                 });
                                 shell.show_non_chat_toast(msg, 3200, cx);
@@ -1007,8 +1187,17 @@ impl AppShell {
                             shell.sync_marketplace_runtime_state(cx);
                             shell.content_hub.update(cx, |h, hcx| {
                                 h.marketplace.connecting_app_id = None;
-                                h.marketplace.notice_banner = None;
-                                h.marketplace.error_banner = Some(err_msg);
+                                if let Some(ConnectorWizardModal::McpOAuthSignIn {
+                                    ref mut phase,
+                                    ref mut error,
+                                    ..
+                                }) = h.marketplace.wizard_modal
+                                {
+                                    *phase = McpOAuthPhase::Error;
+                                    *error = Some(err_msg);
+                                } else {
+                                    h.marketplace.error_banner = Some(err_msg);
+                                }
                                 hcx.notify();
                             });
                             cx.notify();
@@ -1017,13 +1206,23 @@ impl AppShell {
                 }
                 Ok(Err(err)) => {
                     let msg = err.to_string();
+                    let was_cancelled = msg.to_ascii_lowercase().contains("cancel");
                     let _ = weak.update(app, |shell, cx| {
                         shell.content_hub.update(cx, |h, hcx| {
                             h.marketplace.connecting_app_id = None;
-                            h.marketplace.notice_banner = None;
-                            h.marketplace.error_banner = Some(msg.clone());
-                            if let Some(ref mut d) = h.marketplace.setup_draft {
-                                d.error = Some(msg);
+                            if was_cancelled {
+                                return;
+                            }
+                            if let Some(ConnectorWizardModal::McpOAuthSignIn {
+                                ref mut phase,
+                                ref mut error,
+                                ..
+                            }) = h.marketplace.wizard_modal
+                            {
+                                *phase = McpOAuthPhase::Error;
+                                *error = Some(msg);
+                            } else {
+                                h.marketplace.error_banner = Some(msg);
                             }
                             hcx.notify();
                         });
@@ -1035,7 +1234,17 @@ impl AppShell {
                     let _ = weak.update(app, |shell, cx| {
                         shell.content_hub.update(cx, |h, hcx| {
                             h.marketplace.connecting_app_id = None;
-                            h.marketplace.error_banner = Some(msg);
+                            if let Some(ConnectorWizardModal::McpOAuthSignIn {
+                                ref mut phase,
+                                ref mut error,
+                                ..
+                            }) = h.marketplace.wizard_modal
+                            {
+                                *phase = McpOAuthPhase::Error;
+                                *error = Some(msg);
+                            } else {
+                                h.marketplace.error_banner = Some(msg);
+                            }
                             hcx.notify();
                         });
                         cx.notify();
@@ -1192,6 +1401,7 @@ impl AppShell {
                                 d.error = None;
                                 d.notice = Some(msg.clone());
                             }
+                            h.marketplace.close_wizard_modal();
                             hcx.notify();
                         });
                         shell.show_non_chat_toast(msg, 3000, cx);
@@ -1204,7 +1414,52 @@ impl AppShell {
                         shell.content_hub.update(cx, |h, hcx| {
                             h.marketplace.connecting_app_id = None;
                             h.marketplace.notice_banner = None;
-                            h.marketplace.error_banner = Some(err_msg.clone());
+                            match h.marketplace.wizard_modal {
+                                Some(ConnectorWizardModal::GitHubDevice {
+                                    ref mut error,
+                                    ..
+                                }) => {
+                                    *error = Some(err_msg.clone());
+                                }
+                                Some(ConnectorWizardModal::SlackOAuth {
+                                    ref mut phase,
+                                    ref mut error,
+                                    ..
+                                })
+                                | Some(ConnectorWizardModal::DiscordOAuth {
+                                    ref mut phase,
+                                    ref mut error,
+                                    ..
+                                })
+                                | Some(ConnectorWizardModal::TelegramLink {
+                                    ref mut phase,
+                                    ref mut error,
+                                    ..
+                                }) => {
+                                    *phase = ConnectorOAuthPhase::Error;
+                                    *error = Some(err_msg.clone());
+                                }
+                                Some(ConnectorWizardModal::WhatsAppLink {
+                                    ref mut busy,
+                                    ref mut error,
+                                })
+                                | Some(ConnectorWizardModal::VaultCli {
+                                    ref mut busy,
+                                    ref mut error,
+                                    ..
+                                })
+                                | Some(ConnectorWizardModal::XSetup {
+                                    ref mut busy,
+                                    ref mut error,
+                                    ..
+                                }) => {
+                                    *busy = false;
+                                    *error = Some(err_msg.clone());
+                                }
+                                _ => {
+                                    h.marketplace.error_banner = Some(err_msg.clone());
+                                }
+                            }
                             if let Some(ref mut d) = h.marketplace.setup_draft {
                                 d.error = Some(err_msg);
                                 d.notice = None;
@@ -2442,4 +2697,913 @@ impl AppShell {
         });
         self.show_non_chat_toast(msg, 2000, cx);
     }
+
+    pub fn handle_marketplace_copy_text(
+        &mut self,
+        text: String,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.content_hub.update(cx, |h, hcx| {
+            match h.marketplace.wizard_modal {
+                Some(ConnectorWizardModal::GitHubDevice { ref mut copied, .. }) => {
+                    *copied = true;
+                }
+                Some(ConnectorWizardModal::McpOAuthSignIn {
+                    ref mut copied_link,
+                    ..
+                }) => {
+                    *copied_link = true;
+                }
+                _ => {}
+            }
+            hcx.notify();
+        });
+        self.show_non_chat_toast(label, 2000, cx);
+        cx.notify();
+    }
+
+    pub fn handle_marketplace_cancel_connector_wizard(&mut self, cx: &mut Context<Self>) {
+        self.content_hub_state.cancel_active_marketplace_oauth();
+        self.content_hub.update(cx, |h, hcx| {
+            h.marketplace.close_wizard_modal();
+            h.marketplace.connecting_app_id = None;
+            hcx.notify();
+        });
+        cx.notify();
+    }
+
+    pub fn handle_marketplace_submit_oauth_callback_url(
+        &mut self,
+        url: String,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = url.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let sent = self
+            .content_hub_state
+            .submit_marketplace_oauth_manual_cb(trimmed);
+        if !sent {
+            let lang = self.active_lang_id().to_string();
+            let msg = tr_str(
+                &lang,
+                "当前没有等待回调的 OAuth 会话，请重新点击连接。",
+                "No active OAuth session waiting for a callback URL.",
+            )
+            .to_string();
+            self.content_hub.update(cx, |h, hcx| {
+                if let Some(ConnectorWizardModal::McpOAuthSignIn {
+                    ref mut error, ..
+                }) = h.marketplace.wizard_modal
+                {
+                    *error = Some(msg);
+                }
+                hcx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    /// Runs the authentic OpenBot 1:1 GitHub OAuth 2.0 Device Activation Flow:
+    /// 1. `POST https://github.com/login/device/code` -> receives `user_code` (`XXXX-XXXX`)
+    /// 2. Opens `https://github.com/login/device` in the user's browser automatically
+    /// 3. Polls `POST https://github.com/login/oauth/access_token` with `authorization_pending` / `slow_down`
+    /// 4. Live-verifies `/user` + `/user/installations` repositories, persists & syncs to cloud server.
+    pub fn handle_marketplace_start_github_device_flow(&mut self, cx: &mut Context<Self>) {
+        let lang = self.active_lang_id().to_string();
+        let Some(rt) = self.ensure_native_openbot_runtime() else {
+            return;
+        };
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        self.content_hub_state
+            .set_marketplace_oauth_cancel(cancel_tx);
+
+        let (client_id, app_slug) = {
+            let hub = self.content_hub.read(cx);
+            (
+                hub.marketplace.github_client_id(),
+                hub.marketplace.github_app_slug(),
+            )
+        };
+        let tokio_rt = Arc::clone(self.client.runtime());
+        let fence = self.capture_client_fence();
+
+        self.content_hub.update(cx, |h, hcx| {
+            h.marketplace.connecting_app_id = Some("connector:github".to_string());
+            h.marketplace.error_banner = None;
+            h.marketplace.notice_banner = None;
+            h.marketplace.wizard_primary.clear();
+            h.marketplace.wizard_secondary.clear();
+            h.marketplace.wizard_modal = Some(ConnectorWizardModal::GitHubDevice {
+                phase: GitHubDevicePhase::RequestingCode,
+                user_code: String::new(),
+                verification_uri: "https://github.com/login/device".to_string(),
+                copied: false,
+                login: None,
+                repo_count: 0,
+                error: None,
+                show_pat_fallback: false,
+            });
+            hcx.notify();
+        });
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let cid_req = client_id.clone();
+            let code_res = tokio_rt
+                .spawn(async move {
+                    let http = build_probe_http_client();
+                    request_github_device_code(&http, &cid_req).await
+                })
+                .await;
+
+            let device_code = match code_res {
+                Ok(Ok(dc)) => dc,
+                Ok(Err(err)) => {
+                    let msg = err.to_string();
+                    let _ = weak.update(app, |shell, cx| {
+                        shell.content_hub.update(cx, |h, hcx| {
+                            h.marketplace.connecting_app_id = None;
+                            if let Some(ConnectorWizardModal::GitHubDevice {
+                                ref mut phase,
+                                ref mut error,
+                                ref mut show_pat_fallback,
+                                ..
+                            }) = h.marketplace.wizard_modal
+                            {
+                                *phase = GitHubDevicePhase::Error;
+                                *error = Some(msg);
+                                *show_pat_fallback = true;
+                            }
+                            hcx.notify();
+                        });
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(join_err) => {
+                    let msg = format!("GitHub device code request failed: {join_err}");
+                    let _ = weak.update(app, |shell, cx| {
+                        shell.content_hub.update(cx, |h, hcx| {
+                            h.marketplace.connecting_app_id = None;
+                            if let Some(ConnectorWizardModal::GitHubDevice {
+                                ref mut phase,
+                                ref mut error,
+                                ..
+                            }) = h.marketplace.wizard_modal
+                            {
+                                *phase = GitHubDevicePhase::Error;
+                                *error = Some(msg);
+                            }
+                            hcx.notify();
+                        });
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let ver_uri = device_code.verification_uri.clone();
+            let user_code_display = device_code.user_code.clone();
+            let _ = weak.update(app, |shell, cx| {
+                // Auto-open GitHub Device Activation in browser matching OpenBot 1:1!
+                shell.open_external_url_with_toast(&ver_uri, cx);
+                shell.content_hub.update(cx, |h, hcx| {
+                    if let Some(ConnectorWizardModal::GitHubDevice {
+                        ref mut phase,
+                        ref mut user_code,
+                        ref mut verification_uri,
+                        ref mut error,
+                        ..
+                    }) = h.marketplace.wizard_modal
+                    {
+                        *phase = GitHubDevicePhase::CodeReady;
+                        *user_code = user_code_display.clone();
+                        *verification_uri = ver_uri.clone();
+                        *error = None;
+                    }
+                    hcx.notify();
+                });
+                cx.notify();
+            });
+
+            // Poll GitHub token endpoint until authorized, denied, expired, or cancelled.
+            let cid_poll = client_id.clone();
+            let dc_poll = device_code.clone();
+            let token_res = tokio_rt
+                .spawn(async move {
+                    let http = build_probe_http_client();
+                    poll_github_device_token(&http, &cid_poll, &dc_poll, cancel_rx).await
+                })
+                .await;
+
+            let token_set = match token_res {
+                Ok(Ok(ts)) => ts,
+                Ok(Err(err)) => {
+                    let msg = err.to_string();
+                    let was_cancelled = msg.to_ascii_lowercase().contains("cancel");
+                    let _ = weak.update(app, |shell, cx| {
+                        shell.content_hub.update(cx, |h, hcx| {
+                            h.marketplace.connecting_app_id = None;
+                            if was_cancelled {
+                                return;
+                            }
+                            if let Some(ConnectorWizardModal::GitHubDevice {
+                                ref mut phase,
+                                ref mut error,
+                                ..
+                            }) = h.marketplace.wizard_modal
+                            {
+                                *phase = GitHubDevicePhase::Error;
+                                *error = Some(msg);
+                            }
+                            hcx.notify();
+                        });
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(join_err) => {
+                    let msg = format!("GitHub polling task error: {join_err}");
+                    let _ = weak.update(app, |shell, cx| {
+                        shell.content_hub.update(cx, |h, hcx| {
+                            h.marketplace.connecting_app_id = None;
+                            if let Some(ConnectorWizardModal::GitHubDevice {
+                                ref mut phase,
+                                ref mut error,
+                                ..
+                            }) = h.marketplace.wizard_modal
+                            {
+                                *phase = GitHubDevicePhase::Error;
+                                *error = Some(msg);
+                            }
+                            hcx.notify();
+                        });
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            // Live-verify token against GitHub `/user` & installations/repositories, persist locally + cloud!
+            let rt_bg = Arc::clone(&rt);
+            let access_token = token_set.access_token.clone();
+            let slug_meta = app_slug.clone();
+            let verify_res = tokio_rt
+                .spawn(async move {
+                    let http = build_probe_http_client();
+                    let mut meta = BTreeMap::new();
+                    meta.insert("auth_method".to_string(), "github_device_flow".to_string());
+                    meta.insert("github_app_slug".to_string(), slug_meta);
+                    rt_bg
+                        .marketplace()
+                        .connect_native_connector_verified(
+                            rt_bg.mcp(),
+                            &http,
+                            "github",
+                            "",
+                            Some(&access_token),
+                            meta,
+                        )
+                        .await
+                })
+                .await;
+
+            match verify_res {
+                Ok(Ok(rec)) => {
+                    let mut server_conn_opt = None;
+                    let mut server_installs = None;
+                    if let Some(ref f) = fence {
+                        let req = ConnectMarketplaceAppRequest {
+                            app_id: rec.app_id.clone(),
+                            slug: Some("github".to_string()),
+                            kind: Some("connector".to_string()),
+                            name: Some(rec.name.clone()),
+                            account_label: rec.account_label.clone(),
+                            credential: Some(token_set.access_token.clone()),
+                            auth_values: BTreeMap::new(),
+                            override_url: rec.endpoint.clone(),
+                            transport: None,
+                            command: None,
+                            args: Vec::new(),
+                            headers: Vec::new(),
+                            metadata: rec.metadata.clone(),
+                            verify_live: true,
+                            local_discovered_tools: to_proto_tools(&rec.discovered_tools),
+                        };
+                        let client = Arc::clone(&f.client);
+                        let tok = f.token.clone();
+                        let ep = f.client_epoch;
+                        if let Ok(Ok(resp)) = tokio_rt
+                            .spawn(async move {
+                                client
+                                    .connect_marketplace_app_with_token(&tok, ep, &req)
+                                    .await
+                            })
+                            .await
+                        {
+                            server_conn_opt = Some(resp.connection);
+                            server_installs = Some(resp.install_count);
+                        }
+                    }
+
+                    let login = rec
+                        .metadata
+                        .get("github_login")
+                        .cloned()
+                        .or_else(|| rec.account_label.clone())
+                        .unwrap_or_else(|| "GitHub".to_string());
+                    let repo_count: usize = rec
+                        .metadata
+                        .get("github_repo_count")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let msg = if lang.starts_with("zh") {
+                        format!("GitHub 已连接 (@{})", login.trim_start_matches('@'))
+                    } else {
+                        format!("GitHub connected (@{})", login.trim_start_matches('@'))
+                    };
+
+                    let _ = weak.update(app, |shell, cx| {
+                        shell.sync_marketplace_runtime_state(cx);
+                        shell.refresh_active_bot_fusion_snapshot(cx);
+                        shell.content_hub.update(cx, |h, hcx| {
+                            h.marketplace.connecting_app_id = None;
+                            if let Some(sc) = server_conn_opt {
+                                h.marketplace
+                                    .server_connections
+                                    .insert(sc.app_id.clone(), sc);
+                            }
+                            if let Some(cnt) = server_installs {
+                                h.marketplace
+                                    .live_app_install_counts
+                                    .insert(rec.app_id.clone(), cnt);
+                            }
+                            h.marketplace.error_banner = None;
+                            h.marketplace.notice_banner = Some(msg.clone());
+                            if let Some(ConnectorWizardModal::GitHubDevice {
+                                ref mut phase,
+                                login: ref mut m_login,
+                                repo_count: ref mut m_repos,
+                                ref mut error,
+                                ..
+                            }) = h.marketplace.wizard_modal
+                            {
+                                *phase = GitHubDevicePhase::Connected;
+                                *m_login = Some(login.trim_start_matches('@').to_string());
+                                *m_repos = repo_count;
+                                *error = None;
+                            }
+                            hcx.notify();
+                        });
+                        shell.show_non_chat_toast(msg, 3200, cx);
+                        cx.notify();
+                    });
+                }
+                Ok(Err(err)) => {
+                    let msg = err.to_string();
+                    let _ = weak.update(app, |shell, cx| {
+                        shell.content_hub.update(cx, |h, hcx| {
+                            h.marketplace.connecting_app_id = None;
+                            if let Some(ConnectorWizardModal::GitHubDevice {
+                                ref mut phase,
+                                ref mut error,
+                                ..
+                            }) = h.marketplace.wizard_modal
+                            {
+                                *phase = GitHubDevicePhase::Error;
+                                *error = Some(msg);
+                            }
+                            hcx.notify();
+                        });
+                        cx.notify();
+                    });
+                }
+                Err(join_err) => {
+                    let msg = format!("GitHub verification task failed: {join_err}");
+                    let _ = weak.update(app, |shell, cx| {
+                        shell.content_hub.update(cx, |h, hcx| {
+                            h.marketplace.connecting_app_id = None;
+                            if let Some(ConnectorWizardModal::GitHubDevice {
+                                ref mut phase,
+                                ref mut error,
+                                ..
+                            }) = h.marketplace.wizard_modal
+                            {
+                                *phase = GitHubDevicePhase::Error;
+                                *error = Some(msg);
+                            }
+                            hcx.notify();
+                        });
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Starts a real server-brokered browser OAuth redirect for Slack or Discord, or a real
+    /// Telegram `t.me/<bot>?start=<code>` deep-link flow, and polls `/api/v1/marketplace/oauth/attempts/{id}`.
+    pub fn handle_marketplace_start_connector_oauth(
+        &mut self,
+        connector_id: String,
+        place: Option<String>,
+        custom_client_id: Option<String>,
+        custom_client_secret: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.active_lang_id().to_string();
+        let Some(fence) = self.capture_client_fence() else {
+            let msg = tr_str(
+                &lang,
+                "请先登录账号后再发起浏览器 OAuth 连接。",
+                "Please sign in first to start browser OAuth.",
+            )
+            .to_string();
+            self.content_hub.update(cx, |h, hcx| {
+                match h.marketplace.wizard_modal {
+                    Some(ConnectorWizardModal::SlackOAuth {
+                        ref mut phase,
+                        ref mut error,
+                        ..
+                    })
+                    | Some(ConnectorWizardModal::DiscordOAuth {
+                        ref mut phase,
+                        ref mut error,
+                        ..
+                    })
+                    | Some(ConnectorWizardModal::TelegramLink {
+                        ref mut phase,
+                        ref mut error,
+                        ..
+                    }) => {
+                        *phase = ConnectorOAuthPhase::Error;
+                        *error = Some(msg);
+                    }
+                    _ => h.marketplace.error_banner = Some(msg),
+                }
+                hcx.notify();
+            });
+            return;
+        };
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        self.content_hub_state
+            .set_marketplace_oauth_cancel(cancel_tx);
+        let tokio_rt = Arc::clone(self.client.runtime());
+        let cid = connector_id.trim().to_ascii_lowercase();
+        let app_id = format!("connector:{cid}");
+
+        self.content_hub.update(cx, |h, hcx| {
+            h.marketplace.connecting_app_id = Some(app_id.clone());
+            h.marketplace.error_banner = None;
+            match h.marketplace.wizard_modal {
+                Some(ConnectorWizardModal::SlackOAuth {
+                    ref mut phase,
+                    ref mut error,
+                    ..
+                })
+                | Some(ConnectorWizardModal::DiscordOAuth {
+                    ref mut phase,
+                    ref mut error,
+                    ..
+                })
+                | Some(ConnectorWizardModal::TelegramLink {
+                    ref mut phase,
+                    ref mut error,
+                    ..
+                }) => {
+                    *phase = ConnectorOAuthPhase::WaitingBrowser;
+                    *error = None;
+                }
+                _ => {}
+            }
+            hcx.notify();
+        });
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            let req = StartConnectorOAuthRequest {
+                return_url: None,
+                place,
+                custom_client_id,
+                custom_client_secret,
+            };
+            let client = Arc::clone(&fence.client);
+            let tok = fence.token.clone();
+            let ep = fence.client_epoch;
+            let cid_req = cid.clone();
+            let start_res = tokio_rt
+                .spawn(async move {
+                    client
+                        .start_marketplace_connector_oauth_with_token(&tok, ep, &cid_req, &req)
+                        .await
+                })
+                .await;
+
+            let started = match start_res {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(err)) => {
+                    let msg = err.to_string();
+                    let _ = weak.update(app, |shell, cx| {
+                        shell.content_hub.update(cx, |h, hcx| {
+                            h.marketplace.connecting_app_id = None;
+                            match h.marketplace.wizard_modal {
+                                Some(ConnectorWizardModal::SlackOAuth {
+                                    ref mut phase,
+                                    ref mut error,
+                                    ..
+                                })
+                                | Some(ConnectorWizardModal::DiscordOAuth {
+                                    ref mut phase,
+                                    ref mut error,
+                                    ..
+                                })
+                                | Some(ConnectorWizardModal::TelegramLink {
+                                    ref mut phase,
+                                    ref mut error,
+                                    ..
+                                }) => {
+                                    *phase = ConnectorOAuthPhase::Error;
+                                    *error = Some(msg);
+                                }
+                                _ => h.marketplace.error_banner = Some(msg),
+                            }
+                            hcx.notify();
+                        });
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(join_err) => {
+                    let msg = format!("Connector OAuth start failed: {join_err}");
+                    let _ = weak.update(app, |shell, cx| {
+                        shell.content_hub.update(cx, |h, hcx| {
+                            h.marketplace.connecting_app_id = None;
+                            h.marketplace.error_banner = Some(msg);
+                            hcx.notify();
+                        });
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let auth_url = started.authorize_url.clone();
+            let attempt_id = started.attempt_id.clone();
+            let _ = weak.update(app, |shell, cx| {
+                shell.open_external_url_with_toast(&auth_url, cx);
+                shell.content_hub.update(cx, |h, hcx| {
+                    match h.marketplace.wizard_modal {
+                        Some(ConnectorWizardModal::SlackOAuth {
+                            ref mut phase,
+                            ref mut authorize_url,
+                            ..
+                        })
+                        | Some(ConnectorWizardModal::DiscordOAuth {
+                            ref mut phase,
+                            ref mut authorize_url,
+                            ..
+                        }) => {
+                            *phase = ConnectorOAuthPhase::WaitingBrowser;
+                            *authorize_url = Some(auth_url.clone());
+                        }
+                        Some(ConnectorWizardModal::TelegramLink {
+                            ref mut phase,
+                            ref mut link_url,
+                            ..
+                        }) => {
+                            *phase = ConnectorOAuthPhase::WaitingBrowser;
+                            *link_url = Some(auth_url.clone());
+                        }
+                        _ => {}
+                    }
+                    hcx.notify();
+                });
+                cx.notify();
+            });
+
+            // Poll server `/api/v1/marketplace/oauth/attempts/{attempt_id}` until completed or cancelled.
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_secs(started.expires_in_secs.min(600));
+            loop {
+                let poll_step = tokio_rt
+                    .spawn({
+                        let client = Arc::clone(&fence.client);
+                        let tok = fence.token.clone();
+                        let ep = fence.client_epoch;
+                        let aid = attempt_id.clone();
+                        let mut crx = cancel_rx.clone();
+                        async move {
+                            tokio::select! {
+                                _ = crx.changed() => None,
+                                _ = tokio::time::sleep(Duration::from_millis(1500)) => {
+                                    if *crx.borrow() {
+                                        return None;
+                                    }
+                                    Some(client.poll_marketplace_oauth_attempt_with_token(&tok, ep, &aid).await)
+                                }
+                            }
+                        }
+                    })
+                    .await;
+
+                if *cancel_rx.borrow() {
+                    return;
+                }
+                let Ok(Some(poll_res)) = poll_step else {
+                    return;
+                };
+                match poll_res {
+                    Ok(st) if st.status == "connected" => {
+                        let conn_dto = st.connection;
+                        let inst_cnt = st.install_count;
+                        let acct_label = conn_dto
+                            .as_ref()
+                            .and_then(|c| c.account_label.clone())
+                            .unwrap_or_else(|| cid.clone());
+                        let msg = if lang.starts_with("zh") {
+                            format!("已成功连接 {} ({acct_label})", cid.to_uppercase())
+                        } else {
+                            format!("Connected {} ({acct_label})", cid.to_uppercase())
+                        };
+                        let _ = weak.update(app, |shell, cx| {
+                            shell.refresh_marketplace_from_server(cx);
+                            shell.refresh_active_bot_fusion_snapshot(cx);
+                            shell.content_hub.update(cx, |h, hcx| {
+                                h.marketplace.connecting_app_id = None;
+                                if let Some(sc) = conn_dto {
+                                    h.marketplace
+                                        .server_connections
+                                        .insert(sc.app_id.clone(), sc);
+                                }
+                                if let Some(cnt) = inst_cnt {
+                                    h.marketplace
+                                        .live_app_install_counts
+                                        .insert(app_id.clone(), cnt);
+                                }
+                                h.marketplace.error_banner = None;
+                                h.marketplace.notice_banner = Some(msg.clone());
+                                match h.marketplace.wizard_modal {
+                                    Some(ConnectorWizardModal::SlackOAuth {
+                                        ref mut phase,
+                                        ref mut workspace_name,
+                                        ref mut error,
+                                        ..
+                                    }) => {
+                                        *phase = ConnectorOAuthPhase::Connected;
+                                        *workspace_name = Some(acct_label.clone());
+                                        *error = None;
+                                    }
+                                    Some(ConnectorWizardModal::DiscordOAuth {
+                                        ref mut phase,
+                                        ref mut guild_name,
+                                        ref mut error,
+                                        ..
+                                    }) => {
+                                        *phase = ConnectorOAuthPhase::Connected;
+                                        *guild_name = Some(acct_label.clone());
+                                        *error = None;
+                                    }
+                                    Some(ConnectorWizardModal::TelegramLink {
+                                        ref mut phase,
+                                        ref mut bot_label,
+                                        ref mut error,
+                                        ..
+                                    }) => {
+                                        *phase = ConnectorOAuthPhase::Connected;
+                                        *bot_label = Some(acct_label.clone());
+                                        *error = None;
+                                    }
+                                    _ => {}
+                                }
+                                hcx.notify();
+                            });
+                            shell.show_non_chat_toast(msg, 3200, cx);
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    Ok(st) if st.status == "error" || st.status == "expired" => {
+                        let err_msg = st.error.unwrap_or_else(|| {
+                            if st.status == "expired" {
+                                tr_str(&lang, "授权会话已过期，请重试。", "Authorization expired.")
+                                    .to_string()
+                            } else {
+                                tr_str(&lang, "授权失败，请重试。", "Authorization failed.")
+                                    .to_string()
+                            }
+                        });
+                        let _ = weak.update(app, |shell, cx| {
+                            shell.content_hub.update(cx, |h, hcx| {
+                                h.marketplace.connecting_app_id = None;
+                                match h.marketplace.wizard_modal {
+                                    Some(ConnectorWizardModal::SlackOAuth {
+                                        ref mut phase,
+                                        ref mut error,
+                                        ..
+                                    })
+                                    | Some(ConnectorWizardModal::DiscordOAuth {
+                                        ref mut phase,
+                                        ref mut error,
+                                        ..
+                                    })
+                                    | Some(ConnectorWizardModal::TelegramLink {
+                                        ref mut phase,
+                                        ref mut error,
+                                        ..
+                                    }) => {
+                                        *phase = ConnectorOAuthPhase::Error;
+                                        *error = Some(err_msg);
+                                    }
+                                    _ => h.marketplace.error_banner = Some(err_msg),
+                                }
+                                hcx.notify();
+                            });
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    _ => {}
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    let _ = weak.update(app, |shell, cx| {
+                        shell.content_hub.update(cx, |h, hcx| {
+                            h.marketplace.connecting_app_id = None;
+                            hcx.notify();
+                        });
+                        cx.notify();
+                    });
+                    return;
+                }
+                let _ = cancel_rx.has_changed();
+            }
+        })
+        .detach();
+    }
+
+    /// Probes local CLI status for 1Password (`op`), Bitwarden (`bw`), or Proton Pass (`pass-cli`).
+    pub fn handle_marketplace_probe_vault_cli(
+        &mut self,
+        connector_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let tokio_rt = Arc::clone(self.client.runtime());
+        let cid = connector_id.trim().to_ascii_lowercase();
+        self.content_hub.update(cx, |h, hcx| {
+            if let Some(ConnectorWizardModal::VaultCli {
+                ref mut busy,
+                ref mut error,
+                ..
+            }) = h.marketplace.wizard_modal
+            {
+                *busy = true;
+                *error = None;
+            }
+            hcx.notify();
+        });
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let cid_probe = cid.clone();
+            let probe_res = tokio_rt
+                .spawn(async move { probe_vault_cli_status(&cid_probe).await })
+                .await;
+            if let Ok(status) = probe_res {
+                let already_authed = status.installed && status.authenticated;
+                let acct = status.account_summary.clone();
+                let _ = weak.update(app, |shell, cx| {
+                    shell.content_hub.update(cx, |h, hcx| {
+                        h.marketplace.vault_probes.insert(cid.clone(), status.clone());
+                        if let Some(ConnectorWizardModal::VaultCli {
+                            connector_id: ref m_cid,
+                            ref mut probe,
+                            ref mut busy,
+                            ref mut error,
+                            ..
+                        }) = h.marketplace.wizard_modal
+                        {
+                            if m_cid == &cid {
+                                *probe = Some(status);
+                                *busy = false;
+                                *error = None;
+                            }
+                        }
+                        hcx.notify();
+                    });
+                    if already_authed {
+                        shell.handle_marketplace_connect_native(
+                            cid.clone(),
+                            acct,
+                            None,
+                            BTreeMap::new(),
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Launches `pass-cli login` so Proton Pass opens browser sign-in, matching OpenBot's Proton Pass panel.
+    pub fn handle_marketplace_start_proton_pass_browser_login(&mut self, cx: &mut Context<Self>) {
+        let tokio_rt = Arc::clone(self.client.runtime());
+        self.content_hub.update(cx, |h, hcx| {
+            if let Some(ConnectorWizardModal::VaultCli {
+                ref mut busy,
+                ref mut error,
+                ..
+            }) = h.marketplace.wizard_modal
+            {
+                *busy = true;
+                *error = None;
+            }
+            hcx.notify();
+        });
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let login_res = tokio_rt
+                .spawn(async move { run_proton_pass_browser_login().await })
+                .await;
+            let _ = weak.update(app, |shell, cx| {
+                match login_res {
+                    Ok(Ok(_)) => {
+                        shell.handle_marketplace_connect_native(
+                            "protonpass".to_string(),
+                            Some("Proton Pass".to_string()),
+                            None,
+                            BTreeMap::new(),
+                            cx,
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        let msg = err.to_string();
+                        shell.content_hub.update(cx, |h, hcx| {
+                            if let Some(ConnectorWizardModal::VaultCli {
+                                ref mut busy,
+                                ref mut error,
+                                ..
+                            }) = h.marketplace.wizard_modal
+                            {
+                                *busy = false;
+                                *error = Some(msg);
+                            }
+                            hcx.notify();
+                        });
+                    }
+                    Err(join_err) => {
+                        let msg = format!("Proton Pass login failed: {join_err}");
+                        shell.content_hub.update(cx, |h, hcx| {
+                            if let Some(ConnectorWizardModal::VaultCli {
+                                ref mut busy,
+                                ref mut error,
+                                ..
+                            }) = h.marketplace.wizard_modal
+                            {
+                                *busy = false;
+                                *error = Some(msg);
+                            }
+                            hcx.notify();
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Connects X in OpenBot's native Agent Assistant mode (`mode = "agent_assistant"`),
+    /// matching OpenBot's `MarketplaceXAppPage.tsx` without requiring a paid X API v2 token.
+    pub fn handle_marketplace_setup_x_connector(&mut self, cx: &mut Context<Self>) {
+        self.content_hub.update(cx, |h, hcx| {
+            if let Some(ConnectorWizardModal::XSetup {
+                ref mut busy,
+                ref mut error,
+                ..
+            }) = h.marketplace.wizard_modal
+            {
+                *busy = true;
+                *error = None;
+            }
+            hcx.notify();
+        });
+        let mut meta = BTreeMap::new();
+        meta.insert("mode".to_string(), "agent_assistant".to_string());
+        self.handle_marketplace_connect_native(
+            "x".to_string(),
+            Some("X Assistant".to_string()),
+            None,
+            meta,
+            cx,
+        );
+    }
 }
+

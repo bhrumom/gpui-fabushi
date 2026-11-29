@@ -12,6 +12,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_proto::marketplace::{MarketplaceAppListingDto, MarketplaceToolSchemaDto};
 use openbot_contracts::avatar::{AvatarHue, AvatarMood};
+use openbot_runtime::platform::connector_driver::{github_app_install_url, github_app_revoke_url};
 use openbot_runtime::platform::marketplace::{
     OpenBotAgentCatalogItem, OpenBotConnectorCatalogItem, OpenBotPluginCatalogItem,
     OpenBotSkillCatalogItem, SKILL_CATEGORIES,
@@ -27,8 +28,9 @@ use crate::views::content_hub::apple_primitives::{
     openbot_secondary_btn, parse_hex_color, render_editable_field_box,
 };
 use crate::views::content_hub::marketplace_state::{
-    MarketplaceAppEntry, MarketplaceNavTab, MarketplaceRoute, MarketplaceSkillSortMode,
-    MarketplaceSourceChoice, category_localized_label,
+    ConnectorOAuthPhase, ConnectorWizardModal, GitHubDevicePhase, MarketplaceAppEntry,
+    MarketplaceNavTab, MarketplaceRoute, MarketplaceSkillSortMode, MarketplaceSourceChoice,
+    McpOAuthPhase, category_localized_label,
 };
 use crate::views::content_hub::{
     ContentHubEvent, ContentHubInputTarget, ContentHubWorkspace, app_store_view, books_view,
@@ -397,6 +399,268 @@ fn render_no_match_plush_state(
         })
 }
 
+/// Launches the authentic OpenBot 1:1 connection flow for any app entry:
+/// - `open` MCP plugins: immediate live MCP handshake (`initialize` + `tools/list`)
+/// - `link` MCP plugins (228): immediate centered OAuth 2.1 dialog + browser redirect
+/// - `key` MCP plugins (12): centered API key dialog with official `Get a key ↗` link
+/// - `local` MCP plugins (Figma): centered local checklist dialog + immediate loopback probe
+/// - `github`: navigates to detail page + opens Device Activation modal + opens `github.com/login/device`
+/// - `slack` / `discord`: navigates to detail page + opens OAuth modal (auto-redirects when server configured)
+/// - `telegram`: navigates to detail page + opens deep-link modal (auto-redirects when hosted bot configured)
+/// - `onepassword` / `bitwarden` / `protonpass`: opens Vault CLI modal + probes local CLI live
+/// - `x` / `whatsapp`: opens dedicated guided setup modal
+fn trigger_connect_for_app(
+    this: &mut ContentHubWorkspace,
+    app: &MarketplaceAppEntry,
+    navigate_detail_for_native: bool,
+    cx: &mut Context<ContentHubWorkspace>,
+) {
+    this.marketplace.error_banner = None;
+    this.marketplace.wizard_primary.clear();
+    this.marketplace.wizard_secondary.clear();
+    this.marketplace.wizard_callback.clear();
+
+    match app {
+        MarketplaceAppEntry::Plugin(p) => match p.auth_kind.as_str() {
+            "open" => {
+                cx.emit(ContentHubEvent::MarketplaceConnectPlugin {
+                    slug: p.slug.clone(),
+                    auth_values: BTreeMap::new(),
+                    override_url: None,
+                });
+            }
+            "link" => {
+                cx.emit(ContentHubEvent::MarketplaceStartOAuth {
+                    slug: p.slug.clone(),
+                    override_url: None,
+                });
+            }
+            "key" => {
+                let f1 = p.auth_fields.first();
+                let f2 = p.auth_fields.get(1);
+                this.marketplace.wizard_modal = Some(ConnectorWizardModal::McpKeySetup {
+                    app_id: p.id.clone(),
+                    slug: p.slug.clone(),
+                    name: p.name.clone(),
+                    brand_hex: p.brand_hex.clone(),
+                    field1_id: f1
+                        .map(|f| f.id.clone())
+                        .unwrap_or_else(|| "token".to_string()),
+                    field1_label: f1
+                        .map(|f| f.label.clone())
+                        .unwrap_or_else(|| "API Key".to_string()),
+                    field1_placeholder: f1
+                        .and_then(|f| f.placeholder.clone())
+                        .unwrap_or_default(),
+                    field1_hint: f1.and_then(|f| f.hint.clone()),
+                    field2_id: f2.map(|f| f.id.clone()),
+                    field2_label: f2.map(|f| f.label.clone()),
+                    field2_placeholder: f2.and_then(|f| f.placeholder.clone()),
+                    docs_url: p.auth_docs_url.clone(),
+                    docs_label: p.auth_docs_label.clone(),
+                    busy: false,
+                    error: None,
+                });
+                cx.notify();
+            }
+            "local" => {
+                let default_url = p
+                    .url
+                    .clone()
+                    .unwrap_or_else(|| "http://127.0.0.1:3845/mcp".to_string());
+                this.marketplace.wizard_primary =
+                    crate::views::content_hub::EditableFieldState::with_text(&default_url);
+                this.marketplace.wizard_modal = Some(ConnectorWizardModal::McpLocalSetup {
+                    app_id: p.id.clone(),
+                    slug: p.slug.clone(),
+                    name: p.name.clone(),
+                    brand_hex: p.brand_hex.clone(),
+                    steps: p.auth_steps.clone(),
+                    note: p.auth_note.clone(),
+                    default_url: default_url.clone(),
+                    busy: true,
+                    error: None,
+                });
+                cx.emit(ContentHubEvent::MarketplaceConnectPlugin {
+                    slug: p.slug.clone(),
+                    auth_values: BTreeMap::new(),
+                    override_url: Some(default_url),
+                });
+                cx.notify();
+            }
+            _ => {
+                cx.emit(ContentHubEvent::MarketplaceStartOAuth {
+                    slug: p.slug.clone(),
+                    override_url: None,
+                });
+            }
+        },
+        MarketplaceAppEntry::Connector(c) => {
+            if navigate_detail_for_native {
+                let already_on = matches!(
+                    this.marketplace.current_route(),
+                    MarketplaceRoute::AppDetail { app_id } if app_id == &c.id
+                );
+                if !already_on {
+                    this.marketplace.open_setup_for_app(&c.id);
+                    this.marketplace.push_route(MarketplaceRoute::AppDetail {
+                        app_id: c.id.clone(),
+                    });
+                }
+            }
+            match c.connector_id.as_str() {
+                "github" => {
+                    cx.emit(ContentHubEvent::MarketplaceStartGitHubDeviceFlow);
+                }
+                "slack" => {
+                    let ready = this
+                        .marketplace
+                        .oauth_config
+                        .as_ref()
+                        .is_some_and(|cfg| cfg.slack_oauth_enabled);
+                    this.marketplace.wizard_modal = Some(ConnectorWizardModal::SlackOAuth {
+                        phase: if ready {
+                            ConnectorOAuthPhase::WaitingBrowser
+                        } else {
+                            ConnectorOAuthPhase::Idle
+                        },
+                        server_oauth_ready: ready,
+                        authorize_url: None,
+                        show_custom_oauth: false,
+                        show_token_fallback: false,
+                        workspace_name: None,
+                        error: None,
+                    });
+                    if ready {
+                        cx.emit(ContentHubEvent::MarketplaceStartConnectorOAuth {
+                            connector_id: "slack".to_string(),
+                            place: None,
+                            custom_client_id: None,
+                            custom_client_secret: None,
+                        });
+                    }
+                    cx.notify();
+                }
+                "discord" => {
+                    let ready = this
+                        .marketplace
+                        .oauth_config
+                        .as_ref()
+                        .is_some_and(|cfg| cfg.discord_oauth_enabled);
+                    this.marketplace.wizard_modal = Some(ConnectorWizardModal::DiscordOAuth {
+                        phase: if ready {
+                            ConnectorOAuthPhase::WaitingBrowser
+                        } else {
+                            ConnectorOAuthPhase::Idle
+                        },
+                        server_oauth_ready: ready,
+                        authorize_url: None,
+                        show_custom_oauth: false,
+                        show_token_fallback: false,
+                        guild_name: None,
+                        error: None,
+                    });
+                    if ready {
+                        cx.emit(ContentHubEvent::MarketplaceStartConnectorOAuth {
+                            connector_id: "discord".to_string(),
+                            place: None,
+                            custom_client_id: None,
+                            custom_client_secret: None,
+                        });
+                    }
+                    cx.notify();
+                }
+                "telegram" => {
+                    let hosted_bot = this
+                        .marketplace
+                        .oauth_config
+                        .as_ref()
+                        .and_then(|cfg| cfg.telegram_bot_username.clone());
+                    let has_hosted = hosted_bot.is_some();
+                    this.marketplace.wizard_modal = Some(ConnectorWizardModal::TelegramLink {
+                        phase: if has_hosted {
+                            ConnectorOAuthPhase::WaitingBrowser
+                        } else {
+                            ConnectorOAuthPhase::Idle
+                        },
+                        hosted_bot_username: hosted_bot,
+                        link_url: None,
+                        place_group: false,
+                        show_botfather_token: !has_hosted,
+                        bot_label: None,
+                        error: None,
+                    });
+                    if has_hosted {
+                        cx.emit(ContentHubEvent::MarketplaceStartConnectorOAuth {
+                            connector_id: "telegram".to_string(),
+                            place: Some("private".to_string()),
+                            custom_client_id: None,
+                            custom_client_secret: None,
+                        });
+                    }
+                    cx.notify();
+                }
+                "whatsapp" => {
+                    this.marketplace.wizard_modal = Some(ConnectorWizardModal::WhatsAppLink {
+                        busy: false,
+                        error: None,
+                    });
+                    cx.notify();
+                }
+                "onepassword" | "bitwarden" | "protonpass" => {
+                    let existing_probe = this.marketplace.vault_probes.get(&c.connector_id).cloned();
+                    this.marketplace.wizard_modal = Some(ConnectorWizardModal::VaultCli {
+                        connector_id: c.connector_id.clone(),
+                        name: c.name.clone(),
+                        brand_hex: c.brand_hex.clone(),
+                        probe: existing_probe,
+                        busy: true,
+                        show_token_fallback: false,
+                        error: None,
+                    });
+                    cx.emit(ContentHubEvent::MarketplaceProbeVaultCli {
+                        connector_id: c.connector_id.clone(),
+                    });
+                    cx.notify();
+                }
+                "x" => {
+                    this.marketplace.wizard_modal = Some(ConnectorWizardModal::XSetup {
+                        busy: false,
+                        show_api_token: false,
+                        error: None,
+                    });
+                    cx.notify();
+                }
+                _ => {
+                    this.marketplace.open_setup_for_app(&c.id);
+                    cx.notify();
+                }
+            }
+        }
+        MarketplaceAppEntry::Published(a) => {
+            if a.auth_kind == "open" {
+                cx.emit(ContentHubEvent::MarketplaceConnectPublished {
+                    app_id: a.app_id.clone(),
+                    auth_values: BTreeMap::new(),
+                    override_url: None,
+                });
+            } else {
+                this.marketplace.open_setup_for_app(&a.app_id);
+                this.marketplace.push_route(MarketplaceRoute::AppDetail {
+                    app_id: a.app_id.clone(),
+                });
+                cx.notify();
+            }
+        }
+        MarketplaceAppEntry::Custom(s) => {
+            this.marketplace.push_route(MarketplaceRoute::AppDetail {
+                app_id: format!("custom:{}", s.id),
+            });
+            cx.notify();
+        }
+    }
+}
+
 fn render_app_row(
     app: &MarketplaceAppEntry,
     connected: bool,
@@ -412,14 +676,8 @@ fn render_app_row(
     let app_id = app.id();
     let app_id_open = app_id.clone();
     let app_id_btn = app_id.clone();
+    let app_for_connect = app.clone();
     let tagline = app.localized_tagline(lang);
-    let is_open_plugin = matches!(app, MarketplaceAppEntry::Plugin(p) if p.auth_kind == "open");
-    let is_open_published =
-        matches!(app, MarketplaceAppEntry::Published(a) if a.auth_kind == "open");
-    let open_plugin_slug = match app {
-        MarketplaceAppEntry::Plugin(p) => Some(p.slug.clone()),
-        _ => None,
-    };
 
     let action_el: AnyElement = if connecting {
         div()
@@ -428,7 +686,7 @@ fn render_app_row(
             .py(px(5.0))
             .text_size(px(12.0))
             .text_color(ob.text_muted())
-            .child(tr_str(lang, "验证中…", "Verifying…"))
+            .child(tr_str(lang, "连接中…", "Connecting…"))
             .into_any_element()
     } else if connected {
         div()
@@ -462,29 +720,7 @@ fn render_app_row(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    if is_open_plugin {
-                        if let Some(ref slug) = open_plugin_slug {
-                            cx.emit(ContentHubEvent::MarketplaceConnectPlugin {
-                                slug: slug.clone(),
-                                auth_values: BTreeMap::new(),
-                                override_url: None,
-                            });
-                            return;
-                        }
-                    }
-                    if is_open_published {
-                        cx.emit(ContentHubEvent::MarketplaceConnectPublished {
-                            app_id: app_id_btn.clone(),
-                            auth_values: BTreeMap::new(),
-                            override_url: None,
-                        });
-                        return;
-                    }
-                    this.marketplace.open_setup_for_app(&app_id_btn);
-                    this.marketplace.push_route(MarketplaceRoute::AppDetail {
-                        app_id: app_id_btn.clone(),
-                    });
-                    cx.notify();
+                    trigger_connect_for_app(this, &app_for_connect, true, cx);
                 }),
             )
             .child(format!("+ {}", tr_str(lang, "连接", "Connect")))
@@ -903,37 +1139,29 @@ fn render_app_detail_page(
     let description = app.localized_description(lang);
     let app_name = app.name().to_string();
 
-    let (pill_bg, pill_border, pill_color, pill_text) = if is_connecting {
+    let (pill_bg, pill_border, pill_color, pill_text, show_green_dot) = if is_connecting {
         (
             rgba(0x0A84FF1E),
             rgba(0x0A84FF44),
             ob.accent_text(),
-            tr_str(lang, "正在验证连接…", "Verifying…").to_string(),
+            tr_str(lang, "连接中…", "Connecting…").to_string(),
+            false,
         )
     } else if connected {
-        let lbl = if !discovered_tools.is_empty() {
-            if lang.starts_with("zh") {
-                format!("已连接 · {} 个实时工具", discovered_tools.len())
-            } else {
-                format!("Connected · {} live tools", discovered_tools.len())
-            }
-        } else {
-            tr_str(lang, "已连接", "Connected").to_string()
-        };
-        (rgba(0x31CF7624), rgba(0x31CF7655), ob.success(), lbl)
+        (
+            rgba(0x31CF7624),
+            rgba(0x31CF7655),
+            ob.success(),
+            tr_str(lang, "已连接", "Connected").to_string(),
+            true,
+        )
     } else if conn_status.as_deref() == Some("needs_sign_in") {
         (
             rgba(0xF59E0B22),
             rgba(0xF59E0B55),
             ob.warning(),
-            tr_str(lang, "需要 OAuth 授权", "Needs OAuth sign-in").to_string(),
-        )
-    } else if matches!(conn_status.as_deref(), Some("error") | Some("needs_key")) {
-        (
-            rgba(0xE5393522),
-            rgba(0xE5393555),
-            ob.danger(),
-            tr_str(lang, "验证未通过", "Verification failed").to_string(),
+            tr_str(lang, "等待授权", "Needs sign-in").to_string(),
+            false,
         )
     } else {
         (
@@ -941,19 +1169,26 @@ fn render_app_detail_page(
             ob.border_hairline(),
             ob.text_muted(),
             tr_str(lang, "未连接", "Not connected").to_string(),
+            false,
         )
     };
 
     let status_pill = div()
-        .px(px(8.0))
+        .px(px(8.5))
         .py(px(2.5))
         .rounded(px(999.0))
         .bg(pill_bg)
         .border_1()
         .border_color(pill_border)
+        .flex()
+        .items_center()
+        .gap(px(5.0))
         .text_size(px(11.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(pill_color)
+        .when(show_green_dot, |el| {
+            el.child(div().w(px(6.5)).h(px(6.5)).rounded_full().bg(ob.success()))
+        })
         .child(pill_text);
 
     let share_url = match &app {
@@ -999,6 +1234,25 @@ fn render_app_detail_page(
                         cx.notify();
                     }),
                 ),
+        );
+    } else if !connected {
+        let app_for_header_connect = app.clone();
+        header_actions = header_actions.child(
+            openbot_primary_cta_btn(
+                "mkt-app-detail-connect-btn",
+                if is_connecting {
+                    tr_str(lang, "连接中…", "Connecting…")
+                } else {
+                    tr_str(lang, "连接", "Connect")
+                },
+                pal,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    trigger_connect_for_app(this, &app_for_header_connect, false, cx);
+                }),
+            ),
         );
     }
 
@@ -1761,251 +2015,484 @@ fn render_native_connector_setup_card(
     connected: bool,
     is_connecting: bool,
     current_label: Option<&str>,
-    last_error: Option<&str>,
+    _last_error: Option<&str>,
     pal: TdesktopThemePalette,
     lang: &str,
     cx: &mut Context<ContentHubWorkspace>,
 ) -> Div {
     let ob = pal.openbot_palette();
-    let draft = ws.marketplace.setup_draft.clone().unwrap_or_default();
-    let pri_focused = ws.active_input == ContentHubInputTarget::MarketplaceSetupPrimary;
-    let sec_focused = ws.active_input == ContentHubInputTarget::MarketplaceSetupSecondary;
+    let app_entry = MarketplaceAppEntry::Connector(conn);
     let conn_id = conn.connector_id.clone();
 
-    let (pri_label, pri_placeholder, sec_label, sec_placeholder) = match conn.connector_id.as_str() {
-        "slack" => (
-            tr_str(lang, "Slack 工作区名称 (可选)", "Slack Workspace Name (optional)"),
-            tr_str(lang, "例如：Acme Engineering（验证后自动读取）", "e.g. Acme Engineering (auto-detected)"),
-            tr_str(lang, "Bot User OAuth Token * (实时调用 auth.test 验证)", "Bot User OAuth Token * (verified via auth.test)"),
-            "xoxb-...",
-        ),
-        "discord" => (
-            tr_str(lang, "Discord 服务器名称 (可选)", "Discord Server Name (optional)"),
-            tr_str(lang, "例如：OpenBot Community", "e.g. OpenBot Community"),
-            tr_str(lang, "Discord Bot Token * (实时调用 /users/@me 验证)", "Discord Bot Token * (verified via /users/@me)"),
-            "MT...",
-        ),
-        "telegram" => (
-            tr_str(lang, "备注名称 (可选)", "Display Label (optional)"),
-            tr_str(lang, "验证后自动填入 Bot @username", "Auto-filled from getMe @username"),
-            tr_str(lang, "BotFather Token * (实时调用 getMe 验证)", "BotFather Token * (verified via getMe)"),
-            "123456:ABC...",
-        ),
-        "whatsapp" => (
-            tr_str(lang, "WhatsApp Phone Number ID *", "WhatsApp Phone Number ID *"),
-            "109876543210123",
-            tr_str(lang, "Meta Cloud API Access Token * (实时调用 Graph API 验证)", "Meta Cloud API Access Token * (verified via Graph API)"),
-            "EAAG...",
-        ),
-        "github" => (
-            tr_str(lang, "GitHub 账号或组织 (可选)", "GitHub Account / Org (optional)"),
-            tr_str(lang, "验证后自动填入登录账号", "Auto-filled from /user login"),
-            tr_str(lang, "Personal Access Token * (实时调用 api.github.com/user 验证)", "Personal Access Token * (verified via api.github.com/user)"),
-            "ghp_... / github_pat_...",
-        ),
-        "onepassword" => (
-            tr_str(lang, "共享保管库名称 (可选)", "Shared Vault Name (optional)"),
-            tr_str(lang, "例如：OpenBot Shared", "e.g. OpenBot Shared"),
-            tr_str(lang, "Service Account Token (可选，或使用本机 `op` CLI 登录态)", "Service Account Token (optional, or local `op` CLI)"),
-            "ops_...",
-        ),
-        "bitwarden" => (
-            tr_str(lang, "文件夹名称 (可选)", "Folder Name (optional)"),
-            tr_str(lang, "例如：OpenBot", "e.g. OpenBot"),
-            tr_str(lang, "BW_SESSION 令牌 (可选，或使用本机 `bw` CLI 解锁态)", "BW_SESSION key (optional, or local `bw` CLI)"),
-            "bw_session...",
-        ),
-        "protonpass" => (
-            tr_str(lang, "共享保管库名称 (可选)", "Shared Vault Name (optional)"),
-            tr_str(lang, "例如：OpenBot Vault", "e.g. OpenBot Vault"),
-            tr_str(lang, "CLI 访问令牌 (可选，需本机已安装 `pass-cli`)", "CLI Token (optional, requires local `pass-cli`)"),
-            "",
-        ),
-        "x" => (
-            tr_str(lang, "X 账号 Handle (可选)", "X Handle (optional)"),
-            tr_str(lang, "例如：@openbot_", "e.g. @openbot_"),
-            tr_str(lang, "X API v2 Bearer Token * (实时调用 api.x.com/2 验证)", "X API v2 Bearer Token * (verified via api.x.com/2)"),
-            "AAAA...",
-        ),
-        _ => (
-            tr_str(lang, "账号标识", "Account / Handle"),
-            tr_str(lang, "例如：@openbot_", "e.g. @openbot_"),
-            tr_str(lang, "API Token *", "API Token *"),
-            "",
-        ),
-    };
+    // 1:1 OpenBot Connected GitHub Layout (`image_6.png`):
+    // - Card 1: `账号` (`@login` + verified status + reconnect button)
+    // - Card 2: `仓库` (`助手只能使用已安装 GitHub App 的仓库。` + `[↗ 选择仓库]` + searchable repo list or empty box)
+    if connected && conn_id == "github" {
+        let login = ws
+            .marketplace
+            .github_login_for_connected()
+            .unwrap_or_else(|| {
+                current_label
+                    .unwrap_or("GitHub")
+                    .trim_start_matches('@')
+                    .to_string()
+            });
+        let app_slug = ws.marketplace.github_app_slug();
+        let install_url = github_app_install_url(&app_slug);
+        let revoke_url = github_app_revoke_url(&app_slug);
+        let all_repos = ws.marketplace.github_repos_for_connected();
+        let filter_q = ws.marketplace.github_repo_filter.text.trim().to_lowercase();
+        let filtered_repos: Vec<_> = all_repos
+            .iter()
+            .filter(|r| filter_q.is_empty() || r.full_name.to_lowercase().contains(&filter_q))
+            .cloned()
+            .collect();
+        let repo_filter_field = ws.marketplace.github_repo_filter.clone();
+        let repo_filter_focused = ws.active_input == ContentHubInputTarget::MarketplaceGitHubRepoFilter;
+        let is_probing = ws.marketplace.probing_app_id.as_deref() == Some("connector:github");
 
-    let inline_err = draft
-        .error
-        .as_deref()
-        .or(last_error)
-        .map(str::to_string);
-
-    let mut card = apple_grouped_card(pal)
-        .p(px(16.0))
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ob.text_primary())
-                        .child(tr_str(lang, "实时凭据验证与连接", "Live Credential Verification")),
-                )
-                .when_some(current_label, |el, lbl| {
-                    el.child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(ob.success())
-                            .child(format!("✓ {lbl}")),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(5.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ob.text_secondary())
-                        .child(pri_label),
-                )
-                .child(
-                    render_editable_field_box(
-                        "mkt-native-primary-input",
-                        &draft.primary,
-                        pri_placeholder,
-                        pri_focused,
-                        false,
-                        pal,
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.focus_input(ContentHubInputTarget::MarketplaceSetupPrimary, cx);
-                        }),
-                    ),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(5.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ob.text_secondary())
-                        .child(sec_label),
-                )
-                .child(
-                    render_editable_field_box(
-                        "mkt-native-secondary-input",
-                        &draft.secondary,
-                        sec_placeholder,
-                        sec_focused,
-                        false,
-                        pal,
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.focus_input(ContentHubInputTarget::MarketplaceSetupSecondary, cx);
-                        }),
-                    ),
-                ),
-        );
-
-    if let Some(err) = inline_err {
-        card = card.child(
-            div()
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(8.0))
-                .bg(rgba(0xE539351E))
-                .border_1()
-                .border_color(rgba(0xE5393555))
-                .text_size(px(12.0))
-                .text_color(ob.danger())
-                .child(err),
-        );
-    }
-
-    card.child(
-        div()
+        let account_card = apple_grouped_card(pal)
+            .p(px(16.0))
             .flex()
-            .items_center()
-            .justify_between()
+            .flex_col()
             .gap(px(10.0))
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .text_size(px(11.5))
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ob.text_primary())
+                    .child(tr_str(lang, "账号", "Account")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .w(px(30.0))
+                                    .h(px(30.0))
+                                    .rounded_full()
+                                    .bg(rgb(0x24292F))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(tg_icon_rgba(IconName::BrandGitHub, 16.0, rgba(0xFFFFFFFF))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ob.text_primary())
+                                    .child(format!("@{login}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                openbot_secondary_btn(
+                                    "mkt-github-revoke-link",
+                                    tr_str(lang, "管理授权 ↗", "Manage on GitHub ↗"),
+                                    pal,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |_this, _, _, cx| {
+                                        cx.emit(ContentHubEvent::MarketplaceOpenExternalUrl {
+                                            url: revoke_url.clone(),
+                                        });
+                                    }),
+                                ),
+                            )
+                            .child(
+                                openbot_secondary_btn(
+                                    "mkt-github-reauth-btn",
+                                    tr_str(lang, "切换账号", "Switch account"),
+                                    pal,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_this, _, _, cx| {
+                                        cx.emit(ContentHubEvent::MarketplaceStartGitHubDeviceFlow);
+                                    }),
+                                ),
+                            ),
+                    ),
+            );
+
+        let mut repos_card = apple_grouped_card(pal)
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ob.text_primary())
+                                    .child(if all_repos.is_empty() {
+                                        tr_str(lang, "仓库", "Repositories").to_string()
+                                    } else if lang.starts_with("zh") {
+                                        format!("仓库 ({})", all_repos.len())
+                                    } else {
+                                        format!("Repositories ({})", all_repos.len())
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(ob.text_muted())
+                                    .child(tr_str(
+                                        lang,
+                                        "助手只能使用已安装 GitHub App 的仓库。",
+                                        "Agents can only access repositories where the GitHub App is installed.",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                openbot_secondary_btn(
+                                    "mkt-github-refresh-repos-btn",
+                                    if is_probing {
+                                        tr_str(lang, "刷新中…", "Refreshing…")
+                                    } else {
+                                        tr_str(lang, "刷新", "Refresh")
+                                    },
+                                    pal,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_this, _, _, cx| {
+                                        cx.emit(ContentHubEvent::MarketplaceProbeApp {
+                                            app_id: "connector:github".to_string(),
+                                        });
+                                    }),
+                                ),
+                            )
+                            .child(
+                                openbot_secondary_btn(
+                                    "mkt-github-choose-repos-btn",
+                                    tr_str(lang, "选择仓库 ↗", "Choose repositories ↗"),
+                                    pal,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |_this, _, _, cx| {
+                                        cx.emit(ContentHubEvent::MarketplaceOpenExternalUrl {
+                                            url: install_url.clone(),
+                                        });
+                                    }),
+                                ),
+                            ),
+                    ),
+            );
+
+        if all_repos.is_empty() {
+            repos_card = repos_card.child(
+                div()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(18.0))
+                    .rounded(px(10.0))
+                    .bg(ob.bg_canvas())
+                    .border_1()
+                    .border_color(ob.border_hairline())
+                    .text_size(px(12.5))
                     .text_color(ob.text_muted())
                     .child(tr_str(
                         lang,
-                        "将实时请求官方 API/CLI 验证有效凭据，通过后加密保存并立即注入助手可用工具。",
-                        "Verifies live against the official API/CLI, encrypts credentials at rest, and registers live bot tools.",
+                        "还没有可用的仓库。点击上方的「选择仓库」，并选择你想让助手使用的仓库。",
+                        "No repositories yet. Click \"Choose repositories\" above and pick the repos you want your agents to access.",
                     )),
+            );
+        } else {
+            if all_repos.len() > 6 {
+                repos_card = repos_card.child(
+                    render_editable_field_box(
+                        "mkt-github-repo-filter-input",
+                        &repo_filter_field,
+                        tr_str(lang, "筛选仓库…", "Filter repositories…"),
+                        repo_filter_focused,
+                        false,
+                        pal,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.focus_input(ContentHubInputTarget::MarketplaceGitHubRepoFilter, cx);
+                        }),
+                    ),
+                );
+            }
+            let mut list_col = div().flex().flex_col().gap(px(6.0));
+            for repo in filtered_repos.iter().take(40) {
+                let repo_url = format!("https://github.com/{}", repo.full_name);
+                let hover_bg = ob.bg_control_hover();
+                list_col = list_col.child(
+                    div()
+                        .id(SharedString::from(format!("mkt-gh-repo-{}", repo.full_name)))
+                        .cursor_pointer()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(ob.bg_canvas())
+                        .border_1()
+                        .border_color(ob.border_hairline())
+                        .hover(move |s| s.bg(hover_bg))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |_this, _, _, cx| {
+                                cx.emit(ContentHubEvent::MarketplaceOpenExternalUrl {
+                                    url: repo_url.clone(),
+                                });
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(ob.text_primary())
+                                .child(repo.full_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(999.0))
+                                .bg(ob.bg_control())
+                                .text_size(px(11.0))
+                                .text_color(ob.text_muted())
+                                .child(if repo.private {
+                                    tr_str(lang, "私有", "Private")
+                                } else {
+                                    tr_str(lang, "公开", "Public")
+                                }),
+                        ),
+                );
+            }
+            repos_card = repos_card.child(list_col);
+        }
+
+        return div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(account_card)
+            .child(repos_card);
+    }
+
+    // Connected card for all other native connectors (Slack, Discord, Telegram, WhatsApp, Vaults, X)
+    if connected {
+        let app_for_switch = app_entry.clone();
+        let display_acct = current_label
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&conn.name)
+            .to_string();
+        let section_title = match conn_id.as_str() {
+            "slack" => tr_str(lang, "工作区", "Workspace"),
+            "discord" => tr_str(lang, "服务器", "Server"),
+            "telegram" => tr_str(lang, "已绑定的 Telegram 机器人", "Linked Telegram Bot"),
+            "whatsapp" => tr_str(lang, "WhatsApp 账号", "WhatsApp Account"),
+            "onepassword" | "bitwarden" | "protonpass" => tr_str(lang, "已授权的密码库", "Connected Vault"),
+            _ => tr_str(lang, "账号", "Account"),
+        };
+
+        return apple_grouped_card(pal)
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ob.text_primary())
+                    .child(section_title),
             )
             .child(
-                openbot_primary_cta_btn(
-                    "mkt-native-connect-submit",
-                    if is_connecting {
-                        tr_str(lang, "正在验证…", "Verifying…").to_string()
-                    } else if connected {
-                        tr_str(lang, "重新验证并更新", "Re-verify & Update").to_string()
-                    } else if lang.starts_with("zh") {
-                        format!("验证并连接 {}", conn.name)
-                    } else {
-                        format!("Verify & Connect {}", conn.name)
-                    },
-                    pal,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        let (acct, cred) = this
-                            .marketplace
-                            .setup_draft
-                            .as_ref()
-                            .map(|d| (d.primary.text.trim().to_string(), d.secondary.text.trim().to_string()))
-                            .unwrap_or_default();
-                        let mut meta = BTreeMap::new();
-                        if !acct.is_empty() {
-                            if conn_id == "whatsapp" {
-                                meta.insert("phone_number_id".to_string(), acct.clone());
-                            } else if matches!(
-                                conn_id.as_str(),
-                                "onepassword" | "bitwarden" | "protonpass"
-                            ) {
-                                meta.insert("vault".to_string(), acct.clone());
-                            } else {
-                                meta.insert("workspace".to_string(), acct.clone());
-                            }
-                        }
-                        cx.emit(ContentHubEvent::MarketplaceConnectNative {
-                            connector_id: conn_id.clone(),
-                            account_label: (!acct.is_empty()).then_some(acct),
-                            credential: (!cred.is_empty()).then_some(cred),
-                            metadata: meta,
-                        });
-                        cx.notify();
-                    }),
-                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(ob.success()))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ob.text_primary())
+                                    .child(display_acct),
+                            ),
+                    )
+                    .child(
+                        openbot_secondary_btn(
+                            "mkt-native-switch-account-btn",
+                            tr_str(lang, "重新连接", "Reconnect"),
+                            pal,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                trigger_connect_for_app(this, &app_for_switch, false, cx);
+                            }),
+                        ),
+                    ),
+            );
+    }
+
+    // Disconnected native connector: Clean OpenBot 1:1 launch card (ZERO raw red banners or manual token forms!)
+    let (headline, body_copy, cta_label) = match conn_id.as_str() {
+        "github" => (
+            tr_str(lang, "通过 GitHub 设备授权连接", "Connect with GitHub Device Flow"),
+            tr_str(
+                lang,
+                "点击连接后将自动在浏览器打开 github.com/login/device，输入屏幕上的 8 位验证码即可完成安全授权，之后可精确选择开放给助手的仓库。",
+                "Clicking Connect opens github.com/login/device in your browser. Enter the 8-character code to link your account and choose repositories for your agents.",
             ),
-    )
+            tr_str(lang, "连接 GitHub", "Connect GitHub"),
+        ),
+        "slack" => (
+            tr_str(lang, "在浏览器中连接 Slack 工作区", "Connect your Slack workspace"),
+            tr_str(
+                lang,
+                "直接跳转 Slack 官方授权页完成工作区绑定，授权后你的助手即可读取频道、回复消息并参与团队协作。",
+                "Redirect to Slack's official OAuth screen to authorize your workspace so agents can read channels and post replies.",
+            ),
+            tr_str(lang, "连接 Slack", "Connect Slack"),
+        ),
+        "discord" => (
+            tr_str(lang, "在浏览器中连接 Discord 服务器", "Connect your Discord server"),
+            tr_str(
+                lang,
+                "通过 Discord 官方 OAuth2 授权安装机器人到你的服务器，助手即可在频道中读取与回复消息。",
+                "Authorize via Discord OAuth2 to add the assistant to your server.",
+            ),
+            tr_str(lang, "连接 Discord", "Connect Discord"),
+        ),
+        "telegram" => (
+            tr_str(lang, "一键配对 Telegram", "Connect Telegram"),
+            tr_str(
+                lang,
+                "通过 Telegram 深度链接快速配对私聊或群组，或绑定你自己的 @BotFather 机器人。",
+                "Pair a private chat or group via Telegram deep-link, or connect your own @BotFather bot.",
+            ),
+            tr_str(lang, "连接 Telegram", "Connect Telegram"),
+        ),
+        "whatsapp" => (
+            tr_str(lang, "连接 WhatsApp", "Connect WhatsApp"),
+            tr_str(
+                lang,
+                "通过 Meta WhatsApp Cloud API 引导向导绑定你的企业号码，让助手实时收发 WhatsApp 消息。",
+                "Connect your WhatsApp Business number via the guided Meta Cloud API wizard.",
+            ),
+            tr_str(lang, "连接 WhatsApp", "Connect WhatsApp"),
+        ),
+        "onepassword" | "bitwarden" | "protonpass" => (
+            tr_str(lang, "自动检测本机密码库 CLI", "Connect local password vault CLI"),
+            tr_str(
+                lang,
+                "自动检测本机已安装的命令行工具与登录状态（Proton Pass 支持一键浏览器登录），全程凭证保存在本地安全保管库中。",
+                "Automatically detects your local CLI installation and sign-in state (Proton Pass supports 1-click browser login).",
+            ),
+            tr_str(lang, "检测并连接", "Detect & Connect"),
+        ),
+        "x" => (
+            tr_str(lang, "启用 X 助手连接", "Enable X Assistant"),
+            tr_str(
+                lang,
+                "像 OpenBot 一样无需付费 API Key 即可为助手开启 X 内容协作与动态管理，也支持可选接入 X API v2。",
+                "Enable X assistant workflows with zero API key friction, or optionally link an X API v2 Bearer token.",
+            ),
+            tr_str(lang, "连接 X", "Connect X"),
+        ),
+        _ => (
+            tr_str(lang, "连接服务", "Connect service"),
+            tr_str(lang, "点击下方按钮启动连接向导。", "Click below to start the connection wizard."),
+            tr_str(lang, "连接", "Connect"),
+        ),
+    };
+
+    let app_for_cta = app_entry.clone();
+    apple_grouped_card(pal)
+        .p(px(18.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(16.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ob.text_primary())
+                        .child(headline),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .line_height(px(18.5))
+                        .text_color(ob.text_muted())
+                        .child(body_copy),
+                ),
+        )
+        .child(
+            openbot_primary_cta_btn(
+                "mkt-native-launch-wizard-btn",
+                if is_connecting {
+                    tr_str(lang, "连接中…", "Connecting…")
+                } else {
+                    cta_label
+                },
+                pal,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    trigger_connect_for_app(this, &app_for_cta, false, cx);
+                }),
+            ),
+        )
 }
 
 fn render_plugin_setup_card(
@@ -2018,10 +2505,8 @@ fn render_plugin_setup_card(
     cx: &mut Context<ContentHubWorkspace>,
 ) -> Div {
     let ob = pal.openbot_palette();
-    let draft = ws.marketplace.setup_draft.clone().unwrap_or_default();
-    let pri_focused = ws.active_input == ContentHubInputTarget::MarketplaceSetupPrimary;
-    let sec_focused = ws.active_input == ContentHubInputTarget::MarketplaceSetupSecondary;
-    let slug = plugin.slug.clone();
+    let app_entry = MarketplaceAppEntry::Plugin(plugin);
+    let is_connecting = ws.marketplace.connecting_app_id.as_deref() == Some(plugin.id.as_str());
 
     let endpoint_display = plugin
         .url
@@ -2037,7 +2522,70 @@ fn render_plugin_setup_card(
         })
         .unwrap_or_else(|| plugin.server_name.clone());
 
-    let mut card = apple_grouped_card(pal)
+    let (subtitle, cta_text) = match plugin.auth_kind.as_str() {
+        "open" => (
+            tr_str(
+                lang,
+                "无需登录或密钥，点击即可通过 MCP 协议实时发现工具并接入助手。",
+                "No sign-in or API key needed. Connects directly via MCP and discovers live tools.",
+            )
+            .to_string(),
+            if connected {
+                tr_str(lang, "重新连接", "Reconnect").to_string()
+            } else {
+                tr_str(lang, "连接", "Connect").to_string()
+            },
+        ),
+        "key" => (
+            tr_str(
+                lang,
+                "需要服务商提供的 API 密钥，点击打开安全配置窗口完成验证。",
+                "Requires an API key from the provider. Click to open the guided setup dialog.",
+            )
+            .to_string(),
+            if connected {
+                tr_str(lang, "更新密钥", "Update key").to_string()
+            } else {
+                tr_str(lang, "配置密钥并连接", "Enter API key").to_string()
+            },
+        ),
+        "local" => (
+            tr_str(
+                lang,
+                "连接你本机运行的桌面端本地 MCP 服务（如 Figma Dev Mode）。",
+                "Connects to the local MCP server running inside the desktop app on your computer.",
+            )
+            .to_string(),
+            if connected {
+                tr_str(lang, "重新连接本地服务", "Reconnect local").to_string()
+            } else {
+                tr_str(lang, "连接本地服务", "Connect local app").to_string()
+            },
+        ),
+        _ => (
+            if lang.starts_with("zh") {
+                format!("通过真实 OAuth 2.1 (PKCE) 在浏览器中登录 {}，授权后自动同步实时工具。", plugin.name)
+            } else {
+                format!("Sign in with {} in your browser via OAuth 2.1 (PKCE) to discover live MCP tools.", plugin.name)
+            },
+            if connected {
+                tr_str(lang, "重新授权登录", "Re-authenticate").to_string()
+            } else if lang.starts_with("zh") {
+                format!("前往 {} 登录 ↗", plugin.name)
+            } else {
+                format!("Sign in with {} ↗", plugin.name)
+            },
+        ),
+    };
+
+    let app_for_cta = app_entry.clone();
+    let docs_url = plugin.auth_docs_url.clone();
+    let docs_lbl = plugin
+        .auth_docs_label
+        .clone()
+        .unwrap_or_else(|| tr_str(lang, "获取密钥", "Get a key").to_string());
+
+    apple_grouped_card(pal)
         .p(px(16.0))
         .flex()
         .flex_col()
@@ -2050,419 +2598,103 @@ fn render_plugin_setup_card(
                 .gap(px(10.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(3.0))
                         .child(
                             div()
                                 .text_size(px(13.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(ob.text_primary())
-                                .child(tr_str(lang, "连接", "Connection")),
+                                .child(if connected {
+                                    tr_str(lang, "已连接的 MCP 服务", "Connected MCP service")
+                                } else {
+                                    tr_str(lang, "连接", "Connection")
+                                }),
                         )
                         .child(
                             div()
                                 .text_size(px(11.5))
                                 .text_color(ob.text_muted())
-                                .child(format!("MCP ({}) · {}", plugin.transport.to_uppercase(), endpoint_display)),
+                                .truncate()
+                                .child(format!(
+                                    "MCP ({}) · {}",
+                                    plugin.transport.to_uppercase(),
+                                    endpoint_display
+                                )),
                         ),
                 )
-                .when_some(current_label, |el, lbl| {
+                .when_some(current_label.filter(|_| connected), |el, lbl| {
                     el.child(
                         div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
                             .text_size(px(11.5))
                             .text_color(ob.success())
-                            .child(format!("✓ {lbl}")),
+                            .child(div().w(px(6.5)).h(px(6.5)).rounded_full().bg(ob.success()))
+                            .child(lbl.to_string()),
                     )
                 }),
-        );
-
-    match plugin.auth_kind.as_str() {
-        "open" => {
-            card = card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(ob.text_secondary())
-                            .child(tr_str(lang, "无需登录或密钥，一键连接即可使用。", "No sign-in or API key required.")),
-                    )
-                    .child(
-                        openbot_primary_cta_btn(
-                            "mkt-plugin-open-connect",
-                            if connected {
-                                tr_str(lang, "重新连接", "Reconnect")
-                            } else {
-                                tr_str(lang, "连接", "Connect")
-                            },
-                            pal,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |_this, _, _, cx| {
-                                cx.emit(ContentHubEvent::MarketplaceConnectPlugin {
-                                    slug: slug.clone(),
-                                    auth_values: BTreeMap::new(),
-                                    override_url: None,
-                                });
-                            }),
-                        ),
-                    ),
-            );
-        }
-        "key" => {
-            if let Some(first_field) = plugin.auth_fields.first() {
-                let hint = first_field.hint.clone().unwrap_or_default();
-                let placeholder = first_field
-                    .placeholder
-                    .clone()
-                    .unwrap_or_else(|| tr_str(lang, "输入 API 密钥…", "Enter API key…").to_string());
-                card = card.child(
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .flex()
                         .flex_col()
-                        .gap(px(5.0))
+                        .gap(px(4.0))
                         .child(
                             div()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(12.5))
                                 .text_color(ob.text_secondary())
-                                .child(first_field.label.clone()),
+                                .child(subtitle),
                         )
-                        .child(
-                            render_editable_field_box(
-                                "mkt-plugin-key-primary",
-                                &draft.primary,
-                                &placeholder,
-                                pri_focused,
-                                false,
-                                pal,
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.focus_input(
-                                        ContentHubInputTarget::MarketplaceSetupPrimary,
-                                        cx,
-                                    );
-                                }),
-                            ),
-                        )
-                        .when(!hint.is_empty(), |el| {
-                            el.child(div().text_size(px(11.5)).text_color(ob.text_muted()).child(hint))
-                        }),
-                );
-            }
-            if let Some(second_field) = plugin.auth_fields.get(1) {
-                let placeholder = second_field.placeholder.clone().unwrap_or_default();
-                card = card.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ob.text_secondary())
-                                .child(second_field.label.clone()),
-                        )
-                        .child(
-                            render_editable_field_box(
-                                "mkt-plugin-key-secondary",
-                                &draft.secondary,
-                                &placeholder,
-                                sec_focused,
-                                false,
-                                pal,
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.focus_input(
-                                        ContentHubInputTarget::MarketplaceSetupSecondary,
-                                        cx,
-                                    );
-                                }),
-                            ),
-                        ),
-                );
-            }
-            let docs_url = plugin.auth_docs_url.clone();
-            let docs_lbl = plugin
-                .auth_docs_label
-                .clone()
-                .unwrap_or_else(|| tr_str(lang, "获取密钥", "Get a key").to_string());
-            let first_id = plugin
-                .auth_fields
-                .first()
-                .map(|f| f.id.clone())
-                .unwrap_or_else(|| "token".to_string());
-            let second_id = plugin.auth_fields.get(1).map(|f| f.id.clone());
-
-            card = card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .when_some(docs_url, |el, u| {
-                                el.child(
-                                    div()
-                                        .id("mkt-plugin-key-docs-link")
-                                        .cursor_pointer()
-                                        .text_size(px(12.0))
-                                        .text_color(ob.accent_text())
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |_this, _, _, cx| {
-                                                cx.emit(ContentHubEvent::MarketplaceOpenExternalUrl {
-                                                    url: u.clone(),
-                                                });
-                                            }),
-                                        )
-                                        .child(format!("{docs_lbl} ↗")),
-                                )
-                            }),
-                    )
-                    .child(
-                        openbot_primary_cta_btn(
-                            "mkt-plugin-key-connect-btn",
-                            if connected {
-                                tr_str(lang, "更换密钥并重连", "Save key & reconnect")
-                            } else {
-                                tr_str(lang, "保存密钥并连接", "Connect")
-                            },
-                            pal,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                let mut vals = BTreeMap::new();
-                                if let Some(ref d) = this.marketplace.setup_draft {
-                                    vals.insert(first_id.clone(), d.primary.text.trim().to_string());
-                                    if let Some(ref sid) = second_id {
-                                        vals.insert(sid.clone(), d.secondary.text.trim().to_string());
-                                    }
-                                }
-                                cx.emit(ContentHubEvent::MarketplaceConnectPlugin {
-                                    slug: slug.clone(),
-                                    auth_values: vals,
-                                    override_url: None,
-                                });
-                            }),
-                        ),
-                    ),
-            );
-        }
-        "local" => {
-            if !plugin.auth_steps.is_empty() {
-                let mut steps_col = div().flex().flex_col().gap(px(5.0));
-                for (i, step) in plugin.auth_steps.iter().enumerate() {
-                    steps_col = steps_col.child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(ob.text_secondary())
-                            .child(format!("{}. {step}", i + 1)),
-                    );
-                }
-                card = card.child(steps_col);
-            }
-            if let Some(ref note) = plugin.auth_note {
-                card = card.child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(ob.text_muted())
-                        .child(note.clone()),
-                );
-            }
-            card = card
-                .child(
-                    render_editable_field_box(
-                        "mkt-plugin-local-url",
-                        &draft.primary,
-                        "http://127.0.0.1:3845/mcp",
-                        pri_focused,
-                        false,
-                        pal,
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.focus_input(ContentHubInputTarget::MarketplaceSetupPrimary, cx);
-                        }),
-                    ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .child(
-                            openbot_primary_cta_btn(
-                                "mkt-plugin-local-connect-btn",
-                                if connected {
-                                    tr_str(lang, "再次连接", "Connect again")
-                                } else {
-                                    tr_str(lang, "连接本地服务", "Connect local server")
-                                },
-                                pal,
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    let url_override = this
-                                        .marketplace
-                                        .setup_draft
-                                        .as_ref()
-                                        .map(|d| d.primary.text.trim().to_string())
-                                        .filter(|s| !s.is_empty());
-                                    cx.emit(ContentHubEvent::MarketplaceConnectPlugin {
-                                        slug: slug.clone(),
-                                        auth_values: BTreeMap::new(),
-                                        override_url: url_override,
-                                    });
-                                }),
-                            ),
-                        ),
-                );
-        }
-        _ => {
-            // Real OAuth 2.0 RFC 9728 + RFC 8414 + RFC 7591 DCR + PKCE S256 loopback (`link`)
-            let slug_oauth = slug.clone();
-            let slug_token = slug.clone();
-            let has_http_endpoint = plugin.url.is_some();
-            card = card
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(ob.text_secondary())
-                        .child(if lang.starts_with("zh") {
-                            format!(
-                                "通过真实 OAuth 2.0 (PKCE) 在浏览器登录 {}，或粘贴 Bearer 访问令牌并实时探测工具。",
-                                plugin.name
-                            )
-                        } else {
-                            format!(
-                                "Sign in with {} via live OAuth 2.0 (PKCE) in your browser, or paste a Bearer token to verify and discover tools.",
-                                plugin.name
-                            )
-                        }),
-                )
-                .child(
-                    render_editable_field_box(
-                        "mkt-plugin-oauth-token",
-                        &draft.primary,
-                        tr_str(
-                            lang,
-                            "可选：粘贴 OAuth / Bearer Token 直接连接…",
-                            "Optional: paste OAuth / Bearer token…",
-                        ),
-                        pri_focused,
-                        false,
-                        pal,
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.focus_input(ContentHubInputTarget::MarketplaceSetupPrimary, cx);
-                        }),
-                    ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(8.0))
-                        .when(has_http_endpoint, |el| {
+                        .when_some(docs_url.filter(|_| plugin.auth_kind == "key"), |el, u| {
                             el.child(
-                                openbot_primary_cta_btn(
-                                    "mkt-plugin-open-browser-auth",
-                                    tr_str(
-                                        lang,
-                                        "浏览器 OAuth 登录",
-                                        "Sign in with Browser (OAuth)",
-                                    ),
-                                    pal,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |_this, _, _, cx| {
-                                        cx.emit(ContentHubEvent::MarketplaceStartOAuth {
-                                            slug: slug_oauth.clone(),
-                                            override_url: None,
-                                        });
-                                    }),
-                                ),
+                                div()
+                                    .id("mkt-plugin-detail-docs-link")
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(ob.accent_text())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |_this, _, _, cx| {
+                                            cx.emit(ContentHubEvent::MarketplaceOpenExternalUrl {
+                                                url: u.clone(),
+                                            });
+                                        }),
+                                    )
+                                    .child(format!("{docs_lbl} ↗")),
                             )
-                        })
-                        .child(
-                            openbot_secondary_btn(
-                                "mkt-plugin-link-connect-btn",
-                                if connected {
-                                    tr_str(lang, "重新验证令牌", "Re-verify token")
-                                } else {
-                                    tr_str(lang, "使用令牌验证连接", "Verify & Connect")
-                                },
-                                pal,
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    let mut vals = BTreeMap::new();
-                                    if let Some(ref d) = this.marketplace.setup_draft {
-                                        let tok = d.primary.text.trim().to_string();
-                                        if !tok.is_empty() {
-                                            vals.insert("oauth_token".to_string(), tok);
-                                        }
-                                    }
-                                    cx.emit(ContentHubEvent::MarketplaceConnectPlugin {
-                                        slug: slug_token.clone(),
-                                        auth_values: vals,
-                                        override_url: None,
-                                    });
-                                }),
-                            ),
-                        ),
-                );
-        }
-    }
-
-    if let Some(ref err) = draft.error {
-        card = card.child(
-            div()
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(8.0))
-                .bg(rgba(0xE539351E))
-                .border_1()
-                .border_color(rgba(0xE5393555))
-                .text_size(px(12.0))
-                .text_color(ob.danger())
-                .child(err.clone()),
-        );
-    } else if let Some(ref note) = draft.notice {
-        card = card.child(
-            div()
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(8.0))
-                .bg(rgba(0x31CF761A))
-                .border_1()
-                .border_color(rgba(0x31CF7644))
-                .text_size(px(12.0))
-                .text_color(ob.success())
-                .child(note.clone()),
-        );
-    }
-
-    card
+                        }),
+                )
+                .child(
+                    openbot_primary_cta_btn(
+                        "mkt-plugin-launch-connect-btn",
+                        if is_connecting {
+                            tr_str(lang, "连接中…", "Connecting…").to_string()
+                        } else {
+                            cta_text
+                        },
+                        pal,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            trigger_connect_for_app(this, &app_for_cta, false, cx);
+                        }),
+                    ),
+                ),
+        )
 }
 
 fn render_custom_server_info_card(
@@ -4965,7 +5197,6 @@ pub fn render_marketplace_hub_view(
 
     // Right Scrollable Body
     let notice = ws.marketplace.notice_banner.clone();
-    let error = ws.marketplace.error_banner.clone();
 
     let inner_body: AnyElement = match active_tab {
         MarketplaceNavTab::Apps => match current_route {
@@ -5005,6 +5236,17 @@ pub fn render_marketplace_hub_view(
         MarketplaceNavTab::Books => books_view::render_books_embedded_body(ws, cx),
         MarketplaceNavTab::Games => games_view::render_games_embedded_body(ws, cx),
     };
+
+    let wizard_open = ws.marketplace.wizard_modal.is_some();
+    let error = if wizard_open {
+        None
+    } else {
+        ws.marketplace.error_banner.clone()
+    };
+    let wizard_overlay =
+        crate::views::content_hub::marketplace_wizard_modal::render_connector_wizard_modal(
+            ws, pal, &lang, cx,
+        );
 
     let right_pane = div()
         .flex_1()
@@ -5110,6 +5352,7 @@ pub fn render_marketplace_hub_view(
 
     div()
         .id("openbot-marketplace-root")
+        .relative()
         .size_full()
         .bg(ob.bg_canvas())
         .flex()
@@ -5117,5 +5360,6 @@ pub fn render_marketplace_hub_view(
         .overflow_hidden()
         .child(left_sidebar)
         .child(right_pane)
+        .when_some(wizard_overlay, |el, overlay| el.child(overlay))
         .into_any_element()
 }

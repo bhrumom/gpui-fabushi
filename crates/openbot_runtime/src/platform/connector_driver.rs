@@ -495,7 +495,7 @@ pub async fn verify_native_connector(
             })
         }
         "github" => {
-            let token = require_token(credential, "GitHub Personal Access Token (ghp_… / github_pat_…)")?;
+            let token = require_token(credential, "GitHub OAuth / Personal Access Token")?;
             let base = api_base(metadata, "https://api.github.com");
             let url = format!("{base}/user");
             let resp = http
@@ -521,12 +521,24 @@ pub async fn verify_native_connector(
                     status.as_u16()
                 )));
             }
-            let login = val
+            let raw_login = val
                 .get("login")
                 .and_then(JsonValue::as_str)
-                .map(|l| format!("@{l}"))
-                .unwrap_or_else(|| "GitHub".to_string());
+                .unwrap_or("GitHub");
+            let login = format!("@{raw_login}");
             out_meta.insert("github_login".into(), login.clone());
+            if let Some(avatar) = val.get("avatar_url").and_then(JsonValue::as_str) {
+                if !avatar.is_empty() {
+                    out_meta.insert("avatar_url".into(), avatar.to_string());
+                }
+            }
+            let repos = fetch_github_repositories_from_base(http, &base, token)
+                .await
+                .unwrap_or_default();
+            if let Ok(encoded) = serde_json::to_string(&repos) {
+                out_meta.insert("github_repos_json".into(), encoded);
+                out_meta.insert("github_repo_count".into(), repos.len().to_string());
+            }
             Ok(NativeConnectorVerified {
                 connector_id: cid,
                 status: "connected".into(),
@@ -537,6 +549,26 @@ pub async fn verify_native_connector(
             })
         }
         "x" => {
+            // 1:1 OpenBot X Connector mode (`MarketplaceXAppPage.tsx`): links the dedicated X
+            // assistant agent without requiring a paid X API v2 Bearer Token.
+            if metadata.get("mode").map(String::as_str) == Some("agent_assistant")
+                && credential.map(str::trim).unwrap_or("").is_empty()
+            {
+                let label = if account_label.trim().is_empty() {
+                    "@openbot_ · X 助手".to_string()
+                } else {
+                    account_label.trim().to_string()
+                };
+                out_meta.insert("mode".into(), "agent_assistant".into());
+                return Ok(NativeConnectorVerified {
+                    connector_id: cid,
+                    status: "connected".into(),
+                    verified_account: label,
+                    endpoint: "https://x.com".into(),
+                    tools: native_connector_tools("x"),
+                    metadata: out_meta,
+                });
+            }
             let token = require_token(credential, "X API v2 Bearer Token")?;
             let base = api_base(metadata, "https://api.x.com/2");
             let me_url = format!("{base}/users/me");
@@ -1025,3 +1057,854 @@ pub async fn execute_native_connector_tool(
         ))),
     }
 }
+
+// ============================================================================
+// 1:1 OpenBot Native Redirect / Device-Flow / CLI Auth Drivers
+// ============================================================================
+
+/// Default OpenBot GitHub App client ID (Device Flow enabled, public non-secret identifier).
+/// Operators may override with `FABUSHI_GITHUB_CLIENT_ID` / `OPENBOT_GITHUB_CLIENT_ID`.
+pub const DEFAULT_GITHUB_DEVICE_CLIENT_ID: &str = "Iv23lik5pzHz70cb0RUL";
+/// Default GitHub App slug used for "Choose repositories" (`https://github.com/apps/{slug}/installations/new`).
+pub const DEFAULT_GITHUB_APP_SLUG: &str = "openbotgit";
+
+pub const GITHUB_DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
+pub const GITHUB_ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
+const GITHUB_DEVICE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
+
+/// Exact OpenBot Slack bot OAuth scopes (`packages/contracts/src/slack-app.ts`).
+pub const SLACK_BOT_SCOPES: [&str; 15] = [
+    "app_mentions:read",
+    "channels:history",
+    "channels:join",
+    "channels:read",
+    "chat:write",
+    "files:read",
+    "files:write",
+    "groups:history",
+    "groups:read",
+    "im:history",
+    "im:read",
+    "im:write",
+    "mpim:history",
+    "reactions:write",
+    "users:read",
+];
+
+/// Exact OpenBot Discord bot permissions bitmask (`packages/contracts/src/discord-app.ts`).
+pub const DISCORD_BOT_PERMISSIONS: &str = "274878024768";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubDeviceCode {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in_secs: u64,
+    pub interval_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubDeviceTokenSet {
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubRepoSummary {
+    pub full_name: String,
+    pub private: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultCliProbeStatus {
+    pub connector_id: String,
+    pub binary: String,
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub authenticated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Resolves the GitHub App `(client_id, app_slug)` from env vars or built-in OpenBot defaults.
+pub fn resolve_github_app_config() -> (String, String) {
+    let client_id = std::env::var("FABUSHI_GITHUB_CLIENT_ID")
+        .ok()
+        .or_else(|| std::env::var("OPENBOT_GITHUB_CLIENT_ID").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_GITHUB_DEVICE_CLIENT_ID.to_string());
+    let slug = std::env::var("FABUSHI_GITHUB_APP_SLUG")
+        .ok()
+        .or_else(|| std::env::var("OPENBOT_GITHUB_APP_SLUG").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_GITHUB_APP_SLUG.to_string());
+    (client_id, slug)
+}
+
+pub fn github_app_install_url(slug: &str) -> String {
+    let clean = slug.trim();
+    let effective = if clean.is_empty() {
+        DEFAULT_GITHUB_APP_SLUG
+    } else {
+        clean
+    };
+    format!("https://github.com/apps/{effective}/installations/new")
+}
+
+pub fn github_app_revoke_url(client_id: &str) -> String {
+    format!(
+        "https://github.com/settings/connections/applications/{}",
+        url::form_urlencoded::byte_serialize(client_id.trim().as_bytes()).collect::<String>()
+    )
+}
+
+/// Step 1 of real GitHub OAuth 2.0 Device Authorization Flow (`POST /login/device/code`).
+pub async fn request_github_device_code(
+    http: &reqwest::Client,
+    client_id: &str,
+) -> RuntimeResult<GitHubDeviceCode> {
+    request_github_device_code_at(http, GITHUB_DEVICE_CODE_URL, client_id).await
+}
+
+pub async fn request_github_device_code_at(
+    http: &reqwest::Client,
+    device_code_url: &str,
+    client_id: &str,
+) -> RuntimeResult<GitHubDeviceCode> {
+    let cid = client_id.trim();
+    if cid.is_empty() {
+        return Err(OpenBotRuntimeError::Validation(
+            "GitHub OAuth client_id is empty.".to_string(),
+        ));
+    }
+    let resp = http
+        .post(device_code_url)
+        .header("Accept", "application/json")
+        .header("User-Agent", "Fabushi-OpenBot")
+        .form(&[("client_id", cid)])
+        .send()
+        .await
+        .map_err(|e| {
+            OpenBotRuntimeError::Http(redact_secrets(&format!(
+                "Unable to reach GitHub Device Flow endpoint: {e}"
+            )))
+        })?;
+    let status = resp.status();
+    let val: JsonValue = resp.json().await.map_err(|e| {
+        OpenBotRuntimeError::Http(format!(
+            "Invalid JSON from GitHub device code endpoint (HTTP {}): {e}",
+            status.as_u16()
+        ))
+    })?;
+    if let Some(err_code) = val.get("error").and_then(JsonValue::as_str) {
+        let desc = val
+            .get("error_description")
+            .and_then(JsonValue::as_str)
+            .unwrap_or(err_code);
+        return Err(OpenBotRuntimeError::Unauthorized(format!(
+            "GitHub Device Flow error ({err_code}): {desc}"
+        )));
+    }
+    let device_code = val
+        .get("device_code")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            OpenBotRuntimeError::Execution("GitHub response missing device_code.".to_string())
+        })?
+        .to_string();
+    let user_code = val
+        .get("user_code")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            OpenBotRuntimeError::Execution("GitHub response missing user_code.".to_string())
+        })?
+        .to_string();
+    let verification_uri = val
+        .get("verification_uri")
+        .and_then(JsonValue::as_str)
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .unwrap_or("https://github.com/login/device")
+        .to_string();
+    let expires_in_secs = val
+        .get("expires_in")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(900);
+    let interval_secs = val
+        .get("interval")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(5)
+        .max(1);
+
+    Ok(GitHubDeviceCode {
+        device_code,
+        user_code,
+        verification_uri,
+        expires_in_secs,
+        interval_secs,
+    })
+}
+
+/// Step 2 of real GitHub OAuth 2.0 Device Flow: polls `POST /login/oauth/access_token`
+/// honoring `authorization_pending`, `slow_down`, `expired_token`, `access_denied`, and cancellation.
+pub async fn poll_github_device_token(
+    http: &reqwest::Client,
+    client_id: &str,
+    device: &GitHubDeviceCode,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+) -> RuntimeResult<GitHubDeviceTokenSet> {
+    poll_github_device_token_at(http, GITHUB_ACCESS_TOKEN_URL, client_id, device, cancel_rx).await
+}
+
+pub async fn poll_github_device_token_at(
+    http: &reqwest::Client,
+    access_token_url: &str,
+    client_id: &str,
+    device: &GitHubDeviceCode,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+) -> RuntimeResult<GitHubDeviceTokenSet> {
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(device.expires_in_secs);
+    let mut interval_secs = device.interval_secs.max(1);
+
+    loop {
+        if *cancel_rx.borrow() {
+            return Err(OpenBotRuntimeError::Execution(
+                "GitHub sign-in cancelled.".to_string(),
+            ));
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(OpenBotRuntimeError::Unauthorized(
+                "GitHub verification code expired. Please try connecting again.".to_string(),
+            ));
+        }
+        let wait_dur = std::time::Duration::from_secs(interval_secs)
+            .min(deadline.saturating_duration_since(now));
+        tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    return Err(OpenBotRuntimeError::Execution(
+                        "GitHub sign-in cancelled.".to_string(),
+                    ));
+                }
+            }
+            _ = tokio::time::sleep(wait_dur) => {}
+        }
+
+        let resp = match http
+            .post(access_token_url)
+            .header("Accept", "application/json")
+            .header("User-Agent", "Fabushi-OpenBot")
+            .form(&[
+                ("client_id", client_id),
+                ("device_code", device.device_code.as_str()),
+                ("grant_type", GITHUB_DEVICE_GRANT_TYPE),
+            ])
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => continue, // transient network drop: keep polling until expiry
+        };
+
+        let Ok(val) = resp.json::<JsonValue>().await else {
+            continue;
+        };
+
+        if let Some(access_token) = val
+            .get("access_token")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Ok(GitHubDeviceTokenSet {
+                access_token: access_token.to_string(),
+                refresh_token: val
+                    .get("refresh_token")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string),
+                expires_in: val.get("expires_in").and_then(JsonValue::as_u64),
+                token_type: val
+                    .get("token_type")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string),
+                scope: val.get("scope").and_then(JsonValue::as_str).map(str::to_string),
+            });
+        }
+
+        match val.get("error").and_then(JsonValue::as_str) {
+            Some("authorization_pending") | None => continue,
+            Some("slow_down") => {
+                interval_secs = val
+                    .get("interval")
+                    .and_then(JsonValue::as_u64)
+                    .map(|v| v.max(interval_secs))
+                    .unwrap_or(interval_secs + 5);
+                continue;
+            }
+            Some("access_denied") => {
+                return Err(OpenBotRuntimeError::Unauthorized(
+                    "GitHub sign-in was declined in browser.".to_string(),
+                ));
+            }
+            Some("expired_token") | Some("token_expired") => {
+                return Err(OpenBotRuntimeError::Unauthorized(
+                    "GitHub verification code expired. Please connect again.".to_string(),
+                ));
+            }
+            Some(other) => {
+                let desc = val
+                    .get("error_description")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or(other);
+                return Err(OpenBotRuntimeError::Unauthorized(format!(
+                    "GitHub authorization error ({other}): {desc}"
+                )));
+            }
+        }
+    }
+}
+
+/// Fetches repositories accessible to the connected GitHub account (GitHub App installation repos
+/// first, falling back to `/user/repos` for PAT / classic OAuth tokens).
+pub async fn fetch_github_repositories(
+    http: &reqwest::Client,
+    token: &str,
+) -> RuntimeResult<Vec<GitHubRepoSummary>> {
+    fetch_github_repositories_from_base(http, "https://api.github.com", token).await
+}
+
+pub async fn fetch_github_repositories_from_base(
+    http: &reqwest::Client,
+    api_base: &str,
+    token: &str,
+) -> RuntimeResult<Vec<GitHubRepoSummary>> {
+    let base = api_base.trim_end_matches('/');
+    let mut repos: Vec<GitHubRepoSummary> = Vec::new();
+
+    // 1. Try GitHub App user installations (exact OpenBot flow for `ghu_` tokens).
+    if let Ok(resp) = http
+        .get(format!("{base}/user/installations?per_page=50"))
+        .bearer_auth(token)
+        .header("User-Agent", "Fabushi-OpenBot")
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<JsonValue>().await {
+                if let Some(installs) = val.get("installations").and_then(JsonValue::as_array) {
+                    for inst in installs {
+                        if let Some(inst_id) = inst.get("id").and_then(JsonValue::as_u64) {
+                            if let Ok(r2) = http
+                                .get(format!(
+                                    "{base}/user/installations/{inst_id}/repositories?per_page=100"
+                                ))
+                                .bearer_auth(token)
+                                .header("User-Agent", "Fabushi-OpenBot")
+                                .header("Accept", "application/vnd.github+json")
+                                .send()
+                                .await
+                            {
+                                if r2.status().is_success() {
+                                    if let Ok(v2) = r2.json::<JsonValue>().await {
+                                        if let Some(arr) =
+                                            v2.get("repositories").and_then(JsonValue::as_array)
+                                        {
+                                            for repo in arr {
+                                                if let Some(name) = repo
+                                                    .get("full_name")
+                                                    .and_then(JsonValue::as_str)
+                                                {
+                                                    let is_priv = repo
+                                                        .get("private")
+                                                        .and_then(JsonValue::as_bool)
+                                                        .unwrap_or(false);
+                                                    repos.push(GitHubRepoSummary {
+                                                        full_name: name.to_string(),
+                                                        private: is_priv,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback for PAT / classic OAuth tokens that do not use GitHub App installations.
+    if repos.is_empty() && !token.starts_with("ghu_") {
+        if let Ok(resp) = http
+            .get(format!("{base}/user/repos?per_page=100&sort=updated"))
+            .bearer_auth(token)
+            .header("User-Agent", "Fabushi-OpenBot")
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(JsonValue::Array(arr)) = resp.json::<JsonValue>().await {
+                    for repo in arr {
+                        if let Some(name) = repo.get("full_name").and_then(JsonValue::as_str) {
+                            let is_priv = repo
+                                .get("private")
+                                .and_then(JsonValue::as_bool)
+                                .unwrap_or(false);
+                            repos.push(GitHubRepoSummary {
+                                full_name: name.to_string(),
+                                private: is_priv,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    repos.sort_by(|a, b| a.full_name.cmp(&b.full_name));
+    repos.dedup_by(|a, b| a.full_name == b.full_name);
+    Ok(repos)
+}
+
+/// Builds a 1-click official Slack App Manifest creation URL pre-populated with all 15 OpenBot
+/// Slack bot scopes and our server's OAuth callback URL so users can redirect straight to Slack
+/// sign-in & workspace installation even when no hosted Slack app env var is preconfigured.
+pub fn build_slack_app_manifest_url(callback_redirect_url: Option<&str>) -> String {
+    let mut redirect_urls = vec!["https://api.ombhrum.com/api/v1/marketplace/oauth/slack/callback".to_string()];
+    if let Some(cb) = callback_redirect_url
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://") && !redirect_urls.iter().any(|u| u == s))
+    {
+        redirect_urls.insert(0, cb.to_string());
+    }
+    let manifest = json!({
+        "display_information": {
+            "name": "Fabushi Assistant",
+            "description": "Connect Slack channels and DMs to your Fabushi OpenBot assistants.",
+            "background_color": "#4A154B"
+        },
+        "features": {
+            "bot_user": {
+                "display_name": "Fabushi",
+                "always_online": true
+            }
+        },
+        "oauth_config": {
+            "redirect_urls": redirect_urls,
+            "scopes": {
+                "bot": SLACK_BOT_SCOPES
+            }
+        }
+    });
+    let encoded: String = url::form_urlencoded::byte_serialize(manifest.to_string().as_bytes()).collect();
+    format!("https://api.slack.com/apps?new_app=1&manifest_json={encoded}")
+}
+
+/// Builds an authentic Slack OAuth v2 authorization URL (`https://slack.com/oauth/v2/authorize`).
+pub fn build_slack_oauth_authorize_url(
+    client_id: &str,
+    redirect_uri: &str,
+    state: &str,
+) -> String {
+    let mut url = url::Url::parse("https://slack.com/oauth/v2/authorize").expect("valid slack url");
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("client_id", client_id.trim());
+        q.append_pair("scope", &SLACK_BOT_SCOPES.join(","));
+        q.append_pair("redirect_uri", redirect_uri.trim());
+        q.append_pair("state", state.trim());
+    }
+    url.to_string()
+}
+
+/// Builds an authentic Discord OAuth2 bot installation URL (`https://discord.com/oauth2/authorize`).
+pub fn build_discord_oauth_authorize_url(
+    client_id: &str,
+    redirect_uri: &str,
+    state: &str,
+) -> String {
+    let mut url =
+        url::Url::parse("https://discord.com/oauth2/authorize").expect("valid discord url");
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("client_id", client_id.trim());
+        q.append_pair("scope", "bot");
+        q.append_pair("permissions", DISCORD_BOT_PERMISSIONS);
+        q.append_pair("response_type", "code");
+        q.append_pair("redirect_uri", redirect_uri.trim());
+        q.append_pair("state", state.trim());
+        q.append_pair("integration_type", "0");
+    }
+    url.to_string()
+}
+
+/// Builds a Telegram deep-link pairing URL (`https://t.me/<bot>?start=<code>` or `startgroup=<code>`).
+pub fn build_telegram_link_url(bot_username: &str, code: &str, is_group: bool) -> String {
+    let clean_bot = bot_username.trim().trim_start_matches('@');
+    let param = if is_group { "startgroup" } else { "start" };
+    let encoded_code: String =
+        url::form_urlencoded::byte_serialize(code.trim().as_bytes()).collect();
+    format!("https://t.me/{clean_bot}?{param}={encoded_code}")
+}
+
+/// Probes local CLI availability and live authentication state for password vault connectors
+/// (`onepassword` -> `op`, `bitwarden` -> `bw`, `protonpass` -> `pass-cli`).
+pub async fn probe_vault_cli_status(connector_id: &str) -> VaultCliProbeStatus {
+    let cid = connector_id.trim().to_ascii_lowercase();
+    tokio::task::spawn_blocking(move || match cid.as_str() {
+        "onepassword" => {
+            let ver = Command::new("op").arg("--version").output().ok();
+            let installed = ver.as_ref().is_some_and(|o| o.status.success());
+            let version = ver
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty());
+            if !installed {
+                return VaultCliProbeStatus {
+                    connector_id: cid,
+                    binary: "op".into(),
+                    installed: false,
+                    version: None,
+                    authenticated: false,
+                    account_summary: None,
+                    detail: Some("未检测到 1Password CLI (`op`)".into()),
+                };
+            }
+            let acct = Command::new("op")
+                .args(["account", "list", "--format=json"])
+                .output()
+                .ok();
+            let (authenticated, account_summary, detail) = match acct {
+                Some(o) if o.status.success() => {
+                    let txt = String::from_utf8_lossy(&o.stdout);
+                    let arr: Vec<JsonValue> = serde_json::from_str(&txt).unwrap_or_default();
+                    if !arr.is_empty() {
+                        (
+                            true,
+                            Some(format!("1Password ({} 个账号)", arr.len())),
+                            None,
+                        )
+                    } else {
+                        (
+                            false,
+                            None,
+                            Some("请在 1Password 桌面端开启 CLI 集成或运行 `op signin`".into()),
+                        )
+                    }
+                }
+                Some(o) => (
+                    false,
+                    None,
+                    Some(redact_secrets(
+                        String::from_utf8_lossy(&o.stderr).trim(),
+                    )),
+                ),
+                None => (false, None, None),
+            };
+            VaultCliProbeStatus {
+                connector_id: cid,
+                binary: "op".into(),
+                installed,
+                version,
+                authenticated,
+                account_summary,
+                detail,
+            }
+        }
+        "bitwarden" => {
+            let ver = Command::new("bw").arg("--version").output().ok();
+            let installed = ver.as_ref().is_some_and(|o| o.status.success());
+            let version = ver
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty());
+            if !installed {
+                return VaultCliProbeStatus {
+                    connector_id: cid,
+                    binary: "bw".into(),
+                    installed: false,
+                    version: None,
+                    authenticated: false,
+                    account_summary: None,
+                    detail: Some("未检测到 Bitwarden CLI (`bw`)".into()),
+                };
+            }
+            let st_out = Command::new("bw").arg("status").output().ok();
+            let (authenticated, account_summary, detail) = match st_out {
+                Some(o) => {
+                    let val: JsonValue =
+                        serde_json::from_slice(&o.stdout).unwrap_or(JsonValue::Null);
+                    let st = val
+                        .get("status")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("unauthenticated");
+                    let email = val
+                        .get("userEmail")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string);
+                    if st == "unlocked" {
+                        (true, email.or_else(|| Some("Bitwarden".into())), None)
+                    } else {
+                        (
+                            false,
+                            email,
+                            Some(format!("当前保管库状态：{st}，请运行 `bw unlock` 获取会话密钥")),
+                        )
+                    }
+                }
+                None => (false, None, None),
+            };
+            VaultCliProbeStatus {
+                connector_id: cid,
+                binary: "bw".into(),
+                installed,
+                version,
+                authenticated,
+                account_summary,
+                detail,
+            }
+        }
+        "protonpass" => {
+            let ver = Command::new("pass-cli").arg("--version").output().ok();
+            let installed = ver.as_ref().is_some_and(|o| o.status.success());
+            let version = ver
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty());
+            if !installed {
+                return VaultCliProbeStatus {
+                    connector_id: cid,
+                    binary: "pass-cli".into(),
+                    installed: false,
+                    version: None,
+                    authenticated: false,
+                    account_summary: None,
+                    detail: Some("未检测到 Proton Pass CLI (`pass-cli`)".into()),
+                };
+            }
+            let vl = Command::new("pass-cli").args(["vault", "list"]).output().ok();
+            let (authenticated, account_summary, detail) = match vl {
+                Some(o) if o.status.success() => (true, Some("Proton Pass".into()), None),
+                Some(o) => (
+                    false,
+                    None,
+                    Some(redact_secrets(
+                        String::from_utf8_lossy(&o.stderr).trim(),
+                    )),
+                ),
+                None => (false, None, None),
+            };
+            VaultCliProbeStatus {
+                connector_id: cid,
+                binary: "pass-cli".into(),
+                installed,
+                version,
+                authenticated,
+                account_summary,
+                detail,
+            }
+        }
+        _ => VaultCliProbeStatus {
+            connector_id: cid,
+            binary: String::new(),
+            installed: false,
+            version: None,
+            authenticated: false,
+            account_summary: None,
+            detail: None,
+        },
+    })
+    .await
+    .unwrap_or_else(|_| VaultCliProbeStatus {
+        connector_id: connector_id.to_string(),
+        binary: String::new(),
+        installed: false,
+        version: None,
+        authenticated: false,
+        account_summary: None,
+        detail: None,
+    })
+}
+
+/// Runs `pass-cli login` to trigger Proton Pass's native browser sign-in flow, waiting until
+/// browser auth completes or times out (3 minutes).
+pub async fn run_proton_pass_browser_login() -> RuntimeResult<String> {
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(180),
+        tokio::process::Command::new("pass-cli")
+            .arg("login")
+            .output(),
+    )
+    .await
+    .map_err(|_| OpenBotRuntimeError::Execution("Proton Pass sign-in timed out.".into()))?
+    .map_err(|e| {
+        OpenBotRuntimeError::Execution(format!(
+            "Proton Pass CLI (`pass-cli`) is not installed: {e}"
+        ))
+    })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(OpenBotRuntimeError::Unauthorized(format!(
+            "Proton Pass sign-in failed: {}",
+            redact_secrets(stderr.trim())
+        )));
+    }
+    Ok("Proton Pass".to_string())
+}
+
+#[cfg(test)]
+mod openbot_connector_redirect_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn test_slack_discord_telegram_oauth_url_builders_match_openbot_contracts() {
+        let slack_url = build_slack_oauth_authorize_url(
+            "123.456",
+            "https://example.com/api/v1/marketplace/oauth/slack/callback",
+            "state-abc",
+        );
+        assert!(slack_url.starts_with("https://slack.com/oauth/v2/authorize?"));
+        assert!(slack_url.contains("client_id=123.456"));
+        assert!(slack_url.contains("state=state-abc"));
+        for scope in SLACK_BOT_SCOPES {
+            assert!(
+                slack_url.contains(scope)
+                    || slack_url.contains(&scope.replace(':', "%3A")),
+                "Slack OAuth URL must include scope {scope}: {slack_url}"
+            );
+        }
+
+        let manifest_url = build_slack_app_manifest_url(Some(
+            "https://fabushi.example.com/api/v1/marketplace/oauth/slack/callback",
+        ));
+        assert!(manifest_url.starts_with("https://api.slack.com/apps?new_app=1&manifest_json="));
+        assert!(manifest_url.contains("app_mentions"));
+        assert!(manifest_url.contains("fabushi.example.com"));
+
+        let discord_url = build_discord_oauth_authorize_url(
+            "999888777",
+            "https://example.com/api/v1/marketplace/oauth/discord/callback",
+            "st-dc",
+        );
+        assert!(discord_url.starts_with("https://discord.com/oauth2/authorize?"));
+        assert!(discord_url.contains("client_id=999888777"));
+        assert!(discord_url.contains("scope=bot"));
+        assert!(discord_url.contains(&format!("permissions={DISCORD_BOT_PERMISSIONS}")));
+        assert!(discord_url.contains("response_type=code"));
+
+        let tg_dm = build_telegram_link_url("@FabushiBot", "fb_1234", false);
+        assert_eq!(tg_dm, "https://t.me/FabushiBot?start=fb_1234");
+        let tg_grp = build_telegram_link_url("FabushiBot", "fb_1234", true);
+        assert_eq!(tg_grp, "https://t.me/FabushiBot?startgroup=fb_1234");
+
+        assert_eq!(
+            github_app_install_url("openbotgit"),
+            "https://github.com/apps/openbotgit/installations/new"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_x_agent_assistant_mode_verifies_without_paid_api_key() {
+        let http = reqwest::Client::new();
+        let mut meta = BTreeMap::new();
+        meta.insert("mode".to_string(), "agent_assistant".to_string());
+        let verified = verify_native_connector(&http, "x", "X Assistant", None, &meta)
+            .await
+            .expect("X agent_assistant mode must succeed without API key");
+        assert_eq!(verified.status, "connected");
+        assert_eq!(verified.connector_id, "x");
+        assert!(!verified.tools.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_github_device_flow_request_poll_and_cancel() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let poll_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let poll_hits_srv = poll_hits.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = poll_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("POST /login/device/code") {
+                        r#"{"device_code":"dc-live-1","user_code":"A729-1F33","verification_uri":"https://github.com/login/device","expires_in":900,"interval":1}"#
+                    } else if req.starts_with("POST /login/oauth/access_token") {
+                        let attempt = hits.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            r#"{"error":"authorization_pending"}"#
+                        } else {
+                            r#"{"access_token":"ghu_live_device_token_777","token_type":"bearer","scope":""}"#
+                        }
+                    } else {
+                        r#"{"error":"not_found"}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let http = reqwest::Client::new();
+        let code_url = format!("http://{addr}/login/device/code");
+        let token_url = format!("http://{addr}/login/oauth/access_token");
+
+        let dc = request_github_device_code_at(&http, &code_url, "Iv23test")
+            .await
+            .expect("request device code");
+        assert_eq!(dc.user_code, "A729-1F33");
+        assert_eq!(dc.device_code, "dc-live-1");
+
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let tok = poll_github_device_token_at(&http, &token_url, "Iv23test", &dc, cancel_rx)
+            .await
+            .expect("poll device token");
+        assert_eq!(tok.access_token, "ghu_live_device_token_777");
+        assert!(poll_hits.load(Ordering::SeqCst) >= 2);
+
+        // Verify immediate cancellation works cleanly
+        let (cancel_tx2, cancel_rx2) = tokio::sync::watch::channel(true);
+        let _ = cancel_tx2;
+        let cancelled =
+            poll_github_device_token_at(&http, &token_url, "Iv23test", &dc, cancel_rx2).await;
+        assert!(cancelled.is_err());
+    }
+}
+
+

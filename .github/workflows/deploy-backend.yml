@@ -199,7 +199,9 @@ jobs:
 
           llm_prefixes = (
               "DEEPSEEK_", "OPENAI_", "ANTHROPIC_", "OPENROUTER_",
-              "NOUS_", "HERMES_", "DACHENG_", "CODEX_"
+              "NOUS_", "HERMES_", "DACHENG_", "CODEX_",
+              "SLACK_", "DISCORD_", "FABUSHI_GITHUB_", "OPENBOT_GITHUB_",
+              "TELEGRAM_CONNECTOR_", "MCP_"
           )
           load_file(target)
           for p in ("/opt/dacheng-ai/.env", "/opt/fabushi/.env", "/opt/fabushi/ai-backend/.env"):

@@ -403,3 +403,109 @@ fn test_zero_fake_install_counts_zero_fake_endpoints_and_published_apps_surface(
     assert!(ui.find_app("published:acme-billing").is_some());
 }
 
+#[test]
+fn test_openbot_connector_wizard_modal_states_and_github_repo_parsing() {
+    use gpui_telegram_desktop::views::content_hub::{
+        ConnectorWizardModal, GitHubDevicePhase, McpOAuthPhase,
+    };
+    use openbot_runtime::platform::marketplace::ConnectedAppRecord;
+
+    let mut ui = MarketplaceHubState::new();
+    let mut meta = BTreeMap::new();
+    meta.insert("github_login".to_string(), "bhrum".to_string());
+    meta.insert(
+        "github_repos_json".to_string(),
+        r#"[{"fullName":"bhrumom/gpui-telegram","private":true},{"fullName":"nightly-labs/openbot","private":false}]"#.to_string(),
+    );
+    ui.connected_apps.push(ConnectedAppRecord {
+        app_id: "connector:github".to_string(),
+        kind: "connector".to_string(),
+        name: "GitHub".to_string(),
+        status: "connected".to_string(),
+        account_label: Some("@bhrum".to_string()),
+        endpoint: Some("https://api.github.com".to_string()),
+        mcp_server_id: Some("connector-github".to_string()),
+        metadata: meta,
+        discovered_tools: Vec::new(),
+        last_error: None,
+        verified_at: Some("2026-11-29T00:00:00Z".to_string()),
+        connected_at: "2026-11-29T00:00:00Z".to_string(),
+    });
+
+    assert_eq!(ui.github_login_for_connected().as_deref(), Some("bhrum"));
+    let repos = ui.github_repos_for_connected();
+    assert_eq!(repos.len(), 2);
+    assert_eq!(repos[0].full_name, "bhrumom/gpui-telegram");
+    assert!(repos[0].private);
+    assert_eq!(repos[1].full_name, "nightly-labs/openbot");
+    assert!(!repos[1].private);
+
+    // Open GitHub Device Activation modal & verify clean close/reset
+    ui.wizard_primary.insert_text("ghp_draft");
+    ui.wizard_callback.insert_text("http://127.0.0.1:28417/mcp-auth?code=1");
+    ui.wizard_modal = Some(ConnectorWizardModal::GitHubDevice {
+        phase: GitHubDevicePhase::CodeReady,
+        user_code: "A729-1F33".to_string(),
+        verification_uri: "https://github.com/login/device".to_string(),
+        copied: false,
+        login: None,
+        repo_count: 0,
+        error: None,
+        show_pat_fallback: false,
+    });
+    assert!(ui.wizard_modal.is_some());
+    ui.close_wizard_modal();
+    assert!(ui.wizard_modal.is_none());
+    assert!(ui.wizard_primary.text.is_empty());
+    assert!(ui.wizard_callback.text.is_empty());
+
+    // Open MCP OAuth Sign-In modal & verify tab switch closes modal cleanly
+    ui.wizard_modal = Some(ConnectorWizardModal::McpOAuthSignIn {
+        app_id: "plugin:notion".to_string(),
+        slug: "notion".to_string(),
+        name: "Notion".to_string(),
+        brand_hex: "#000000".to_string(),
+        phase: McpOAuthPhase::WaitingBrowser,
+        authorize_url: Some("https://mcp.notion.com/authorize".to_string()),
+        copied_link: false,
+        show_paste_callback: false,
+        show_token_fallback: false,
+        tool_count: 0,
+        error: None,
+    });
+    ui.select_tab(MarketplaceNavTab::Skills);
+    assert!(ui.wizard_modal.is_none());
+
+    // Verify every single one of the 266 apps in the OpenBot catalog has a valid auth routing mode
+    let cat = openbot_marketplace_catalog();
+    assert_eq!(cat.connectors.len(), 9);
+    for c in &cat.connectors {
+        assert!(
+            matches!(
+                c.connector_id.as_str(),
+                "github"
+                    | "slack"
+                    | "discord"
+                    | "telegram"
+                    | "whatsapp"
+                    | "onepassword"
+                    | "bitwarden"
+                    | "protonpass"
+                    | "x"
+            ),
+            "Unexpected native connector id: {}",
+            c.connector_id
+        );
+    }
+    assert_eq!(cat.plugins.len(), 257);
+    for p in &cat.plugins {
+        assert!(
+            matches!(p.auth_kind.as_str(), "open" | "link" | "key" | "local"),
+            "Unexpected plugin auth_kind {} for {}",
+            p.auth_kind,
+            p.slug
+        );
+    }
+}
+
+

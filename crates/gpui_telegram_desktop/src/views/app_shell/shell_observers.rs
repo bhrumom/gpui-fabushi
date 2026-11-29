@@ -224,7 +224,11 @@ impl AppShell {
                     | ContentHubInputTarget::MarketplaceCustomEnv
                     | ContentHubInputTarget::MarketplaceCustomWorkDir
                     | ContentHubInputTarget::MarketplaceCustomUrl
-                    | ContentHubInputTarget::MarketplaceCustomHeaders => {
+                    | ContentHubInputTarget::MarketplaceCustomHeaders
+                    | ContentHubInputTarget::MarketplaceWizardPrimary
+                    | ContentHubInputTarget::MarketplaceWizardSecondary
+                    | ContentHubInputTarget::MarketplaceWizardCallback
+                    | ContentHubInputTarget::MarketplaceGitHubRepoFilter => {
                         h.marketplace.has_any_preedit()
                     }
                     ContentHubInputTarget::None => false,

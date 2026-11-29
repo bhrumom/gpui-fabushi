@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.0.31",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.31",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "紧急修复桌面端打开显示约 1 秒后直接闪退的问题：修复 `schedule_throttled_window_frame` 在 `Window::draw()` 绘制阶段之外异步调用 `win.request_animation_frame()` 触发 GPUI 断言/空值解包中止的致命缺陷，改为绘制期同步捕获视图 `EntityId` 并在定时器回调中按 `(window, view)` 节流通知重绘，兼顾 0 FPS 失焦节能与多视图独立动画帧率。",
+            "修复配置 `https://` / `wss://` 服务端地址时因 `rustls 0.23` 同时编入 `ring` 与 `aws-lc-rs` 而未初始化进程级默认 `CryptoProvider` 导致的启动闪退问题，在客户端与桌面端启动入口统一安装默认 `ring` 提供器。",
+            "完善官方 MCP / OAuth 网页授权流程，支持 Split-Key V2 账号登录并使 OAuth 网页视觉体验与 Fabushi Desktop 保持一致。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed an immediate ~1s post-launch desktop crash where `schedule_throttled_window_frame` called GPUI's `win.request_animation_frame()` asynchronously outside `Window::draw()`, triggering an unconditional unwrap abort in release builds; it now captures each view's `EntityId` synchronously during paint and notifies per `(window, view)` with generation-fenced throttling while preserving 0-FPS idle/unfocused energy savings.",
+            "Fixed a startup abort when connecting to `https://` / `wss://` servers by explicitly installing the process-level `rustls 0.23` `ring` `CryptoProvider` at desktop and client entry points.",
+            "Added Split-Key V2 login support to the OAuth web flow and aligned the OAuth web UI with Fabushi Desktop."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.0.30",
     "date": "2026-11-29",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.30",

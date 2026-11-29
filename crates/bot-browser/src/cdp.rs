@@ -478,6 +478,7 @@ pub struct CdpBridge {
     transport: Arc<dyn CdpTransport>,
     secret_fill_lock: Arc<RwLock<()>>,
     atomic_fill_active: Arc<AtomicBool>,
+    last_activity_ms: std::sync::atomic::AtomicI64,
 }
 
 impl CdpBridge {
@@ -486,11 +487,23 @@ impl CdpBridge {
             transport,
             secret_fill_lock: Arc::new(RwLock::new(())),
             atomic_fill_active: Arc::new(AtomicBool::new(false)),
+            last_activity_ms: std::sync::atomic::AtomicI64::new(
+                chrono::Utc::now().timestamp_millis(),
+            ),
         }
     }
 
     pub fn transport(&self) -> &Arc<dyn CdpTransport> {
         &self.transport
+    }
+
+    pub fn touch_activity(&self) {
+        self.last_activity_ms
+            .store(chrono::Utc::now().timestamp_millis(), Ordering::Release);
+    }
+
+    pub fn last_activity_ms(&self) -> i64 {
+        self.last_activity_ms.load(Ordering::Acquire)
     }
 
     pub fn is_atomic_fill_active(&self) -> bool {
@@ -500,6 +513,7 @@ impl CdpBridge {
     fn acquire_public_guard(
         &self,
     ) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, BotBrowserError> {
+        self.touch_activity();
         if self.atomic_fill_active.load(Ordering::Acquire) {
             return Err(BotBrowserError::SessionLockedForSecretFill);
         }

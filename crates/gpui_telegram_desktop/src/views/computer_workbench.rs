@@ -432,72 +432,77 @@ impl ComputerWorkbench {
         self.last_perm_stale_ax = init_snap.stale_ax_suspected;
         self.last_perm_drag_seq = init_snap.last_drag_seq;
 
-        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| loop {
-            app.background_executor()
-                .timer(Duration::from_millis(450))
-                .await;
-            let keep = weak
-                .update(app, |this, cx| {
-                    let before_snap = cached_permissions_snapshot();
-                    let modal_open = this.needs_screen_permission_guide
-                        || this.needs_accessibility_permission_guide
-                        || this.force_local_permission_modal;
-                    if (modal_open && (this.is_local_device || this.force_local_permission_modal))
-                        || before_snap.hud_visible
-                    {
-                        request_permissions_refresh(false);
-                        let snap = cached_permissions_snapshot();
-                        let perm_gen = permissions_snapshot_generation();
-                        let screen_state = snap.screen_state;
-                        let ax_active = snap.accessibility_granted;
-                        let changed = perm_gen != this.last_perm_gen
-                            || screen_state != this.last_perm_screen_state
-                            || ax_active != this.last_perm_ax_active
-                            || snap.hud_visible != this.last_perm_hud_visible
-                            || snap.stale_screen_suspected != this.last_perm_stale_screen
-                            || snap.stale_ax_suspected != this.last_perm_stale_ax
-                            || snap.last_drag_seq != this.last_perm_drag_seq;
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let mut next_delay = Duration::from_millis(450);
+            loop {
+                app.background_executor().timer(next_delay).await;
+                let delay_opt = weak
+                    .update(app, |this, cx| {
+                        let before_snap = cached_permissions_snapshot();
+                        let modal_open = this.needs_screen_permission_guide
+                            || this.needs_accessibility_permission_guide
+                            || this.force_local_permission_modal;
+                        let active = (modal_open
+                            && (this.is_local_device || this.force_local_permission_modal))
+                            || before_snap.hud_visible;
+                        if active {
+                            request_permissions_refresh(false);
+                            let snap = cached_permissions_snapshot();
+                            let perm_gen = permissions_snapshot_generation();
+                            let screen_state = snap.screen_state;
+                            let ax_active = snap.accessibility_granted;
+                            let changed = perm_gen != this.last_perm_gen
+                                || screen_state != this.last_perm_screen_state
+                                || ax_active != this.last_perm_ax_active
+                                || snap.hud_visible != this.last_perm_hud_visible
+                                || snap.stale_screen_suspected != this.last_perm_stale_screen
+                                || snap.stale_ax_suspected != this.last_perm_stale_ax
+                                || snap.last_drag_seq != this.last_perm_drag_seq;
 
-                        if changed {
-                            let prev_screen_active = this.last_perm_screen_state.is_active();
-                            let screen_just_became_active =
-                                !prev_screen_active && screen_state.is_active();
-                            this.last_perm_gen = perm_gen;
-                            this.last_perm_screen_state = screen_state;
-                            this.last_perm_ax_active = ax_active;
-                            this.last_perm_hud_visible = snap.hud_visible;
-                            this.last_perm_stale_screen = snap.stale_screen_suspected;
-                            this.last_perm_stale_ax = snap.stale_ax_suspected;
-                            this.last_perm_drag_seq = snap.last_drag_seq;
+                            if changed {
+                                let prev_screen_active = this.last_perm_screen_state.is_active();
+                                let screen_just_became_active =
+                                    !prev_screen_active && screen_state.is_active();
+                                this.last_perm_gen = perm_gen;
+                                this.last_perm_screen_state = screen_state;
+                                this.last_perm_ax_active = ax_active;
+                                this.last_perm_hud_visible = snap.hud_visible;
+                                this.last_perm_stale_screen = snap.stale_screen_suspected;
+                                this.last_perm_stale_ax = snap.stale_ax_suspected;
+                                this.last_perm_drag_seq = snap.last_drag_seq;
 
-                            if ax_active {
-                                this.needs_accessibility_permission_guide = false;
-                            }
-                            if screen_state.needs_restart() && this.is_local_device {
-                                this.status_banner = Some(
-                                    tr_str(
-                                        &this.language_id,
-                                        "录屏权限已在系统设置中开启，请点击「重启 Fabushi」使其生效",
-                                        "Screen Recording enabled in Settings — click Restart Fabushi to apply",
-                                    )
-                                    .to_string(),
-                                );
-                            }
-                            if screen_just_became_active {
-                                this.needs_screen_permission_guide = false;
                                 if ax_active {
-                                    this.force_local_permission_modal = false;
+                                    this.needs_accessibility_permission_guide = false;
                                 }
-                                this.enqueue_command(WorkbenchCommand::RefreshScreen);
+                                if screen_state.needs_restart() && this.is_local_device {
+                                    this.status_banner = Some(
+                                        tr_str(
+                                            &this.language_id,
+                                            "录屏权限已在系统设置中开启，请点击「重启 Fabushi」使其生效",
+                                            "Screen Recording enabled in Settings — click Restart Fabushi to apply",
+                                        )
+                                        .to_string(),
+                                    );
+                                }
+                                if screen_just_became_active {
+                                    this.needs_screen_permission_guide = false;
+                                    if ax_active {
+                                        this.force_local_permission_modal = false;
+                                    }
+                                    this.enqueue_command(WorkbenchCommand::RefreshScreen);
+                                }
+                                cx.notify();
                             }
-                            cx.notify();
+                            Duration::from_millis(450)
+                        } else {
+                            Duration::from_secs(10)
                         }
-                    }
-                    true
-                })
-                .unwrap_or(false);
-            if !keep {
-                break;
+                    })
+                    .ok();
+                let Some(delay) = delay_opt else {
+                    break;
+                };
+                next_delay = delay;
             }
         })
         .detach();

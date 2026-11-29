@@ -7,7 +7,6 @@
 //! - 39 persona activity/emotion motion states, staggered blinking, cursor gaze,
 //!   and 1000ms spin / 700ms bounce interaction impulses.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 use std::sync::OnceLock;
@@ -31,7 +30,6 @@ const NORMALIZED_TARGET_EXTENT: f32 = 228.44;
 const SPIN_DURATION_MS: f32 = 1000.0;
 const BOUNCE_DURATION_MS: f32 = 700.0;
 const BLINK_DURATION_MS: f64 = 140.0;
-const ANIM_DEDUP_MS: u64 = 8;
 
 /// 39 character animation and expression states from Grok Bot 0.18.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -1319,32 +1317,6 @@ fn resolve_body_colors(source_id: &str, color: &str, surface_bg_rgb: u32) -> Res
     from_spec(spec)
 }
 
-fn dedup_request_animation_frame(window: &Window) {
-    thread_local! {
-        static LAST_ANIM_REQ: RefCell<HashMap<EntityId, Instant>> = RefCell::new(HashMap::new());
-    }
-    let view_id = window.current_view();
-    let now = Instant::now();
-    let gate = Duration::from_millis(ANIM_DEDUP_MS);
-    let should_req = LAST_ANIM_REQ.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if map.len() > 32 {
-            let stale = Duration::from_secs(5);
-            map.retain(|_, ts| now.saturating_duration_since(*ts) <= stale);
-        }
-        let allow = map
-            .get(&view_id)
-            .is_none_or(|prev| now.saturating_duration_since(*prev) >= gate);
-        if allow {
-            map.insert(view_id, now);
-        }
-        allow
-    });
-    if should_req {
-        window.request_animation_frame();
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 struct ViewBoxTransform {
     cos_a: f32,
@@ -1436,7 +1408,12 @@ fn emit_pixel_circle(builder: &mut PathBuilder, center: Point<Pixels>, radius_px
     builder.close();
 }
 
-fn paint_grok_avatar(bounds: Bounds<Pixels>, props: &GrokBotAvatarProps, window: &mut Window) {
+fn paint_grok_avatar(
+    bounds: Bounds<Pixels>,
+    props: &GrokBotAvatarProps,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
     let bw = f32::from(bounds.size.width);
     let bh = f32::from(bounds.size.height);
     let side = bw.min(bh);
@@ -1452,14 +1429,20 @@ fn paint_grok_avatar(bounds: Bounds<Pixels>, props: &GrokBotAvatarProps, window:
     let colors = resolve_body_colors(&props.source_id, &props.color, props.surface_bg_rgb);
     let motion = props.state.motion();
     let id_hash = grok_shipped_hash(&props.source_id);
+    let window_focused = window.is_window_active() || window.is_window_hovered();
 
-    let (bob, bounce, spin_deg, blink_scale, gx, gy) = if props.paused {
+    let (bob, bounce, spin_deg, blink_scale, gx, gy) = if props.paused || !window_focused {
         (0.0_f32, 0.0_f32, 0.0_f32, 1.0_f32, 0.0_f32, 0.0_f32)
     } else {
         let now = Instant::now();
         let elapsed_ms = now.saturating_duration_since(engine_epoch()).as_secs_f64() * 1000.0;
+        let (spin_deg, bounce, impulse_active) = sample_impulses(&props.source_id, now);
+        let is_actively_animating =
+            props.state != GrokPersonaState::Idle || impulse_active;
 
-        let amp = if props.emphasis {
+        let amp = if !is_actively_animating {
+            0.0
+        } else if props.emphasis {
             motion.amplitude * 1.15
         } else {
             motion.amplitude
@@ -1472,9 +1455,7 @@ fn paint_grok_avatar(bounds: Bounds<Pixels>, props: &GrokBotAvatarProps, window:
             0.0
         };
 
-        let (spin_deg, bounce, _impulse_active) = sample_impulses(&props.source_id, now);
-
-        let blink_scale = if props.state == GrokPersonaState::Sleeping {
+        let blink_scale = if !is_actively_animating || props.state == GrokPersonaState::Sleeping {
             1.0
         } else {
             let blink_period = 4200.0 + f64::from(id_hash % 1700);
@@ -1510,7 +1491,11 @@ fn paint_grok_avatar(bounds: Bounds<Pixels>, props: &GrokBotAvatarProps, window:
             (0.0, 0.0)
         };
 
-        dedup_request_animation_frame(window);
+        if is_actively_animating {
+            crate::components::bloub_avatar::live_avatar::schedule_throttled_window_frame(
+                window, cx, 24,
+            );
+        }
         (bob, bounce, spin_deg, blink_scale, gx, gy)
     };
 
@@ -1641,8 +1626,8 @@ pub fn render_grok_bot_avatar(props: GrokBotAvatarProps) -> gpui::Div {
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |bounds, _, window, _cx| {
-                        paint_grok_avatar(bounds, &render_props, window);
+                    move |bounds, _, window, cx| {
+                        paint_grok_avatar(bounds, &render_props, window, cx);
                     },
                 )
                 .w(px(size_px))

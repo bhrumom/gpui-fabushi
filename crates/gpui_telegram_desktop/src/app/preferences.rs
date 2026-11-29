@@ -86,6 +86,9 @@ impl Default for AutoDownloadPreferences {
     }
 }
 
+/// Default message/composer body font size aligned 1:1 with OpenBot `--openbot-text-lg: 15px`.
+pub const OPENBOT_DEFAULT_FONT_SIZE_PX: u32 = 15;
+
 fn default_bubble_radius() -> u32 {
     17
 }
@@ -104,6 +107,9 @@ pub struct ChatAppearancePreferences {
     pub blur_wallpaper: bool,
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    /// Tracks one-time migration from legacy default `font_size = 13` to OpenBot `15px`.
+    #[serde(default)]
+    pub openbot_typography_migrated: bool,
 }
 
 impl Default for ChatAppearancePreferences {
@@ -111,7 +117,7 @@ impl Default for ChatAppearancePreferences {
         Self {
             theme_mode: ThemeMode::Dark,
             chat_preset: "Day".to_string(),
-            font_size: 13,
+            font_size: OPENBOT_DEFAULT_FONT_SIZE_PX,
             bubble_radius: default_bubble_radius(),
             animations_enabled: true,
             send_on_enter: true,
@@ -119,6 +125,7 @@ impl Default for ChatAppearancePreferences {
             loop_animated_stickers: true,
             blur_wallpaper: false,
             sidebar_collapsed: false,
+            openbot_typography_migrated: true,
         }
     }
 }
@@ -309,10 +316,21 @@ impl AppPreferences {
         Ok(())
     }
 
+    pub fn migrate_openbot_typography(&mut self) {
+        if !self.appearance.openbot_typography_migrated {
+            if self.appearance.font_size == 13 {
+                self.appearance.font_size = OPENBOT_DEFAULT_FONT_SIZE_PX;
+            }
+            self.appearance.openbot_typography_migrated = true;
+        }
+    }
+
     pub fn load_from_dir(dir: &Path) -> Option<Self> {
         let path = dir.join("preferences.json");
         let content = fs::read_to_string(&path).ok()?;
-        serde_json::from_str(&content).ok()
+        let mut prefs: Self = serde_json::from_str(&content).ok()?;
+        prefs.migrate_openbot_typography();
+        Some(prefs)
     }
 
     pub fn load(dir: &Path, local_storage: &Localstorage) -> Self {
@@ -322,7 +340,8 @@ impl AppPreferences {
 
         let raw = local_storage.application_settings_raw();
         if !raw.is_empty() {
-            if let Ok(prefs) = serde_json::from_slice::<Self>(raw) {
+            if let Ok(mut prefs) = serde_json::from_slice::<Self>(raw) {
+                prefs.migrate_openbot_typography();
                 return prefs;
             }
         }

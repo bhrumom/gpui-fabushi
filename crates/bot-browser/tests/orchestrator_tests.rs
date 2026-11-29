@@ -997,3 +997,59 @@ async fn test_qr_countdown_zeroed_on_expiry_and_browser_live_preview_accessors()
     );
 }
 
+#[tokio::test]
+async fn test_idle_session_reaper_closes_stale_sessions_protects_awaiting_user_and_close_all() {
+    let dir = TempDir::new().unwrap();
+    let state = Arc::new(SyncMutex::new(MockPageState::new(
+        "https://mp.weixin.qq.com/",
+        make_test_png(320, 200),
+    )));
+    let mut cfg = OrchestratorConfig::new(dir.path());
+    cfg.idle_session_ttl = Duration::from_millis(80);
+    let orch = make_orchestrator(&dir, Arc::clone(&state), cfg);
+
+    // Open two headless browser sessions.
+    let _b1 = orch.ensure_session_bridge("sess_idle_1", None).await.unwrap();
+    let _b2 = orch
+        .ensure_session_bridge("sess_awaiting_2", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        orch.active_session_ids().await,
+        vec!["sess_awaiting_2".to_string(), "sess_idle_1".to_string()]
+    );
+
+    // Protect sess_awaiting_2 with an active AwaitingUser card.
+    orch.upsert_external_card(AssistCardPayload::BrowserLivePreview {
+        card_id: "card_awaiting_2".to_string(),
+        task_id: "task_2".to_string(),
+        session_id: "sess_awaiting_2".to_string(),
+        chat_id: Some(777),
+        origin: "https://mp.weixin.qq.com".to_string(),
+        target_url: "https://mp.weixin.qq.com/".to_string(),
+        page_title: "Login".to_string(),
+        status_label: "Waiting".to_string(),
+        reason: None,
+        png_bytes: make_test_png(64, 64),
+        status: AssistCardStatus::AwaitingUser,
+        status_note: None,
+        created_at_ms: 1_700_000_000_000,
+    });
+
+    // Wait past idle_session_ttl so the background reaper (or explicit reap) closes sess_idle_1
+    // while keeping sess_awaiting_2 alive.
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let _ = orch.reap_idle_sessions(Duration::from_millis(80)).await;
+    assert_eq!(
+        orch.active_session_ids().await,
+        vec!["sess_awaiting_2".to_string()],
+        "idle session must be reaped while AwaitingUser session stays open"
+    );
+
+    // Explicit logout / teardown closes all remaining browser sessions.
+    let closed_count = orch.close_all_sessions().await;
+    assert_eq!(closed_count, 1);
+    assert!(orch.active_session_ids().await.is_empty());
+}
+
+

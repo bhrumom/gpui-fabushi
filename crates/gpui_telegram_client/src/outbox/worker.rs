@@ -238,6 +238,21 @@ impl OutboxWorker {
                     continue;
                 }
 
+                let next_retry_wait: Option<Duration> = if worker.network.is_online() {
+                    worker
+                        .store
+                        .next_pending_retry_at_ms()
+                        .ok()
+                        .flatten()
+                        .map(|next_ms| {
+                            let now_ms = chrono::Utc::now().timestamp_millis();
+                            let wait_ms = next_ms.saturating_sub(now_ms).clamp(50, 30_000) as u64;
+                            Duration::from_millis(wait_ms)
+                        })
+                } else {
+                    None
+                };
+
                 tokio::select! {
                     res = epoch_rx.changed() => {
                         if res.is_ok() {
@@ -256,7 +271,13 @@ impl OutboxWorker {
                         let _ = worker.store.reset_all_pending_retry_times(now_ms);
                     }
                     _ = wake_notify.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    _ = async {
+                        if let Some(d) = next_retry_wait {
+                            tokio::time::sleep(d).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
                 }
             }
         });
@@ -590,13 +611,15 @@ impl OutboxWorker {
                 } else {
                     let delay_ms = compute_jittered_backoff_ms(current_retry_count);
                     let next_retry_at_ms = now_ms.saturating_add(delay_ms as i64);
-                    self.store.schedule_retry(
+                    let rec = self.store.schedule_retry(
                         client_nonce,
                         next_retry_count,
                         next_retry_at_ms,
                         &msg,
                         now_ms,
-                    )?
+                    )?;
+                    self.wake();
+                    rec
                 }
             }
         };

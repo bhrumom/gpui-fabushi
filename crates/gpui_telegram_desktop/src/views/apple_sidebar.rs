@@ -24,7 +24,8 @@ use crate::theme::{
 };
 use crate::views::content_hub::ContentHubSection;
 use crate::views::openbot::page_rail::{
-    paint_usage_rings_canvas, render_credits_sparkle_chip, render_usage_hover_card_localized,
+    paint_usage_rings_canvas, render_credits_sparkle_chip,
+    render_usage_hover_card_with_header_action,
 };
 use crate::views::openbot::shell_state::{
     PageRailHideableItem, UsageRingMetric, UsageRingSpec, write_json_atomic,
@@ -430,6 +431,7 @@ pub enum AppleSidebarEvent {
     OpenHelp,
     OpenHelpAction(RailHelpAction),
     PreloadWorkflows,
+    RefreshUsageRings,
 }
 
 pub(crate) fn default_usage_ring_metric() -> UsageRingMetric {
@@ -444,6 +446,7 @@ pub(crate) fn default_usage_ring_metric() -> UsageRingMetric {
         windows: Vec::new(),
         provider_icon_key: "codex".to_string(),
         account_label: None,
+        sibling_accounts: Vec::new(),
     }
 }
 
@@ -570,8 +573,8 @@ impl AppleAppSidebar {
         self.pinned_sections = sanitize_pinned_sections(pins);
         self.more_menu_open = false;
         self.help_menu_open = false;
-        self.usage_ring_metric = default_ring.clone();
-        self.usage_ring_metrics = vec![default_ring];
+        self.usage_ring_metric = default_ring;
+        self.usage_ring_metrics = Vec::new();
         self.undo_toast_item = None;
         self.hovered_tooltip = None;
         self.hovered_more_row = None;
@@ -1244,6 +1247,27 @@ impl Render for AppleAppSidebar {
                     )
                     .child(render_provider_icon(&icon_key, 13.0, icon_primary, false))
                     .when(show_card, |el| {
+                        let refresh_btn = div()
+                            .id(SharedString::from(format!("apple-sidebar-usage-refresh-{idx}")))
+                            .cursor_pointer()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .text_color(icon_muted)
+                            .hover(move |s| s.bg(hover_bg).text_color(icon_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.emit(AppleSidebarEvent::RefreshUsageRings);
+                                }),
+                            )
+                            .child("↻")
+                            .into_any_element();
                         el.child(
                             deferred(
                                 div()
@@ -1251,10 +1275,11 @@ impl Render for AppleAppSidebar {
                                     .left(px(RAIL_BUTTON_SIZE_PX + 10.0))
                                     .bottom(px(0.0))
                                     .occlude()
-                                    .child(render_usage_hover_card_localized(
+                                    .child(render_usage_hover_card_with_header_action(
                                         std::slice::from_ref(&metric),
                                         is_zh,
                                         &ob,
+                                        Some(refresh_btn),
                                     )),
                             )
                             .with_priority(55),
@@ -1302,6 +1327,27 @@ impl Render for AppleAppSidebar {
                     )
                     .child(format!("+{overflow_count}"))
                     .when(show_overflow_card, |el| {
+                        let refresh_btn = div()
+                            .id("apple-sidebar-usage-refresh-overflow")
+                            .cursor_pointer()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .text_color(icon_muted)
+                            .hover(move |s| s.bg(hover_bg).text_color(icon_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.emit(AppleSidebarEvent::RefreshUsageRings);
+                                }),
+                            )
+                            .child("↻")
+                            .into_any_element();
                         el.child(
                             deferred(
                                 div()
@@ -1309,10 +1355,11 @@ impl Render for AppleAppSidebar {
                                     .left(px(RAIL_BUTTON_SIZE_PX + 10.0))
                                     .bottom(px(0.0))
                                     .occlude()
-                                    .child(render_usage_hover_card_localized(
+                                    .child(render_usage_hover_card_with_header_action(
                                         &overflow_metrics,
                                         is_zh,
                                         &ob,
+                                        Some(refresh_btn),
                                     )),
                             )
                             .with_priority(55),

@@ -343,6 +343,17 @@ pub fn render_usage_hover_card_localized(
     is_zh: bool,
     palette: &OpenBotPalette,
 ) -> Div {
+    render_usage_hover_card_with_header_action(metrics, is_zh, palette, None)
+}
+
+/// Renders the 1:1 OpenBot hover `UsageCard` popover with an optional right-aligned header action
+/// (e.g. live refresh button matching OpenBot `AccountUsageDetails.tsx`).
+pub fn render_usage_hover_card_with_header_action(
+    metrics: &[UsageRingMetric],
+    is_zh: bool,
+    palette: &OpenBotPalette,
+    header_action: Option<AnyElement>,
+) -> Div {
     let dark = palette.scheme.is_dark();
     let bg = if dark { rgb(0x1E1E20) } else { rgb(0xFFFFFF) };
     let border = pal(palette, "--openbot-border-grouped", if dark { 0x333335 } else { 0xE2E2E4 });
@@ -351,8 +362,13 @@ pub fn render_usage_hover_card_localized(
     let bar_track = pal(palette, "--openbot-border-strong", if dark { 0x333335 } else { 0xE5E5EA });
     let now_sec = Utc::now().timestamp();
 
+    let mut flat_accounts: Vec<&UsageRingMetric> = Vec::new();
+    for m in metrics {
+        flat_accounts.extend(m.flattened_accounts());
+    }
+
     let mut card = div()
-        .w(px(296.0))
+        .w(px(316.0))
         .p(px(14.0))
         .rounded(px(14.0))
         .bg(bg)
@@ -366,18 +382,26 @@ pub fn render_usage_hover_card_localized(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
-                .child(tg_icon_rgba(IconName::Poll, 14.0, text_muted))
+                .justify_between()
+                .gap(px(8.0))
                 .child(
                     div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(text_pri)
-                        .child(if is_zh { "用量" } else { "Usage" }),
-                ),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(tg_icon_rgba(IconName::Poll, 14.0, text_muted))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_pri)
+                                .child(if is_zh { "用量" } else { "Usage" }),
+                        ),
+                )
+                .when_some(header_action, |el, act| el.child(act)),
         );
 
-    for (m_idx, metric) in metrics.iter().enumerate() {
+    for (m_idx, metric) in flat_accounts.iter().enumerate() {
         if m_idx > 0 {
             card = card.child(div().h(px(1.0)).w_full().bg(border));
         }
@@ -395,12 +419,13 @@ pub fn render_usage_hover_card_localized(
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(7.0))
+                            .flex_shrink_0()
                             .child(render_provider_icon(icon_key, 15.0, text_pri, false))
                             .child(
                                 div()
@@ -413,9 +438,13 @@ pub fn render_usage_hover_card_localized(
                     .when_some(metric.account_label.clone(), |el, acct| {
                         el.child(
                             div()
-                                .text_size(px(11.0))
+                                .min_w(px(0.0))
+                                .flex_1()
+                                .text_right()
+                                .text_size(px(11.5))
                                 .text_color(text_muted)
-                                .truncate()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .child(acct),
                         )
                     }),
@@ -464,7 +493,12 @@ pub fn render_usage_hover_card_localized(
                 let reset_text = win
                     .format_reset_countdown(now_sec, is_zh)
                     .unwrap_or_else(|| "—".to_string());
-                let fill_rgba = tone_bar_rgba(win.tone(), palette);
+                let tone = win.tone();
+                let fill_rgba = tone_bar_rgba(tone, palette);
+                let rem_ink = match tone {
+                    UsageTone::Neutral => text_pri,
+                    UsageTone::Warning | UsageTone::Critical => tone_ring_rgba(tone, dark),
+                };
                 let fill_ratio = win.remaining_ratio();
                 let pace_opt = win.pace_remaining_ratio(now_sec);
 
@@ -475,17 +509,18 @@ pub fn render_usage_hover_card_localized(
                         .gap(px(8.0))
                         .child(
                             div()
-                                .w(px(40.0))
+                                .w(px(42.0))
                                 .flex_shrink_0()
                                 .text_size(px(12.0))
                                 .text_color(text_muted)
+                                .whitespace_nowrap()
                                 .child(win_label),
                         )
                         .child(
                             div()
                                 .relative()
                                 .flex_1()
-                                .min_w(px(62.0))
+                                .min_w(px(64.0))
                                 .h(px(4.0))
                                 .rounded_full()
                                 .bg(bar_track)
@@ -511,21 +546,23 @@ pub fn render_usage_hover_card_localized(
                         )
                         .child(
                             div()
-                                .w(px(60.0))
+                                .w(px(64.0))
                                 .flex_shrink_0()
                                 .text_right()
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(text_pri)
+                                .text_color(rem_ink)
+                                .whitespace_nowrap()
                                 .child(rem_text),
                         )
                         .child(
                             div()
-                                .w(px(68.0))
+                                .w(px(72.0))
                                 .flex_shrink_0()
                                 .text_right()
                                 .text_size(px(11.5))
                                 .text_color(text_muted)
+                                .whitespace_nowrap()
                                 .child(reset_text),
                         ),
                 );

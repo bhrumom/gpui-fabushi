@@ -1,5 +1,122 @@
 [
   {
+    "version": "2.0.29",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.29",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底根治 macOS 电池菜单提示「使用大量能耗」与后台持续空转问题：将聊天顶栏与各处静态 Bot 头像从持续 `Always` 动画改为悬停/交互按需驱动（`Hover`），视线跟随在光标静止 `0.85s` 后自动落定并降至 `0 FPS`，所有头像与动态背景统一通过窗口级去重节流调度器限帧（活跃 `≤30 FPS`、后台 `≤20 FPS`、动态背景 `10 FPS`）并在窗口失焦时立即暂停渲染，消除 120Hz ProMotion 全窗口重绘与 CPU 软光栅空耗。",
+            "修复内置无头浏览器（Chrome / Obscura Sidecar）长期驻留与高频截图耗电问题：新增空闲会话自动回收器（默认闲置 3 分钟自动关闭无头浏览器子进程，自动保护等待扫码/验证的 `AwaitingUser` 会话，退出/切换账号时即时清理全部会话），并将 `CdpViewportSurface` 截图刷新升级为 PNG 哈希去重 + 静态页面自适应退避（最高 5s），静态画面跳过重复解码与重绘。",
+            "全面消除阻止 macOS App Nap 休眠的高频后台轮询：将 `OutboxWorker`（原 250ms SQLite 轮询）、远程控制托盘与事件监听（原 350ms 轮询）及侧边栏本地终端 PTY（原 25ms 轮询）彻底重构为纯事件驱动（空闲 0 唤醒）；对远程电脑中继、权限检测、Tailnet Disco 探测、TTL 过期清理与自动锁屏计时器全面引入状态差量比对与自适应退避，同时为 macOS `scutil` 主机名查询增加 5 分钟缓存并避免托盘无变更时重复重建原生 `NSMenu`。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Eliminated macOS Battery Menu \"Using Significant Energy\" drain and continuous idle GPU/CPU redraws: switched floating stage header and static bot avatars from perpetual `Always` motion to on-demand `Hover` mode, settled pointer-gaze animations to `0 FPS` after `0.85s` of cursor stillness, routed all avatar/backdrop ticks through a deduplicated per-window throttled scheduler (`≤30 FPS` active, `≤20 FPS` background, `10 FPS` animated backdrops), and immediately paused rendering when windows lose focus.",
+            "Fixed built-in headless browser (Chrome / Obscura sidecar) idle process retention and screenshot churn: added a lazy idle-session reaper (automatically closing idle headless browser child processes after 3 minutes while protecting active `AwaitingUser` login/CAPTCHA cards, plus immediate cleanup on logout/account switch) and upgraded `CdpViewportSurface` with FNV-1a PNG frame deduplication and adaptive refresh backoff up to 5s on static pages.",
+            "Removed high-frequency idle polling loops that blocked macOS App Nap: converted `OutboxWorker` (was 250ms SQLite poll), remote tray/hub monitoring (was 350ms poll), and side-panel local PTY draining (was 25ms poll) to pure event-driven wakeups (`0` idle wakeups/sec); added adaptive backoff and state diff guards to computer relay sync, permission polling, Tailnet Disco probing, TTL expiry purging, auto-lock checks, native macOS `NSMenu` updates, and 5-minute caching for `scutil` hostname lookups."
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "version": "2.0.28",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.28",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复 AI 服务商路由与用量归因不一致（曾出现已切换 ChatGPT 仍误路由到历史 Google Vertex 账号并计入 Gemini 用量的问题）：`ProviderRouter` 现支持按模型家族优先匹配可用服务商（请求 `gpt-*`/`o1`/`o3`/`o4`/`codex*` 直连可用 ChatGPT/Codex 而不被静默改写为 Gemini），支持禁用服务商家族并即时自动切换活跃服务商；桌面端切换默认服务商、启停内置服务商或重新登录后会立即同步回写到本地推理宿主，且零 token/零费用或失败请求不再写入用量记录。",
+            "彻底清理用量页与侧边栏中的假数据、原始账号 ID 泄露与数据覆盖问题：移除账号切换时左侧栏生成的占位 ChatGPT 圆环；禁止旧版 `openbot.db` 同步覆盖已合并的本地与云端用量数据；服务端与桌面端统一按 OpenBot 规范归一化服务商名称（不再显示 `google_vertex:email` 等内部 ID），本地 SQLite 统计严格对齐图表时间窗口避免合计数与柱状图漂移。",
+            "修复侧边栏多账号实时额度轮询与自动刷新：支持同时轮询全部已连接的 ChatGPT/Codex 与 Claude 账号并在悬停卡片中按服务商分组展示，补充 `additional_rate_limits` 解析与磁盘刷新令牌读取；每次本地对话/群聊回合结束、切换或移除账号以及点击悬停卡片右上角刷新按钮时均会立即刷新侧边栏额度圆环。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "1:1 对齐 OpenBot 用量页面视觉与交互设计：重构顶部主机资源仪（清晰区分本机 CPU/内存 15px 芯片/内存条图标与圆环，新增悬停提示「机器使用情况 · CPU X% · 内存 Y%」与 5 秒后台实时采样），修复 30 天 X 轴横向撑爆导致柱状图与「查看每日数据」被裁切的布局缺陷，消除左侧服务商行与 Y 轴碰撞，「合计」改为 4 列 × 2 行网格并彻底修复中文指标截断乱码，新增按「费用/Token」动态排序与占比计算的「明细」表、OpenBot 原版空态/加载态以及双语「关于这些估算」说明。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed AI provider routing and usage attribution mismatch (where requests could still route to a stale Google Vertex account and bill Gemini even after switching to ChatGPT): `ProviderRouter` now routes model families (`gpt-*`/`o1`/`o3`/`o4`/`codex*`, `claude-*`, `gemini-*`, `grok-*`) directly to usable matching providers instead of rewriting across vendors, supports disabling provider families with automatic active-provider reconciliation, syncs desktop default/enabled provider preferences immediately into the local inference host, and guards against recording zero-token/zero-cost or failed turns.",
+            "Eliminated fake placeholder usage data, raw internal provider IDs, and telemetry overwrite bugs: removed placeholder sidebar ChatGPT rings on account reset, prevented legacy host sync from overwriting merged server + local telemetry, canonicalized all provider labels across server and desktop (never leaking raw `google_vertex:email`), and aligned local SQLite usage queries strictly with the active chart date window.",
+            "Upgraded live sidebar quota polling & multi-account grouping: polls all connected ChatGPT/Codex and Claude accounts with `additional_rate_limits` fallback and fresh disk token loading, groups sibling accounts cleanly in the hover `UsageCard` with an interactive refresh button, and triggers live quota refreshes after local DM/group turns and account changes."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "1:1 OpenBot Usage page UI & UX alignment: refined the top-right host resource meter (`CPU` / `Memory` 15px icons + rings with hover tooltip and 5s live polling so it is unmistakably distinct from AI plan quotas), fixed 30-day X-axis horizontal overflow and provider/Y-axis collisions, rebuilt `Totals` as a 4×2 grid without CJK truncation, added metric-aware sorting & share percentages to `Breakdown` (`Models` / `Agents` / `Dates` / `Skills`), and added OpenBot empty/loading states plus exact bilingual `About these estimates` copy."
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "version": "2.0.27",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.27",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "消息悬浮操作按钮对齐 OpenBot 侧边布局（`actionsBeside`）：将原本位于气泡下方的操作栏移至消息气泡一侧垂直居中显示（收到的消息在气泡右侧、发出的消息在气泡左侧），展示精简的「表情回应 / 回复 / 更多」按钮，同时预留侧边空间避免窄窗裁切，悬停切换无垂直跳动。",
+            "多行自适应增高与纵向滚动输入框（对齐 OpenBot）：彻底重构消息输入框文本渲染为原生自动换行布局，修复长中文与长链接横向溢出边界的问题；输入超过一行后平滑扩展为多行卡片（最高 `136px`）并支持触控板/滚轮上下滚动、光标跟随滚动、点击定位光标及上下方向键跨行移动。",
+            "全面对齐 OpenBot 字体层级与阅读字号：将默认正文与输入框字号提升至 `15px`（行高 `22px`），统一标题（`18px` / `16px` / `15px`）、侧边栏列表（标题 `15px` / 预览 `14px` / 时间 `13px`）、搜索框（`14px`）、引用回复与时间分隔线（`13px`），并为未手动改过字号的旧版本配置自动平滑升级至 `15px`。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复点击消息「回复」按钮无反应的问题：补齐会话舞台 `pending_reply` 到输入框 `begin_reply` 的实时同步链路；点击回复后立即在输入框上方弹出 OpenBot 风格回复预览条并自动聚焦输入框，支持按 `Esc` 或点击 `×` 取消，发送时自动携带引用消息并将回复上下文注入本地助手对话。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "OpenBot-aligned beside message actions (`actionsBeside`): moved message hover actions from underneath the bubble to vertically centered beside the bubble (right side of incoming messages, left side of outgoing messages) with compact React / Reply / More controls, reserved horizontal clearance for narrow panes, and zero vertical layout shift on hover.",
+            "Auto-expanding & vertically scrollable multiline composer (OpenBot parity): replaced flex-wrap text slices with native GPUI line-wrapping `ComposerTextElement` to eliminate horizontal overflow on long CJK text and URLs; automatically expands into a multiline card (up to `136px` tall) with smooth wheel/trackpad vertical scrolling, automatic caret-tracking scroll, click-to-place cursor, and Up/Down multiline navigation.",
+            "Full OpenBot typography scale alignment: upgraded default body and composer font size to `15px` (`22px` line-height), aligned headings (`18px` / `16px` / `15px`), sidebar rows (`15px` title / `14px` preview / `13px` timestamp), search bar (`14px`), reply quotes & dividers (`13px`), with automatic one-time migration from legacy default `13px` to `15px` while preserving custom user sizes."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed unresponsive message Reply button: wired `ConversationStage::pending_reply` into `CanonicalComposer::begin_reply` with immediate composer focus, OpenBot-styled reply preview banner above the input (`Esc` or `×` to dismiss), `reply_to` + `quote_text` attachment on send, and quoted reply context injection for local Fabushi assistant turns."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.0.26",
     "date": "2026-11-29",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.26",

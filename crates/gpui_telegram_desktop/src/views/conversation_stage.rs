@@ -2038,6 +2038,10 @@ impl ConversationStage {
             || self.hovered_reaction_bar_id == Some(msg_id)
             || self.hovered_reaction_bridge_id == Some(msg_id)
             || self.reaction_picker_msg_id == Some(msg_id)
+            || self
+                .active_context_menu
+                .as_ref()
+                .is_some_and(|m| m.message_id == msg_id)
             || self.hover_grace.is_some_and(|(gid, _)| gid == msg_id)
     }
 

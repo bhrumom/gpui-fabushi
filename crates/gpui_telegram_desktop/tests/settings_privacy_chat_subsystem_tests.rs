@@ -182,7 +182,7 @@ fn test_privacy_security_and_blocked_peers() {
 #[test]
 fn test_chat_settings_customization() {
     let mut chat = SettingsChatSections::new();
-    assert_eq!(chat.font_size, 13);
+    assert_eq!(chat.font_size, 15);
     assert_eq!(chat.theme_preset, ChatThemePreset::Day);
     assert!(chat.send_on_enter);
 

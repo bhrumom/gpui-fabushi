@@ -2540,6 +2540,35 @@ impl ProviderRouter {
         guard.provider_health.remove(provider_id);
     }
 
+    /// Enables or disables a registered provider/subscription locally and reconciles active routing.
+    pub fn set_provider_enabled(&self, provider_id: &str, enabled: bool) -> bool {
+        let trimmed = provider_id.trim();
+        let changed = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut mutated = false;
+            if let Some(cfg) = guard.providers.get_mut(trimmed) {
+                if cfg.enabled != enabled {
+                    cfg.enabled = enabled;
+                    mutated = true;
+                }
+            }
+            if !enabled {
+                for s in &mut guard.subscriptions {
+                    if s.id == trimmed && s.active {
+                        s.active = false;
+                        mutated = true;
+                    }
+                }
+            }
+            mutated
+        };
+        if changed {
+            self.reconcile_active_provider();
+            self.rebuild_default_fallback_chain();
+        }
+        changed
+    }
+
     /// Ensures `active_provider_id` always points to a currently usable provider (or demotes to
     /// `local_hermes` with `needs_provider_selection() == true` when no usable provider remains).
     /// Returns `true` if `active_provider_id` or subscription active flags changed.
@@ -4325,6 +4354,8 @@ impl ProviderRouter {
                         })
                 });
                 if !active_owns_model {
+                    let req_lower = requested_model.trim().to_ascii_lowercase();
+                    let req_tail = req_lower.rsplit_once('/').map(|(_, t)| t).unwrap_or(&req_lower);
                     let owner_pid = state
                         .providers
                         .values()
@@ -4352,6 +4383,72 @@ impl ProviderRouter {
                                     None
                                 }
                             })
+                        })
+                        .or_else(|| {
+                            // Vendor-family fallback: if the requested model clearly belongs to
+                            // OpenAI/Codex, Anthropic/Claude, Gemini/Vertex, or Grok/xAI, route
+                            // directly to a usable provider of that family instead of letting
+                            // foreign_vendor_mismatch silently rewrite it to another vendor!
+                            let is_openai_model = req_tail.starts_with("gpt-")
+                                || req_tail.starts_with("o1")
+                                || req_tail.starts_with("o3")
+                                || req_tail.starts_with("o4")
+                                || req_tail.contains("codex");
+                            let is_claude_model = req_tail.starts_with("claude-");
+                            let is_gemini_model = req_tail.starts_with("gemini-");
+                            let is_grok_model = req_tail.starts_with("grok-");
+
+                            let active_matches_vendor = active_cfg.is_some_and(|c| {
+                                (is_openai_model
+                                    && (c.api_mode == ApiMode::CodexResponses
+                                        || c.id.to_ascii_lowercase().contains("codex")
+                                        || c.id.to_ascii_lowercase().contains("openai")))
+                                    || (is_claude_model
+                                        && (c.api_mode == ApiMode::AnthropicMessages
+                                            || c.id.to_ascii_lowercase().contains("claude")
+                                            || c.id.to_ascii_lowercase().contains("anthropic")))
+                                    || (is_gemini_model
+                                        && (c.api_mode == ApiMode::GoogleVertex
+                                            || c.api_mode == ApiMode::GeminiGenerateContent
+                                            || c.id.to_ascii_lowercase().contains("gemini")
+                                            || c.id.to_ascii_lowercase().contains("vertex")))
+                                    || (is_grok_model
+                                        && (c.id.to_ascii_lowercase().contains("grok")
+                                            || c.id.to_ascii_lowercase().contains("xai")))
+                            });
+                            if active_matches_vendor {
+                                return None;
+                            }
+                            state
+                                .providers
+                                .values()
+                                .find(|p| {
+                                    if p.id == state.active_provider_id
+                                        || !Self::is_provider_usable(&state, p)
+                                    {
+                                        return false;
+                                    }
+                                    let pid_l = p.id.to_ascii_lowercase();
+                                    (is_openai_model
+                                        && (p.api_mode == ApiMode::CodexResponses
+                                            || pid_l.starts_with("codex")
+                                            || pid_l.starts_with("magpie_codex")
+                                            || pid_l == "openai"
+                                            || pid_l == "openai_responses"))
+                                        || (is_claude_model
+                                            && (p.api_mode == ApiMode::AnthropicMessages
+                                                || pid_l.starts_with("claude")
+                                                || pid_l.starts_with("anthropic")))
+                                        || (is_gemini_model
+                                            && (p.api_mode == ApiMode::GoogleVertex
+                                                || p.api_mode == ApiMode::GeminiGenerateContent
+                                                || pid_l.starts_with("google_vertex")
+                                                || pid_l.starts_with("gemini")))
+                                        || (is_grok_model
+                                            && (pid_l.starts_with("grok")
+                                                || pid_l.starts_with("xai")))
+                                })
+                                .map(|p| p.id.clone())
                         });
                     if let Some(pid) = owner_pid {
                         push_unique_target(pid, requested_model.clone(), "model_owner");
@@ -12815,5 +12912,143 @@ http_headers = { "x-openai-actor-authorization" = "magpie", "X-Custom" = "yes" }
         assert!(act2);
         assert_eq!(router.active_info().0, "recoverable_openai");
         assert!(!router.needs_provider_selection());
+    }
+
+    #[test]
+    fn set_provider_enabled_disables_vertex_and_reconciles_to_codex() {
+        let router = ProviderRouter::new();
+        router.set_allow_local_fallback(false);
+
+        let mut vertex = ProviderConfig::openai_compatible(
+            "google_vertex:bhrum21@gmail.com",
+            "Google Vertex AI",
+            "https://aiplatform.googleapis.com/v1",
+            "gemini-2.5-flash",
+            "ya29.fake-vertex",
+        );
+        vertex.api_mode = ApiMode::GoogleVertex;
+        vertex.is_subscription = true;
+
+        let mut codex = ProviderConfig::openai_compatible(
+            "codex:rickloveharry@gmail.com",
+            "ChatGPT",
+            "https://chatgpt.com/backend-api/codex",
+            "gpt-5.4",
+            "eyJ.fake-codex",
+        );
+        codex.api_mode = ApiMode::CodexResponses;
+        codex.is_subscription = true;
+
+        router.register_provider(vertex);
+        router.register_provider(codex);
+        router
+            .set_active("google_vertex:bhrum21@gmail.com", Some("gemini-2.5-flash"))
+            .expect("activate vertex");
+        assert_eq!(router.active_info().0, "google_vertex:bhrum21@gmail.com");
+
+        assert!(router.set_provider_enabled("google_vertex:bhrum21@gmail.com", false));
+        assert!(
+            !router
+                .provider_availability("google_vertex:bhrum21@gmail.com")
+                .usable
+        );
+        assert_eq!(router.active_info().0, "codex:rickloveharry@gmail.com");
+    }
+
+    #[tokio::test]
+    async fn complete_routes_gpt_model_to_usable_codex_instead_of_active_vertex() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let vertex_hits = Arc::new(AtomicUsize::new(0));
+        let vertex_hits_srv = Arc::clone(&vertex_hits);
+        let vertex_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let vertex_addr = vertex_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = vertex_listener.accept().await {
+                vertex_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"error":{"message":"vertex should not be called for gpt-5.4"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let codex_hits = Arc::new(AtomicUsize::new(0));
+        let codex_hits_srv = Arc::clone(&codex_hits);
+        let codex_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let codex_addr = codex_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = codex_listener.accept().await {
+                codex_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let sse = concat!(
+                    "event: response.output_text.delta\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello from ChatGPT\"}\n\n",
+                    "event: response.completed\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello from ChatGPT\"}]}],\"usage\":{\"input_tokens\":42,\"output_tokens\":8,\"total_tokens\":50}}}\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let router = ProviderRouter::new();
+        router.set_allow_local_fallback(false);
+
+        let mut vertex = ProviderConfig::openai_compatible(
+            "google_vertex:bhrum21@gmail.com",
+            "Google Vertex AI",
+            format!("http://{vertex_addr}/v1"),
+            "gemini-2.5-flash",
+            "ya29.fake-vertex",
+        );
+        vertex.api_mode = ApiMode::GoogleVertex;
+        vertex.is_subscription = true;
+
+        let mut codex = ProviderConfig::openai_compatible(
+            "codex:rickloveharry@gmail.com",
+            "ChatGPT",
+            format!("http://{codex_addr}/codex"),
+            "gpt-5.4",
+            "eyJ.fake-codex",
+        );
+        codex.api_mode = ApiMode::CodexResponses;
+        codex.is_subscription = true;
+
+        router.register_provider(vertex);
+        router.register_provider(codex);
+        router
+            .set_active("google_vertex:bhrum21@gmail.com", Some("gemini-2.5-flash"))
+            .expect("activate vertex");
+
+        let resp = router
+            .complete(
+                ProviderRequest::new("gpt-5.4", vec![ProviderChatMessage::user("hi")]),
+                None,
+            )
+            .await
+            .expect("gpt-5.4 must route to usable codex provider");
+
+        assert_eq!(resp.provider_id, "codex:rickloveharry@gmail.com");
+        assert_eq!(resp.model, "gpt-5.4");
+        assert_eq!(resp.content, "Hello from ChatGPT");
+        assert_eq!(codex_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            vertex_hits.load(Ordering::SeqCst),
+            0,
+            "Google Vertex must NEVER be called when gpt-5.4 is requested and ChatGPT/Codex is usable"
+        );
     }
 }

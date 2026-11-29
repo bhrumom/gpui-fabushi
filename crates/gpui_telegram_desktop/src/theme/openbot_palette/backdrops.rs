@@ -9,22 +9,20 @@
 //! - `src/renderer/src/custom-backdrops.ts` (`L1-L166`)
 //! - `packages/contracts/src/chat-visual.ts` (`L58-L131`)
 
-use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, img, point, px, rgba, Bounds, EntityId, ObjectFit, PathBuilder, Pixels,
-    RenderImage, Window,
+    canvas, div, img, point, px, rgba, Bounds, ObjectFit, PathBuilder, Pixels, RenderImage, Window,
 };
 use serde::{Deserialize, Serialize};
 
 use super::tokens::OpenBotColorScheme;
 
 pub const BACKDROP_CELL_PX: u32 = 6;
-pub const BACKDROP_FRAME_MS: u64 = 50;
+pub const BACKDROP_FRAME_MS: u64 = 100;
 pub const BACKDROP_STILL_TIME: f64 = 42.0;
 pub const BACKDROP_CALM_CENTER_ALPHA: f64 = 0.55;
 
@@ -2037,32 +2035,6 @@ pub fn rasterize_chat_backdrop(
     }
 }
 
-fn dedup_backdrop_animation_frame(window: &Window) {
-    thread_local! {
-        static LAST_BACKDROP_ANIM: RefCell<HashMap<EntityId, Instant>> = RefCell::new(HashMap::new());
-    }
-    let view_id = window.current_view();
-    let now = Instant::now();
-    let gate = Duration::from_millis(BACKDROP_FRAME_MS / 2);
-    let should_req = LAST_BACKDROP_ANIM.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if map.len() > 32 {
-            let stale = Duration::from_secs(5);
-            map.retain(|_, ts| now.saturating_duration_since(*ts) <= stale);
-        }
-        let allow = map
-            .get(&view_id)
-            .is_none_or(|prev| now.saturating_duration_since(*prev) >= gate);
-        if allow {
-            map.insert(view_id, now);
-        }
-        allow
-    });
-    if should_req {
-        window.request_animation_frame();
-    }
-}
-
 fn paint_backdrop_raster_paths(
     bounds: Bounds<Pixels>,
     raster: &ChatBackdropRaster,
@@ -2157,10 +2129,11 @@ pub fn render_chat_backdrop_at(
         .child(
             canvas(
                 |_, _, _| {},
-                move |bounds, _, window, _cx| {
+                move |bounds, _, window, cx| {
+                    let window_focused = window.is_window_active() || window.is_window_hovered();
                     let vw = f32::from(bounds.size.width).max(6.0).ceil() as u32;
                     let vh = f32::from(bounds.size.height).max(6.0).ceil() as u32;
-                    let elapsed_sec = if reduced_motion {
+                    let elapsed_sec = if reduced_motion || !window_focused {
                         BACKDROP_STILL_TIME
                     } else if let Some(explicit) = elapsed_override_sec {
                         explicit
@@ -2173,8 +2146,10 @@ pub fn render_chat_backdrop_at(
                     let raster =
                         rasterize_chat_backdrop(scene, scheme, vw, vh, elapsed_sec, reduced_motion);
                     paint_backdrop_raster_paths(bounds, &raster, window);
-                    if !reduced_motion && elapsed_override_sec.is_none() {
-                        dedup_backdrop_animation_frame(window);
+                    if !reduced_motion && elapsed_override_sec.is_none() && window_focused {
+                        crate::components::bloub_avatar::live_avatar::schedule_throttled_window_frame(
+                            window, cx, 10,
+                        );
                     }
                 },
             )

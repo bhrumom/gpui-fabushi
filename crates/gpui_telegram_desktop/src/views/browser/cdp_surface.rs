@@ -206,6 +206,8 @@ pub struct CdpViewportSurface {
     interactive_enabled: bool,
     auto_refresh_generation: u64,
     auto_refresh_active: bool,
+    last_png_hash: Option<u64>,
+    unchanged_frame_streak: u32,
     focus_handle: FocusHandle,
     viewport_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     tokio_handle: Option<tokio::runtime::Handle>,
@@ -258,6 +260,8 @@ impl CdpViewportSurface {
             interactive_enabled: true,
             auto_refresh_generation: 0,
             auto_refresh_active: false,
+            last_png_hash: None,
+            unchanged_frame_streak: 0,
             focus_handle: cx.focus_handle(),
             viewport_bounds: Arc::new(Mutex::new(None)),
             tokio_handle,
@@ -450,10 +454,24 @@ impl CdpViewportSurface {
     }
 
     pub fn refresh_frame(&mut self, cx: &mut Context<Self>) {
+        self.unchanged_frame_streak = 0;
+        self.refresh_frame_inner(false, cx);
+    }
+
+    fn refresh_frame_auto(&mut self, cx: &mut Context<Self>) {
+        self.refresh_frame_inner(true, cx);
+    }
+
+    fn refresh_frame_inner(&mut self, skip_if_unchanged: bool, cx: &mut Context<Self>) {
         self.next_refresh_seq = self.next_refresh_seq.saturating_add(1);
         let seq = self.next_refresh_seq;
         let spawn_nav_seq = self.next_nav_seq;
         let nav_in_flight_at_spawn = self.in_flight_navs > 0;
+        let prev_png_hash = if skip_if_unchanged {
+            self.last_png_hash
+        } else {
+            None
+        };
         self.in_flight_refreshes = self.in_flight_refreshes.saturating_add(1);
 
         let backend = Arc::clone(&self.backend);
@@ -481,33 +499,92 @@ impl CdpViewportSurface {
             })
             .await;
 
-            let (meta, decoded) = match fetch_res {
+            match fetch_res {
                 Ok((url_opt, title_opt, Ok(bytes))) => {
+                    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                    for &b in &bytes {
+                        h ^= u64::from(b);
+                        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                    if skip_if_unchanged && prev_png_hash == Some(h) {
+                        let _ = weak.update(app, |this, cx| {
+                            this.in_flight_refreshes = this.in_flight_refreshes.saturating_sub(1);
+                            this.unchanged_frame_streak =
+                                this.unchanged_frame_streak.saturating_add(1);
+                            let mut meta_changed = false;
+                            if !nav_in_flight_at_spawn
+                                && this.in_flight_navs == 0
+                                && spawn_nav_seq == this.next_nav_seq
+                            {
+                                if let Some(url) = url_opt {
+                                    if this.current_url != url {
+                                        this.current_url = url;
+                                        meta_changed = true;
+                                    }
+                                }
+                                if let Some(title) = title_opt {
+                                    if this.page_title != title {
+                                        this.page_title = title;
+                                        meta_changed = true;
+                                    }
+                                }
+                            }
+                            if meta_changed {
+                                this.unchanged_frame_streak = 0;
+                                cx.notify();
+                            }
+                        });
+                        return;
+                    }
                     let dec = app
                         .background_executor()
                         .spawn(async move { decode_png_to_render_image(&bytes) })
                         .await;
-                    (Some((url_opt, title_opt)), dec)
+                    let _ = weak.update(app, |this, cx| {
+                        this.last_png_hash = Some(h);
+                        this.unchanged_frame_streak = 0;
+                        this.apply_refresh_frame(
+                            seq,
+                            spawn_nav_seq,
+                            nav_in_flight_at_spawn,
+                            Some((url_opt, title_opt)),
+                            dec,
+                            cx,
+                        );
+                    });
                 }
-                Ok((url_opt, title_opt, Err(err))) => (Some((url_opt, title_opt)), Err(err)),
-                Err(err) => (None, Err(err)),
-            };
-
-            let _ = weak.update(app, |this, cx| {
-                this.apply_refresh_frame(
-                    seq,
-                    spawn_nav_seq,
-                    nav_in_flight_at_spawn,
-                    meta,
-                    decoded,
-                    cx,
-                );
-            });
+                Ok((url_opt, title_opt, Err(err))) => {
+                    let _ = weak.update(app, |this, cx| {
+                        this.apply_refresh_frame(
+                            seq,
+                            spawn_nav_seq,
+                            nav_in_flight_at_spawn,
+                            Some((url_opt, title_opt)),
+                            Err(err),
+                            cx,
+                        );
+                    });
+                }
+                Err(err) => {
+                    let _ = weak.update(app, |this, cx| {
+                        this.apply_refresh_frame(
+                            seq,
+                            spawn_nav_seq,
+                            nav_in_flight_at_spawn,
+                            None,
+                            Err(err),
+                            cx,
+                        );
+                    });
+                }
+            }
         })
         .detach();
     }
 
     pub fn navigate_and_refresh(&mut self, url: impl Into<String>, cx: &mut Context<Self>) {
+        self.last_png_hash = None;
+        self.unchanged_frame_streak = 0;
         let target_url = url.into();
         self.next_nav_seq = self.next_nav_seq.saturating_add(1);
         let nav_seq = self.next_nav_seq;
@@ -1021,6 +1098,8 @@ impl CdpViewportSurface {
         if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
             self.page_title = t;
         }
+        self.last_png_hash = None;
+        self.unchanged_frame_streak = 0;
         self.apply_frame_outcome(Ok((render_img, dims)), SurfaceErrorOrigin::ScreenshotCapture, false, cx);
         cx.notify();
     }
@@ -1039,22 +1118,38 @@ impl CdpViewportSurface {
         let clamped = interval.max(Duration::from_millis(16));
         self.auto_refresh_generation = self.auto_refresh_generation.wrapping_add(1);
         self.auto_refresh_active = true;
+        self.unchanged_frame_streak = 0;
         let generation = self.auto_refresh_generation;
-        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| loop {
-            app.background_executor().timer(clamped).await;
-            let keep_going = weak
-                .update(app, |this, cx| {
-                    if this.auto_refresh_generation != generation {
-                        return false;
-                    }
-                    if !this.is_refreshing() {
-                        this.refresh_frame(cx);
-                    }
-                    true
-                })
-                .unwrap_or(false);
-            if !keep_going {
-                break;
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let mut next_delay = clamped;
+            loop {
+                app.background_executor().timer(next_delay).await;
+                let outcome = weak
+                    .update(app, |this, cx| {
+                        if this.auto_refresh_generation != generation {
+                            return None;
+                        }
+                        if !this.is_refreshing() {
+                            this.refresh_frame_auto(cx);
+                        }
+                        let multiplier = if this.unchanged_frame_streak >= 6 {
+                            5
+                        } else if this.unchanged_frame_streak >= 3 {
+                            2
+                        } else {
+                            1
+                        };
+                        let scaled = clamped
+                            .saturating_mul(multiplier)
+                            .min(Duration::from_secs(5).max(clamped));
+                        Some(scaled)
+                    })
+                    .ok()
+                    .flatten();
+                let Some(delay) = outcome else {
+                    break;
+                };
+                next_delay = delay;
             }
         })
         .detach();

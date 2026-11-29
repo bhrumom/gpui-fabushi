@@ -1307,17 +1307,69 @@ impl ConversationStage {
             }
             ContextMenuAction::Reply(msg_id) => {
                 if let Some(m) = self.messages.iter().find(|m| m.id == msg_id) {
-                    let snippet = match &m.content {
-                        MessageContent::Text { text, .. } => text.lines().next().unwrap_or(text).to_string(),
-                        MessageContent::Media { caption, .. } | MessageContent::Album { caption, .. } => {
-                            caption.clone().unwrap_or_else(|| "Media".to_string())
+                    let is_zh = self.lang_id.starts_with("zh");
+                    let raw_snippet = match &m.content {
+                        MessageContent::Text { text, .. } => text
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .unwrap_or(text.trim())
+                            .to_string(),
+                        MessageContent::Media { caption, .. }
+                        | MessageContent::Album { caption, .. } => caption
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                if is_zh { "附件".to_string() } else { "Attachment".to_string() }
+                            }),
+                        MessageContent::Voice { .. } => {
+                            if is_zh { "语音消息".to_string() } else { "Voice message".to_string() }
                         }
-                        MessageContent::LocalBotAssistCard(_) => "[安全存储卡片]".to_string(),
-                        _ => "Message".to_string(),
+                        MessageContent::Poll { question, .. } => question.trim().to_string(),
+                        MessageContent::Location { title, .. } => {
+                            if !title.trim().is_empty() {
+                                title.trim().to_string()
+                            } else if is_zh {
+                                "位置".to_string()
+                            } else {
+                                "Location".to_string()
+                            }
+                        }
+                        MessageContent::LocalBotAssistCard(_) => {
+                            if is_zh { "[安全存储卡片]".to_string() } else { "[Secure Vault Card]".to_string() }
+                        }
+                        _ => if is_zh { "消息".to_string() } else { "Message".to_string() },
                     };
+                    let collapsed: String = raw_snippet
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let snippet = if collapsed.chars().count() > 120 {
+                        let truncated: String = collapsed.chars().take(120).collect();
+                        format!("{truncated}…")
+                    } else if collapsed.is_empty() {
+                        if is_zh { "消息".to_string() } else { "Message".to_string() }
+                    } else {
+                        collapsed
+                    };
+                    let sender_name = if !m.sender_name.trim().is_empty() {
+                        m.sender_name.trim().to_string()
+                    } else if m.direction == MessageDirection::Outgoing {
+                        if is_zh { "我".to_string() } else { "Me".to_string() }
+                    } else if !self.chat_title.trim().is_empty() {
+                        self.chat_title.trim().to_string()
+                    } else if is_zh {
+                        "助手".to_string()
+                    } else {
+                        "Assistant".to_string()
+                    };
+                    self.reaction_picker_msg_id = None;
+                    self.hovered_reaction_bar_id = None;
                     self.pending_reply = Some(ReplyReference {
                         message_id: msg_id,
-                        sender_name: m.sender_name.clone(),
+                        sender_name,
                         snippet,
                     });
                 }

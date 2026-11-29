@@ -832,7 +832,7 @@ impl SidecarConfig {
             extra_args: Vec::new(),
             command_timeout: Duration::from_secs(15),
             startup_timeout: Duration::from_secs(10),
-            heartbeat_interval: Duration::from_secs(5),
+            heartbeat_interval: Duration::from_secs(15),
             max_auto_restarts: 5,
         }
     }

@@ -430,6 +430,18 @@ impl OutboxStore {
         }
     }
 
+    pub fn next_pending_retry_at_ms(&self) -> Result<Option<i64>> {
+        let conn = self.cache.conn.lock();
+        let next_ms: Option<i64> = conn
+            .query_row(
+                "SELECT MIN(next_retry_at_ms) FROM outbox_messages WHERE status = 'Pending'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        Ok(next_ms)
+    }
+
     pub fn pending_count(&self) -> usize {
         let conn = self.cache.conn.lock();
         conn.query_row(
@@ -450,3 +462,61 @@ impl OutboxStore {
         let _ = conn.execute("DELETE FROM outbox_messages", []);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_telegram_proto::message::MessageContent;
+
+    #[test]
+    fn next_pending_retry_at_ms_tracks_earliest_pending_retry_only() {
+        let store = OutboxStore::in_memory().expect("in-memory outbox store");
+        assert_eq!(store.next_pending_retry_at_ms().unwrap(), None);
+
+        let req = RichSendMessageRequest {
+            chat_id: 42,
+            text: Some("hello".to_string()),
+            content: Some(MessageContent::plain_text("hello")),
+            entities: Vec::new(),
+            reply_to: None,
+            quote_text: None,
+            topic_id: None,
+            client_nonce: None,
+            forward_from_chat_id: None,
+            forward_from_msg_id: None,
+            silent: false,
+            scheduled_at_ms: None,
+            inline_keyboard: None,
+            send_as_peer_id: None,
+            skip_server_bot_reply: false,
+        };
+        store.enqueue(&req, 1001, 10_000).unwrap();
+        store.enqueue(&req, 1002, 10_000).unwrap();
+        assert_eq!(store.next_pending_retry_at_ms().unwrap(), Some(0));
+
+        // Claim both -> InFlight, schedule retry at 15_000 for 1001 and 12_000 for 1002.
+        let c1 = store.claim_next_due(10_001).unwrap().unwrap();
+        assert_eq!(c1.client_nonce, 1001);
+        store
+            .schedule_retry(1001, 1, 15_000, "net err", 10_002)
+            .unwrap();
+        let c2 = store.claim_next_due(10_001).unwrap().unwrap();
+        assert_eq!(c2.client_nonce, 1002);
+        store
+            .schedule_retry(1002, 1, 12_000, "net err", 10_002)
+            .unwrap();
+        assert_eq!(store.next_pending_retry_at_ms().unwrap(), Some(12_000));
+
+        // Mark both delivered -> None so OutboxWorker blocks with 0 periodic wakeups.
+        let d2 = store.claim_next_due(12_000).unwrap().unwrap();
+        assert_eq!(d2.client_nonce, 1002);
+        store.mark_delivered(1002, 502, 12_001).unwrap();
+        assert_eq!(store.next_pending_retry_at_ms().unwrap(), Some(15_000));
+
+        let d1 = store.claim_next_due(15_000).unwrap().unwrap();
+        assert_eq!(d1.client_nonce, 1001);
+        store.mark_delivered(1001, 501, 15_001).unwrap();
+        assert_eq!(store.next_pending_retry_at_ms().unwrap(), None);
+    }
+}
+

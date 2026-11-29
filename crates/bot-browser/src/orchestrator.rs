@@ -50,6 +50,10 @@ pub struct OrchestratorConfig {
     pub qr_refresh_interval: Duration,
     pub qr_max_wait: Duration,
     pub click_wait_timeout: Duration,
+    /// Idle browser session timeout after which unused headless Chrome / Obscura processes are
+    /// automatically flushed and terminated to prevent background energy drain. Set to
+    /// `Duration::ZERO` to disable automatic idle reaping.
+    pub idle_session_ttl: Duration,
 }
 
 impl Default for OrchestratorConfig {
@@ -60,6 +64,7 @@ impl Default for OrchestratorConfig {
             qr_refresh_interval: Duration::from_secs(3),
             qr_max_wait: Duration::from_secs(180),
             click_wait_timeout: Duration::from_secs(180),
+            idle_session_ttl: Duration::from_secs(180),
         }
     }
 }
@@ -122,7 +127,7 @@ impl ObscuraSessionFactory {
             http_client,
             command_timeout: Duration::from_secs(15),
             startup_timeout: Duration::from_secs(10),
-            heartbeat_interval: Duration::from_secs(5),
+            heartbeat_interval: Duration::from_secs(15),
             max_auto_restarts: 5,
             sidecars: Mutex::new(HashMap::new()),
         }
@@ -463,8 +468,9 @@ pub struct BotBrowserOrchestrator {
     config: OrchestratorConfig,
     vault: Arc<CredentialVault>,
     transport_factory: Arc<dyn SessionTransportFactory>,
-    sessions: Mutex<HashMap<String, SessionState>>,
-    cards: RwLock<HashMap<String, ActiveCardEntry>>,
+    sessions: Arc<Mutex<HashMap<String, SessionState>>>,
+    cards: Arc<RwLock<HashMap<String, ActiveCardEntry>>>,
+    reaper_running: Arc<std::sync::atomic::AtomicBool>,
     event_tx: broadcast::Sender<BotBrowserEvent>,
     wakeup_tx: broadcast::Sender<TaskWakeup>,
 }
@@ -492,8 +498,9 @@ impl BotBrowserOrchestrator {
             config,
             vault,
             transport_factory,
-            sessions: Mutex::new(HashMap::new()),
-            cards: RwLock::new(HashMap::new()),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            cards: Arc::new(RwLock::new(HashMap::new())),
+            reaper_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             event_tx,
             wakeup_tx,
         }
@@ -537,6 +544,146 @@ impl BotBrowserOrchestrator {
         out
     }
 
+    /// Lazily spawns an idle-session reaper while at least one browser session is open.
+    /// Automatically exits as soon as all sessions are closed (zero idle wakeups).
+    fn maybe_spawn_idle_reaper(&self) {
+        let idle_ttl = self.config.idle_session_ttl;
+        if idle_ttl.is_zero() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self
+            .reaper_running
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let sessions_weak = Arc::downgrade(&self.sessions);
+        let cards_weak = Arc::downgrade(&self.cards);
+        let factory = Arc::clone(&self.transport_factory);
+        let running = Arc::clone(&self.reaper_running);
+        let check_interval = (idle_ttl / 4).clamp(Duration::from_millis(50), Duration::from_secs(30));
+
+        handle.spawn(async move {
+            loop {
+                tokio::time::sleep(check_interval).await;
+                let (Some(sessions_arc), Some(cards_arc)) =
+                    (sessions_weak.upgrade(), cards_weak.upgrade())
+                else {
+                    running.store(false, std::sync::atomic::Ordering::Release);
+                    break;
+                };
+                let _ = Self::reap_idle_sessions_inner(
+                    &sessions_arc,
+                    &cards_arc,
+                    &factory,
+                    idle_ttl,
+                )
+                .await;
+                let is_empty = sessions_arc.lock().await.is_empty();
+                if is_empty {
+                    running.store(false, std::sync::atomic::Ordering::Release);
+                    // Re-check after clearing flag to avoid racing with a concurrent insert.
+                    if !sessions_arc.lock().await.is_empty()
+                        && running
+                            .compare_exchange(
+                                false,
+                                true,
+                                std::sync::atomic::Ordering::AcqRel,
+                                std::sync::atomic::Ordering::Acquire,
+                            )
+                            .is_ok()
+                    {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        });
+    }
+
+    async fn reap_idle_sessions_inner(
+        sessions_arc: &Mutex<HashMap<String, SessionState>>,
+        cards_arc: &RwLock<HashMap<String, ActiveCardEntry>>,
+        factory: &Arc<dyn SessionTransportFactory>,
+        idle_ttl: Duration,
+    ) -> Vec<String> {
+        let ttl_ms = idle_ttl.as_millis().min(i64::MAX as u128) as i64;
+        let now_ms = Utc::now().timestamp_millis();
+        let active_awaiting: std::collections::HashSet<String> = cards_arc
+            .read()
+            .values()
+            .filter(|entry| entry.payload.status() == AssistCardStatus::AwaitingUser)
+            .map(|entry| entry.payload.session_id().to_string())
+            .collect();
+
+        let expired: Vec<(String, SessionState)> = {
+            let mut guard = sessions_arc.lock().await;
+            let stale_ids: Vec<String> = guard
+                .iter()
+                .filter(|(sid, state)| {
+                    !active_awaiting.contains(*sid)
+                        && !state.bridge.is_atomic_fill_active()
+                        && now_ms.saturating_sub(state.bridge.last_activity_ms()) >= ttl_ms
+                })
+                .map(|(sid, _)| sid.clone())
+                .collect();
+            let mut removed = Vec::with_capacity(stale_ids.len());
+            for sid in stale_ids {
+                if let Some(st) = guard.remove(&sid) {
+                    removed.push((sid, st));
+                }
+            }
+            removed
+        };
+
+        let mut closed_ids = Vec::with_capacity(expired.len());
+        for (sid, state) in expired {
+            let _ = factory
+                .close_transport(&sid, Arc::clone(state.bridge.transport()))
+                .await;
+            closed_ids.push(sid);
+        }
+        closed_ids
+    }
+
+    /// Reaps any browser sessions idle for at least `idle_ttl` with no active user-assist card.
+    pub async fn reap_idle_sessions(&self, idle_ttl: Duration) -> Vec<String> {
+        Self::reap_idle_sessions_inner(&self.sessions, &self.cards, &self.transport_factory, idle_ttl)
+            .await
+    }
+
+    /// Returns currently open browser session IDs.
+    pub async fn active_session_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.sessions.lock().await.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Closes all active browser sessions and terminates their underlying Chrome / Obscura children.
+    pub async fn close_all_sessions(&self) -> usize {
+        let all: Vec<(String, SessionState)> = {
+            let mut guard = self.sessions.lock().await;
+            guard.drain().collect()
+        };
+        let count = all.len();
+        for (sid, state) in all {
+            let _ = self
+                .transport_factory
+                .close_transport(&sid, Arc::clone(state.bridge.transport()))
+                .await;
+        }
+        count
+    }
+
     /// Ensures a live `CdpBridge` exists for `session_id`, spawning/connecting via the factory if absent.
     pub async fn ensure_session_bridge(
         &self,
@@ -545,6 +692,7 @@ impl BotBrowserOrchestrator {
     ) -> Result<Arc<CdpBridge>, BotBrowserError> {
         let mut sessions = self.sessions.lock().await;
         if let Some(existing) = sessions.get(session_id) {
+            existing.bridge.touch_activity();
             return Ok(Arc::clone(&existing.bridge));
         }
 
@@ -564,6 +712,8 @@ impl BotBrowserOrchestrator {
                 backend,
             },
         );
+        drop(sessions);
+        self.maybe_spawn_idle_reaper();
         Ok(bridge)
     }
 
@@ -575,6 +725,7 @@ impl BotBrowserOrchestrator {
     ) -> Result<Arc<CdpBrowserBackend>, BotBrowserError> {
         let mut sessions = self.sessions.lock().await;
         if let Some(existing) = sessions.get(session_id) {
+            existing.bridge.touch_activity();
             return Ok(Arc::clone(&existing.backend));
         }
 
@@ -594,6 +745,8 @@ impl BotBrowserOrchestrator {
                 backend: Arc::clone(&backend),
             },
         );
+        drop(sessions);
+        self.maybe_spawn_idle_reaper();
         Ok(backend)
     }
 

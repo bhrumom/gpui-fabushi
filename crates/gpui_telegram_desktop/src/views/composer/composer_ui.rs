@@ -1,14 +1,16 @@
 //! Main Input Strip, Reply/Edit/Attachment Banners & Voice Record Bar (`composer_ui`).
 
+use std::cell::Cell;
+use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 use gpui::*;
 use gpui::prelude::FluentBuilder;
 
 use crate::i18n::{tr_key_or, tr_str};
 use crate::theme::{tg_icon, IconName, TdesktopThemePalette};
-use crate::views::stage::openbot_stage_chrome::{
-    openbot_stage_icon, render_openbot_reference_chip, OpenBotStageIcon,
-};
+use crate::views::stage::openbot_stage_chrome::{openbot_stage_icon, OpenBotStageIcon};
+use crate::views::stage::selectable_text::closest_byte_offset_for_position;
 use super::editor_state::clamp_char_boundary;
 use super::voice_gesture::VoiceGestureMachine;
 
@@ -23,6 +25,10 @@ pub enum ComposerBarAction {
     ToggleBotKeyboard,
     OpenBotMenu,
     FocusInput,
+    SetCursorByte {
+        byte_idx: usize,
+        shift: bool,
+    },
     SendOrSave,
     OpenSendOptions,
     StartVoice(Point<Pixels>),
@@ -37,6 +43,18 @@ pub enum ComposerBarAction {
     // Inline composer model selector pill actions
     ToggleModelPicker,
     OpenAiProvidersSettings,
+}
+
+/// Live scroll & measurement handles shared between `CanonicalComposer` and `ComposerTextElement`
+/// so multi-line text wraps strictly inside the input bounds, grows up to OpenBot's max height,
+/// scrolls vertically on wheel/trackpad, and keeps the caret visible during edits.
+#[derive(Clone)]
+pub struct ComposerEditorScrollProps {
+    pub scroll_handle: ScrollHandle,
+    pub measured_width: Rc<Cell<f32>>,
+    pub measured_height: Rc<Cell<f32>>,
+    pub sticky_expanded: bool,
+    pub scroll_caret_into_view: bool,
 }
 
 /// Compact inline model + reasoning effort selector props rendered inside the composer input pill.
@@ -82,9 +100,25 @@ pub fn render_composer_context_banner<V: 'static>(
     if let Some((_id, sender, snippet)) = replying_to {
         has_any = true;
         let a = on_action.clone();
+        let reply_title = if palette.is_apple_style() {
+            let trimmed_sender = sender.trim();
+            if trimmed_sender.is_empty()
+                || trimmed_sender.eq_ignore_ascii_case("me")
+                || trimmed_sender == "我"
+                || trimmed_sender == "自己"
+            {
+                tr_str(lang_id, "回复自己", "Replying to yourself").to_string()
+            } else if lang_id.starts_with("zh") {
+                format!("回复 {trimmed_sender}")
+            } else {
+                format!("Replying to {trimmed_sender}")
+            }
+        } else {
+            format!("{} {}", tr_key_or(lang_id, "lng_reply_to", "Reply to"), sender)
+        };
         col = col.child(banner_row(
             IconName::Reply,
-            &format!("{} {}", tr_key_or(lang_id, "lng_reply_to", "Reply to"), sender),
+            &reply_title,
             snippet,
             palette,
             cx,
@@ -355,7 +389,7 @@ fn banner_row<V: 'static>(
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .text_size(px(11.5))
+                                .text_size(px(if is_apple { 13.0 } else { 11.5 }))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(if is_apple { ob.text_primary() } else { rgb(palette.accent).into() })
                                 .child(title.to_string()),
@@ -365,7 +399,7 @@ fn banner_row<V: 'static>(
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .text_size(px(11.5))
+                                .text_size(px(if is_apple { 13.5 } else { 11.5 }))
                                 .text_color(if is_apple { ob.text_muted() } else { rgb(palette.text_secondary).into() })
                                 .child(snippet.to_string()),
                         ),
@@ -383,11 +417,16 @@ fn banner_row<V: 'static>(
                 .flex()
                 .items_center()
                 .justify_center()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| on_close(this, cx)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        on_close(this, cx);
+                    }),
+                )
                 .child(openbot_stage_icon(
                     OpenBotStageIcon::Close,
-                    13.0,
+                    13.5,
                     if is_apple { ob.text_muted() } else { rgb(palette.icon_fg).into() },
                 )),
         );
@@ -692,53 +731,311 @@ fn extract_composer_inline_chip_spans(
     chips
 }
 
-/// Splits a composer text slice into plain-text runs and completed inline OpenBot `ReferenceChip`s
-/// (`@[Name](kind:id)`, `$skill:slug`, `$workflow:slug`, `$routine:slug`, `$mcp:slug`, `@everyone`).
-fn render_composer_inline_slice(
-    slice: &str,
-    scope_prefix: &str,
-    palette: &TdesktopThemePalette,
-) -> Vec<AnyElement> {
-    let chips = extract_composer_inline_chip_spans(slice, palette);
-    if chips.is_empty() {
-        return if slice.is_empty() {
-            Vec::new()
-        } else {
-            vec![div().child(slice.to_string()).into_any_element()]
-        };
-    }
-    let mut out = Vec::new();
-    let mut cursor = 0usize;
-    for (chip_idx, (start, end, chip)) in chips.iter().enumerate() {
-        if *start >= cursor && *end <= slice.len() {
-            if *start > cursor {
-                out.push(div().child(slice[cursor..*start].to_string()).into_any_element());
-            }
-            out.push(
-                render_openbot_reference_chip(
-                    SharedString::from(format!("cmp-chip-{}-{}", scope_prefix, chip_idx)),
-                    &chip.kind,
-                    &chip.label,
-                    palette,
-                )
-                .into_any_element(),
-            );
-            cursor = *end;
-        }
-    }
-    if cursor < slice.len() {
-        out.push(div().child(slice[cursor..].to_string()).into_any_element());
-    }
-    out
-}
-
 pub const OPENBOT_COMPOSER_COMPACT_HEIGHT_PX: f32 = 48.0;
 pub const OPENBOT_COMPOSER_EXPANDED_MIN_HEIGHT_PX: f32 = 96.0;
+pub const OPENBOT_COMPOSER_EDITOR_MIN_HEIGHT_PX: f32 = 48.0;
+pub const OPENBOT_COMPOSER_EDITOR_MAX_HEIGHT_PX: f32 = 136.0;
+pub const OPENBOT_COMPOSER_WRAP_THRESHOLD_PX: f32 = 39.0;
 pub const OPENBOT_COMPOSER_COMPACT_RADIUS_PX: f32 = 24.0;
 pub const OPENBOT_COMPOSER_EXPANDED_RADIUS_PX: f32 = 14.0;
 pub const OPENBOT_COMPOSER_ACTION_BTN_PX: f32 = 28.0;
 pub const OPENBOT_DICTATION_WAVEFORM_BARS: usize = 12;
 pub const OPENBOT_DICTATION_WIDTH_PX: f32 = 170.0;
+
+/// Builds strictly ascending, non-overlapping UTF-8 highlight runs for the composer's
+/// `display_text` (`before + preedit + after`), layering inline OpenBot reference chips,
+/// IME composition preedit underline, and active selection highlight.
+pub fn build_composer_text_highlights(
+    display_text: &str,
+    before_len: usize,
+    preedit_len: usize,
+    selection: Option<(usize, usize)>,
+    is_apple: bool,
+    palette: &TdesktopThemePalette,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    if display_text.is_empty() {
+        return Vec::new();
+    }
+    let ob = palette.openbot_palette();
+    let total_len = display_text.len();
+    let before_end = clamp_char_boundary(display_text, before_len);
+    let preedit_end = clamp_char_boundary(display_text, before_end.saturating_add(preedit_len));
+    let mut layers: Vec<(u8, usize, usize, HighlightStyle)> = Vec::new();
+
+    if is_apple {
+        let chip_bg: Hsla = ob.bg_control_active().into();
+        let chip_fg: Hsla = ob.text_primary().into();
+        let mut add_chip_spans = |slice: &str, offset: usize| {
+            for (s, e, _chip) in extract_composer_inline_chip_spans(slice, palette) {
+                let ds = clamp_char_boundary(display_text, offset + s);
+                let de = clamp_char_boundary(display_text, offset + e);
+                if ds < de {
+                    let mut hs = HighlightStyle::default();
+                    hs.background_color = Some(chip_bg);
+                    hs.color = Some(chip_fg);
+                    hs.font_weight = Some(FontWeight::MEDIUM);
+                    layers.push((1, ds, de, hs));
+                }
+            }
+        };
+        if before_end > 0 {
+            add_chip_spans(&display_text[..before_end], 0);
+        }
+        if preedit_end < total_len {
+            add_chip_spans(&display_text[preedit_end..], preedit_end);
+        }
+    }
+
+    if preedit_end > before_end {
+        let preedit_fg: Hsla = if is_apple {
+            ob.text_secondary().into()
+        } else {
+            Hsla::from(rgb(palette.accent))
+        };
+        let mut hs = HighlightStyle::default();
+        hs.color = Some(preedit_fg);
+        hs.underline = Some(UnderlineStyle {
+            thickness: px(1.0),
+            color: Some(preedit_fg),
+            wavy: false,
+        });
+        layers.push((2, before_end, preedit_end, hs));
+    }
+
+    if let Some((raw_s, raw_e)) = selection {
+        let map_raw = |raw: usize| -> usize {
+            let shifted = if raw <= before_len {
+                raw
+            } else {
+                raw.saturating_add(preedit_len)
+            };
+            clamp_char_boundary(display_text, shifted)
+        };
+        let ds = map_raw(raw_s.min(raw_e));
+        let de = map_raw(raw_s.max(raw_e));
+        if ds < de {
+            let sel_bg: Hsla = if is_apple {
+                ob.accent_soft().into()
+            } else {
+                TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.35).into()
+            };
+            let mut hs = HighlightStyle::default();
+            hs.background_color = Some(sel_bg);
+            layers.push((3, ds, de, hs));
+        }
+    }
+
+    if layers.is_empty() {
+        return Vec::new();
+    }
+
+    let mut bounds = Vec::with_capacity(layers.len() * 2);
+    for (_, s, e, _) in &layers {
+        bounds.push(*s);
+        bounds.push(*e);
+    }
+    bounds.sort_unstable();
+    bounds.dedup();
+    layers.sort_by_key(|(prio, _, _, _)| *prio);
+
+    let mut out = Vec::new();
+    for pair in bounds.windows(2) {
+        let seg_s = pair[0];
+        let seg_e = pair[1];
+        if seg_s >= seg_e || !display_text.is_char_boundary(seg_s) || !display_text.is_char_boundary(seg_e) {
+            continue;
+        }
+        let mut merged = HighlightStyle::default();
+        let mut active = false;
+        for (_, ls, le, hs) in &layers {
+            if *ls <= seg_s && *le >= seg_e {
+                active = true;
+                if hs.color.is_some() {
+                    merged.color = hs.color;
+                }
+                if hs.background_color.is_some() {
+                    merged.background_color = hs.background_color;
+                }
+                if hs.font_weight.is_some() {
+                    merged.font_weight = hs.font_weight;
+                }
+                if hs.underline.is_some() {
+                    merged.underline = hs.underline;
+                }
+            }
+        }
+        if active {
+            out.push((seg_s..seg_e, merged));
+        }
+    }
+    out
+}
+
+/// Custom GPUI text element for the chat composer wrapping `StyledText` with native
+/// CJK/word/URL line-wrapping, pixel-exact caret painting, click-to-position cursor,
+/// live height measurement for compact->expanded card transitions, and automatic
+/// caret-tracking scroll inside `#cmp-text-scroll`.
+struct ComposerTextElement {
+    element_id: ElementId,
+    text: StyledText,
+    display_text: SharedString,
+    raw_cursor: usize,
+    preedit_len: usize,
+    caret_display_byte: usize,
+    show_caret: bool,
+    caret_color: Rgba,
+    currently_expanded: bool,
+    scroll_props: Option<ComposerEditorScrollProps>,
+    on_set_cursor: Option<Box<dyn Fn(usize, bool, &mut Window, &mut App)>>,
+}
+
+impl Element for ComposerTextElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.element_id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.text.request_layout(None, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Hitbox {
+        self.text
+            .prepaint(None, inspector_id, bounds, state, window, cx);
+        let w = f32::from(bounds.size.width);
+        let h = f32::from(bounds.size.height);
+        if let Some(ref props) = self.scroll_props {
+            if w > 1.0 {
+                props.measured_width.set(w);
+            }
+            if h > 1.0 {
+                props.measured_height.set(h);
+            }
+            if !self.currently_expanded && h >= OPENBOT_COMPOSER_WRAP_THRESHOLD_PX {
+                window.refresh();
+            }
+            if props.scroll_caret_into_view {
+                let viewport = props.scroll_handle.bounds();
+                let vp_h = f32::from(viewport.size.height);
+                if vp_h > 1.0 && h > vp_h {
+                    let layout = self.text.layout();
+                    if let Some(caret_pos) = layout.position_for_index(self.caret_display_byte) {
+                        let caret_rel_y = f32::from(caret_pos.y - bounds.origin.y);
+                        let line_h = f32::from(layout.line_height()).max(20.0);
+                        let cur_off = props.scroll_handle.offset();
+                        let visible_top = -f32::from(cur_off.y);
+                        let visible_bottom = visible_top + vp_h;
+                        let pad = 4.0;
+                        let mut next_off_y = f32::from(cur_off.y);
+                        if caret_rel_y < visible_top + pad {
+                            next_off_y = -(caret_rel_y - pad).max(0.0);
+                        } else if caret_rel_y + line_h > visible_bottom - pad {
+                            let max_scroll = (h - vp_h).max(0.0);
+                            next_off_y =
+                                -((caret_rel_y + line_h + pad - vp_h).clamp(0.0, max_scroll));
+                        }
+                        if (next_off_y - f32::from(cur_off.y)).abs() > 0.5 {
+                            props
+                                .scroll_handle
+                                .set_offset(point(cur_off.x, px(next_off_y)));
+                        }
+                    }
+                }
+            }
+        }
+        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        hitbox: &mut Hitbox,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let text_layout = self.text.layout().clone();
+        window.set_cursor_style(CursorStyle::IBeam, hitbox);
+
+        if let Some(on_set_cursor) = self.on_set_cursor.take() {
+            let hitbox = hitbox.clone();
+            let text_layout = text_layout.clone();
+            let display_text = self.display_text.clone();
+            let raw_cur = self.raw_cursor;
+            let preedit_len = self.preedit_len;
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && event.button == MouseButton::Left
+                    && hitbox.is_hovered(window)
+                {
+                    let display_byte = closest_byte_offset_for_position(
+                        &display_text,
+                        &text_layout,
+                        event.position,
+                    );
+                    let raw_byte = if display_byte <= raw_cur {
+                        display_byte
+                    } else if display_byte <= raw_cur + preedit_len {
+                        raw_cur
+                    } else {
+                        display_byte - preedit_len
+                    };
+                    on_set_cursor(raw_byte, event.modifiers.shift, window, cx);
+                }
+            });
+        }
+
+        self.text
+            .paint(None, inspector_id, bounds, &mut (), &mut (), window, cx);
+
+        if self.show_caret {
+            let lh = f32::from(text_layout.line_height()).max(18.0);
+            let caret_pos = text_layout
+                .position_for_index(self.caret_display_byte)
+                .unwrap_or(bounds.origin);
+            let caret_h = (lh - 3.0).max(16.0);
+            let caret_y = caret_pos.y + px((lh - caret_h) * 0.5);
+            let caret_x = caret_pos
+                .x
+                .min((bounds.right() - px(1.5)).max(bounds.left()))
+                .max(bounds.left());
+            window.paint_quad(fill(
+                Bounds::new(point(caret_x, caret_y), size(px(1.5), px(caret_h))),
+                self.caret_color,
+            ));
+        }
+    }
+}
+
+impl IntoElement for ComposerTextElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenBotComposerStripLayout {
@@ -862,7 +1159,7 @@ pub fn render_text_input_strip_openbot<V: 'static>(
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, ComposerBarAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
-    render_text_input_strip_openbot_with_model(
+    render_text_input_strip_openbot_full(
         text,
         cursor,
         selection,
@@ -880,6 +1177,7 @@ pub fn render_text_input_strip_openbot<V: 'static>(
         bot_menu_view,
         placeholder_override,
         send_disabled,
+        None,
         None,
         palette,
         lang_id,
@@ -913,6 +1211,59 @@ pub fn render_text_input_strip_openbot_with_model<V: 'static>(
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, ComposerBarAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
+    render_text_input_strip_openbot_full(
+        text,
+        cursor,
+        selection,
+        preedit,
+        is_focused,
+        is_editing,
+        has_attachments,
+        is_formatting_open,
+        is_emoji_open,
+        has_bot_keyboard,
+        is_bot_keyboard_open,
+        is_agent_busy,
+        content_height,
+        overflow_scroll,
+        bot_menu_view,
+        placeholder_override,
+        send_disabled,
+        model_selector,
+        None,
+        palette,
+        lang_id,
+        cx,
+        on_action,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_text_input_strip_openbot_full<V: 'static>(
+    text: &str,
+    cursor: usize,
+    selection: Option<(usize, usize)>,
+    preedit: Option<&str>,
+    is_focused: bool,
+    is_editing: bool,
+    has_attachments: bool,
+    is_formatting_open: bool,
+    is_emoji_open: bool,
+    has_bot_keyboard: bool,
+    is_bot_keyboard_open: bool,
+    is_agent_busy: bool,
+    content_height: Pixels,
+    overflow_scroll: bool,
+    bot_menu_view: Option<AnyElement>,
+    placeholder_override: Option<&str>,
+    send_disabled: bool,
+    model_selector: Option<ComposerModelSelectorInfo<'_>>,
+    editor_scroll: Option<ComposerEditorScrollProps>,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, ComposerBarAction, &mut Context<V>) + Clone + 'static,
+) -> AnyElement {
     let is_empty = text.is_empty() && preedit.map_or(true, |p| p.is_empty());
     let show_send = (!is_empty || is_editing || has_attachments) && !send_disabled;
     let a_att = on_action.clone();
@@ -920,6 +1271,7 @@ pub fn render_text_input_strip_openbot_with_model<V: 'static>(
     let a_emo = on_action.clone();
     let a_kb = on_action.clone();
     let a_foc = on_action.clone();
+    let a_cur = on_action.clone();
     let a_snd = on_action.clone();
     let a_sopt = on_action.clone();
     let a_stop = on_action.clone();
@@ -930,6 +1282,7 @@ pub fn render_text_input_strip_openbot_with_model<V: 'static>(
     let cur = clamp_char_boundary(text, cursor);
     let before = &text[..cur];
     let after = &text[cur..];
+    let preedit_str = preedit.unwrap_or("");
     let is_apple = palette.is_apple_style();
     let ob = palette.openbot_palette();
     let placeholder_text = placeholder_override
@@ -944,22 +1297,38 @@ pub fn render_text_input_strip_openbot_with_model<V: 'static>(
             }
         });
 
-    let composer_font = px(if is_apple {
-        15.0
-    } else {
-        palette.scaled_px(palette.font_size_px as f32)
-    });
+    let font_px = palette.scaled_px(palette.font_size_px as f32);
+    let composer_font = px(font_px);
+    let composer_lh = px((font_px * 1.46).round().max(22.0));
     let caret_color: Rgba = if is_apple {
         ob.text_primary()
     } else {
         rgb(palette.accent).into()
     };
+
+    let raw_content_h = f32::from(content_height);
+    let cmp_layout = compute_openbot_composer_strip_layout(
+        text,
+        raw_content_h,
+        usize::from(has_attachments),
+        is_agent_busy,
+        send_disabled,
+        false,
+        is_focused,
+        palette,
+    );
+    let is_expanded = is_apple
+        && (!cmp_layout.compact || editor_scroll.as_ref().is_some_and(|s| s.sticky_expanded));
+
     let text_el = if is_empty {
         div()
             .w_full()
+            .min_w(px(0.0))
+            .overflow_hidden()
             .flex()
             .items_center()
             .text_size(composer_font)
+            .line_height(composer_lh)
             .text_color(if is_apple {
                 ob.text_dim()
             } else {
@@ -969,94 +1338,84 @@ pub fn render_text_input_strip_openbot_with_model<V: 'static>(
                 el.child(
                     div()
                         .w(px(1.5))
-                        .h(px(18.0))
+                        .h(px((font_px + 3.0).max(18.0)))
                         .mr(px(2.0))
+                        .flex_shrink_0()
                         .bg(caret_color),
                 )
             })
-            .child(placeholder_text)
-            .into_any_element()
-    } else if let Some((raw_s, raw_e)) = selection {
-        let s_clamped = clamp_char_boundary(text, raw_s);
-        let e_clamped = clamp_char_boundary(text, raw_e);
-        let (s, e) = (s_clamped.min(e_clamped), s_clamped.max(e_clamped));
-        div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .text_size(composer_font)
-            .text_color(rgb(palette.text_primary))
-            .child(text[..s].to_string())
             .child(
                 div()
-                    .bg(if is_apple {
-                        ob.accent_soft()
-                    } else {
-                        TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.35)
-                    })
-                    .child(text[s..e].to_string()),
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(placeholder_text),
             )
-            .child(text[e..].to_string())
-            .into_any_element()
-    } else if is_apple {
-        let before_els = render_composer_inline_slice(before, "b", palette);
-        let after_els = render_composer_inline_slice(after, "a", palette);
-        div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(3.0))
-            .text_size(composer_font)
-            .line_height(px(22.0))
-            .text_color(ob.text_primary())
-            .children(before_els)
-            .when_some(preedit.filter(|p| !p.is_empty()), |el, p| {
-                el.child(
-                    div()
-                        .underline()
-                        .text_color(ob.text_secondary())
-                        .child(p.to_string()),
-                )
-            })
-            .when(is_focused, |el| {
-                el.child(div().w(px(1.5)).h(px(18.0)).bg(caret_color))
-            })
-            .children(after_els)
             .into_any_element()
     } else {
+        let display_str = format!("{before}{preedit_str}{after}");
+        let highlights = build_composer_text_highlights(
+            &display_str,
+            before.len(),
+            preedit_str.len(),
+            selection,
+            is_apple,
+            palette,
+        );
+        let display_shared = SharedString::from(display_str);
+        let styled = if highlights.is_empty() {
+            StyledText::new(display_shared.clone())
+        } else {
+            StyledText::new(display_shared.clone()).with_highlights(highlights)
+        };
+        let entity = cx.entity().clone();
+        let on_set_cursor = Box::new(
+            move |byte_idx: usize, shift: bool, _window: &mut Window, app: &mut App| {
+                let act = a_cur.clone();
+                entity.update(app, |this, cx| {
+                    act(this, ComposerBarAction::SetCursorByte { byte_idx, shift }, cx);
+                });
+            },
+        );
         div()
             .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
+            .min_w(px(0.0))
             .text_size(composer_font)
-            .text_color(rgb(palette.text_primary))
-            .when(!before.is_empty(), |el| el.child(before.to_string()))
-            .when_some(preedit.filter(|p| !p.is_empty()), |el, p| {
-                el.child(div().underline().text_color(rgb(palette.accent)).child(p.to_string()))
+            .line_height(composer_lh)
+            .text_color(if is_apple {
+                ob.text_primary()
+            } else {
+                rgb(palette.text_primary).into()
             })
-            .when(is_focused, |el| el.child(div().w(px(1.5)).h(px(palette.scaled_px(17.0))).bg(rgb(palette.accent))))
-            .when(!after.is_empty(), |el| el.child(after.to_string()))
+            .child(ComposerTextElement {
+                element_id: ElementId::Name(SharedString::from("cmp-text-body")),
+                text: styled,
+                display_text: display_shared,
+                raw_cursor: cur,
+                preedit_len: preedit_str.len(),
+                caret_display_byte: cur + preedit_str.len(),
+                show_caret: is_focused && selection.is_none(),
+                caret_color,
+                currently_expanded: is_expanded,
+                scroll_props: editor_scroll.clone(),
+                on_set_cursor: Some(on_set_cursor),
+            })
             .into_any_element()
     };
 
-    let raw_content_h = f32::from(content_height);
     if is_apple {
-        let cmp_layout = compute_openbot_composer_strip_layout(
-            text,
-            raw_content_h,
-            usize::from(has_attachments),
-            is_agent_busy,
-            send_disabled,
-            false,
-            is_focused,
-            palette,
-        );
-        let is_expanded = !cmp_layout.compact;
-        let pill_radius = cmp_layout.border_radius_px;
-        let pill_min_h = cmp_layout.min_height_px;
+        let pill_radius = if is_expanded {
+            OPENBOT_COMPOSER_EXPANDED_RADIUS_PX
+        } else {
+            OPENBOT_COMPOSER_COMPACT_RADIUS_PX
+        };
+        let pill_min_h = if is_expanded {
+            OPENBOT_COMPOSER_EXPANDED_MIN_HEIGHT_PX
+        } else {
+            OPENBOT_COMPOSER_COMPACT_HEIGHT_PX
+        };
         let pill_border: Rgba = if is_focused {
             ob.text_dim()
         } else {
@@ -1251,7 +1610,7 @@ pub fn render_text_input_strip_openbot_with_model<V: 'static>(
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .text_size(px(12.0))
+                        .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if m.picker_open {
                             ob.text_primary()
@@ -1267,7 +1626,7 @@ pub fn render_text_input_strip_openbot_with_model<V: 'static>(
                             .py(px(1.0))
                             .rounded_full()
                             .bg(ob.bg_control())
-                            .text_size(px(10.5))
+                            .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ob.text_muted())
                             .child(eff),
@@ -1307,7 +1666,7 @@ pub fn render_text_input_strip_openbot_with_model<V: 'static>(
                         .on_click(cx.listener(move |this, _, _, cx| {
                             a_kb(this, ComposerBarAction::ToggleBotKeyboard, cx);
                         }))
-                        .text_size(px(12.5))
+                        .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if is_bot_keyboard_open {
                             ob.text_primary()
@@ -1373,11 +1732,13 @@ pub fn render_text_input_strip_openbot_with_model<V: 'static>(
                                         .id("cmp-text-scroll")
                                         .flex_1()
                                         .min_w(px(0.0))
+                                        .overflow_hidden()
                                         .px(px(2.0))
                                         .child(text_el),
                                 )
                                 .child(right_cluster)
                         } else {
+                            let _ = overflow_scroll;
                             pill_base
                                 .flex()
                                 .flex_col()
@@ -1388,8 +1749,15 @@ pub fn render_text_input_strip_openbot_with_model<V: 'static>(
                                         .id("cmp-text-scroll")
                                         .w_full()
                                         .min_w(px(0.0))
+                                        .min_h(px(OPENBOT_COMPOSER_EDITOR_MIN_HEIGHT_PX))
+                                        .max_h(px(OPENBOT_COMPOSER_EDITOR_MAX_HEIGHT_PX))
+                                        .overflow_hidden()
+                                        .overflow_y_scroll()
+                                        .when_some(editor_scroll.as_ref(), |el, s| {
+                                            el.track_scroll(&s.scroll_handle)
+                                        })
                                         .px(px(4.0))
-                                        .when(overflow_scroll, |el| el.overflow_y_scroll().max_h(px(200.0)))
+                                        .py(px(2.0))
                                         .child(text_el),
                                 )
                                 .child(
@@ -1469,7 +1837,14 @@ pub fn render_text_input_strip_openbot_with_model<V: 'static>(
                         .id("cmp-text-scroll")
                         .flex_1()
                         .min_w(px(0.0))
-                        .when(overflow_scroll, |el| el.overflow_y_scroll().max_h(px(172.0)))
+                        .overflow_hidden()
+                        .when(overflow_scroll, |el| {
+                            el.overflow_y_scroll()
+                                .max_h(px(172.0))
+                                .when_some(editor_scroll.as_ref(), |s_el, s| {
+                                    s_el.track_scroll(&s.scroll_handle)
+                                })
+                        })
                         .child(text_el),
                 )
                 .child(

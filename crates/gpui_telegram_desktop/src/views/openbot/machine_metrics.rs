@@ -114,39 +114,36 @@ fn sample_cpu_percent() -> Option<f32> {
 #[cfg(target_os = "macos")]
 fn sample_cpu_percent() -> Option<f32> {
     let _ = (&PREV_CPU_TOTAL, &PREV_CPU_IDLE);
-    // `top -l 1 -n 0 -s 0` prints `CPU usage: 12.34% user, 20.66% sys, 67.00% idle`
+    // `top -l 2 -n 0 -s 1` produces a delta sample on the 2nd iteration (the 1st iteration on
+    // macOS reflects cumulative boot-time counters / noisy startup spikes).
     let out = std::process::Command::new("top")
-        .args(["-l", "1", "-n", "0", "-s", "0"])
+        .args(["-l", "2", "-n", "0", "-s", "1"])
         .output()
         .ok()?;
     let stdout = String::from_utf8_lossy(&out.stdout);
-    for line in stdout.lines() {
-        if line.contains("CPU usage:") {
-            let mut user = 0.0f32;
-            let mut sys = 0.0f32;
-            let mut idle: Option<f32> = None;
-            for part in line.split(',') {
-                let trimmed = part.trim();
-                if let Some(pct_str) = trimmed.split('%').next() {
-                    let num_str = pct_str.split_whitespace().last().unwrap_or("");
-                    if let Ok(val) = num_str.parse::<f32>() {
-                        if trimmed.contains("idle") {
-                            idle = Some(val);
-                        } else if trimmed.contains("user") {
-                            user = val;
-                        } else if trimmed.contains("sys") {
-                            sys = val;
-                        }
-                    }
+    let line = stdout.lines().rev().find(|l| l.contains("CPU usage:"))?;
+    let mut user = 0.0f32;
+    let mut sys = 0.0f32;
+    let mut idle: Option<f32> = None;
+    for part in line.split(',') {
+        let trimmed = part.trim();
+        if let Some(pct_str) = trimmed.split('%').next() {
+            let num_str = pct_str.split_whitespace().last().unwrap_or("");
+            if let Ok(val) = num_str.parse::<f32>() {
+                if trimmed.contains("idle") {
+                    idle = Some(val);
+                } else if trimmed.contains("user") {
+                    user = val;
+                } else if trimmed.contains("sys") {
+                    sys = val;
                 }
             }
-            if let Some(idle_v) = idle {
-                return Some((100.0 - idle_v).clamp(0.0, 100.0));
-            }
-            return Some((user + sys).clamp(0.0, 100.0));
         }
     }
-    None
+    if let Some(idle_v) = idle {
+        return Some((100.0 - idle_v).clamp(0.0, 100.0));
+    }
+    Some((user + sys).clamp(0.0, 100.0))
 }
 
 #[cfg(target_os = "windows")]

@@ -5517,24 +5517,32 @@ impl HermesEngine {
                     resp.usage.output_tokens as i64,
                     resp.usage.estimated_cost_usd,
                 );
-                let _ = self.inner.store.record_usage_event(UsageEventRecord {
-                    id: String::new(),
-                    session_id: session_id.to_string(),
-                    user_id: req.user_id.clone().unwrap_or_default(),
-                    bot_id: req
-                        .bot_id
-                        .clone()
-                        .or_else(|| sess.bot_id.clone())
-                        .unwrap_or_default(),
-                    provider_id: resp.provider_id.clone(),
-                    model: resp.model.clone(),
-                    input_tokens: recorded_input_tokens as i64,
-                    output_tokens: resp.usage.output_tokens as i64,
-                    cached_tokens: resp.usage.cache_read_tokens as i64,
-                    cache_creation_tokens: resp.usage.cache_creation_tokens as i64,
-                    cost_usd: resp.usage.estimated_cost_usd,
-                    occurred_at_ms: Utc::now().timestamp_millis(),
-                });
+                if recorded_input_tokens > 0
+                    || resp.usage.output_tokens > 0
+                    || resp.usage.cache_read_tokens > 0
+                    || resp.usage.cache_creation_tokens > 0
+                    || (resp.usage.estimated_cost_usd.is_finite()
+                        && resp.usage.estimated_cost_usd > 0.0)
+                {
+                    let _ = self.inner.store.record_usage_event(UsageEventRecord {
+                        id: String::new(),
+                        session_id: session_id.to_string(),
+                        user_id: req.user_id.clone().unwrap_or_default(),
+                        bot_id: req
+                            .bot_id
+                            .clone()
+                            .or_else(|| sess.bot_id.clone())
+                            .unwrap_or_default(),
+                        provider_id: resp.provider_id.clone(),
+                        model: resp.model.clone(),
+                        input_tokens: recorded_input_tokens as i64,
+                        output_tokens: resp.usage.output_tokens as i64,
+                        cached_tokens: resp.usage.cache_read_tokens as i64,
+                        cache_creation_tokens: resp.usage.cache_creation_tokens as i64,
+                        cost_usd: resp.usage.estimated_cost_usd,
+                        occurred_at_ms: Utc::now().timestamp_millis(),
+                    });
+                }
             }
 
             if let Some(ref r_text) = resp.reasoning {
@@ -5920,24 +5928,32 @@ impl HermesEngine {
                                 synth_resp.usage.output_tokens as i64,
                                 synth_resp.usage.estimated_cost_usd,
                             );
-                            let _ = self.inner.store.record_usage_event(UsageEventRecord {
-                                id: String::new(),
-                                session_id: session_id.to_string(),
-                                user_id: req.user_id.clone().unwrap_or_default(),
-                                bot_id: req
-                                    .bot_id
-                                    .clone()
-                                    .or_else(|| sess.bot_id.clone())
-                                    .unwrap_or_default(),
-                                provider_id: synth_resp.provider_id.clone(),
-                                model: synth_resp.model.clone(),
-                                input_tokens: synth_in as i64,
-                                output_tokens: synth_resp.usage.output_tokens as i64,
-                                cached_tokens: synth_resp.usage.cache_read_tokens as i64,
-                                cache_creation_tokens: synth_resp.usage.cache_creation_tokens as i64,
-                                cost_usd: synth_resp.usage.estimated_cost_usd,
-                                occurred_at_ms: Utc::now().timestamp_millis(),
-                            });
+                            if synth_in > 0
+                                || synth_resp.usage.output_tokens > 0
+                                || synth_resp.usage.cache_read_tokens > 0
+                                || synth_resp.usage.cache_creation_tokens > 0
+                                || (synth_resp.usage.estimated_cost_usd.is_finite()
+                                    && synth_resp.usage.estimated_cost_usd > 0.0)
+                            {
+                                let _ = self.inner.store.record_usage_event(UsageEventRecord {
+                                    id: String::new(),
+                                    session_id: session_id.to_string(),
+                                    user_id: req.user_id.clone().unwrap_or_default(),
+                                    bot_id: req
+                                        .bot_id
+                                        .clone()
+                                        .or_else(|| sess.bot_id.clone())
+                                        .unwrap_or_default(),
+                                    provider_id: synth_resp.provider_id.clone(),
+                                    model: synth_resp.model.clone(),
+                                    input_tokens: synth_in as i64,
+                                    output_tokens: synth_resp.usage.output_tokens as i64,
+                                    cached_tokens: synth_resp.usage.cache_read_tokens as i64,
+                                    cache_creation_tokens: synth_resp.usage.cache_creation_tokens as i64,
+                                    cost_usd: synth_resp.usage.estimated_cost_usd,
+                                    occurred_at_ms: Utc::now().timestamp_millis(),
+                                });
+                            }
                         }
                         if let Some(ref r_text) = synth_resp.reasoning {
                             combined_reasoning = Some(match combined_reasoning {

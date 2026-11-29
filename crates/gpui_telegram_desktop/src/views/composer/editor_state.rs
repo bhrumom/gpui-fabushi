@@ -163,6 +163,72 @@ impl ComposerEditorState {
         ime.cursor_index = ime.text_buffer.len();
     }
 
+    pub fn move_up(&mut self, ime: &mut ImeSafetyMachine, extend_selection: bool) {
+        let text = &ime.text_buffer;
+        let cur = clamp_char_boundary(text, ime.cursor_index);
+        if extend_selection && self.selection_anchor.is_none() {
+            self.selection_anchor = Some(cur);
+        } else if !extend_selection {
+            self.selection_anchor = None;
+        }
+        let line_start = text[..cur].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        if line_start == 0 {
+            ime.cursor_index = 0;
+            return;
+        }
+        let col_chars = text[line_start..cur].chars().count();
+        let prev_line_end = line_start - 1;
+        let prev_line_start = text[..prev_line_end].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let prev_line = &text[prev_line_start..prev_line_end];
+        let byte_off = prev_line
+            .char_indices()
+            .nth(col_chars)
+            .map(|(i, _)| i)
+            .unwrap_or(prev_line.len());
+        ime.cursor_index = prev_line_start + byte_off;
+    }
+
+    pub fn move_down(&mut self, ime: &mut ImeSafetyMachine, extend_selection: bool) {
+        let text = &ime.text_buffer;
+        let cur = clamp_char_boundary(text, ime.cursor_index);
+        if extend_selection && self.selection_anchor.is_none() {
+            self.selection_anchor = Some(cur);
+        } else if !extend_selection {
+            self.selection_anchor = None;
+        }
+        let line_start = text[..cur].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let col_chars = text[line_start..cur].chars().count();
+        let Some(rel_nl) = text[cur..].find('\n') else {
+            ime.cursor_index = text.len();
+            return;
+        };
+        let next_line_start = cur + rel_nl + 1;
+        let next_line_end = text[next_line_start..]
+            .find('\n')
+            .map(|off| next_line_start + off)
+            .unwrap_or(text.len());
+        let next_line = &text[next_line_start..next_line_end];
+        let byte_off = next_line
+            .char_indices()
+            .nth(col_chars)
+            .map(|(i, _)| i)
+            .unwrap_or(next_line.len());
+        ime.cursor_index = next_line_start + byte_off;
+    }
+
+    pub fn set_cursor_byte(&mut self, ime: &mut ImeSafetyMachine, byte_idx: usize, extend_selection: bool) {
+        let cur = clamp_char_boundary(&ime.text_buffer, ime.cursor_index);
+        let target = clamp_char_boundary(&ime.text_buffer, byte_idx);
+        if extend_selection {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(cur);
+            }
+        } else {
+            self.selection_anchor = None;
+        }
+        ime.cursor_index = target;
+    }
+
     pub fn insert_at_cursor(&mut self, ime: &mut ImeSafetyMachine, text: &str) {
         self.push_undo(ime);
         let cur = clamp_char_boundary(&ime.text_buffer, ime.cursor_index);

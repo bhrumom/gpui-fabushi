@@ -407,6 +407,6 @@ impl TdesktopThemePalette {
 
 impl Default for TdesktopThemePalette {
     fn default() -> Self {
-        Self::build(TdesktopThemeMode::Night, 0x0A84FF, 14, 18)
+        Self::build(TdesktopThemeMode::Night, 0x0A84FF, 15, 18)
     }
 }

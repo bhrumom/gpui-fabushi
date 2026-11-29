@@ -106,7 +106,7 @@ pub fn render_sidebar_header<V: 'static>(
                         ))
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(px(if palette.is_apple_style() { 14.0 } else { 13.0 }))
                                 .text_color(if query.is_empty() {
                                     rgb(palette.text_secondary)
                                 } else {

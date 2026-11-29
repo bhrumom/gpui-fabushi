@@ -3209,10 +3209,87 @@ impl AppShell {
                             if c.ime_machine.is_composing() {
                                 c.ime_machine.on_ime_cancel();
                             } else {
-                                c.ime_machine.backspace();
+                                c.editor.backspace_or_delete_sel(&mut c.ime_machine);
                             }
                             c.sync_autocomplete();
                             ccx.notify();
+                        });
+                        cx.notify();
+                        true
+                    }
+                    "delete" => {
+                        self.composer.update(cx, |c, ccx| {
+                            if !c.ime_machine.is_composing() {
+                                c.editor.delete_forward(&mut c.ime_machine);
+                                c.sync_autocomplete();
+                                ccx.notify();
+                            }
+                        });
+                        cx.notify();
+                        true
+                    }
+                    "left" => {
+                        self.composer.update(cx, |c, ccx| {
+                            if !c.ime_machine.is_composing() {
+                                c.editor.move_left(&mut c.ime_machine, is_shift, is_alt);
+                                c.sync_autocomplete();
+                                ccx.notify();
+                            }
+                        });
+                        cx.notify();
+                        true
+                    }
+                    "right" => {
+                        self.composer.update(cx, |c, ccx| {
+                            if !c.ime_machine.is_composing() {
+                                c.editor.move_right(&mut c.ime_machine, is_shift, is_alt);
+                                c.sync_autocomplete();
+                                ccx.notify();
+                            }
+                        });
+                        cx.notify();
+                        true
+                    }
+                    "up" => {
+                        self.composer.update(cx, |c, ccx| {
+                            if !c.ime_machine.is_composing() {
+                                c.editor.move_up(&mut c.ime_machine, is_shift);
+                                c.sync_autocomplete();
+                                ccx.notify();
+                            }
+                        });
+                        cx.notify();
+                        true
+                    }
+                    "down" => {
+                        self.composer.update(cx, |c, ccx| {
+                            if !c.ime_machine.is_composing() {
+                                c.editor.move_down(&mut c.ime_machine, is_shift);
+                                c.sync_autocomplete();
+                                ccx.notify();
+                            }
+                        });
+                        cx.notify();
+                        true
+                    }
+                    "home" => {
+                        self.composer.update(cx, |c, ccx| {
+                            if !c.ime_machine.is_composing() {
+                                c.editor.move_home(&mut c.ime_machine, is_shift);
+                                c.sync_autocomplete();
+                                ccx.notify();
+                            }
+                        });
+                        cx.notify();
+                        true
+                    }
+                    "end" => {
+                        self.composer.update(cx, |c, ccx| {
+                            if !c.ime_machine.is_composing() {
+                                c.editor.move_end(&mut c.ime_machine, is_shift);
+                                c.sync_autocomplete();
+                                ccx.notify();
+                            }
                         });
                         cx.notify();
                         true

@@ -54,9 +54,10 @@ pub const UDP_FRAG_CHUNK_SIZE: usize = 1100;
 pub const UDP_FRAG_MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 pub const UDP_FRAG_TTL: Duration = Duration::from_secs(2);
 
-const KEEPALIVE_REGISTER_INTERVAL: Duration = Duration::from_secs(20);
-const DERP_PING_INTERVAL: Duration = Duration::from_secs(15);
+const KEEPALIVE_REGISTER_INTERVAL: Duration = Duration::from_secs(45);
+const DERP_PING_INTERVAL: Duration = Duration::from_secs(30);
 const DISCO_PROBE_INTERVAL: Duration = Duration::from_secs(2);
+const DISCO_PROBE_ESTABLISHED_INTERVAL: Duration = Duration::from_secs(10);
 const DIRECT_UDP_RPC_FALLBACK_TIMEOUT: Duration = Duration::from_millis(1500);
 const PEER_EXEC_WAIT_TIMEOUT: Duration = Duration::from_secs(26);
 const LOCAL_APPROVAL_TIMEOUT: Duration = Duration::from_secs(25);
@@ -2080,13 +2081,64 @@ impl TailnetEngine {
         })
     }
 
-    async fn run_disco_loop(self: Arc<Self>, my_gen: u64) {
-        let mut interval = tokio::time::interval(DISCO_PROBE_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    fn next_disco_wait_duration(&self) -> Option<Duration> {
+        if self.force_derp_only.load(Ordering::Acquire) {
+            return None;
+        }
+        let my_node_pub = self.identity.read().node_public_key_hex.clone();
+        let my_device_id = self.device_id();
+        let online_peer_keys: Vec<String> = self
+            .netmap
+            .read()
+            .as_ref()
+            .map(|nm| {
+                nm.peers
+                    .iter()
+                    .filter(|p| {
+                        p.online
+                            && !p.node_public_key.is_empty()
+                            && !p.disco_public_key.is_empty()
+                            && p.node_public_key != my_node_pub
+                            && p.device_id != my_device_id
+                    })
+                    .map(|p| p.node_public_key.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
 
+        if online_peer_keys.is_empty() {
+            return None;
+        }
+
+        let now = now_ms();
+        let states = self.peer_states.read();
+        let all_direct_fresh = online_peer_keys.iter().all(|pk| {
+            states.get(pk).is_some_and(|st| {
+                st.relay_mode == TailnetRelayMode::DirectUdp
+                    && st.active_socket_addr.is_some()
+                    && st
+                        .last_direct_pong_ms
+                        .is_some_and(|ts| now.saturating_sub(ts) <= DIRECT_UDP_FRESH_MS)
+            })
+        });
+        if all_direct_fresh {
+            Some(DISCO_PROBE_ESTABLISHED_INTERVAL)
+        } else {
+            Some(DISCO_PROBE_INTERVAL)
+        }
+    }
+
+    async fn run_disco_loop(self: Arc<Self>, my_gen: u64) {
         while self.is_gen_active(my_gen) {
+            let wait_dur = self.next_disco_wait_duration();
             tokio::select! {
-                _ = interval.tick() => {}
+                _ = async {
+                    if let Some(d) = wait_dur {
+                        tokio::time::sleep(d).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
                 _ = self.disco_notify.notified() => {}
                 _ = self.wait_gen_inactive(my_gen) => break,
             }
@@ -2104,7 +2156,6 @@ impl TailnetEngine {
         if !self.is_gen_active(my_gen) {
             return;
         }
-        let my_endpoints = self.build_local_endpoints();
         let peers: Vec<TailnetPeerDescriptor> = {
             let my_node_pub = self.identity.read().node_public_key_hex.clone();
             let my_device_id = self.device_id();
@@ -2130,6 +2181,8 @@ impl TailnetEngine {
         if peers.is_empty() {
             return;
         }
+
+        let my_endpoints = self.build_local_endpoints();
 
         let id = self.identity.read().clone();
         for peer in peers {

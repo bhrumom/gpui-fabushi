@@ -7,7 +7,9 @@
 //! 4. Formatting bar (`FormattingBar`).
 //! 5. Emoji & sticker picker button.
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::*;
 use gpui::prelude::FluentBuilder;
@@ -18,8 +20,10 @@ use crate::theme::TdesktopThemePalette;
 use crate::views::composer::attachments_drawer::ComposerAttachMiniApp;
 use crate::views::composer::bot_keyboard::BotKeyboardButton;
 use crate::views::composer::composer_ui::{
-    render_composer_context_banner, render_text_input_strip_openbot_with_model,
-    render_voice_recording_strip, ComposerBarAction, ComposerModelSelectorInfo,
+    render_composer_context_banner, render_text_input_strip_openbot_full,
+    render_voice_recording_strip, ComposerBarAction, ComposerEditorScrollProps,
+    ComposerModelSelectorInfo, OPENBOT_COMPOSER_EDITOR_MAX_HEIGHT_PX,
+    OPENBOT_COMPOSER_WRAP_THRESHOLD_PX,
 };
 use crate::views::composer::editor_state::ComposerEditorState;
 use crate::views::composer::field_autocomplete::MentionRow;
@@ -257,6 +261,12 @@ pub struct CanonicalComposer {
     pub pending_toggle_model_picker: bool,
     pub pending_open_ai_providers_settings: bool,
     pub side_chat_title_placeholder: Option<String>,
+    // Multiline wrapping & scrollable input state (OpenBot composer parity)
+    pub editor_scroll_handle: ScrollHandle,
+    pub measured_editor_width: Rc<Cell<f32>>,
+    pub measured_editor_height: Rc<Cell<f32>>,
+    pub wrapped_expanded_sticky: bool,
+    pub(crate) last_caret_scroll_sig: (usize, usize, usize),
 }
 
 impl CanonicalComposer {
@@ -338,6 +348,11 @@ impl CanonicalComposer {
             pending_toggle_model_picker: false,
             pending_open_ai_providers_settings: false,
             side_chat_title_placeholder: None,
+            editor_scroll_handle: ScrollHandle::new(),
+            measured_editor_width: Rc::new(Cell::new(0.0)),
+            measured_editor_height: Rc::new(Cell::new(0.0)),
+            wrapped_expanded_sticky: false,
+            last_caret_scroll_sig: (0, 0, 0),
         }
     }
 
@@ -822,8 +837,71 @@ impl CanonicalComposer {
         self.calculate_line_count() > 8
     }
 
+    /// Width- and CJK-aware visual line count estimator used by the OpenBot composer to decide
+    /// when a single paragraph wraps across multiple lines (compact pill -> expanded card) and
+    /// when the text surface exceeds OpenBot's max-height (`136px`) and scrolls vertically.
+    pub fn estimate_wrapped_visual_lines(&self) -> usize {
+        let text = self.ime_machine.text();
+        let preedit_len = self.ime_machine.preedit_text().map_or(0, str::len);
+        if text.is_empty() && preedit_len == 0 {
+            return 1;
+        }
+        let font_px = self.palette.scaled_px(self.palette.font_size_px as f32).max(12.0);
+        let measured_w = self.measured_editor_width.get();
+        let max_line_w = if measured_w > 40.0 {
+            measured_w
+        } else {
+            360.0
+        };
+        let mut total_lines = 0usize;
+        for paragraph in text.split('\n') {
+            if paragraph.is_empty() {
+                total_lines += 1;
+                continue;
+            }
+            let mut lines_in_para = 1usize;
+            let mut cur_w = 0.0f32;
+            for ch in paragraph.chars() {
+                let char_w = if ch.is_ascii() {
+                    font_px * 0.56
+                } else {
+                    font_px * 1.02
+                };
+                if cur_w > 0.0 && cur_w + char_w > max_line_w {
+                    lines_in_para += 1;
+                    cur_w = char_w;
+                } else {
+                    cur_w += char_w;
+                }
+            }
+            total_lines += lines_in_para;
+        }
+        let line_h = (font_px * 1.46).round().max(22.0);
+        let measured_h = self.measured_editor_height.get();
+        let from_measured = if measured_h > 1.0 {
+            (measured_h / line_h).ceil().max(1.0) as usize
+        } else {
+            1
+        };
+        total_lines.max(from_measured).max(1)
+    }
+
+    /// Returns `true` when the OpenBot composer editor content exceeds the `136px` vertical scroll cap.
+    pub fn is_openbot_editor_scrollable(&self) -> bool {
+        let font_px = self.palette.scaled_px(self.palette.font_size_px as f32).max(12.0);
+        let line_h = (font_px * 1.46).round().max(22.0);
+        let est_h = (self.estimate_wrapped_visual_lines() as f32) * line_h;
+        est_h > OPENBOT_COMPOSER_EDITOR_MAX_HEIGHT_PX
+            || self.measured_editor_height.get() > OPENBOT_COMPOSER_EDITOR_MAX_HEIGHT_PX
+    }
+
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.ime_machine = ImeSafetyMachine::with_text(text);
+        if self.ime_machine.text().is_empty() {
+            self.wrapped_expanded_sticky = false;
+            self.measured_editor_height.set(0.0);
+            self.editor_scroll_handle.set_offset(Point::default());
+        }
         self.sync_bot_menu_compact_state(None);
     }
 
@@ -834,6 +912,10 @@ impl CanonicalComposer {
     pub fn clear(&mut self) {
         self.ime_machine.clear();
         self.editor.selection_anchor = None;
+        self.wrapped_expanded_sticky = false;
+        self.measured_editor_height.set(0.0);
+        self.editor_scroll_handle.set_offset(Point::default());
+        self.last_caret_scroll_sig = (0, 0, 0);
         self.bot_ac_visible = false;
         self.bot_ac_matches.clear();
         self.bot_ac_selected = 0;
@@ -950,6 +1032,38 @@ impl Render for CanonicalComposer {
 
         let is_apple = self.palette.is_apple_style();
         let ob = self.palette.openbot_palette();
+        let preedit_len = preedit.as_deref().map_or(0, str::len);
+        let has_text_or_preedit = !text.is_empty() || preedit_len > 0;
+        if !has_text_or_preedit && self.editor.attachments.is_empty() {
+            self.wrapped_expanded_sticky = false;
+            self.measured_editor_height.set(0.0);
+        } else if text.contains('\n')
+            || self.estimate_wrapped_visual_lines() >= 2
+            || self.measured_editor_height.get() >= OPENBOT_COMPOSER_WRAP_THRESHOLD_PX
+            || !self.editor.attachments.is_empty()
+        {
+            self.wrapped_expanded_sticky = true;
+        }
+        let scroll_sig = (text.len(), cursor, preedit_len);
+        let caret_changed = scroll_sig != self.last_caret_scroll_sig;
+        self.last_caret_scroll_sig = scroll_sig;
+        let scroll_caret_into_view = if caret_changed && self.is_input_focused {
+            if cursor >= text.len() {
+                self.editor_scroll_handle.scroll_to_bottom();
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        let editor_scroll_props = ComposerEditorScrollProps {
+            scroll_handle: self.editor_scroll_handle.clone(),
+            measured_width: self.measured_editor_width.clone(),
+            measured_height: self.measured_editor_height.clone(),
+            sticky_expanded: self.wrapped_expanded_sticky,
+            scroll_caret_into_view,
+        };
         let cmp_strip_layout = crate::views::composer::composer_ui::compute_openbot_composer_strip_layout(
             &text,
             f32::from(self.calculate_content_height()),
@@ -1183,7 +1297,7 @@ impl Render for CanonicalComposer {
                         provider_connected: self.provider_connected,
                         picker_open: self.model_picker_open,
                     });
-                render_text_input_strip_openbot_with_model(
+                render_text_input_strip_openbot_full(
                     &text,
                     cursor,
                     selection,
@@ -1202,6 +1316,7 @@ impl Render for CanonicalComposer {
                     effective_placeholder,
                     self.compose_send_disabled,
                     model_selector_info,
+                    Some(editor_scroll_props),
                     &self.palette,
                     &self.lang_id,
                     cx,

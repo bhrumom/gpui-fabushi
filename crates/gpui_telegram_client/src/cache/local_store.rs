@@ -769,6 +769,30 @@ impl LocalStore {
             .unwrap_or(0)
     }
 
+    /// Returns the earliest expiration timestamp (ms) across cached messages, or `None` when no
+    /// self-destructing TTL messages are present (allowing observers to sleep without write locks).
+    pub fn earliest_ttl_expiry_ms(&self) -> Option<i64> {
+        let guard = self.state.read();
+        let mut earliest: Option<i64> = None;
+        for (&chat_id, list) in guard.messages.iter() {
+            let chat_ttl_secs = guard.chat_ttls.get(&chat_id).copied().unwrap_or(0);
+            for msg in list {
+                let msg_expires_at = msg.expires_at_ms.or_else(|| {
+                    let ttl = msg.ttl_seconds.unwrap_or(chat_ttl_secs);
+                    if ttl > 0 {
+                        Some(msg.date.timestamp_millis().saturating_add(ttl as i64 * 1000))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(exp) = msg_expires_at {
+                    earliest = Some(earliest.map_or(exp, |cur| cur.min(exp)));
+                }
+            }
+        }
+        earliest
+    }
+
     pub fn purge_expired_messages(&self, now_ms: i64) -> Vec<(ChatId, Vec<MessageId>)> {
         let mut purged: Vec<(ChatId, Vec<MessageId>)> = Vec::new();
         {
@@ -1582,3 +1606,43 @@ impl LocalStore {
         items
     }
 }
+
+#[cfg(test)]
+mod ttl_tests {
+    use super::*;
+    use chrono::TimeZone;
+    use gpui_telegram_core::types::{PeerId, UserId};
+
+    #[test]
+    fn earliest_ttl_expiry_ms_tracks_minimum_expiry_and_none_when_empty() {
+        let store = LocalStore::new();
+        assert_eq!(store.earliest_ttl_expiry_ms(), None);
+
+        let cid = ChatId(101);
+        let mut regular = MessageItem::new(
+            MessageId(1),
+            cid,
+            UserId(7),
+            PeerId::User(UserId(7)),
+            MessageContent::plain_text("no ttl"),
+        );
+        regular.date = chrono::Utc.timestamp_millis_opt(1_700_000_000_000).unwrap();
+        store.insert_message(regular.clone());
+        assert_eq!(store.earliest_ttl_expiry_ms(), None);
+
+        let mut ttl_late = regular.clone();
+        ttl_late.id = MessageId(2);
+        ttl_late.expires_at_ms = Some(1_700_000_050_000);
+        store.insert_message(ttl_late);
+
+        regular.id = MessageId(3);
+        regular.ttl_seconds = Some(10); // 1_700_000_010_000
+        store.insert_message(regular);
+
+        assert_eq!(store.earliest_ttl_expiry_ms(), Some(1_700_000_010_000));
+        let purged = store.purge_expired_messages(1_700_000_020_000);
+        assert_eq!(purged.len(), 1);
+        assert_eq!(store.earliest_ttl_expiry_ms(), Some(1_700_000_050_000));
+    }
+}
+

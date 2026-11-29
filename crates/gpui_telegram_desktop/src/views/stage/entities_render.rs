@@ -74,8 +74,12 @@ pub fn render_rich_message_body_with_selection<V: 'static>(
     let is_apple_out = palette.is_apple_style() && is_outgoing;
     let blocks = parse_rich_blocks(text, explicit_entities);
     let font_px = palette.scaled_px(palette.font_size_px as f32);
-    let body_line_h = (font_px * 1.40).round().max(font_px + 5.0);
-    let mut col = div().flex().flex_col().gap(px(3.0)).w_full().min_w(px(0.0));
+    let body_line_h = if palette.is_apple_style() {
+        (font_px * 1.48).round().max(font_px + 7.0)
+    } else {
+        (font_px * 1.40).round().max(font_px + 5.0)
+    };
+    let mut col = div().flex().flex_col().gap(px(if palette.is_apple_style() { 4.0 } else { 3.0 })).w_full().min_w(px(0.0));
 
     for (block_idx, block) in blocks.into_iter().enumerate() {
         match block {
@@ -97,14 +101,23 @@ pub fn render_rich_message_body_with_selection<V: 'static>(
                 ));
             }
             RichBlock::Heading { level, segments } => {
-                let scale = match level {
-                    1 => 1.24,
-                    2 => 1.16,
-                    3 => 1.09,
-                    _ => 1.03,
+                let (h_px, h_line_h, h_weight) = if palette.is_apple_style() {
+                    // OpenBot message-content.css: H1 18/24, H2 16/22, H3-H6 15/22, weight 600
+                    match level {
+                        1 => (font_px + palette.scaled_px(3.0), (font_px + palette.scaled_px(9.0)).round(), FontWeight::SEMIBOLD),
+                        2 => (font_px + palette.scaled_px(1.0), (font_px + palette.scaled_px(7.0)).round(), FontWeight::SEMIBOLD),
+                        _ => (font_px, body_line_h, FontWeight::SEMIBOLD),
+                    }
+                } else {
+                    let scale = match level {
+                        1 => 1.24,
+                        2 => 1.16,
+                        3 => 1.09,
+                        _ => 1.03,
+                    };
+                    let hp = (font_px * scale).round();
+                    (hp, (hp * 1.32).round().max(hp + 4.0), FontWeight::BOLD)
                 };
-                let h_px = (font_px * scale).round();
-                let h_line_h = (h_px * 1.32).round().max(h_px + 4.0);
                 let top_margin = if block_idx == 0 { 1.0 } else { 6.0 };
                 col = col.child(
                     div()
@@ -118,7 +131,7 @@ pub fn render_rich_message_body_with_selection<V: 'static>(
                             segments,
                             h_px,
                             h_line_h,
-                            Some(FontWeight::BOLD),
+                            Some(h_weight),
                             "\n",
                             revealed_spoilers,
                             palette,
@@ -199,7 +212,11 @@ pub fn render_rich_message_body_with_selection<V: 'static>(
                 } else {
                     language
                 };
-                let code_font = palette.scaled_px((palette.font_size_px as f32 - 1.5).max(11.5));
+                let code_font = if is_apple {
+                    palette.scaled_px((palette.font_size_px as f32 - 1.0).max(13.0))
+                } else {
+                    palette.scaled_px((palette.font_size_px as f32 - 1.5).max(11.5))
+                };
                 let block_bg: Rgba = if is_apple {
                     if palette.mode.is_dark() {
                         rgb(0x141414).into()
@@ -267,7 +284,7 @@ pub fn render_rich_message_body_with_selection<V: 'static>(
                                 .border_color(block_border)
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(if is_apple { 13.0 } else { 11.5 }))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(hdr_fg)
                                         .child(lang_label),
@@ -299,7 +316,7 @@ pub fn render_rich_message_body_with_selection<V: 'static>(
                                         ))
                                         .child(
                                             div()
-                                                .text_size(px(11.5))
+                                                .text_size(px(if is_apple { 13.0 } else { 11.5 }))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(copy_fg)
                                                 .child(if is_copied {
@@ -317,7 +334,7 @@ pub fn render_rich_message_body_with_selection<V: 'static>(
                                 .px(px(palette.scaled_px(12.0)))
                                 .py(px(palette.scaled_px(10.0)))
                                 .text_size(px(code_font))
-                                .line_height(px(code_font + 5.5))
+                                .line_height(px(code_font + 6.0))
                                 .text_color(code_text_fg)
                                 .child(render_selectable_plain_text(
                                     SharedString::from(format!(
@@ -339,8 +356,12 @@ pub fn render_rich_message_body_with_selection<V: 'static>(
                 } else {
                     &lines[..4]
                 };
-                let q_font = palette.scaled_px((palette.font_size_px as f32 - 0.5).max(12.0));
-                let q_line_h = (q_font * 1.4).round().max(q_font + 4.0);
+                let q_font = if palette.is_apple_style() {
+                    font_px
+                } else {
+                    palette.scaled_px((palette.font_size_px as f32 - 0.5).max(12.0))
+                };
+                let q_line_h = (q_font * 1.44).round().max(q_font + 6.0);
                 let mut quote_col = div().flex_1().min_w(px(0.0)).flex().flex_col().gap(px(2.0));
                 for (line_idx, segs) in visible_slice.iter().enumerate() {
                     if segs.is_empty() {
@@ -449,8 +470,12 @@ pub fn render_rich_message_body_with_selection<V: 'static>(
                 } else {
                     TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.28)
                 };
-                let cell_font = (font_px - 1.0).max(12.0);
-                let cell_lh = (cell_font * 1.38).round();
+                let cell_font = if palette.is_apple_style() {
+                    (font_px - 1.0).max(13.0)
+                } else {
+                    (font_px - 1.0).max(12.0)
+                };
+                let cell_lh = (cell_font * 1.40).round();
                 let mut header_row = div()
                     .w_full()
                     .bg(hdr_bg)

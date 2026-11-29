@@ -4577,7 +4577,7 @@ pub fn render_openbot_bot_settings_root(
             let mut props = AgentAvatarProps::new(seed)
                 .with_size(hero_px)
                 .with_mood(mood)
-                .with_motion(crate::components::bloub_avatar::AvatarMotionMode::Always)
+                .with_motion(crate::components::bloub_avatar::AvatarMotionMode::Hover)
                 .with_follow_pointer(true)
                 .with_allow_hover_face(true);
             props.shape_override = Some(sh);
@@ -4610,7 +4610,7 @@ pub fn render_openbot_bot_settings_root(
                 mood,
                 activity,
                 false,
-                crate::components::bloub_avatar::AvatarMotionMode::Always,
+                crate::components::bloub_avatar::AvatarMotionMode::Hover,
                 true,
                 None,
                 is_dark,
@@ -4635,7 +4635,7 @@ pub fn render_openbot_bot_settings_root(
             AvatarMood::Idle,
             None,
             false,
-            crate::components::bloub_avatar::AvatarMotionMode::Always,
+            crate::components::bloub_avatar::AvatarMotionMode::Hover,
             true,
             None,
             is_dark,

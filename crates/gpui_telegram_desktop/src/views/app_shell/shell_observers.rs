@@ -292,20 +292,35 @@ impl AppShell {
 
     fn spawn_idle_auto_lock_observer(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
+            let mut next_delay = std::time::Duration::from_secs(15);
             loop {
-                app.background_executor()
-                    .timer(std::time::Duration::from_secs(5))
-                    .await;
-                let keep = weak_shell
+                app.background_executor().timer(next_delay).await;
+                let delay_opt = weak_shell
                     .update(app, |shell, cx| {
+                        if !shell.is_authenticated
+                            || shell.overlays.is_passcode_locked
+                            || !shell.has_local_passcode_configured()
+                            || shell.preferences.auto_lock_seconds == 0
+                        {
+                            return std::time::Duration::from_secs(60);
+                        }
                         let elapsed = shell.overlays.last_user_activity.elapsed().as_secs();
-                        let _ = shell.check_idle_auto_lock(elapsed, cx);
-                        true
+                        let locked = shell.check_idle_auto_lock(elapsed, cx);
+                        if locked {
+                            std::time::Duration::from_secs(60)
+                        } else {
+                            let remaining = shell
+                                .preferences
+                                .auto_lock_seconds
+                                .saturating_sub(elapsed);
+                            std::time::Duration::from_secs(remaining.clamp(5, 60))
+                        }
                     })
-                    .unwrap_or(false);
-                if !keep {
+                    .ok();
+                let Some(delay) = delay_opt else {
                     break;
-                }
+                };
+                next_delay = delay;
             }
         })
         .detach();
@@ -313,16 +328,36 @@ impl AppShell {
 
     fn spawn_ttl_purge_observer(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
+            let mut next_delay = std::time::Duration::from_secs(10);
             loop {
-                app.background_executor()
-                    .timer(std::time::Duration::from_secs(2))
-                    .await;
-                let keep = weak_shell
+                app.background_executor().timer(next_delay).await;
+                let delay_opt = weak_shell
                     .update(app, |shell, cx| {
                         if !shell.is_authenticated {
-                            return true;
+                            return std::time::Duration::from_secs(30);
                         }
                         let now_ms = chrono::Utc::now().timestamp_millis();
+                        let earliest_store = shell.client.local_store.earliest_ttl_expiry_ms();
+                        let earliest_stage = shell
+                            .stage
+                            .read(cx)
+                            .message_expirations
+                            .values()
+                            .copied()
+                            .min();
+                        let earliest = match (earliest_store, earliest_stage) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (Some(a), None) | (None, Some(a)) => Some(a),
+                            (None, None) => None,
+                        };
+                        let Some(earliest_ms) = earliest else {
+                            return std::time::Duration::from_secs(30);
+                        };
+                        if earliest_ms > now_ms {
+                            let wait_ms = ((earliest_ms - now_ms) as u64).clamp(1_000, 30_000);
+                            return std::time::Duration::from_millis(wait_ms);
+                        }
+
                         let purged_store = shell.client.local_store.purge_expired_messages(now_ms);
                         let mut purged_stage_count = 0usize;
                         shell.stage.update(cx, |st, st_cx| {
@@ -351,12 +386,33 @@ impl AppShell {
                         if !purged_store.is_empty() || purged_stage_count > 0 {
                             cx.notify();
                         }
-                        true
+
+                        let next_store = shell.client.local_store.earliest_ttl_expiry_ms();
+                        let next_stage = shell
+                            .stage
+                            .read(cx)
+                            .message_expirations
+                            .values()
+                            .copied()
+                            .min();
+                        let next_earliest = match (next_store, next_stage) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (Some(a), None) | (None, Some(a)) => Some(a),
+                            (None, None) => None,
+                        };
+                        match next_earliest {
+                            None => std::time::Duration::from_secs(30),
+                            Some(exp_ms) => {
+                                let wait_ms = exp_ms.saturating_sub(now_ms).clamp(1_000, 30_000) as u64;
+                                std::time::Duration::from_millis(wait_ms)
+                            }
+                        }
                     })
-                    .unwrap_or(false);
-                if !keep {
+                    .ok();
+                let Some(delay) = delay_opt else {
                     break;
-                }
+                };
+                next_delay = delay;
             }
         })
         .detach();

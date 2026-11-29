@@ -1,5 +1,60 @@
 [
   {
+    "version": "2.0.15",
+    "date": "2026-11-28",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.15",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "1:1 对齐 OpenBot 工作流画布（Workflows Studio）。新增 25 枚 Lucide 矢量图标、顶部凹角工作流标签页（支持关闭其他/右侧标签）、5 套开箱即用工作流模板与空白画布、未命名工作流默认值、框选与多节点同步拖拽、子图复制粘贴（保留内部连线）、节点步骤名行内编辑与可点击小地图平移。",
+            "全链路严格多账号隔离（账号隔离）。服务端、客户端、凭证保险库与桌面端均按 (server_url, user_id) 独立沙箱存储，支持「添加账号」与多账号一键切换，且每个账号拥有独立的 WKWebView 浏览器/小程序 Cookie 隔间与系统钥匙串条目。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "旧版根目录缓存升级为按归属校验的安全迁移。仅当本地旧数据归属与当前登录账号完全一致时才自动迁入该账号沙箱，其他账号登录时绝不会继承或看到上一账号的聊天记录、工作流、应用锁密码或侧栏固定项。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复切换账号或登出重登后残留上一账号聊天缓存、媒体文件、WebSocket 帧、ACP 任务、MCP 服务、Hermes 记忆/看板与 Orca Bot 数据的问题。",
+            "修复社区工作区离线回退模式（force_local）在账号存储绑定时的状态保留，确保本地社区引导与端到端测试稳定通过。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "1:1 OpenBot Workflows Studio parity. Added 25 embedded Lucide workflow SVG icons, topbar concave workflow tabs (with Close Others / Close to Right), 5 starter templates plus blank canvas, marquee box-select and synchronized multi-node drag, subgraph copy/paste preserving internal edges, inline stepName editing, and click-to-pan minimap.",
+            "Strict end-to-end multi-account isolation across server, client, credential vault, and desktop. Each (server_url, user_id) lives in its own isolated storage sandbox with Add Account and instant Switch Account support, per-account WKWebView browser/Mini App cookie partitions, and scoped OS keyring vault entries."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Legacy root-level data now uses owner-verified migration: legacy files are only migrated when ownership matches the signed-in account, preventing any newly signed-in account from inheriting a previous account's chats, workflows, passcode lock, or sidebar pins."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed cross-account leakage of cached chats, disk media blobs, stale WebSocket frames, ACP tasks, MCP servers, Hermes Studio memory/kanban/skills, and Orca bots/IDE/webhooks when switching accounts or logging out.",
+            "Preserved Community offline force_local state across account storage binding so local community bootstrap and CI tests stay green."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.0.14",
     "date": "2026-11-28",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.14",

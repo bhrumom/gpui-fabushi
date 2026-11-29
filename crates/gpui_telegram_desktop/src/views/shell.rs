@@ -1078,6 +1078,13 @@ impl AppShell {
     }
 
     fn bind_account_storage_dir(&mut self, scope: &AccountScopeKey, cx: &mut Context<Self>) {
+        let prev_scope_was_none = self.active_account_scope.is_none();
+        let prev_force_local = self.client.community().is_force_local();
+        let keep_pinned_local_client = prev_force_local
+            && prev_scope_was_none
+            && self.client.local_store.owner_scope().is_some_and(|(srv, uid)| {
+                uid == scope.user_id && ClientConfig::server_urls_match(&srv, &scope.server_url)
+            });
         self.active_account_scope = Some(scope.clone());
         if !self.persist_account_stores {
             self.client
@@ -1086,6 +1093,12 @@ impl AppShell {
             return;
         }
         let layout = self.storage_layout();
+        if keep_pinned_local_client {
+            self.client
+                .local_store
+                .bind_account_scope(&scope.server_url, scope.user_id);
+            return;
+        }
         let account_dir = layout.prepare_account_dir(scope);
         let needs_reopen = self
             .client
@@ -1099,6 +1112,9 @@ impl AppShell {
                 TelegramClient::open_with_dir(cfg.clone(), &account_dir)
                     .unwrap_or_else(|_| TelegramClient::new(cfg)),
             );
+            if prev_force_local {
+                next_client.community().set_force_local(true);
+            }
             next_client
                 .ws_transport
                 .set_max_reconnect_attempts(next_client.config.max_reconnect_attempts);

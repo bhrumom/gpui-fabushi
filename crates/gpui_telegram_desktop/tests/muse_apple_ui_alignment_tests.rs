@@ -710,6 +710,9 @@ fn dispatch_muse_headless_target(target: &str) -> ! {
                         "test_v2024_app_shell_profile_flight_hover_edit_modal_and_optimistic_sync_e2e" => {
                             body_v2024_app_shell_profile_flight_e2e(cx);
                         }
+                        "test_v2027_headless_reply_button_composer_flow_and_beside_actions_e2e" => {
+                            body_v2027_headless_reply_and_beside_actions_e2e(cx);
+                        }
                         other => panic!("unknown muse headless target: {other}"),
                     }
                 }));
@@ -1279,5 +1282,312 @@ fn body_v2024_app_shell_profile_flight_e2e(cx: &mut App) {
     );
     assert!(!stage_ent.read(cx).profile_avatar_transition_hidden);
 }
+
+#[test]
+fn test_v2027_beside_message_actions_layout_and_openbot_typography() {
+    use gpui_telegram_desktop::app::preferences::{AppPreferences, OPENBOT_DEFAULT_FONT_SIZE_PX};
+    use gpui_telegram_desktop::views::stage::stage_bubble::{
+        BubbleGroupLayout, OPENBOT_BESIDE_ACTIONS_RESERVE_PX, compute_openbot_bubble_layout,
+    };
+
+    assert_eq!(OPENBOT_DEFAULT_FONT_SIZE_PX, 15);
+    assert_eq!(AppPreferences::default().appearance.font_size, 15);
+    assert!(AppPreferences::default().appearance.openbot_typography_migrated);
+    assert_eq!(TdesktopThemePalette::default().font_size_px, 15);
+    assert!(OPENBOT_BESIDE_ACTIONS_RESERVE_PX >= 88.0);
+
+    let ob_dark = TdesktopThemePalette::build_openbot(TdesktopThemeMode::Night, 0, 15, 16);
+    let ob_light = TdesktopThemePalette::build_openbot(TdesktopThemeMode::Day, 0, 15, 16);
+    let classic = TdesktopThemePalette::build(TdesktopThemeMode::Classic, 0, 15, 16);
+    let grp = BubbleGroupLayout {
+        attached_to_prev: false,
+        attached_to_next: false,
+        show_sender_name: false,
+        show_bottom_avatar: true,
+        show_tail: false,
+        reserve_avatar_column: false,
+    };
+    let incoming = sample_text_msg(101, false, "测试消息");
+    let outgoing = sample_text_msg(102, true, "收到");
+    assert!(compute_openbot_bubble_layout(&incoming, grp, true, false, &ob_dark, "zh-CN").actions_beside);
+    assert!(compute_openbot_bubble_layout(&outgoing, grp, true, false, &ob_light, "zh-CN").actions_beside);
+    assert!(!compute_openbot_bubble_layout(&incoming, grp, true, false, &classic, "zh-CN").actions_beside);
+
+    // Legacy untouched font_size=13 JSON migrates automatically to OpenBot 15px,
+    // while custom user sizes (e.g., 17px) and post-migration explicit 13px stay untouched.
+    let tmp = TempDir::new().expect("prefs temp dir");
+    let legacy_json = r#"{
+        "theme_mode": "dark",
+        "notifications": {
+            "enabled": true, "sound_enabled": true, "private_chats": true,
+            "groups": true, "channels": false, "flash_taskbar": true,
+            "badge_count_messages": true, "include_muted_in_badge": false
+        },
+        "auto_download": { "photos": true, "videos": true, "files": false, "max_file_size_mb": 10 },
+        "appearance": {
+            "theme_mode": "dark", "chat_preset": "Day", "font_size": 13,
+            "animations_enabled": true, "send_on_enter": true,
+            "suggest_stickers_by_emoji": true, "loop_animated_stickers": true,
+            "blur_wallpaper": false
+        },
+        "localization": { "language_code": "zh-CN" },
+        "interface_scale_pct": 100,
+        "power_saving_enabled": false
+    }"#;
+    std::fs::write(tmp.path().join("preferences.json"), legacy_json).unwrap();
+    let migrated = AppPreferences::load_from_dir(tmp.path()).expect("load legacy prefs");
+    assert_eq!(migrated.appearance.font_size, 15);
+    assert!(migrated.appearance.openbot_typography_migrated);
+
+    let custom_json = legacy_json.replace("\"font_size\": 13", "\"font_size\": 17");
+    std::fs::write(tmp.path().join("preferences.json"), custom_json).unwrap();
+    let custom = AppPreferences::load_from_dir(tmp.path()).expect("load custom prefs");
+    assert_eq!(custom.appearance.font_size, 17);
+    assert!(custom.appearance.openbot_typography_migrated);
+
+    let mut explicit_small = AppPreferences::default();
+    explicit_small.appearance.font_size = 13;
+    explicit_small.save_to_dir(tmp.path()).unwrap();
+    let reloaded = AppPreferences::load_from_dir(tmp.path()).expect("reload explicit 13");
+    assert_eq!(reloaded.appearance.font_size, 13);
+    assert!(reloaded.appearance.openbot_typography_migrated);
+}
+
+#[test]
+fn test_v2027_composer_multiline_wrap_scroll_navigation_and_highlights() {
+    use gpui_telegram_desktop::views::composer::composer_ui::build_composer_text_highlights;
+
+    let mut composer = CanonicalComposer::new();
+    composer.measured_editor_width.set(360.0);
+
+    // Long Chinese + URL paragraph wraps to multiple visual lines and activates OpenBot scroll
+    let long_input = "晨间简报 | 11月28日，过去一天重点报道\n\n\
+        1. 英伟达据报暂停向东南亚四国交付 AI 服务器，新出口合规要求令区域算力项目承压。[TNGlobal](https://technode.global/2026/11/27/nvidia-said-to-halt-server-shipments-to-four-se-asian-countries-amid-tighter-us-export-controls-report/)\n\
+        2. 智谱与月之暗面模型开发面临算力和蒸馏限制，旗舰模型发布节奏可能放缓。\n\
+        3. 铠侠与英伟达测试用 SSD 扩展 GPU 可访问的数据容量，探索缓解 AI 内存瓶颈。";
+    composer.set_text(long_input);
+    assert!(
+        composer.estimate_wrapped_visual_lines() >= 7,
+        "expected >= 7 wrapped visual lines for long Chinese+URL text, got {}",
+        composer.estimate_wrapped_visual_lines()
+    );
+    assert!(
+        composer.is_openbot_editor_scrollable(),
+        "long multi-line input must activate OpenBot 136px vertical scrolling"
+    );
+
+    // Multiline up/down & click byte positioning across UTF-8/CJK lines
+    composer.set_text("第一行内容\n第二行测试\n第三行");
+    assert_eq!(composer.ime_machine.cursor_index, composer.text().len());
+    composer.editor.move_up(&mut composer.ime_machine, false);
+    assert_eq!(
+        &composer.text()[..composer.ime_machine.cursor_index],
+        "第一行内容\n第二行"
+    );
+    composer.editor.move_up(&mut composer.ime_machine, false);
+    assert_eq!(
+        &composer.text()[..composer.ime_machine.cursor_index],
+        "第一行"
+    );
+    composer.editor.move_down(&mut composer.ime_machine, false);
+    assert_eq!(
+        &composer.text()[..composer.ime_machine.cursor_index],
+        "第一行内容\n第二行"
+    );
+    let click_target = "第一行".len();
+    composer
+        .editor
+        .set_cursor_byte(&mut composer.ime_machine, click_target, false);
+    assert_eq!(composer.ime_machine.cursor_index, click_target);
+
+    // Non-overlapping highlight merging across inline chips + IME preedit + selection
+    let pal = TdesktopThemePalette::build_openbot(TdesktopThemeMode::Night, 0, 15, 16);
+    let before = "Hello @[Alice](agent:1) ";
+    let preedit = "nihao";
+    let after = " $skill:weather end";
+    let display = format!("{before}{preedit}{after}");
+    let highlights = build_composer_text_highlights(
+        &display,
+        before.len(),
+        preedit.len(),
+        Some((4, before.len() + 8)),
+        true,
+        &pal,
+    );
+    assert!(!highlights.is_empty());
+    for (range, _) in &highlights {
+        assert!(range.start < range.end);
+        assert!(display.is_char_boundary(range.start));
+        assert!(display.is_char_boundary(range.end));
+    }
+    for pair in highlights.windows(2) {
+        assert!(pair[0].0.end <= pair[1].0.start);
+    }
+
+    // Clear resets sticky expansion and measured height
+    composer.wrapped_expanded_sticky = true;
+    composer.measured_editor_height.set(160.0);
+    composer.clear();
+    assert!(!composer.wrapped_expanded_sticky);
+    assert_eq!(composer.measured_editor_height.get(), 0.0);
+    assert_eq!(composer.estimate_wrapped_visual_lines(), 1);
+    assert!(!composer.is_openbot_editor_scrollable());
+}
+
+#[test]
+fn test_v2027_headless_reply_button_composer_flow_and_beside_actions_e2e() {
+    run_muse_headless_subprocess(
+        "test_v2027_headless_reply_button_composer_flow_and_beside_actions_e2e",
+    );
+}
+
+fn body_v2027_headless_reply_and_beside_actions_e2e(cx: &mut App) {
+    use gpui_telegram_desktop::views::stage::stage_bubble::BubbleUiAction;
+    use gpui_telegram_desktop::views::stage::stage_context_menu::ContextMenuAction;
+
+    let mut cfg = ClientConfig::default();
+    cfg.server_url = "http://127.0.0.1:9".to_string();
+    let client = Arc::new(TelegramClient::new(cfg));
+    let _rt = client.runtime().enter();
+
+    let shell: Entity<AppShell> = cx.new(|cx| {
+        let mut s = AppShell::new_with_client(client.clone(), cx);
+        s.is_authenticated = true;
+        s
+    });
+
+    let stage_ent = shell.read(cx).stage.clone();
+    let composer_ent = shell.read(cx).composer.clone();
+
+    shell.update(cx, |s, scx| {
+        s.sidebar.update(scx, |sb, sbcx| {
+            sb.append_plush_bot_dialog(777, "Muse", "muse-bot", "circle", "#7C3AED");
+            sb.active_chat_id = Some(777);
+            sbcx.notify();
+        });
+        s.stage.update(scx, |st, stcx| {
+            st.set_chat(777, "Muse", "online", "MU", 0x7C3AED);
+            st.lang_id = "zh-CN".to_string();
+            st.is_bot_chat = true;
+            st.add_message(MessageItemModel {
+                id: 5001,
+                sender_id: 777,
+                sender_name: "Muse".to_string(),
+                avatar_initials: "MU".to_string(),
+                avatar_color: 0x7C3AED,
+                direction: MessageDirection::Incoming,
+                timestamp: "21:08".to_string(),
+                delivery_status: DeliveryStatus::Read,
+                reply_to: None,
+                reactions: vec![],
+                content: MessageContent::Text {
+                    text: "第一行摘要内容\n第二行详细补充".to_string(),
+                    is_edited: false,
+                },
+                bot_keyboard: None,
+                is_pinned: false,
+            });
+            stcx.notify();
+        });
+        s.composer.update(scx, |c, ccx| {
+            c.is_input_focused = false;
+            ccx.notify();
+        });
+    });
+
+    // 1. Clicking Reply button on message 5001 notifies stage, and AppShell's live observer
+    // immediately drains stage.pending_reply into composer.replying_to and focuses the composer.
+    stage_ent.update(cx, |st, stcx| {
+        st.handle_bubble_action(
+            BubbleUiAction::Context(ContextMenuAction::Reply(5001)),
+            stcx,
+        );
+    });
+    assert!(
+        stage_ent.read(cx).pending_reply.is_none(),
+        "AppShell's live observer must drain stage.pending_reply into composer immediately"
+    );
+    let replying = composer_ent
+        .read(cx)
+        .replying_to
+        .clone()
+        .expect("composer.replying_to must be populated after clicking Reply");
+    assert_eq!(replying.0, 5001);
+    assert_eq!(replying.1, "Muse");
+    assert_eq!(replying.2, "第一行摘要内容");
+    assert!(
+        composer_ent.read(cx).is_input_focused,
+        "clicking Reply must immediately focus the composer input"
+    );
+
+    // 2. Opening More context menu keeps hover actions visible on that row.
+    stage_ent.update(cx, |st, stcx| {
+        st.handle_bubble_action(
+            BubbleUiAction::OpenContextMenu(5001, gpui::point(gpui::px(220.0), gpui::px(180.0))),
+            stcx,
+        );
+    });
+    assert!(
+        stage_ent.read(cx).is_message_row_hovered(5001),
+        "opening More menu must keep beside action row visible"
+    );
+
+    // 3. First Escape dismisses the open context menu; second Escape cancels the active reply banner.
+    shell.update(cx, |s, scx| {
+        assert!(s.handle_non_char_key("escape", false, scx));
+    });
+    assert!(
+        stage_ent.read(cx).active_context_menu.is_none(),
+        "first Escape must close the open context menu"
+    );
+    assert!(
+        composer_ent.read(cx).replying_to.is_some(),
+        "closing the context menu must preserve active reply banner"
+    );
+    shell.update(cx, |s, scx| {
+        assert!(s.handle_non_char_key("escape", false, scx));
+    });
+    assert!(
+        composer_ent.read(cx).replying_to.is_none(),
+        "second Escape must cancel active reply banner"
+    );
+
+    // 4. Re-clicking Reply and sending attaches reply_to to the outgoing message and clears replying_to.
+    stage_ent.update(cx, |st, stcx| {
+        st.handle_bubble_action(
+            BubbleUiAction::Context(ContextMenuAction::Reply(5001)),
+            stcx,
+        );
+    });
+    shell.update(cx, |s, scx| {
+        s.session_sync.session_token = Some("test-session-token".to_string());
+        s.session_sync.user_id = Some(42);
+        s.handle_stage_pending_actions(scx);
+        s.composer.update(scx, |c, ccx| {
+            c.set_text("好的，继续处理");
+            c.submit_primary();
+            ccx.notify();
+        });
+        s.handle_composer_pending_actions(scx);
+    });
+    assert!(
+        composer_ent.read(cx).replying_to.is_none(),
+        "sending must clear composer.replying_to"
+    );
+    let sent_msg = stage_ent
+        .read(cx)
+        .messages
+        .last()
+        .cloned()
+        .expect("optimistic outgoing reply message must be added to stage");
+    assert_eq!(sent_msg.direction, MessageDirection::Outgoing);
+    let attached_reply = sent_msg
+        .reply_to
+        .expect("outgoing message must carry reply_to reference");
+    assert_eq!(attached_reply.message_id, 5001);
+    assert_eq!(attached_reply.sender_name, "Muse");
+    assert_eq!(attached_reply.snippet, "第一行摘要内容");
+}
+
 
 

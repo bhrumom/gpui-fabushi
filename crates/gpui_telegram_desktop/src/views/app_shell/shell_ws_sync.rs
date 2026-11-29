@@ -297,7 +297,24 @@ impl AppShell {
                 || peer_name.contains("Bot"));
 
         if let Some(target) = fabushi_target.filter(|_| run_local_fabushi) {
-            self.spawn_local_fabushi_turn(active_chat_id, target, None, text, cx);
+            let bot_prompt = if let Some(ref r) = reply_ref {
+                let snippet = r.snippet.trim();
+                let sender = r.sender_name.trim();
+                if !snippet.is_empty() {
+                    format!(
+                        "[Replying to {} (message #{}): \"{}\"]\n{}",
+                        if sender.is_empty() { "message" } else { sender },
+                        r.message_id,
+                        snippet,
+                        text
+                    )
+                } else {
+                    text.clone()
+                }
+            } else {
+                text.clone()
+            };
+            self.spawn_local_fabushi_turn(active_chat_id, target, None, bot_prompt, cx);
         } else if run_local_group {
             self.dispatch_local_group_turn(
                 active_chat_id,

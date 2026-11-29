@@ -2177,7 +2177,7 @@ impl AppShell {
         let (
             (call_v, call_vid),
             (media_single, open_url_req, media_gal, iv_url),
-            (edit_req, fwd_ids, del_ids, pin_req, tr_id, poll_vote, react_reqs),
+            (reply_req, edit_req, fwd_ids, del_ids, pin_req, tr_id, poll_vote, react_reqs),
             (voice_play, dl_req, drops, open_prof),
             (clear_hist, export_chat, toggle_mute, change_wallpaper, toggle_pin_chat, set_ttl_secs, toggle_block_peer, delete_or_leave_chat),
             (bot_act, bot_btn_act),
@@ -2186,6 +2186,7 @@ impl AppShell {
                 (mem::take(&mut st.pending_call_request), mem::take(&mut st.pending_video_call)),
                 (st.pending_media_url.take(), st.pending_open_url.take(), st.pending_media_viewer.take(), st.pending_iv_url.take()),
                 (
+                    st.pending_reply.take(),
                     st.pending_edit_message.take(), st.pending_forward_message_ids.take(),
                     st.pending_delete_message_ids.take(), st.pending_pin_toggle.take(),
                     st.pending_translate_message_id.take(), st.pending_poll_vote.take(),
@@ -2316,8 +2317,19 @@ impl AppShell {
                 self.reconcile_chat_scoped_toasts(cx);
             }
         }
+        if let Some(reply) = reply_req {
+            self.composer.update(cx, |c, ccx| {
+                c.begin_reply(reply.message_id, reply.sender_name, reply.snippet);
+                ccx.notify();
+            });
+            self.set_composer_focused(true, cx);
+        }
         if let Some((mid, existing)) = edit_req {
-            self.composer.update(cx, |c, _| c.begin_edit(mid, existing));
+            self.composer.update(cx, |c, ccx| {
+                c.begin_edit(mid, existing);
+                ccx.notify();
+            });
+            self.set_composer_focused(true, cx);
         }
         if let Some(ids) = fwd_ids {
             let preview_snippet = format!("{} {}", ids.len(), tr_str(lang, "条消息", "messages"));

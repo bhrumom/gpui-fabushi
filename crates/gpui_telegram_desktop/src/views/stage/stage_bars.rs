@@ -3446,7 +3446,7 @@ pub fn render_muse_apple_stage_header<V: 'static>(
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
-                                        .text_size(px(12.5))
+                                        .text_size(px(13.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(ob.text_primary())
                                         .child(props.title.to_string()),
@@ -3470,7 +3470,7 @@ pub fn render_muse_apple_stage_header<V: 'static>(
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(10.5))
+                                                    .text_size(px(12.0))
                                                     .text_color(ob.text_muted())
                                                     .child(status_txt.to_string()),
                                             ),
@@ -3518,7 +3518,7 @@ pub fn render_muse_apple_stage_header<V: 'static>(
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .text_size(px(11.0))
+                                    .text_size(px(12.5))
                                     .text_color(ob.text_secondary())
                                     .child(format!(
                                         "{} · {}",

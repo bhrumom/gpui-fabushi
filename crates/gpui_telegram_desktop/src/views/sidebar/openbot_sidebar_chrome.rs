@@ -464,7 +464,7 @@ pub fn render_openbot_sidebar_search_row<V: 'static>(
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .text_size(px(13.5))
+                        .text_size(px(14.0))
                         .text_color(muted)
                         .child(tr_str(lang_id, "搜索", "Search")),
                 )

@@ -580,14 +580,14 @@ fn test_adversarial_boundary_font_size_clamping() {
     fs::write(&prefs_file, negative_font_json.as_bytes()).unwrap();
     assert!(AppPreferences::load_from_dir(base_dir).is_none());
     let recovered = AppPreferences::load(base_dir, &local_storage);
-    assert_eq!(recovered.appearance.font_size, 13);
+    assert_eq!(recovered.appearance.font_size, 15);
 
-    // Case 2: Floating point font size (14.5) in JSON fails serde -> falls back to default 13
+    // Case 2: Floating point font size (14.5) in JSON fails serde -> falls back to OpenBot default 15
     let float_font_json = negative_font_json.replace("-999", "14.5");
     fs::write(&prefs_file, float_font_json.as_bytes()).unwrap();
     assert!(AppPreferences::load_from_dir(base_dir).is_none());
     let recovered = AppPreferences::load(base_dir, &local_storage);
-    assert_eq!(recovered.appearance.font_size, 13);
+    assert_eq!(recovered.appearance.font_size, 15);
 }
 
 #[test]

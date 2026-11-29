@@ -59,6 +59,7 @@ pub const OPENBOT_BUBBLE_RADIUS_GROUPED_PX: f32 = 6.0;
 pub const OPENBOT_ERROR_PRE_MAX_HEIGHT_PX: f32 = 160.0;
 pub const OPENBOT_REPLY_QUOTE_BORDER_PX: f32 = 2.0;
 pub const OPENBOT_REPLY_QUOTE_MAX_HEIGHT_PX: f32 = 60.0;
+pub const OPENBOT_BESIDE_ACTIONS_RESERVE_PX: f32 = 96.0;
 
 /// Single-source-of-truth error drawer button label (`"Show error"` / `"Hide error"`).
 pub fn openbot_error_drawer_btn_label(expanded: bool, lang_id: &str) -> &'static str {
@@ -80,6 +81,7 @@ pub struct OpenBotBubbleLayoutSnapshot {
     pub uses_legacy_blue: bool,
     pub radius_outer_px: f32,
     pub radius_grouped_px: f32,
+    pub actions_beside: bool,
     pub actions_opacity_rest: f32,
     pub time_opacity_rest: f32,
     pub actions_opacity_hover: f32,
@@ -143,6 +145,7 @@ pub fn compute_openbot_bubble_layout(
         uses_legacy_blue,
         radius_outer_px: OPENBOT_BUBBLE_RADIUS_OUTER_PX,
         radius_grouped_px: OPENBOT_BUBBLE_RADIUS_GROUPED_PX,
+        actions_beside: palette.is_apple_style(),
         actions_opacity_rest: 0.0,
         time_opacity_rest: 0.0,
         actions_opacity_hover: 1.0,
@@ -485,8 +488,14 @@ fn compute_definite_bubble_width(
         needed_w = needed_w.max(fwd_w);
     }
     if let Some(reply) = &msg.reply_to {
-        let reply_w = measure_single_line_width_px(&reply.sender_name, 11.5, FontWeight::BOLD, window)
-            .max(measure_single_line_width_px(&reply.snippet, 11.5, FontWeight::NORMAL, window))
+        let reply_font = if is_apple { 13.0 } else { 11.5 };
+        let reply_w = measure_single_line_width_px(
+            &reply.sender_name,
+            reply_font,
+            if is_apple { FontWeight::SEMIBOLD } else { FontWeight::BOLD },
+            window,
+        )
+            .max(measure_single_line_width_px(&reply.snippet, reply_font, FontWeight::NORMAL, window))
             + 20.0
             + horiz_pad;
         needed_w = needed_w.max(reply_w);
@@ -527,7 +536,11 @@ fn compute_definite_bubble_width(
         let explicit_entities = meta.map(|m| m.entities.as_slice()).unwrap_or(&[]);
         let blocks = parse_rich_blocks(text, explicit_entities);
         let font_px = palette.scaled_px(palette.font_size_px as f32);
-        let q_font = palette.scaled_px((palette.font_size_px as f32 - 0.5).max(12.0));
+        let q_font = if is_apple {
+            font_px
+        } else {
+            palette.scaled_px((palette.font_size_px as f32 - 0.5).max(12.0))
+        };
 
         for block in blocks {
             match block {
@@ -546,17 +559,26 @@ fn compute_definite_bubble_width(
                     needed_w = needed_w.max(line_w);
                 }
                 RichBlock::Heading { level, segments } => {
-                    let scale = match level {
-                        1 => 1.24,
-                        2 => 1.16,
-                        3 => 1.09,
-                        _ => 1.03,
+                    let (h_px, h_weight) = if is_apple {
+                        let px_val = match level {
+                            1 => (font_px + 3.0).round(),
+                            2 => (font_px + 1.0).round(),
+                            _ => font_px,
+                        };
+                        (px_val, FontWeight::SEMIBOLD)
+                    } else {
+                        let scale = match level {
+                            1 => 1.24,
+                            2 => 1.16,
+                            3 => 1.09,
+                            _ => 1.03,
+                        };
+                        ((font_px * scale).round(), FontWeight::BOLD)
                     };
-                    let h_px = (font_px * scale).round();
                     let line_w = measure_rich_line_width_px(
                         &segments,
                         h_px,
-                        FontWeight::BOLD,
+                        h_weight,
                         revealed_spoilers,
                         msg.id,
                         window,
@@ -806,7 +828,7 @@ pub fn render_message_row_openbot<V: 'static>(
                         .gap(px(6.0))
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(13.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(ob.text_muted())
                                 .child(text.clone()),
@@ -816,7 +838,7 @@ pub fn render_message_row_openbot<V: 'static>(
                             el.child(
                                 div()
                                     .id(SharedString::from(format!("svc-agent-pill-{}", msg_id)))
-                                    .h(px(22.0))
+                                    .h(px(24.0))
                                     .px(px(7.0))
                                     .rounded_full()
                                     .bg(ob.bg_surface())
@@ -864,7 +886,7 @@ pub fn render_message_row_openbot<V: 'static>(
                                     })
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(px(13.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(ob.text_primary())
                                             .child(sender_name),
@@ -1038,18 +1060,24 @@ pub fn render_message_row_openbot<V: 'static>(
         stage_w
     };
     let avail_w = (stream_container_w - 32.0 - avatar_skip - sel_skip).max(eff_min_w);
+    let beside_reserve = if is_apple && !has_any_selection {
+        OPENBOT_BESIDE_ACTIONS_RESERVE_PX
+    } else {
+        0.0
+    };
+    let beside_avail_w = (avail_w - beside_reserve).max(eff_min_w);
     let eff_max_w = if is_apple {
         if extra.is_direct_human {
-            (avail_w * 0.78).min(560.0).max(eff_min_w)
+            (avail_w * 0.78).min(560.0).min(beside_avail_w).max(eff_min_w)
         } else if is_outgoing {
-            (avail_w * 0.92)
-                .min((avail_w * 0.50).max(420.0))
-                .min(800.0)
+            (avail_w * 0.72)
+                .min(640.0)
+                .min(beside_avail_w)
                 .max(eff_min_w)
         } else {
-            avail_w
-                .min((avail_w * 0.70).max(720.0))
-                .min(1200.0)
+            (avail_w * 0.80)
+                .min(720.0)
+                .min(beside_avail_w)
                 .max(eff_min_w)
         }
     } else {
@@ -1239,7 +1267,7 @@ pub fn render_message_row_openbot<V: 'static>(
                 }))
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(if is_apple { 13.0 } else { 11.5 }))
                         .font_weight(if is_apple { FontWeight::SEMIBOLD } else { FontWeight::BOLD })
                         .text_color(rgb(reply_sender_fg))
                         .truncate()
@@ -1247,7 +1275,7 @@ pub fn render_message_row_openbot<V: 'static>(
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(if is_apple { 13.0 } else { 11.5 }))
                         .text_color(rgb(reply_snippet_fg))
                         .truncate()
                         .child(reply.snippet.clone()),
@@ -1351,12 +1379,12 @@ pub fn render_message_row_openbot<V: 'static>(
                                 act_rx(this, BubbleUiAction::ToggleReaction(msg_id, em.clone()), cx);
                             }),
                         )
-                        .text_size(px(12.5))
+                        .text_size(px(14.0))
                         .child(pill.id.display_label())
                         .when(show_count, |el| {
                             el.child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(count_fg))
                                     .child(format!("{}", pill.count)),
@@ -1455,7 +1483,8 @@ pub fn render_message_row_openbot<V: 'static>(
     // outgoing, strictly within `stack`'s `56px` side margin and `[0, H]` row height) so diagonal
     // cursor movement from the upper/middle part of multi-line messages toward `CornerButton` never
     // drops hover (`history_view_reactions_button.cpp`).
-    if !has_any_selection {
+    // Skipped in Apple/OpenBot mode where actions sit directly beside the bubble in `#message-shell`.
+    if !has_any_selection && !is_apple {
         let act_gutter = on_action.clone();
         bubble = bubble.child(
             div()
@@ -1526,10 +1555,14 @@ pub fn render_message_row_openbot<V: 'static>(
                 .when(definite_w.is_none(), |b| b.min_w(px(0.0)).max_w(px(eff_max_w)))
         })
         .when(is_apple, |el| {
-            el.min_w(px(0.0)).max_w(px(eff_max_w))
+            el.min_w(px(0.0)).max_w(px(avail_w))
         })
-        .when(is_outgoing, |el| el.items_end().ml(px(if is_apple { 28.0 } else { 56.0 })))
-        .when(!is_outgoing, |el| el.items_start().mr(px(if is_apple { 28.0 } else { 56.0 })))
+        .when(is_outgoing, |el| {
+            el.items_end().when(!is_apple, |e| e.ml(px(56.0)))
+        })
+        .when(!is_outgoing, |el| {
+            el.items_start().when(!is_apple, |e| e.mr(px(56.0)))
+        })
         .when(!has_any_selection, |el| {
             el.on_hover(cx.listener(move |this, hovered, _, cx| {
                 act_stack_hover(this, BubbleUiAction::SetActionRowHover(msg_id, *hovered), cx);
@@ -1566,7 +1599,7 @@ pub fn render_message_row_openbot<V: 'static>(
                         .id(SharedString::from(format!("openbot-author-link-{}", msg_id)))
                         .cursor_pointer()
                         .hover(|s| s.underline())
-                        .text_size(px(12.0))
+                        .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(author_fg_hex))
                         .on_mouse_down(
@@ -1588,7 +1621,7 @@ pub fn render_message_row_openbot<V: 'static>(
                 .when(is_row_hovered && !msg.timestamp.is_empty(), |row| {
                     row.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(13.0))
                             .text_color(ob.text_dim())
                             .child(msg.timestamp.clone()),
                     )
@@ -1596,7 +1629,127 @@ pub fn render_message_row_openbot<V: 'static>(
         );
     }
 
-    stack = stack.child(bubble_element);
+    if is_apple {
+        let show_beside_actions = !has_any_selection && (is_row_hovered || show_hover_rx_overlay.is_some());
+        let beside_actions_el: Option<AnyElement> = if show_beside_actions {
+            let a_more = on_action.clone();
+            let hover_bg = ob.hover();
+            let icon_c = ob.text_muted();
+            let make_btn = |id_suffix: &str, icon: OpenBotStageIcon, icon_px: f32, act: BubbleUiAction| {
+                let cb = on_action.clone();
+                div()
+                    .id(SharedString::from(format!("msg-act-{}-{}", id_suffix, msg_id)))
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded(px(6.0))
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            cb(this, act.clone(), cx);
+                        }),
+                    )
+                    .child(openbot_stage_icon(icon, icon_px, icon_c))
+            };
+            let mut action_row = div()
+                .id(SharedString::from(format!("message-action-row-{}", msg_id)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .gap(px(2.0))
+                .when(!is_outgoing, |el| el.pl(px(6.0)))
+                .when(is_outgoing, |el| el.pr(px(6.0)));
+
+            if !msg.is_local_only() {
+                action_row = action_row
+                    .child(make_btn(
+                        "react",
+                        OpenBotStageIcon::Smile,
+                        16.0,
+                        BubbleUiAction::ToggleReactionPicker(msg_id),
+                    ))
+                    .child(make_btn(
+                        "reply",
+                        OpenBotStageIcon::Reply,
+                        16.0,
+                        BubbleUiAction::Context(ContextMenuAction::Reply(msg_id)),
+                    ))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("msg-act-more-{}", msg_id)))
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(6.0))
+                            .hover(move |s| s.bg(hover_bg))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    a_more(
+                                        this,
+                                        BubbleUiAction::OpenContextMenu(msg_id, ev.position),
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(openbot_stage_icon(
+                                OpenBotStageIcon::MoreHorizontal,
+                                16.0,
+                                icon_c,
+                            )),
+                    );
+            } else {
+                action_row = action_row
+                    .child(make_btn(
+                        "copy",
+                        OpenBotStageIcon::Copy,
+                        15.0,
+                        BubbleUiAction::CopyMessageText(msg_id),
+                    ))
+                    .child(make_btn(
+                        "reply",
+                        OpenBotStageIcon::Reply,
+                        16.0,
+                        BubbleUiAction::Context(ContextMenuAction::Reply(msg_id)),
+                    ));
+            }
+            Some(action_row.into_any_element())
+        } else {
+            None
+        };
+
+        let mut message_shell = div()
+            .id(SharedString::from(format!("message-shell-{}", msg_id)))
+            .flex()
+            .flex_row()
+            .items_center()
+            .when(is_outgoing, |el| el.justify_end())
+            .when(!is_outgoing, |el| el.justify_start());
+        if is_outgoing {
+            if let Some(actions) = beside_actions_el {
+                message_shell = message_shell.child(actions);
+            }
+            message_shell = message_shell.child(bubble_element);
+        } else {
+            message_shell = message_shell.child(bubble_element);
+            if let Some(actions) = beside_actions_el {
+                message_shell = message_shell.child(actions);
+            }
+        }
+        stack = stack.child(message_shell);
+    } else {
+        stack = stack.child(bubble_element);
+    }
 
     if let Some(kb) = &msg.bot_keyboard {
         let a_bot = on_action.clone();
@@ -1616,7 +1769,7 @@ pub fn render_message_row_openbot<V: 'static>(
                 .gap(px(6.0))
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(13.0))
                         .text_color(ob.danger())
                         .child(tr_str(lang_id, "发送失败", "Failed to send")),
                 )
@@ -1630,7 +1783,7 @@ pub fn render_message_row_openbot<V: 'static>(
                         .bg(ob.bg_control())
                         .border_1()
                         .border_color(ob.danger())
-                        .text_size(px(11.0))
+                        .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(ob.danger())
                         .on_mouse_down(
@@ -1647,161 +1800,68 @@ pub fn render_message_row_openbot<V: 'static>(
 
     if is_apple && !has_any_selection {
         let has_steps = !is_outgoing && !extra.turn_steps.is_empty();
-        let show_action_row = is_row_hovered
-            || show_hover_rx_overlay.is_some()
-            || extra.steps_expanded
-            || has_steps;
-        if show_action_row {
-            let show_icons = is_row_hovered || show_hover_rx_overlay.is_some();
-            let a_copy = on_action.clone();
-            let a_reply = on_action.clone();
-            let a_react = on_action.clone();
-            let a_pin = on_action.clone();
-            let a_more = on_action.clone();
+        if has_steps {
             let a_steps = on_action.clone();
             let hover_bg = ob.hover();
-            let icon_c = ob.text_muted();
-
-            let mut action_row = div()
-                .id(SharedString::from(format!("message-action-row-{}", msg_id)))
-                .pt(px(3.0))
-                .min_h(px(27.0))
-                .px(px(2.0))
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .when(is_outgoing, |el| el.justify_end())
-                .when(!is_outgoing, |el| el.justify_start());
-
-            if show_icons {
-                let make_btn = |id_suffix: &str, icon: OpenBotStageIcon, act: BubbleUiAction| {
-                    let cb = on_action.clone();
-                    div()
-                        .id(SharedString::from(format!("msg-act-{}-{}", id_suffix, msg_id)))
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .rounded(px(6.0))
-                        .hover(move |s| s.bg(hover_bg))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                cb(this, act.clone(), cx);
-                            }),
-                        )
-                        .child(openbot_stage_icon(icon, 13.0, icon_c))
-                };
-                let _ = (a_copy, a_reply, a_react, a_pin);
-                action_row = action_row
-                    .child(make_btn("copy", OpenBotStageIcon::Copy, BubbleUiAction::CopyMessageText(msg_id)))
-                    .child(make_btn("reply", OpenBotStageIcon::Reply, BubbleUiAction::Context(ContextMenuAction::Reply(msg_id))))
-                    .when(!msg.is_local_only(), |el| {
-                        el.child(make_btn("react", OpenBotStageIcon::Smile, BubbleUiAction::ToggleReactionPicker(msg_id)))
-                            .child(make_btn("pin", OpenBotStageIcon::Pin, BubbleUiAction::Context(ContextMenuAction::TogglePin(msg_id))))
+            let total_ms: u64 = extra
+                .turn_steps
+                .iter()
+                .filter_map(|s| s.duration_ms)
+                .sum();
+            let count = extra.turn_steps.len();
+            let steps_lbl = if total_ms >= 1000 {
+                format!(
+                    "{} {} · {}s",
+                    count,
+                    tr_str(lang_id, "步", "steps"),
+                    total_ms / 1000
+                )
+            } else {
+                format!("{} {}", count, tr_str(lang_id, "步", "steps"))
+            };
+            stack = stack.child(
+                div()
+                    .id(SharedString::from(format!("msg-steps-row-{}", msg_id)))
+                    .pt(px(3.0))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("msg-steps-toggle-{}", msg_id)))
+                            .h(px(24.0))
+                            .px(px(7.0))
+                            .rounded(px(6.0))
+                            .hover(move |s| s.bg(hover_bg))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a_steps(this, BubbleUiAction::ToggleAgentSteps(msg_id), cx);
+                                }),
+                            )
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("msg-act-more-{}", msg_id)))
-                                    .w(px(24.0))
-                                    .h(px(24.0))
-                                    .rounded(px(6.0))
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            a_more(this, BubbleUiAction::OpenContextMenu(msg_id, ev.position), cx);
-                                        }),
-                                    )
-                                    .child(openbot_stage_icon(OpenBotStageIcon::MoreHorizontal, 13.0, icon_c)),
+                                    .text_size(px(13.0))
+                                    .text_color(ob.text_muted())
+                                    .child(steps_lbl),
                             )
-                    });
-                if !msg.timestamp.is_empty() {
-                    let is_edited = matches!(msg.content, MessageContent::Text { is_edited: true, .. })
-                        || meta.and_then(|m| m.edit_date.as_ref()).is_some();
-                    let time_str = if is_edited {
-                        format!(
-                            "{} · {}",
-                            msg.timestamp,
-                            tr_str(lang_id, "已编辑", "Edited")
-                        )
-                    } else {
-                        msg.timestamp.clone()
-                    };
-                    action_row = action_row.child(
-                        div()
-                            .px(px(4.0))
-                            .text_size(px(12.5))
-                            .text_color(ob.text_dim())
-                            .whitespace_nowrap()
-                            .child(time_str),
-                    );
-                }
-            }
+                            .child(openbot_stage_icon(
+                                if extra.steps_expanded {
+                                    OpenBotStageIcon::ChevronDown
+                                } else {
+                                    OpenBotStageIcon::ChevronRight
+                                },
+                                12.0,
+                                ob.text_muted(),
+                            )),
+                    ),
+            );
 
-            if has_steps {
-                let total_ms: u64 = extra
-                    .turn_steps
-                    .iter()
-                    .filter_map(|s| s.duration_ms)
-                    .sum();
-                let count = extra.turn_steps.len();
-                let steps_lbl = if total_ms >= 1000 {
-                    format!(
-                        "{} {} · {}s",
-                        count,
-                        tr_str(lang_id, "步", "steps"),
-                        total_ms / 1000
-                    )
-                } else {
-                    format!("{} {}", count, tr_str(lang_id, "步", "steps"))
-                };
-                action_row = action_row.child(
-                    div()
-                        .id(SharedString::from(format!("msg-steps-toggle-{}", msg_id)))
-                        .h(px(24.0))
-                        .px(px(7.0))
-                        .rounded(px(6.0))
-                        .hover(move |s| s.bg(hover_bg))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                a_steps(this, BubbleUiAction::ToggleAgentSteps(msg_id), cx);
-                            }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(ob.text_muted())
-                                .child(steps_lbl),
-                        )
-                        .child(openbot_stage_icon(
-                            if extra.steps_expanded {
-                                OpenBotStageIcon::ChevronDown
-                            } else {
-                                OpenBotStageIcon::ChevronRight
-                            },
-                            12.0,
-                            ob.text_muted(),
-                        )),
-                );
-            }
-
-            stack = stack.child(action_row);
-
-            if has_steps && extra.steps_expanded {
+            if extra.steps_expanded {
                 stack = stack.child(render_openbot_agent_step_list(
                     msg_id,
                     extra.turn_steps,
@@ -1981,7 +2041,7 @@ pub fn render_message_row_openbot<V: 'static>(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(if is_apple { 11.5 } else { 12.0 }))
+                            .text_size(px(if is_apple { 12.0 } else { 12.0 }))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(0xFFFFFF))
                             .when(meta.and_then(|m| m.avatar_url.as_ref()).is_none(), |a| {
@@ -2070,9 +2130,9 @@ pub fn render_message_row_openbot<V: 'static>(
                         .justify_center()
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(13.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(palette.text_secondary))
+                                .text_color(ob.text_muted())
                                 .child(label.to_string()),
                         ),
                 )
@@ -2102,7 +2162,7 @@ pub fn render_message_row_openbot<V: 'static>(
                         .when(!is_apple, |el| el.bg(palette.service_pill_rgba()))
                         .flex()
                         .justify_center()
-                        .text_size(px(11.5))
+                        .text_size(px(if is_apple { 13.0 } else { 11.5 }))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.accent))
                         .child(crate::i18n::tr_key_or(lang_id, "lng_unread_bar", "Unread Messages")),

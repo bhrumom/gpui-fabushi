@@ -1370,7 +1370,7 @@ pub fn render_dialog_row_item_with_width<V: 'static>(
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .pr(px(2.0))
-                    .text_size(px(palette.scaled_px(14.5)))
+                    .text_size(px(palette.scaled_px(15.0)))
                     .line_height(px(palette.scaled_px(20.0)))
                     .font_weight(if is_selected || has_unread {
                         FontWeight::SEMIBOLD
@@ -1415,7 +1415,7 @@ pub fn render_dialog_row_item_with_width<V: 'static>(
                 el.child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(palette.scaled_px(12.5)))
+                        .text_size(px(palette.scaled_px(13.0)))
                         .line_height(px(palette.scaled_px(16.0)))
                         .text_color(time_fg)
                         .child(item.timestamp.clone()),
@@ -1424,7 +1424,7 @@ pub fn render_dialog_row_item_with_width<V: 'static>(
 
         // D6 bulletproof GPUI 0.2.2 CJK truncation: apply flex_1 + min_w(0) + overflow_hidden +
         // whitespace_nowrap + text_ellipsis DIRECTLY on flex children with NO non-flex w_full wrapper.
-        let preview_font = px(palette.scaled_px(13.5));
+        let preview_font = px(palette.scaled_px(14.0));
         let preview_lh = px(palette.scaled_px(18.0));
         let preview_slot: AnyElement = match preview_priority {
             DialogPreviewPriority::BlockedApproval(detail) => div()

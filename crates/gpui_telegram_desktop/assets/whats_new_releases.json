@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.0.27",
+    "date": "2026-11-29",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.27",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "消息悬浮操作按钮对齐 OpenBot 侧边布局（`actionsBeside`）：将原本位于气泡下方的操作栏移至消息气泡一侧垂直居中显示（收到的消息在气泡右侧、发出的消息在气泡左侧），展示精简的「表情回应 / 回复 / 更多」按钮，同时预留侧边空间避免窄窗裁切，悬停切换无垂直跳动。",
+            "多行自适应增高与纵向滚动输入框（对齐 OpenBot）：彻底重构消息输入框文本渲染为原生自动换行布局，修复长中文与长链接横向溢出边界的问题；输入超过一行后平滑扩展为多行卡片（最高 `136px`）并支持触控板/滚轮上下滚动、光标跟随滚动、点击定位光标及上下方向键跨行移动。",
+            "全面对齐 OpenBot 字体层级与阅读字号：将默认正文与输入框字号提升至 `15px`（行高 `22px`），统一标题（`18px` / `16px` / `15px`）、侧边栏列表（标题 `15px` / 预览 `14px` / 时间 `13px`）、搜索框（`14px`）、引用回复与时间分隔线（`13px`），并为未手动改过字号的旧版本配置自动平滑升级至 `15px`。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复点击消息「回复」按钮无反应的问题：补齐会话舞台 `pending_reply` 到输入框 `begin_reply` 的实时同步链路；点击回复后立即在输入框上方弹出 OpenBot 风格回复预览条并自动聚焦输入框，支持按 `Esc` 或点击 `×` 取消，发送时自动携带引用消息并将回复上下文注入本地助手对话。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "OpenBot-aligned beside message actions (`actionsBeside`): moved message hover actions from underneath the bubble to vertically centered beside the bubble (right side of incoming messages, left side of outgoing messages) with compact React / Reply / More controls, reserved horizontal clearance for narrow panes, and zero vertical layout shift on hover.",
+            "Auto-expanding & vertically scrollable multiline composer (OpenBot parity): replaced flex-wrap text slices with native GPUI line-wrapping `ComposerTextElement` to eliminate horizontal overflow on long CJK text and URLs; automatically expands into a multiline card (up to `136px` tall) with smooth wheel/trackpad vertical scrolling, automatic caret-tracking scroll, click-to-place cursor, and Up/Down multiline navigation.",
+            "Full OpenBot typography scale alignment: upgraded default body and composer font size to `15px` (`22px` line-height), aligned headings (`18px` / `16px` / `15px`), sidebar rows (`15px` title / `14px` preview / `13px` timestamp), search bar (`14px`), reply quotes & dividers (`13px`), with automatic one-time migration from legacy default `13px` to `15px` while preserving custom user sizes."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed unresponsive message Reply button: wired `ConversationStage::pending_reply` into `CanonicalComposer::begin_reply` with immediate composer focus, OpenBot-styled reply preview banner above the input (`Esc` or `×` to dismiss), `reply_to` + `quote_text` attachment on send, and quoted reply context injection for local Fabushi assistant turns."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.0.26",
     "date": "2026-11-29",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.0.26",

@@ -47,9 +47,9 @@ pub struct SettingsChatSections {
 
 impl SettingsChatSections {
     pub fn new() -> Self {
-        let palette = TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x3390ec, 14, 12);
+        let palette = TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x3390ec, 15, 12);
         Self {
-            font_size: 13,
+            font_size: crate::app::preferences::OPENBOT_DEFAULT_FONT_SIZE_PX,
             bubble_radius: 12,
             theme_preset: ChatThemePreset::Day,
             accent_color: 0x3390ec,

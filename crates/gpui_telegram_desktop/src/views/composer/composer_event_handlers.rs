@@ -815,6 +815,8 @@ impl CanonicalComposer {
         match ks.key.as_str() {
             "left" => self.editor.move_left(&mut self.ime_machine, shift, alt),
             "right" => self.editor.move_right(&mut self.ime_machine, shift, alt),
+            "up" => self.editor.move_up(&mut self.ime_machine, shift),
+            "down" => self.editor.move_down(&mut self.ime_machine, shift),
             "home" => self.editor.move_home(&mut self.ime_machine, shift),
             "end" => self.editor.move_end(&mut self.ime_machine, shift),
             "backspace" => {
@@ -942,6 +944,16 @@ impl CanonicalComposer {
             ComposerBarAction::FocusInput => {
                 self.is_input_focused = true;
                 self.editor.selector_search_focused = false;
+            }
+            ComposerBarAction::SetCursorByte { byte_idx, shift } => {
+                self.is_input_focused = true;
+                self.editor.selector_search_focused = false;
+                if self.ime_machine.is_composing() {
+                    self.ime_machine.on_ime_cancel();
+                }
+                self.editor
+                    .set_cursor_byte(&mut self.ime_machine, byte_idx, shift);
+                self.sync_autocomplete();
             }
             ComposerBarAction::SendOrSave => self.submit_primary(),
             ComposerBarAction::OpenSendOptions => {

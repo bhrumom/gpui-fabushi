@@ -16559,20 +16559,20 @@ impl R11Gate {
     const RELEASED: u8 = 3;
 
     fn arm(&self) {
-        assert_eq!(self.0.swap(Self::ARMED, Ordering::SeqCst), Self::IDLE);
+        assert_eq!(self.0.swap(Self::ARMED, std::sync::atomic::Ordering::SeqCst), Self::IDLE);
     }
 
     fn reached(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == Self::HELD
+        self.0.load(std::sync::atomic::Ordering::SeqCst) == Self::HELD
     }
 
     fn release(&self) {
-        assert_eq!(self.0.swap(Self::RELEASED, Ordering::SeqCst), Self::HELD);
+        assert_eq!(self.0.swap(Self::RELEASED, std::sync::atomic::Ordering::SeqCst), Self::HELD);
     }
 
     async fn hold_if_armed(&self) {
         if self.0.compare_exchange(
-            Self::ARMED, Self::HELD, Ordering::SeqCst, Ordering::SeqCst
+            Self::ARMED, Self::HELD, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst
         ).is_ok() {
             tokio::time::timeout(Duration::from_secs(12), async {
                 while self.reached() {

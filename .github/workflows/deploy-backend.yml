@@ -130,6 +130,7 @@ jobs:
         env:
           DEPLOY_PATH: ${{ secrets.BACKEND_DEPLOY_PATH }}
           SERVICE_NAME: ${{ secrets.BACKEND_SERVICE_NAME }}
+          FABUSHI_GITHUB_CLIENT_SECRET: ${{ secrets.FABUSHI_GITHUB_CLIENT_SECRET }}
         run: |
           set -euo pipefail
           REMOTE_DIR="${DEPLOY_PATH:-/opt/fabushi/gpui-server}"
@@ -168,6 +169,15 @@ jobs:
             target/release/fabushi_miniapp_server \
             target/release/publish_fabushi_miniapp \
             "${VM_NAME}:/tmp/"
+
+          rm -f /tmp/gpui_oauth_secrets.env
+          if [ -n "${FABUSHI_GITHUB_CLIENT_SECRET:-}" ]; then
+            umask 077
+            printf 'FABUSHI_GITHUB_CLIENT_SECRET=%s\n' "${FABUSHI_GITHUB_CLIENT_SECRET}" > /tmp/gpui_oauth_secrets.env
+            gcloud compute scp --project="${VM_PROJECT}" --zone="${VM_ZONE}" --quiet \
+              /tmp/gpui_oauth_secrets.env "${VM_NAME}:/tmp/gpui_oauth_secrets.env.upload"
+            rm -f /tmp/gpui_oauth_secrets.env
+          fi
 
           gcloud compute ssh --project="${VM_PROJECT}" --zone="${VM_ZONE}" --quiet "${VM_NAME}" --command "bash -s" <<EOF
           set -euo pipefail
@@ -214,6 +224,7 @@ jobs:
           load_file(target)
           for p in ("/opt/dacheng-ai/.env", "/opt/fabushi/.env", "/opt/fabushi/ai-backend/.env"):
               load_file(p, allowed_prefixes=llm_prefixes)
+          load_file("/tmp/gpui_oauth_secrets.env.upload", allowed_prefixes=llm_prefixes)
 
           defaults = {
               "MCP_PUBLIC_BASE_URL": "https://connect.ombhrum.com",
@@ -239,6 +250,7 @@ jobs:
               "MCP_CLIENT_METADATA_URL",
               "FABUSHI_GITHUB_CLIENT_ID",
               "FABUSHI_GITHUB_APP_SLUG",
+              "FABUSHI_GITHUB_CLIENT_SECRET",
               "SLACK_CLIENT_ID",
               "SLACK_CLIENT_SECRET",
               "DISCORD_CLIENT_ID",
@@ -249,6 +261,7 @@ jobs:
               state = "SET" if merged.get(check_key, "").strip() else "UNSET"
               print(f"[env-check] {check_key}={state}")
           PYEOF
+          rm -f /tmp/gpui_oauth_secrets.env.upload
 
           sudo chown -R ubuntu:ubuntu "${REMOTE_DIR}" /opt/fabushi/data /opt/fabushi/logs || true
           sudo systemctl daemon-reload
@@ -296,6 +309,7 @@ jobs:
           BACKEND_ENV: ${{ secrets.BACKEND_ENV_FILE }}
           AI_BACKEND_ENV: ${{ secrets.AI_BACKEND_ENV_FILE }}
           AI_BACKEND_SERVICE: ${{ secrets.AI_BACKEND_SERVICE_NAME }}
+          FABUSHI_GITHUB_CLIENT_SECRET: ${{ secrets.FABUSHI_GITHUB_CLIENT_SECRET }}
         run: |
           PORT_ARG="${SSH_PORT:-22}"
           REMOTE_DIR="${DEPLOY_PATH:-/opt/fabushi/gpui-server}"
@@ -316,7 +330,7 @@ jobs:
             target/release/publish_fabushi_miniapp \
             "${SSH_USER}@${SSH_HOST}:/tmp/"
 
-          rm -f /tmp/gpui_backend.env /tmp/gpui_ai_backend.env
+          rm -f /tmp/gpui_backend.env /tmp/gpui_ai_backend.env /tmp/gpui_oauth_secrets.env
           if [ -n "${BACKEND_ENV:-}" ]; then
             umask 077
             printf '%s\n' "$BACKEND_ENV" > /tmp/gpui_backend.env
@@ -329,7 +343,13 @@ jobs:
             scp -i ~/.ssh/deploy_key -P "${PORT_ARG}" -o StrictHostKeyChecking=no \
               /tmp/gpui_ai_backend.env "${SSH_USER}@${SSH_HOST}:/tmp/gpui_ai_backend.env.upload"
           fi
-          rm -f /tmp/gpui_backend.env /tmp/gpui_ai_backend.env
+          if [ -n "${FABUSHI_GITHUB_CLIENT_SECRET:-}" ]; then
+            umask 077
+            printf 'FABUSHI_GITHUB_CLIENT_SECRET=%s\n' "${FABUSHI_GITHUB_CLIENT_SECRET}" > /tmp/gpui_oauth_secrets.env
+            scp -i ~/.ssh/deploy_key -P "${PORT_ARG}" -o StrictHostKeyChecking=no \
+              /tmp/gpui_oauth_secrets.env "${SSH_USER}@${SSH_HOST}:/tmp/gpui_oauth_secrets.env.upload"
+          fi
+          rm -f /tmp/gpui_backend.env /tmp/gpui_ai_backend.env /tmp/gpui_oauth_secrets.env
 
           ssh -i ~/.ssh/deploy_key -p "${PORT_ARG}" -o StrictHostKeyChecking=no "${SSH_USER}@${SSH_HOST}" bash -s <<EOF
           set -euo pipefail
@@ -379,6 +399,7 @@ jobs:
               load_file(p, allowed_prefixes=llm_prefixes)
           load_file("/tmp/gpui_ai_backend.env.upload", allowed_prefixes=llm_prefixes)
           load_file("/tmp/gpui_backend.env.upload")
+          load_file("/tmp/gpui_oauth_secrets.env.upload", allowed_prefixes=llm_prefixes)
 
           defaults = {
               "MCP_PUBLIC_BASE_URL": "https://connect.ombhrum.com",
@@ -399,7 +420,7 @@ jobs:
               os.chmod(tmp, 0o600)
               os.replace(tmp, target)
           PYEOF
-          rm -f /tmp/gpui_backend.env.upload /tmp/gpui_ai_backend.env.upload
+          rm -f /tmp/gpui_backend.env.upload /tmp/gpui_ai_backend.env.upload /tmp/gpui_oauth_secrets.env.upload
 
           sudo chown -R ubuntu:ubuntu "${REMOTE_DIR}" /opt/fabushi/data /opt/fabushi/logs || true
           rm -rf /tmp/gpui-server-sync

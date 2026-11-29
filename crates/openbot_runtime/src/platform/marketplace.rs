@@ -897,6 +897,40 @@ impl MarketplaceService {
         Ok(Some(self.save_connected_app(rec)?))
     }
 
+    /// Synchronizes a locally persisted connected app record with fresh server-side probe or OAuth
+    /// state (including updated `account_label`, `metadata` such as refreshed GitHub repositories,
+    /// and discovered tools) so stale local metadata never shadows fresh server state.
+    pub fn sync_connection_state_from_server(
+        &self,
+        app_id: &str,
+        status: &str,
+        account_label: Option<&str>,
+        metadata: Option<&BTreeMap<String, String>>,
+        discovered_tools: Vec<McpDiscoveredTool>,
+        last_error: Option<String>,
+    ) -> RuntimeResult<Option<ConnectedAppRecord>> {
+        let Some(mut rec) = self.get_connected_app(app_id) else {
+            return Ok(None);
+        };
+        rec.status = status.to_string();
+        if let Some(lbl) = account_label.map(str::trim).filter(|s| !s.is_empty()) {
+            rec.account_label = Some(lbl.to_string());
+        }
+        if let Some(meta) = metadata {
+            for (k, v) in meta {
+                rec.metadata.insert(k.clone(), v.clone());
+            }
+        }
+        if !discovered_tools.is_empty() {
+            rec.discovered_tools = discovered_tools;
+        }
+        rec.last_error = last_error;
+        if status == "connected" {
+            rec.verified_at = Some(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true));
+        }
+        Ok(Some(self.save_connected_app(rec)?))
+    }
+
     /// Disconnects a native connector or plugin app and removes its linked `McpGateway` server.
     pub fn disconnect_app_via_mcp(
         &self,

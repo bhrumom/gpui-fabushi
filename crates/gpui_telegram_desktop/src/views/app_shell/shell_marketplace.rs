@@ -1416,7 +1416,11 @@ impl AppShell {
                             h.marketplace.connecting_app_id = None;
                             h.marketplace.notice_banner = None;
                             match h.marketplace.wizard_modal {
-                                Some(ConnectorWizardModal::GitHubDevice {
+                                Some(ConnectorWizardModal::GitHubOAuth {
+                                    ref mut error,
+                                    ..
+                                })
+                                | Some(ConnectorWizardModal::GitHubDevice {
                                     ref mut error,
                                     ..
                                 }) => {
@@ -1536,15 +1540,29 @@ impl AppShell {
                                 input_schema: t.input_schema.clone(),
                             })
                             .collect();
-                        let _ = rt.marketplace().update_connection_probe_state(
+                        let _ = rt.marketplace().sync_connection_state_from_server(
                             &app_id,
                             &status,
+                            resp.connection.account_label.as_deref(),
+                            Some(&resp.connection.metadata),
                             local_tools,
                             err_opt.clone(),
                         );
                     }
                     let msg = if status == "connected" {
-                        if lang.starts_with("zh") {
+                        if app_id == "connector:github" {
+                            let repo_count: usize = resp
+                                .connection
+                                .metadata
+                                .get("github_repo_count")
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if lang.starts_with("zh") {
+                                format!("已刷新 GitHub 授权状态（可访问 {repo_count} 个仓库）")
+                            } else {
+                                format!("Refreshed GitHub access ({repo_count} repositories)")
+                            }
+                        } else if lang.starts_with("zh") {
                             format!("实时探测正常：发现 {n} 个可执行工具")
                         } else {
                             format!("Live probe healthy: {n} executable tools")
@@ -2857,6 +2875,103 @@ impl AppShell {
         cx.notify();
     }
 
+    /// Smart GitHub connection entry point:
+    /// - When signed in and the server has `FABUSHI_GITHUB_CLIENT_SECRET` configured
+    ///   (`github_oauth_enabled == true`), opens one-click browser OAuth 2.0 Web Application Flow
+    ///   (no 8-digit verification code needed).
+    /// - If `oauth_config` has not loaded yet, probes `/api/v1/marketplace/oauth/config` first.
+    /// - Otherwise falls back seamlessly to the 8-digit GitHub OAuth 2.0 Device Flow.
+    pub fn handle_marketplace_start_github_connect(&mut self, cx: &mut Context<Self>) {
+        let Some(fence) = self.capture_client_fence() else {
+            self.handle_marketplace_start_github_device_flow(cx);
+            return;
+        };
+        let cached_cfg = self.content_hub.read(cx).marketplace.oauth_config.clone();
+        if let Some(cfg) = cached_cfg {
+            if cfg.github_oauth_enabled {
+                self.content_hub.update(cx, |h, hcx| {
+                    h.marketplace.wizard_primary.clear();
+                    h.marketplace.wizard_secondary.clear();
+                    h.marketplace.wizard_modal = Some(ConnectorWizardModal::GitHubOAuth {
+                        phase: ConnectorOAuthPhase::WaitingBrowser,
+                        authorize_url: None,
+                        login: None,
+                        repo_count: 0,
+                        error: None,
+                        show_pat_fallback: false,
+                    });
+                    hcx.notify();
+                });
+                self.handle_marketplace_start_connector_oauth(
+                    "github".to_string(),
+                    None,
+                    None,
+                    None,
+                    cx,
+                );
+            } else {
+                self.handle_marketplace_start_github_device_flow(cx);
+            }
+            return;
+        }
+
+        // `oauth_config` not loaded yet: fetch live capability before choosing Web OAuth vs Device Flow.
+        let tokio_rt = Arc::clone(self.client.runtime());
+        self.content_hub.update(cx, |h, hcx| {
+            h.marketplace.connecting_app_id = Some("connector:github".to_string());
+            h.marketplace.error_banner = None;
+            h.marketplace.notice_banner = None;
+            h.marketplace.wizard_primary.clear();
+            h.marketplace.wizard_secondary.clear();
+            h.marketplace.wizard_modal = Some(ConnectorWizardModal::GitHubOAuth {
+                phase: ConnectorOAuthPhase::WaitingBrowser,
+                authorize_url: None,
+                login: None,
+                repo_count: 0,
+                error: None,
+                show_pat_fallback: false,
+            });
+            hcx.notify();
+        });
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            let client = Arc::clone(&fence.client);
+            let tok = fence.token.clone();
+            let ep = fence.client_epoch;
+            let cfg_res = tokio_rt
+                .spawn(async move { client.get_marketplace_oauth_config_with_token(&tok, ep).await })
+                .await;
+            let cfg_opt = cfg_res.ok().and_then(Result::ok);
+            let use_web_oauth = cfg_opt.as_ref().is_some_and(|c| c.github_oauth_enabled);
+            let _ = weak.update(app, |shell, cx| {
+                if !fence.is_valid(shell) {
+                    return;
+                }
+                if let Some(cfg) = cfg_opt {
+                    shell.content_hub.update(cx, |h, hcx| {
+                        h.marketplace.oauth_config = Some(cfg);
+                        hcx.notify();
+                    });
+                }
+                if use_web_oauth {
+                    shell.handle_marketplace_start_connector_oauth(
+                        "github".to_string(),
+                        None,
+                        None,
+                        None,
+                        cx,
+                    );
+                } else {
+                    shell.handle_marketplace_start_github_device_flow(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Runs the authentic OpenBot 1:1 GitHub OAuth 2.0 Device Activation Flow:
     /// 1. `POST https://github.com/login/device/code` -> receives `user_code` (`XXXX-XXXX`)
     /// 2. Opens `https://github.com/login/device` in the user's browser automatically
@@ -3196,7 +3311,7 @@ impl AppShell {
         .detach();
     }
 
-    /// Starts a real server-brokered browser OAuth redirect for Slack or Discord, or a real
+    /// Starts a real server-brokered browser OAuth redirect for GitHub, Slack, or Discord, or a real
     /// Telegram `t.me/<bot>?start=<code>` deep-link flow, and polls `/api/v1/marketplace/oauth/attempts/{id}`.
     pub fn handle_marketplace_start_connector_oauth(
         &mut self,
@@ -3207,6 +3322,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let lang = self.active_lang_id().to_string();
+        let rt_opt = self.ensure_native_openbot_runtime();
         let Some(fence) = self.capture_client_fence() else {
             let msg = tr_str(
                 &lang,
@@ -3216,7 +3332,12 @@ impl AppShell {
             .to_string();
             self.content_hub.update(cx, |h, hcx| {
                 match h.marketplace.wizard_modal {
-                    Some(ConnectorWizardModal::SlackOAuth {
+                    Some(ConnectorWizardModal::GitHubOAuth {
+                        ref mut phase,
+                        ref mut error,
+                        ..
+                    })
+                    | Some(ConnectorWizardModal::SlackOAuth {
                         ref mut phase,
                         ref mut error,
                         ..
@@ -3252,7 +3373,12 @@ impl AppShell {
             h.marketplace.connecting_app_id = Some(app_id.clone());
             h.marketplace.error_banner = None;
             match h.marketplace.wizard_modal {
-                Some(ConnectorWizardModal::SlackOAuth {
+                Some(ConnectorWizardModal::GitHubOAuth {
+                    ref mut phase,
+                    ref mut error,
+                    ..
+                })
+                | Some(ConnectorWizardModal::SlackOAuth {
                     ref mut phase,
                     ref mut error,
                     ..
@@ -3301,11 +3427,23 @@ impl AppShell {
                 Ok(Ok(resp)) => resp,
                 Ok(Err(err)) => {
                     let msg = err.to_string();
+                    let fallback_github_device = cid == "github"
+                        && (msg.contains("github_oauth_not_configured")
+                            || msg.contains("unsupported_oauth_connector"));
                     let _ = weak.update(app, |shell, cx| {
+                        if fallback_github_device {
+                            shell.handle_marketplace_start_github_device_flow(cx);
+                            return;
+                        }
                         shell.content_hub.update(cx, |h, hcx| {
                             h.marketplace.connecting_app_id = None;
                             match h.marketplace.wizard_modal {
-                                Some(ConnectorWizardModal::SlackOAuth {
+                                Some(ConnectorWizardModal::GitHubOAuth {
+                                    ref mut phase,
+                                    ref mut error,
+                                    ..
+                                })
+                                | Some(ConnectorWizardModal::SlackOAuth {
                                     ref mut phase,
                                     ref mut error,
                                     ..
@@ -3336,7 +3474,17 @@ impl AppShell {
                     let _ = weak.update(app, |shell, cx| {
                         shell.content_hub.update(cx, |h, hcx| {
                             h.marketplace.connecting_app_id = None;
-                            h.marketplace.error_banner = Some(msg);
+                            match h.marketplace.wizard_modal {
+                                Some(ConnectorWizardModal::GitHubOAuth {
+                                    ref mut phase,
+                                    ref mut error,
+                                    ..
+                                }) => {
+                                    *phase = ConnectorOAuthPhase::Error;
+                                    *error = Some(msg);
+                                }
+                                _ => h.marketplace.error_banner = Some(msg),
+                            }
                             hcx.notify();
                         });
                         cx.notify();
@@ -3351,7 +3499,12 @@ impl AppShell {
                 shell.open_external_url_with_toast(&auth_url, cx);
                 shell.content_hub.update(cx, |h, hcx| {
                     match h.marketplace.wizard_modal {
-                        Some(ConnectorWizardModal::SlackOAuth {
+                        Some(ConnectorWizardModal::GitHubOAuth {
+                            ref mut phase,
+                            ref mut authorize_url,
+                            ..
+                        })
+                        | Some(ConnectorWizardModal::SlackOAuth {
                             ref mut phase,
                             ref mut authorize_url,
                             ..
@@ -3414,16 +3567,69 @@ impl AppShell {
                     Ok(st) if st.status == "connected" => {
                         let conn_dto = st.connection;
                         let inst_cnt = st.install_count;
+                        let local_access_token = st.local_access_token;
                         let acct_label = conn_dto
                             .as_ref()
                             .and_then(|c| c.account_label.clone())
                             .unwrap_or_else(|| cid.clone());
-                        let msg = if lang.starts_with("zh") {
+                        let gh_login_clean = conn_dto
+                            .as_ref()
+                            .and_then(|c| c.metadata.get("github_login").cloned())
+                            .unwrap_or_else(|| acct_label.clone())
+                            .trim_start_matches('@')
+                            .to_string();
+                        let gh_repo_count: usize = conn_dto
+                            .as_ref()
+                            .and_then(|c| c.metadata.get("github_repo_count"))
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(0);
+
+                        // Keep local desktop runtime (`openbot-github` MCP server & metadata cache)
+                        // in sync with the newly authorized server OAuth connection.
+                        if let (Some(rt), Some(sc)) = (&rt_opt, &conn_dto) {
+                            let local_tools: Vec<McpDiscoveredTool> = sc
+                                .discovered_tools
+                                .iter()
+                                .map(|t| McpDiscoveredTool {
+                                    name: t.name.clone(),
+                                    description: t.description.clone(),
+                                    input_schema: t.input_schema.clone(),
+                                })
+                                .collect();
+                            if cid == "github" {
+                                if let Some(ref gh_tok) = local_access_token {
+                                    let _ = rt.marketplace().connect_native_connector(
+                                        rt.mcp(),
+                                        "github",
+                                        &acct_label,
+                                        Some(gh_tok),
+                                        sc.metadata.clone(),
+                                    );
+                                }
+                            }
+                            let _ = rt.marketplace().sync_connection_state_from_server(
+                                &sc.app_id,
+                                &sc.status,
+                                sc.account_label.as_deref(),
+                                Some(&sc.metadata),
+                                local_tools,
+                                sc.last_error.clone(),
+                            );
+                        }
+
+                        let msg = if cid == "github" {
+                            if lang.starts_with("zh") {
+                                format!("GitHub 已连接 (@{gh_login_clean})")
+                            } else {
+                                format!("GitHub connected (@{gh_login_clean})")
+                            }
+                        } else if lang.starts_with("zh") {
                             format!("已成功连接 {} ({acct_label})", cid.to_uppercase())
                         } else {
                             format!("Connected {} ({acct_label})", cid.to_uppercase())
                         };
                         let _ = weak.update(app, |shell, cx| {
+                            shell.sync_marketplace_runtime_state(cx);
                             shell.refresh_marketplace_from_server(cx);
                             shell.refresh_active_bot_fusion_snapshot(cx);
                             shell.content_hub.update(cx, |h, hcx| {
@@ -3441,6 +3647,18 @@ impl AppShell {
                                 h.marketplace.error_banner = None;
                                 h.marketplace.notice_banner = Some(msg.clone());
                                 match h.marketplace.wizard_modal {
+                                    Some(ConnectorWizardModal::GitHubOAuth {
+                                        ref mut phase,
+                                        ref mut login,
+                                        ref mut repo_count,
+                                        ref mut error,
+                                        ..
+                                    }) => {
+                                        *phase = ConnectorOAuthPhase::Connected;
+                                        *login = Some(gh_login_clean.clone());
+                                        *repo_count = gh_repo_count;
+                                        *error = None;
+                                    }
                                     Some(ConnectorWizardModal::SlackOAuth {
                                         ref mut phase,
                                         ref mut workspace_name,
@@ -3494,7 +3712,12 @@ impl AppShell {
                             shell.content_hub.update(cx, |h, hcx| {
                                 h.marketplace.connecting_app_id = None;
                                 match h.marketplace.wizard_modal {
-                                    Some(ConnectorWizardModal::SlackOAuth {
+                                    Some(ConnectorWizardModal::GitHubOAuth {
+                                        ref mut phase,
+                                        ref mut error,
+                                        ..
+                                    })
+                                    | Some(ConnectorWizardModal::SlackOAuth {
                                         ref mut phase,
                                         ref mut error,
                                         ..
@@ -3523,9 +3746,41 @@ impl AppShell {
                     _ => {}
                 }
                 if tokio::time::Instant::now() >= deadline {
+                    let timeout_msg = tr_str(
+                        &lang,
+                        "授权等待超时，请重试。",
+                        "Authorization timed out. Please try again.",
+                    )
+                    .to_string();
                     let _ = weak.update(app, |shell, cx| {
                         shell.content_hub.update(cx, |h, hcx| {
                             h.marketplace.connecting_app_id = None;
+                            match h.marketplace.wizard_modal {
+                                Some(ConnectorWizardModal::GitHubOAuth {
+                                    ref mut phase,
+                                    ref mut error,
+                                    ..
+                                })
+                                | Some(ConnectorWizardModal::SlackOAuth {
+                                    ref mut phase,
+                                    ref mut error,
+                                    ..
+                                })
+                                | Some(ConnectorWizardModal::DiscordOAuth {
+                                    ref mut phase,
+                                    ref mut error,
+                                    ..
+                                })
+                                | Some(ConnectorWizardModal::TelegramLink {
+                                    ref mut phase,
+                                    ref mut error,
+                                    ..
+                                }) => {
+                                    *phase = ConnectorOAuthPhase::Error;
+                                    *error = Some(timeout_msg);
+                                }
+                                _ => {}
+                            }
                             hcx.notify();
                         });
                         cx.notify();

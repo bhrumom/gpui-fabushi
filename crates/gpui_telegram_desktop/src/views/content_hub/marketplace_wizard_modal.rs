@@ -280,7 +280,363 @@ pub fn render_connector_wizard_modal(
 
     let body: Div = match modal {
         // ====================================================================
-        // 1. GitHub Device Activation Modal (`image_4.png` 1:1!)
+        // 1a. GitHub One-Click Browser OAuth 2.0 Web Application Flow Modal
+        // ====================================================================
+        ConnectorWizardModal::GitHubOAuth {
+            phase,
+            authorize_url,
+            login,
+            repo_count,
+            error,
+            show_pat_fallback,
+        } => {
+            let is_connected = phase == ConnectorOAuthPhase::Connected;
+            let active_step = if is_connected { 2 } else { 1 };
+            let app_slug = ws.marketplace.github_app_slug();
+            let install_url = github_app_install_url(&app_slug);
+
+            let mut col = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(16.0))
+                .child(render_wizard_icon_bridge(
+                    "github",
+                    "GitHub",
+                    "#24292F",
+                    is_connected,
+                    pal,
+                ))
+                .child(render_wizard_stepper(active_step, pal));
+
+            match phase {
+                ConnectorOAuthPhase::Idle | ConnectorOAuthPhase::WaitingBrowser => {
+                    let reopen = authorize_url.clone().unwrap_or_default();
+                    col = col
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .text_size(px(18.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ob.text_primary())
+                                        .child(tr_str(
+                                            lang,
+                                            "在浏览器中授权 GitHub",
+                                            "Authorize GitHub in browser",
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .line_height(px(19.0))
+                                        .text_color(ob.text_muted())
+                                        .child(tr_str(
+                                            lang,
+                                            "GitHub 授权页已在浏览器中打开，直接点击 Authorize 即可完成连接，无需填写验证码。",
+                                            "GitHub opened in your browser. Click Authorize there to finish connecting — no verification code needed.",
+                                        )),
+                                ),
+                        )
+                        .child(render_waiting_pill(
+                            tr_str(lang, "正在等待 GitHub 授权回调…", "Waiting for GitHub…")
+                                .to_string(),
+                            pal,
+                        ))
+                        .child(
+                            div()
+                                .w_full()
+                                .pt(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(10.0))
+                                .child(
+                                    openbot_secondary_btn(
+                                        "mkt-gh-oauth-switch-device-btn",
+                                        tr_str(lang, "改用验证码", "Use device code"),
+                                        pal,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_this, _, _, cx| {
+                                            cx.emit(
+                                                ContentHubEvent::MarketplaceStartGitHubDeviceFlow,
+                                            );
+                                        }),
+                                    ),
+                                )
+                                .when(!reopen.is_empty(), |el| {
+                                    el.child(
+                                        openbot_primary_cta_btn(
+                                            "mkt-gh-oauth-reopen-btn",
+                                            tr_str(lang, "打开 GitHub ↗", "Open GitHub ↗"),
+                                            pal,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |_this, _, _, cx| {
+                                                cx.emit(
+                                                    ContentHubEvent::MarketplaceOpenExternalUrl {
+                                                        url: reopen.clone(),
+                                                    },
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        );
+                }
+                ConnectorOAuthPhase::Connected => {
+                    let who = login.unwrap_or_else(|| "GitHub".to_string());
+                    let sub = if repo_count > 0 {
+                        if lang.starts_with("zh") {
+                            format!("@{who} 已连接，当前已授权 {repo_count} 个仓库。你也可以继续前往 GitHub 调整仓库范围。")
+                        } else {
+                            format!("@{who} is connected with {repo_count} repositories. You can adjust access on GitHub anytime.")
+                        }
+                    } else if lang.starts_with("zh") {
+                        format!("@{who} 已连接！点击下方「选择仓库」在 GitHub 上勾选希望助手访问的仓库。")
+                    } else {
+                        format!("@{who} is connected! Click \"Choose repositories\" below to pick repos for your agents.")
+                    };
+                    col = col
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(18.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ob.text_primary())
+                                        .child(tr_str(
+                                            lang,
+                                            "选择要授权的仓库",
+                                            "Choose repositories",
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .line_height(px(19.0))
+                                        .text_color(ob.text_muted())
+                                        .child(sub),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .pt(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(10.0))
+                                .child(
+                                    openbot_secondary_btn(
+                                        "mkt-gh-oauth-done-btn",
+                                        tr_str(lang, "完成", "Done"),
+                                        pal,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.marketplace.close_wizard_modal();
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    openbot_primary_cta_btn(
+                                        "mkt-gh-oauth-step2-choose-repos-btn",
+                                        tr_str(lang, "选择仓库 ↗", "Choose repositories ↗"),
+                                        pal,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.emit(ContentHubEvent::MarketplaceOpenExternalUrl {
+                                                url: install_url.clone(),
+                                            });
+                                            this.marketplace.close_wizard_modal();
+                                            cx.notify();
+                                        }),
+                                    ),
+                                ),
+                        );
+                }
+                ConnectorOAuthPhase::Error => {
+                    col = col
+                        .child(
+                            div()
+                                .text_size(px(17.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ob.text_primary())
+                                .child(tr_str(
+                                    lang,
+                                    "GitHub 连接未完成",
+                                    "GitHub sign-in didn't finish",
+                                )),
+                        )
+                        .when_some(error.clone(), |el, e| el.child(render_inline_error(&e, pal)))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(10.0))
+                                .child(
+                                    openbot_secondary_btn(
+                                        "mkt-gh-oauth-err-device-btn",
+                                        tr_str(lang, "改用验证码连接", "Use device code"),
+                                        pal,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_this, _, _, cx| {
+                                            cx.emit(
+                                                ContentHubEvent::MarketplaceStartGitHubDeviceFlow,
+                                            );
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    openbot_primary_cta_btn(
+                                        "mkt-gh-oauth-retry-btn",
+                                        tr_str(lang, "重试浏览器授权", "Try again"),
+                                        pal,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_this, _, _, cx| {
+                                            cx.emit(ContentHubEvent::MarketplaceStartGitHubConnect);
+                                        }),
+                                    ),
+                                ),
+                        );
+                }
+            }
+
+            if !is_connected {
+                col = col.child(
+                    div()
+                        .w_full()
+                        .pt(px(10.0))
+                        .border_t_1()
+                        .border_color(ob.border_hairline())
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("mkt-gh-oauth-toggle-pat-fallback")
+                                .cursor_pointer()
+                                .w_full()
+                                .flex()
+                                .justify_center()
+                                .text_size(px(12.0))
+                                .text_color(ob.text_muted())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(ConnectorWizardModal::GitHubOAuth {
+                                            ref mut show_pat_fallback,
+                                            ..
+                                        }) = this.marketplace.wizard_modal
+                                        {
+                                            *show_pat_fallback = !*show_pat_fallback;
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(if show_pat_fallback {
+                                    tr_str(
+                                        lang,
+                                        "收起 Personal Access Token 选项 ▴",
+                                        "Hide Personal Access Token ▴",
+                                    )
+                                } else {
+                                    tr_str(
+                                        lang,
+                                        "或使用 Personal Access Token 连接 ▾",
+                                        "Or connect with a Personal Access Token ▾",
+                                    )
+                                }),
+                        )
+                        .when(show_pat_fallback, |el| {
+                            el.child(
+                                render_editable_field_box(
+                                    "mkt-gh-oauth-pat-fallback-input",
+                                    &pri_field,
+                                    "ghp_... / github_pat_...",
+                                    pri_focused,
+                                    false,
+                                    pal,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.focus_input(
+                                            ContentHubInputTarget::MarketplaceWizardPrimary,
+                                            cx,
+                                        );
+                                    }),
+                                ),
+                            )
+                            .when_some(
+                                error.filter(|_| phase != ConnectorOAuthPhase::Error),
+                                |e_el, e| e_el.child(render_inline_error(&e, pal)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .child(
+                                        openbot_secondary_btn(
+                                            "mkt-gh-oauth-pat-submit-btn",
+                                            tr_str(lang, "验证 Token 并连接", "Verify token"),
+                                            pal,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                let tok = this
+                                                    .marketplace
+                                                    .wizard_primary
+                                                    .text
+                                                    .trim()
+                                                    .to_string();
+                                                if tok.is_empty() {
+                                                    return;
+                                                }
+                                                cx.emit(
+                                                    ContentHubEvent::MarketplaceConnectNative {
+                                                        connector_id: "github".to_string(),
+                                                        account_label: None,
+                                                        credential: Some(tok),
+                                                        metadata: BTreeMap::new(),
+                                                    },
+                                                );
+                                            }),
+                                        ),
+                                    ),
+                            )
+                        }),
+                );
+            }
+            col
+        }
+
+        // ====================================================================
+        // 1b. GitHub Device Activation Modal (fallback when Web OAuth unset)
         // ====================================================================
         ConnectorWizardModal::GitHubDevice {
             phase,

@@ -8,6 +8,7 @@
  * - Preserves HTTPS scheme across OAuth 2.1 / RFC 9728 / RFC 8414 / RFC 9207 / RFC 8707 discovery,
  *   WWW-Authenticate challenges, authorization redirects, Secure cookies, and Streamable HTTP /mcp
  *   (compensating for Cloudflare Workers overwriting X-Forwarded-Proto when fetching an HTTP origin).
+ * - Proxies GitHub / Slack / Discord / Telegram OAuth broker endpoints, marketplace APIs, and health routes.
  */
 
 export const ORIGIN_BASE = "http://133.77.46.34.bc.googleusercontent.com:8080";
@@ -27,6 +28,7 @@ function buildCanonicalOAuthConfig(publicBase) {
   return {
     githubClientId: "Iv23liL2h8S0YhSRlDgh",
     githubAppSlug: "fabushi-ai",
+    githubOauthEnabled: false,
     slackOauthEnabled: false,
     discordOauthEnabled: false,
     telegramBotUsername: null,

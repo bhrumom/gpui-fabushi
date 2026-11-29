@@ -2152,6 +2152,10 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
             post(routes::marketplace::marketplace_connector_oauth_start),
         )
         .route(
+            "/api/v1/marketplace/oauth/github/callback",
+            get(routes::marketplace::marketplace_github_oauth_callback),
+        )
+        .route(
             "/api/v1/marketplace/oauth/slack/callback",
             get(routes::marketplace::marketplace_slack_oauth_callback),
         )

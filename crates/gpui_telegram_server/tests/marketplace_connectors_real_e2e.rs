@@ -837,3 +837,261 @@ async fn test_openbot_oauth_broker_cimd_and_browser_redirect_flows_e2e() {
     assert_eq!(x_val["connection"]["status"], "connected");
 }
 
+#[tokio::test]
+async fn test_github_web_oauth_pkce_callback_paginated_repos_and_token_refresh_e2e() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct EnvGuard(Vec<(&'static str, Option<String>)>);
+    impl EnvGuard {
+        fn set(vars: &[(&'static str, String)]) -> Self {
+            let mut prev = Vec::with_capacity(vars.len());
+            for (k, v) in vars {
+                prev.push((*k, std::env::var(k).ok()));
+                unsafe { std::env::set_var(k, v) };
+            }
+            Self(prev)
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, old) in &self.0 {
+                match old {
+                    Some(v) => unsafe { std::env::set_var(k, v) },
+                    None => unsafe { std::env::remove_var(k) },
+                }
+            }
+        }
+    }
+
+    // Spin up authentic local GitHub OAuth + REST API server supporting:
+    // - PKCE S256 code exchange (`POST /login/oauth/access_token`)
+    // - Refresh token rotation (`grant_type=refresh_token`)
+    // - Multi-installation paginated repos (personal `@bhrum` + org `@bhrumom` across 2 pages)
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock github");
+    let addr = listener.local_addr().unwrap();
+    let token_expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let token_expired_srv = Arc::clone(&token_expired);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let expired_flag = Arc::clone(&token_expired_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let expired_now = expired_flag.load(std::sync::atomic::Ordering::SeqCst);
+
+                let (status_line, extra_hdr, body) =
+                    if first_line.starts_with("POST /login/oauth/access_token") {
+                        if req.contains("grant_type=refresh_token")
+                            && req.contains("refresh_token=ghr_e2e_refresh_1")
+                        {
+                            (
+                                "HTTP/1.1 200 OK",
+                                "",
+                                r#"{"access_token":"ghu_e2e_rotated_2","refresh_token":"ghr_e2e_refresh_2","expires_in":28800,"token_type":"bearer"}"#,
+                            )
+                        } else if req.contains("code=gh-auth-code-777")
+                            && req.contains("client_secret=gh_e2e_secret_999")
+                            && req.contains("code_verifier=")
+                        {
+                            (
+                                "HTTP/1.1 200 OK",
+                                "",
+                                r#"{"access_token":"ghu_e2e_web_1","refresh_token":"ghr_e2e_refresh_1","expires_in":28800,"token_type":"bearer"}"#,
+                            )
+                        } else {
+                            (
+                                "HTTP/1.1 200 OK",
+                                "",
+                                r#"{"error":"bad_verification_code","error_description":"invalid code"}"#,
+                            )
+                        }
+                    } else if first_line.starts_with("GET /user ") {
+                        let has_rotated = req.contains("Bearer ghu_e2e_rotated_2");
+                        let has_initial = req.contains("Bearer ghu_e2e_web_1");
+                        if has_rotated || (has_initial && !expired_now) {
+                            (
+                                "HTTP/1.1 200 OK",
+                                "",
+                                r#"{"login":"bhrum","avatar_url":"https://avatars.githubusercontent.com/u/1"}"#,
+                            )
+                        } else {
+                            (
+                                "HTTP/1.1 401 Unauthorized",
+                                "",
+                                r#"{"message":"Bad credentials"}"#,
+                            )
+                        }
+                    } else if first_line.starts_with("GET /user/installations?")
+                        && first_line.contains("&page=1 ")
+                    {
+                        (
+                            "HTTP/1.1 200 OK",
+                            "Link: <http://127.0.0.1/user/installations?page=2>; rel=\"next\"\r\n",
+                            r#"{"total_count":2,"installations":[{"id":501,"account":{"login":"bhrumom"}}]}"#,
+                        )
+                    } else if first_line.starts_with("GET /user/installations?")
+                        && first_line.contains("&page=2 ")
+                    {
+                        (
+                            "HTTP/1.1 200 OK",
+                            "",
+                            r#"{"total_count":2,"installations":[{"id":502,"account":{"login":"bhrum"}}]}"#,
+                        )
+                    } else if first_line.starts_with("GET /user/installations/501/repositories?")
+                        && first_line.contains("&page=1 ")
+                    {
+                        (
+                            "HTTP/1.1 200 OK",
+                            "Link: <http://127.0.0.1/user/installations/501/repositories?page=2>; rel=\"next\"\r\n",
+                            r#"{"total_count":2,"repositories":[{"full_name":"bhrumom/gpui-telegram","private":false}]}"#,
+                        )
+                    } else if first_line.starts_with("GET /user/installations/501/repositories?")
+                        && first_line.contains("&page=2 ")
+                    {
+                        (
+                            "HTTP/1.1 200 OK",
+                            "",
+                            r#"{"total_count":2,"repositories":[{"full_name":"bhrumom/fabushi","private":false}]}"#,
+                        )
+                    } else if first_line.starts_with("GET /user/installations/502/repositories?") {
+                        (
+                            "HTTP/1.1 200 OK",
+                            "",
+                            r#"{"total_count":1,"repositories":[{"full_name":"bhrum/personal-app","private":true}]}"#,
+                        )
+                    } else {
+                        ("HTTP/1.1 404 Not Found", "", r#"{"message":"Not Found"}"#)
+                    };
+
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let _env_guard = EnvGuard::set(&[
+        ("FABUSHI_GITHUB_CLIENT_SECRET", "gh_e2e_secret_999".to_string()),
+        (
+            "GITHUB_OAUTH_TOKEN_URL",
+            format!("http://{addr}/login/oauth/access_token"),
+        ),
+        ("GITHUB_API_BASE", format!("http://{addr}")),
+    ]);
+
+    let (_tmp, _db_path, _media_dir, _state, router) = boot_temp_server();
+    let (_uid1, tok1) = register_user(&router, "gh_oauth_alice", "Alice").await;
+    let (_uid2, tok2) = register_user(&router, "gh_oauth_bob", "Bob").await;
+
+    // 1. OAuth config must advertise `githubOauthEnabled: true` when secret is set.
+    let (st_cfg, cfg_val) = http_json(
+        &router,
+        "GET",
+        "/api/v1/marketplace/oauth/config",
+        Some(&tok1),
+        None,
+    )
+    .await;
+    assert_eq!(st_cfg, StatusCode::OK, "oauth config: {cfg_val}");
+    assert_eq!(cfg_val["githubOauthEnabled"], json!(true));
+
+    // 2. Start GitHub Web Application Flow -> returns PKCE S256 authorizeUrl (no device code!).
+    let (st_start, start_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/oauth/github/start",
+        Some(&tok1),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_start, StatusCode::OK, "github oauth start: {start_val}");
+    let attempt_id = start_val["attemptId"].as_str().expect("attemptId");
+    let auth_url = start_val["authorizeUrl"].as_str().expect("authorizeUrl");
+    assert!(auth_url.starts_with("https://github.com/login/oauth/authorize?"));
+    assert!(auth_url.contains("code_challenge_method=S256"));
+    assert!(auth_url.contains(&format!("state={attempt_id}")));
+    assert!(auth_url.contains("api%2Fv1%2Fmarketplace%2Foauth%2Fgithub%2Fcallback"));
+
+    // Cross-user polling must be rejected with 404.
+    let (st_other, _) = http_json(
+        &router,
+        "GET",
+        &format!("/api/v1/marketplace/oauth/attempts/{attempt_id}"),
+        Some(&tok2),
+        None,
+    )
+    .await;
+    assert_eq!(st_other, StatusCode::NOT_FOUND);
+
+    // 3. Simulate GitHub browser redirect to `/api/v1/marketplace/oauth/github/callback`.
+    let cb_req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/api/v1/marketplace/oauth/github/callback?code=gh-auth-code-777&state={attempt_id}"
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let cb_resp = router.clone().oneshot(cb_req).await.expect("github callback");
+    assert_eq!(cb_resp.status(), StatusCode::OK);
+    let cb_html = String::from_utf8_lossy(&to_bytes(cb_resp.into_body(), usize::MAX).await.unwrap())
+        .to_string();
+    assert!(cb_html.contains("GitHub 已成功连接"), "callback html: {cb_html}");
+    assert!(cb_html.contains("3 个仓库"), "callback html: {cb_html}");
+
+    // 4. Owning user polls attempt -> `connected` with all 3 paginated repos (personal + org) + local token.
+    let (st_poll, poll_val) = http_json(
+        &router,
+        "GET",
+        &format!("/api/v1/marketplace/oauth/attempts/{attempt_id}"),
+        Some(&tok1),
+        None,
+    )
+    .await;
+    assert_eq!(st_poll, StatusCode::OK, "poll connected: {poll_val}");
+    assert_eq!(poll_val["status"], "connected");
+    assert_eq!(poll_val["localAccessToken"], "ghu_e2e_web_1");
+    assert_eq!(poll_val["connection"]["accountLabel"], "@bhrum");
+    assert_eq!(poll_val["connection"]["metadata"]["github_repo_count"], "3");
+    let repos_json = poll_val["connection"]["metadata"]["github_repos_json"]
+        .as_str()
+        .expect("github_repos_json");
+    assert!(repos_json.contains("bhrum/personal-app"));
+    assert!(repos_json.contains("bhrumom/gpui-telegram"));
+    assert!(repos_json.contains("bhrumom/fabushi"));
+
+    // 5. Simulate 8-hour GitHub App token expiration -> probe MUST transparently refresh via `refresh_token`!
+    token_expired.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (st_probe, probe_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/connections/connector:github/probe",
+        Some(&tok1),
+        None,
+    )
+    .await;
+    assert_eq!(st_probe, StatusCode::OK, "probe after token rotation: {probe_val}");
+    assert_eq!(probe_val["connection"]["status"], "connected");
+    assert_eq!(probe_val["connection"]["metadata"]["github_repo_count"], "3");
+
+    // 6. Post-installation setup redirect without `state` returns friendly green confirmation page.
+    let setup_req = Request::builder()
+        .method("GET")
+        .uri("/api/v1/marketplace/oauth/github/callback?installation_id=502&setup_action=install")
+        .body(Body::empty())
+        .unwrap();
+    let setup_resp = router.clone().oneshot(setup_req).await.expect("setup callback");
+    assert_eq!(setup_resp.status(), StatusCode::OK);
+    let setup_html =
+        String::from_utf8_lossy(&to_bytes(setup_resp.into_body(), usize::MAX).await.unwrap())
+            .to_string();
+    assert!(setup_html.contains("GitHub 仓库权限已更新"), "setup html: {setup_html}");
+}

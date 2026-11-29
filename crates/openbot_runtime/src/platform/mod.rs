@@ -32,14 +32,17 @@ pub use bridges::{
 };
 pub use connector_driver::{
     DEFAULT_GITHUB_APP_SLUG, DEFAULT_GITHUB_DEVICE_CLIENT_ID, DISCORD_BOT_PERMISSIONS,
-    GITHUB_ACCESS_TOKEN_URL, GITHUB_DEVICE_CODE_URL, GitHubDeviceCode, GitHubDeviceTokenSet,
-    GitHubRepoSummary, NativeConnectorVerified, SLACK_BOT_SCOPES, VaultCliProbeStatus,
-    build_discord_oauth_authorize_url, build_slack_app_manifest_url,
-    build_slack_oauth_authorize_url, build_telegram_link_url, execute_native_connector_tool,
+    GITHUB_ACCESS_TOKEN_URL, GITHUB_DEVICE_CODE_URL, GITHUB_OAUTH_AUTHORIZE_URL,
+    GitHubDeviceCode, GitHubDeviceTokenSet, GitHubRepoSummary, NativeConnectorVerified,
+    SLACK_BOT_SCOPES, VaultCliProbeStatus, build_discord_oauth_authorize_url,
+    build_github_oauth_authorize_url, build_github_oauth_authorize_url_at,
+    build_slack_app_manifest_url, build_slack_oauth_authorize_url, build_telegram_link_url,
+    exchange_github_oauth_code, exchange_github_oauth_code_at, execute_native_connector_tool,
     fetch_github_repositories, fetch_github_repositories_from_base, github_app_install_url,
     github_app_revoke_url, native_connector_real_endpoint, native_connector_tools,
     poll_github_device_token, poll_github_device_token_at, probe_vault_cli_status,
-    request_github_device_code, request_github_device_code_at, resolve_github_app_config,
+    refresh_github_user_token, refresh_github_user_token_at, request_github_device_code,
+    request_github_device_code_at, resolve_github_app_config, resolve_github_client_secret,
     run_proton_pass_browser_login, verify_native_connector,
 };
 pub use crm::{

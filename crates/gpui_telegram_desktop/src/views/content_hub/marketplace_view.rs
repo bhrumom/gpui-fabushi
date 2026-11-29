@@ -510,7 +510,7 @@ fn trigger_connect_for_app(
             }
             match c.connector_id.as_str() {
                 "github" => {
-                    cx.emit(ContentHubEvent::MarketplaceStartGitHubDeviceFlow);
+                    cx.emit(ContentHubEvent::MarketplaceStartGitHubConnect);
                 }
                 "slack" => {
                     let ready = this
@@ -2120,12 +2120,12 @@ fn render_native_connector_setup_card(
                                     tr_str(lang, "切换账号", "Switch account"),
                                     pal,
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|_this, _, _, cx| {
-                                        cx.emit(ContentHubEvent::MarketplaceStartGitHubDeviceFlow);
-                                    }),
-                                ),
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_this, _, _, cx| {
+                                            cx.emit(ContentHubEvent::MarketplaceStartGitHubConnect);
+                                        }),
+                                    ),
                             ),
                     ),
             );
@@ -2251,8 +2251,9 @@ fn render_native_connector_setup_card(
                     ),
                 );
             }
+            const MAX_VISIBLE_REPOS: usize = 100;
             let mut list_col = div().flex().flex_col().gap(px(6.0));
-            for repo in filtered_repos.iter().take(40) {
+            for repo in filtered_repos.iter().take(MAX_VISIBLE_REPOS) {
                 let repo_url = format!("https://github.com/{}", repo.full_name);
                 let hover_bg = ob.bg_control_hover();
                 list_col = list_col.child(
@@ -2298,6 +2299,25 @@ fn render_native_connector_setup_card(
                                     tr_str(lang, "公开", "Public")
                                 }),
                         ),
+                );
+            }
+            if filtered_repos.len() > MAX_VISIBLE_REPOS {
+                let remaining = filtered_repos.len() - MAX_VISIBLE_REPOS;
+                let hint = if lang.starts_with("zh") {
+                    format!(
+                        "已显示前 {MAX_VISIBLE_REPOS} 个仓库（还有 {remaining} 个），可在上方筛选框输入关键词搜索。"
+                    )
+                } else {
+                    format!(
+                        "Showing first {MAX_VISIBLE_REPOS} repositories ({remaining} more). Use the filter box above to search."
+                    )
+                };
+                list_col = list_col.child(
+                    div()
+                        .pt(px(4.0))
+                        .text_size(px(12.0))
+                        .text_color(ob.text_muted())
+                        .child(hint),
                 );
             }
             repos_card = repos_card.child(list_col);

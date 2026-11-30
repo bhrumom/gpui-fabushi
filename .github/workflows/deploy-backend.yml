@@ -82,6 +82,56 @@ jobs:
             abort("#{step.fetch('name')}: #{err}") unless result.success?
           end
           puts "Deployment Bash syntax passed"
+
+          require "tmpdir"
+          require "json"
+          gate = steps.find { |step| step["name"] == "Require successful exact main CI before production deployment" }.fetch("run")
+          good = "b" * 40
+          required = [
+            "Windows x86_64 Turbo Check & Binary Build",
+            "Linux Turbo Check & Nextest (mold + sccache)",
+            "macOS Apple Silicon Turbo Check & Nextest (sccache)",
+            "Ledger Closure & Static Parity Audit (3,441 Upstream Files)"
+          ]
+          [
+            ["exact CI all green", good, "success", required, true, "Required CI passed"],
+            ["superseded commit", "a" * 40, "success", required, false, "superseded"],
+            ["exact CI failed", good, "failure", required, false, "did not succeed"],
+            ["exact CI cancelled", good, "cancelled", required, false, "did not succeed"],
+            ["required job missing", good, "success", required.drop(1), false, "Required CI jobs missing"]
+          ].each do |name, live, conclusion, jobs, expected, message|
+            Dir.mktmpdir do |dir|
+              File.write("#{dir}/ref.json", JSON.generate(object: {sha: live}))
+              File.write("#{dir}/runs.json", JSON.generate(workflow_runs: [
+                {id: 23, head_sha: good, head_branch: "main", event: "push", status: "completed", conclusion: conclusion, run_number: 7}
+              ]))
+              File.write("#{dir}/jobs.json", JSON.generate(jobs: jobs.map { |job| {name: job, conclusion: "success"} }))
+              File.write("#{dir}/curl", <<~'MOCK')
+                #!/usr/bin/env bash
+                set -eu
+                for argument in "$@"; do
+                  case "$argument" in
+                    */git/ref/heads/main) cat "$FIXTURES/ref.json"; exit ;;
+                    */actions/workflows/ci.yml/runs\?*) cat "$FIXTURES/runs.json"; exit ;;
+                    */actions/runs/23/jobs\?*) cat "$FIXTURES/jobs.json"; exit ;;
+                  esac
+                done
+                exit 9
+              MOCK
+              File.chmod(0755, "#{dir}/curl")
+              env = {
+                "PATH" => "#{dir}:#{ENV.fetch("PATH")}",
+                "FIXTURES" => dir,
+                "GITHUB_API_URL" => "https://api.example.invalid",
+                "GITHUB_REPOSITORY" => "example/deploy-gate-test",
+                "GITHUB_SHA" => good,
+                "GH_TOKEN" => "not-a-credential"
+              }
+              stdout, stderr, result = Open3.capture3(env, "bash", stdin_data: gate)
+              abort("#{name}: #{stdout} #{stderr}") unless result.success? == expected && stdout.include?(message)
+            end
+            puts "#{name}: passed"
+          end
           RUBY
 
   build-and-deploy-backend:

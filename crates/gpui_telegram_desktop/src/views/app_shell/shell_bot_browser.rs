@@ -37,9 +37,13 @@ use gpui_telegram_agent::fabushi_bot::{
     FabushiBotHost, FabushiBotProvisionSpec, OFFICIAL_DEFAULT_BOT_USER_ID,
 };
 use gpui_telegram_agent::hermes::browser_session::BrowserSessionRegistry;
+use gpui_telegram_agent::hermes::progress::{
+    extract_command_preview, extract_thought_title, human_step_label, tool_review_label,
+    HermesPlanStepStatus,
+};
 use gpui_telegram_agent::hermes::security::ApprovalMode;
 use gpui_telegram_agent::hermes::toolsets::ToolsetPreset;
-use gpui_telegram_agent::hermes::{HermesEngineConfig, HermesTurnRequest};
+use gpui_telegram_agent::hermes::{HermesEngineConfig, HermesEvent, HermesTurnRequest};
 use gpui_telegram_client::AccountScopeKey;
 use gpui_telegram_core::types::ChatId;
 use gpui_telegram_proto::miniapp_contracts::BOTFATHER_USER_ID;
@@ -66,11 +70,16 @@ use crate::views::auth::PendingAuthVaultBootstrap;
 use crate::views::browser::{ActiveBrowserInput, BrowserWorkspace, BrowserWorkspaceConfig};
 use crate::views::chat_sidebar::DialogDeliveryStatus;
 use crate::views::nav_rail::NavDestination;
+use crate::views::openbot::steps_and_trace::{
+    AgentStepEntry, AgentStepKind, TraceSpanIcon, TraceSpanItem, TraceSpanKind,
+    TraceWaterfallState, TRACE_HUE_BANDS,
+};
 use crate::views::settings::sections::{PendingDeviceSyncRow, VaultCustodyStatus};
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
 use crate::views::stage::cards::{
-    BotAssistCardAction, DeliveryStatus, InlineButtonType, InlineKeyboardButton, MessageContent,
-    MessageDirection, MessageItemModel, ServiceType, BOT_ASSIST_LOCAL_MSG_ID_BASE,
+    AgentPlanCardModel, AgentPlanStepItem, AgentPlanStepStatus, BotAssistCardAction,
+    DeliveryStatus, InlineButtonType, InlineKeyboardButton, MessageContent, MessageDirection,
+    MessageItemModel, ServiceType, BOT_ASSIST_LOCAL_MSG_ID_BASE,
 };
 
 pub const MAX_PROFILE_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
@@ -3957,7 +3966,9 @@ impl AppShell {
     }
 
     /// Multimodal variant of [`Self::spawn_local_fabushi_turn`] that attaches base64-encoded
-    /// images (from pasted screenshots or uploaded photos) directly to the Hermes LLM turn.
+    /// images (from pasted screenshots or uploaded photos) directly to the Hermes LLM turn,
+    /// streaming OpenBot-aligned staged commentary bubbles, live collapsible task checklist cards,
+    /// human-readable tool activity + elapsed timer, and a full interactive TraceWaterfall.
     pub fn spawn_local_fabushi_turn_with_images(
         &mut self,
         chat_id: u64,
@@ -3979,9 +3990,10 @@ impl AppShell {
             .active_browser_sessions
             .insert(session_id.clone(), session_id.clone());
 
-        let lang = self.active_lang_id();
+        let lang = self.active_lang_id().to_string();
+        let is_zh = lang.starts_with("zh");
         let thinking_txt =
-            tr_str(lang, "AI 助手正在思考...", "Assistant is thinking...").to_string();
+            tr_str(&lang, "正在思考…", "Thinking…").to_string();
         self.sidebar.update(cx, |sb, sb_cx| {
             sb.set_typing(chat_id, Some(thinking_txt.clone()));
             sb.set_bot_execution_state(chat_id, "working");
@@ -3990,7 +4002,9 @@ impl AppShell {
         self.stage.update(cx, |st, st_cx| {
             if st.active_chat_id == Some(chat_id) {
                 st.is_bot_chat = true;
-                st.set_bot_activity("thinking", Some(thinking_txt));
+                st.set_live_agent_steps(Vec::new());
+                st.set_bot_activity("thinking", Some(thinking_txt.clone()));
+                st.start_bot_activity_ticker(st_cx);
                 st_cx.notify();
             }
         });
@@ -4002,7 +4016,6 @@ impl AppShell {
         let runtime = self.client.runtime().clone();
         let bot_user_id = target.bot_user_id;
         let bot_display_name = target.display_name.clone();
-        let bot_display_name_err = target.display_name.clone();
         let provision_spec = target.provision_spec.clone();
         let explicit_profile_model = self
             .computers
@@ -4015,204 +4028,219 @@ impl AppShell {
             });
         let session_id_for_run = session_id.clone();
 
+        fn tool_name_to_trace_icon(tool_name: &str) -> TraceSpanIcon {
+            let lower = tool_name.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "terminal" | "shell_exec" | "computer_exec" | "process_exec" | "execute_code"
+            ) {
+                TraceSpanIcon::Command
+            } else if matches!(
+                lower.as_str(),
+                "search_files" | "grep" | "glob" | "web_search" | "memory_search"
+            ) {
+                TraceSpanIcon::Search
+            } else if matches!(
+                lower.as_str(),
+                "read_file" | "list_directory" | "view_file" | "file_read" | "todo_read"
+            ) {
+                TraceSpanIcon::Read
+            } else if matches!(
+                lower.as_str(),
+                "write_file"
+                    | "patch"
+                    | "edit_file"
+                    | "file_write"
+                    | "apply_patch"
+                    | "todo_write"
+                    | "plan_create"
+            ) {
+                TraceSpanIcon::Edit
+            } else if lower.starts_with("browser_")
+                || matches!(lower.as_str(), "web_extract" | "http_request" | "fetch")
+            {
+                TraceSpanIcon::Web
+            } else {
+                TraceSpanIcon::Tool
+            }
+        }
+
+        fn truncate_preview(text: &str, max_chars: usize) -> String {
+            let line = text
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or(text.trim());
+            let mut out: String = line.chars().take(max_chars).collect();
+            if line.chars().count() > max_chars {
+                out.push('…');
+            }
+            out
+        }
+
+        fn truncate_stderr_snippet(raw: &str) -> String {
+            let trimmed = raw.trim();
+            let mut out: String = trimmed.chars().take(600).collect();
+            if trimmed.chars().count() > 600 {
+                out.push('…');
+            }
+            out
+        }
+
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<Result<HermesEvent, String>>();
+
+        // Spawn Hermes streaming engine on the Tokio runtime and forward every live event.
+        {
+            let runtime_bg = runtime.clone();
+            let bot_display_name_bg = bot_display_name.clone();
+            let ev_tx_bg = ev_tx.clone();
+            runtime_bg.spawn(async move {
+                let uid_str = user_id.to_string();
+                let core = host.core_engine();
+                if !has_usable_local_fabushi_provider_for_user(&host, Some(&uid_str))
+                    && has_usable_local_fabushi_provider_for_user(&host, None)
+                {
+                    core.providers_for_user(&uid_str)
+                        .sync_from_router(core.providers());
+                    core.persist_user_providers_state(&uid_str);
+                    host.sync_all_providers();
+                }
+                let bot_preferred_model = provision_spec
+                    .as_ref()
+                    .and_then(|s| s.preferred_model.clone())
+                    .or(explicit_profile_model)
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| {
+                        !m.is_empty()
+                            && !crate::views::drawer::InspectorAiModelCatalog::is_placeholder_model(m)
+                    });
+                let engine = if bot_user_id != OFFICIAL_DEFAULT_BOT_USER_ID {
+                    if let Some(spec) = provision_spec {
+                        host.provision_or_sync_bot(spec)
+                            .map(|i| i.hermes())
+                            .unwrap_or_else(|_| host.engine_for_bot(Some(bot_user_id)))
+                    } else {
+                        host.engine_for_bot(Some(bot_user_id))
+                    }
+                } else {
+                    core
+                };
+
+                let (system_prompt, profile_delta) =
+                    host.build_turn_system_prompt(bot_user_id, chat_id as i64, "", &[], &[]);
+                let effective_prompt = match profile_delta {
+                    Some(prefix) => format!("{prefix}\n\n{prompt}"),
+                    None => prompt,
+                };
+
+                let mut req = HermesTurnRequest::new(effective_prompt)
+                    .with_chat_bot(chat_id as i64, bot_user_id.to_string())
+                    .with_bot_name(bot_display_name_bg)
+                    .with_session(session_id_for_run)
+                    .with_images(images);
+                req.user_id = Some(user_id.to_string());
+                req.source = "desktop_local_fabushi".to_string();
+                req.preset = Some(ToolsetPreset::Full);
+                if let Some(model_override) = bot_preferred_model {
+                    req.model = Some(model_override);
+                }
+                if !system_prompt.trim().is_empty() {
+                    req.system_prompt = Some(system_prompt);
+                }
+
+                match engine.start_turn_stream_with_handle(req) {
+                    Ok((mut rx, _handle)) => {
+                        while let Some(ev) = rx.recv().await {
+                            if ev_tx_bg.send(Ok(ev)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = ev_tx_bg.send(Err(err.to_string()));
+                    }
+                }
+            });
+        }
+        drop(ev_tx);
+
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             if !fence.preflight_ui(&weak, app).await {
                 return;
             }
-            let turn_res = runtime
-                .spawn(async move {
-                    let uid_str = user_id.to_string();
-                    let core = host.core_engine();
-                    if !has_usable_local_fabushi_provider_for_user(&host, Some(&uid_str))
-                        && has_usable_local_fabushi_provider_for_user(&host, None)
-                    {
-                        core.providers_for_user(&uid_str)
-                            .sync_from_router(core.providers());
-                        core.persist_user_providers_state(&uid_str);
-                        host.sync_all_providers();
-                    }
-                    let bot_preferred_model = provision_spec
-                        .as_ref()
-                        .and_then(|s| s.preferred_model.clone())
-                        .or(explicit_profile_model)
-                        .map(|m| m.trim().to_string())
-                        .filter(|m| {
-                            !m.is_empty()
-                                && !crate::views::drawer::InspectorAiModelCatalog::is_placeholder_model(m)
-                        });
-                    let engine = if bot_user_id != OFFICIAL_DEFAULT_BOT_USER_ID {
-                        if let Some(spec) = provision_spec {
-                            host.provision_or_sync_bot(spec)
-                                .map(|i| i.hermes())
-                                .unwrap_or_else(|_| host.engine_for_bot(Some(bot_user_id)))
-                        } else {
-                            host.engine_for_bot(Some(bot_user_id))
-                        }
-                    } else {
-                        core
-                    };
 
-                    let (system_prompt, profile_delta) =
-                        host.build_turn_system_prompt(bot_user_id, chat_id as i64, "", &[], &[]);
-                    let effective_prompt = match profile_delta {
-                        Some(prefix) => format!("{prefix}\n\n{prompt}"),
-                        None => prompt,
-                    };
+            let turn_started = std::time::Instant::now();
+            let stream_flush_interval = Duration::from_millis(80);
+            let mut last_stream_flush = turn_started - stream_flush_interval;
 
-                    let mut req = HermesTurnRequest::new(effective_prompt)
-                        .with_chat_bot(chat_id as i64, bot_user_id.to_string())
-                        .with_bot_name(bot_display_name.clone())
-                        .with_session(session_id_for_run.clone())
-                        .with_images(images);
-                    req.user_id = Some(user_id.to_string());
-                    req.source = "desktop_local_fabushi".to_string();
-                    req.preset = Some(ToolsetPreset::Full);
-                    if let Some(model_override) = bot_preferred_model {
-                        req.model = Some(model_override);
-                    }
-                    if !system_prompt.trim().is_empty() {
-                        req.system_prompt = Some(system_prompt);
-                    }
+            let bot_name_ui = bot_display_name.clone();
+            let bot_initials = {
+                let i = derive_initials(&bot_name_ui);
+                if i.is_empty() {
+                    "FA".to_string()
+                } else {
+                    i
+                }
+            };
+            let bot_color = peer_avatar_color(bot_user_id.max(1) as u64);
+            let sender_uid = bot_user_id.max(0) as u64;
 
-                    engine.run_turn(req).await
-                })
-                .await
-                .map_err(|e| format!("Local Fabushi turn join error: {e}"))
-                .and_then(|r| r.map_err(|e| e.to_string()));
+            let mut live_steps: Vec<AgentStepEntry> = Vec::new();
+            let mut trace_spans: Vec<TraceSpanItem> = Vec::new();
+            let mut span_seq = 0usize;
 
-            match turn_res {
-                Ok(res) => {
-                    let reply_text = res.response_text.trim().to_string();
-                    let chunks = if reply_text.is_empty() {
-                        Vec::new()
-                    } else {
-                        split_text_chunks(&reply_text, 4096)
-                    };
-                    let mut chunk_pairs = Vec::with_capacity(chunks.len());
-                    for chunk in chunks {
-                        let nonce = (client.next_client_nonce() & (i64::MAX as u64)).max(1);
-                        chunk_pairs.push((nonce, chunk));
-                    }
+            // Open thinking span state
+            let mut thought_buf = String::new();
+            let mut open_thought_span_idx: Option<usize> = None;
+            let mut open_thought_step_idx: Option<usize> = None;
+            let mut last_thought_heading = String::new();
 
-                    let pairs_for_ui = chunk_pairs.clone();
-                    let session_for_cookies = session_id.clone();
-                    let bot_name_ui = target.display_name.clone();
-                    let _ = weak.update(app, |shell, cx| {
-                        if !fence.is_valid(shell) {
-                            return;
-                        }
-                        let ts = format_authoritative_timestamp(Some(
-                            chrono::Utc::now().timestamp_millis(),
-                        ));
-                        let initials = {
-                            let i = derive_initials(&bot_name_ui);
-                            if i.is_empty() {
-                                "FA".to_string()
-                            } else {
-                                i
-                            }
-                        };
-                        let color = peer_avatar_color(bot_user_id.max(1) as u64);
-                        shell.sidebar.update(cx, |sb, sb_cx| {
-                            sb.set_typing(chat_id, None);
-                            sb.set_bot_execution_state(chat_id, "responded");
-                            if let Some((_, last_txt)) = pairs_for_ui.last() {
-                                if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == chat_id) {
-                                    d.last_message =
-                                        super::shell_pts_updates::format_sidebar_preview(last_txt);
-                                    d.timestamp = ts.clone();
-                                    d.delivery_status = DialogDeliveryStatus::Read;
-                                }
-                            }
-                            sb_cx.notify();
-                        });
-                        shell.stage.update(cx, |st, st_cx| {
-                            if st.active_chat_id == Some(chat_id) {
-                                st.set_bot_activity("idle", None);
-                            }
-                            for (nonce, chunk_txt) in &pairs_for_ui {
-                                let model = MessageItemModel {
-                                    id: *nonce,
-                                    sender_id: bot_user_id.max(0) as u64,
-                                    sender_name: bot_name_ui.clone(),
-                                    avatar_initials: initials.clone(),
-                                    avatar_color: color,
-                                    direction: MessageDirection::Incoming,
-                                    timestamp: ts.clone(),
-                                    delivery_status: DeliveryStatus::Read,
-                                    reply_to: None,
-                                    reactions: Vec::new(),
-                                    content: MessageContent::Text {
-                                        text: chunk_txt.clone(),
-                                        is_edited: false,
-                                    },
-                                    bot_keyboard: None,
-                                    is_pinned: false,
-                                };
-                                if st.active_chat_id == Some(chat_id) {
-                                    st.add_message(model);
-                                } else {
-                                    st.chat_histories.entry(chat_id).or_default().push(model);
-                                }
-                            }
-                            st_cx.notify();
-                        });
-                        shell.push_browser_cookies_for_session_if_unlocked(
-                            Some(session_for_cookies),
-                            cx,
-                        );
-                        if shell.openbot_workspace.as_ref().is_some_and(|ws| {
-                            ws.read(cx).active_page == crate::views::openbot::OpenBotPage::Usage
-                        }) {
-                            shell.refresh_openbot_usage_and_credits(cx);
-                        } else {
-                            shell.refresh_live_provider_usage_rings(cx);
-                        }
-                        cx.spawn(async move |weak_reset: WeakEntity<Self>, app_reset: &mut AsyncApp| {
-                            app_reset
-                                .background_executor()
-                                .timer(std::time::Duration::from_secs(5))
-                                .await;
-                            let _ = weak_reset.update(app_reset, |shell_reset, cx_reset| {
-                                shell_reset.sidebar.update(cx_reset, |sb, sb_cx| {
-                                    if sb
-                                        .bot_execution_states
-                                        .get(&chat_id)
-                                        .is_some_and(|st| st == "responded")
-                                    {
-                                        sb.set_bot_execution_state(chat_id, "idle");
-                                        sb_cx.notify();
-                                    }
-                                });
-                            });
-                        })
-                        .detach();
-                        cx.notify();
-                    });
+            // Open tool spans keyed by tool_call_id -> (step_idx, trace_span_idx, start_ms)
+            let mut open_tools: HashMap<String, (usize, usize, u64)> = HashMap::new();
 
-                    // Archive non-secret final reply text to cloud history in background.
-                    if !fence.preflight_ui(&weak, app).await {
-                        return;
-                    }
-                    for (nonce, chunk_txt) in chunk_pairs {
-                        if !fence.preflight_ui(&weak, app).await {
+            // Streaming bubbles state
+            let mut commentary_nonces: HashMap<String, (u64, u64)> = HashMap::new(); // item_id -> (nonce, start_ms)
+            let mut last_commentary_nonce: Option<u64> = None;
+            let mut last_commentary_text: Option<String> = None;
+            let mut active_text_stream_nonce: Option<u64> = None;
+            let mut active_text_stream_start_ms: Option<u64> = None;
+            let mut active_text_accumulated = String::new();
+            let mut plan_card_nonce: Option<u64> = None;
+            let mut turn_id_for_plan = format!("turn-{}", client.next_client_nonce());
+            let mut turn_finished = false;
+
+            // Tracks local_nonce -> server_id as background archives complete so late trace
+            // attachments always resolve to the authoritative message ID.
+            let remapped_nonces: Arc<parking_lot::Mutex<HashMap<u64, u64>>> =
+                Arc::new(parking_lot::Mutex::new(HashMap::new()));
+
+            let spawn_archive_bubble = |nonce: u64,
+                                        text: String,
+                                        weak_arc: WeakEntity<Self>,
+                                        app_cx: &AsyncApp,
+                                        fence_arc: ClientCallFence,
+                                        rt: Arc<tokio::runtime::Runtime>,
+                                        remapped_map: Arc<parking_lot::Mutex<HashMap<u64, u64>>>| {
+                app_cx
+                    .spawn(async move |app_bg| {
+                        if !fence_arc.preflight_ui(&weak_arc, app_bg).await {
                             return;
                         }
                         let req = ArchiveLocalBotReplyRequest {
                             bot_user_id,
-                            text: chunk_txt,
+                            text,
                             reply_to_msg_id: None,
                             client_nonce: Some(nonce),
                         };
-                        if let Ok(Ok(archived)) = runtime
+                        if let Ok(Ok(archived)) = rt
                             .spawn({
-                                let fence = fence.clone();
+                                let fence_net = fence_arc.clone();
                                 async move {
-                                    fence
+                                    fence_net
                                         .client
                                         .archive_local_bot_reply_with_token(
-                                            &fence.token,
-                                            fence.client_epoch,
+                                            &fence_net.token,
+                                            fence_net.client_epoch,
                                             chat_id as i64,
                                             &req,
                                         )
@@ -4223,8 +4251,11 @@ impl AppShell {
                         {
                             let server_id = u64::try_from(archived.message_id).unwrap_or(0);
                             let pts = archived.pts;
-                            let _ = weak.update(app, |shell, cx| {
-                                if !fence.is_valid(shell) {
+                            if server_id > 0 {
+                                remapped_map.lock().insert(nonce, server_id);
+                            }
+                            let _ = weak_arc.update(app_bg, |shell, cx| {
+                                if !fence_arc.is_valid(shell) {
                                     return;
                                 }
                                 if pts > 0 {
@@ -4264,23 +4295,820 @@ impl AppShell {
                                 cx.notify();
                             });
                         }
-                    }
-                }
-                Err(err) => {
-                    let _ = weak.update(app, |shell, cx| {
-                        if !fence.is_valid(shell) {
-                            return;
+                    })
+                    .detach();
+            };
+
+            let close_open_thought = |now_ms: u64,
+                                      open_thought_span_idx: &mut Option<usize>,
+                                      open_thought_step_idx: &mut Option<usize>,
+                                      trace_spans: &mut Vec<TraceSpanItem>,
+                                      live_steps: &mut Vec<AgentStepEntry>| {
+                if let Some(sp_idx) = open_thought_span_idx.take() {
+                    if let Some(sp) = trace_spans.get_mut(sp_idx) {
+                        sp.end_ms = now_ms.max(sp.start_ms.saturating_add(10));
+                        let dur = sp.duration_ms();
+                        if let Some(st_idx) = open_thought_step_idx.take() {
+                            if let Some(step) = live_steps.get_mut(st_idx) {
+                                step.duration_ms = Some(dur);
+                            }
                         }
-                        shell.apply_local_fabushi_turn_error_to_shell(
-                            chat_id,
-                            bot_user_id,
-                            &bot_display_name_err,
-                            &err,
-                            cx,
-                        );
-                        cx.notify();
-                    });
+                    } else {
+                        *open_thought_step_idx = None;
+                    }
+                } else {
+                    *open_thought_step_idx = None;
                 }
+            };
+
+            while let Some(item) = ev_rx.recv().await {
+                if !fence.preflight_ui(&weak, app).await {
+                    return;
+                }
+                let now_ms = turn_started.elapsed().as_millis() as u64;
+                match item {
+                    Ok(HermesEvent::Meta { turn_id, .. }) => {
+                        if !turn_id.trim().is_empty() {
+                            turn_id_for_plan = turn_id;
+                        }
+                    }
+                    Ok(HermesEvent::ThinkingDelta { text }) => {
+                        thought_buf.push_str(&text);
+                        let latest_section = thought_buf
+                            .split("\n\n")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .last()
+                            .unwrap_or("");
+                        let heading = extract_thought_title(latest_section);
+                        let effective_label = if !heading.is_empty() {
+                            heading.clone()
+                        } else if is_zh {
+                            "思考".to_string()
+                        } else {
+                            "Thinking".to_string()
+                        };
+
+                        let started_new_section = open_thought_span_idx.is_none()
+                            || (!heading.is_empty()
+                                && !last_thought_heading.is_empty()
+                                && heading != last_thought_heading);
+
+                        if started_new_section {
+                            close_open_thought(
+                                now_ms,
+                                &mut open_thought_span_idx,
+                                &mut open_thought_step_idx,
+                                &mut trace_spans,
+                                &mut live_steps,
+                            );
+                            span_seq += 1;
+                            let sp_id = format!("thought-{span_seq}");
+                            let sp_idx = trace_spans.len();
+                            trace_spans.push(TraceSpanItem {
+                                id: sp_id.clone(),
+                                parent_id: None,
+                                depth: 0,
+                                kind: TraceSpanKind::Model,
+                                icon: TraceSpanIcon::Thinking,
+                                label: effective_label.clone(),
+                                detail: None,
+                                start_ms: now_ms,
+                                end_ms: now_ms,
+                                hue_band: TraceSpanKind::Model.default_hue_band()
+                                    % TRACE_HUE_BANDS.len(),
+                                failed: false,
+                                tokens: None,
+                                cached_input: None,
+                                cost_usd: None,
+                                collapsed: false,
+                            });
+                            let st_idx = live_steps.len();
+                            live_steps.push(AgentStepEntry {
+                                id: sp_id,
+                                kind: AgentStepKind::Thinking,
+                                label: effective_label.clone(),
+                                detail: None,
+                                failed: false,
+                                stderr: None,
+                                memory_op: None,
+                                previous_text: None,
+                                duration_ms: None,
+                            });
+                            open_thought_span_idx = Some(sp_idx);
+                            open_thought_step_idx = Some(st_idx);
+                            last_thought_heading = heading;
+                        } else if !heading.is_empty() && heading != last_thought_heading {
+                            last_thought_heading = heading;
+                            if let Some(sp_idx) = open_thought_span_idx {
+                                if let Some(sp) = trace_spans.get_mut(sp_idx) {
+                                    sp.label = effective_label.clone();
+                                    sp.end_ms = now_ms;
+                                }
+                            }
+                            if let Some(st_idx) = open_thought_step_idx {
+                                if let Some(step) = live_steps.get_mut(st_idx) {
+                                    step.label = effective_label.clone();
+                                }
+                            }
+                        } else if let Some(sp_idx) = open_thought_span_idx {
+                            if let Some(sp) = trace_spans.get_mut(sp_idx) {
+                                sp.end_ms = now_ms;
+                            }
+                        }
+
+                        if last_stream_flush.elapsed() >= stream_flush_interval
+                            || started_new_section
+                        {
+                            last_stream_flush = std::time::Instant::now();
+                            let steps_snap = live_steps.clone();
+                            let detail_lbl = effective_label;
+                            let _ = weak.update(app, |shell, cx| {
+                                if !fence.is_valid(shell) {
+                                    return;
+                                }
+                                shell.stage.update(cx, |st, st_cx| {
+                                    if st.active_chat_id == Some(chat_id) {
+                                        st.set_live_agent_steps(steps_snap);
+                                        st.set_bot_activity("thinking", Some(detail_lbl));
+                                        st_cx.notify();
+                                    }
+                                });
+                            });
+                        }
+                    }
+                    Ok(HermesEvent::CommentaryDelta {
+                        item_id,
+                        accumulated,
+                        ..
+                    }) => {
+                        close_open_thought(
+                            now_ms,
+                            &mut open_thought_span_idx,
+                            &mut open_thought_step_idx,
+                            &mut trace_spans,
+                            &mut live_steps,
+                        );
+                        thought_buf.clear();
+                        last_thought_heading.clear();
+
+                        let (nonce, _) = *commentary_nonces.entry(item_id).or_insert_with(|| {
+                            let n = (client.next_client_nonce() & (i64::MAX as u64)).max(1);
+                            (n, now_ms)
+                        });
+                        if last_stream_flush.elapsed() >= stream_flush_interval
+                            && !accumulated.trim().is_empty()
+                        {
+                            last_stream_flush = std::time::Instant::now();
+                            let ts = format_authoritative_timestamp(Some(
+                                chrono::Utc::now().timestamp_millis(),
+                            ));
+                            let txt = accumulated.trim().to_string();
+                            let name = bot_name_ui.clone();
+                            let init = bot_initials.clone();
+                            let _ = weak.update(app, |shell, cx| {
+                                if !fence.is_valid(shell) {
+                                    return;
+                                }
+                                shell.stage.update(cx, |st, st_cx| {
+                                    st.upsert_streaming_bot_message(
+                                        chat_id,
+                                        nonce,
+                                        sender_uid,
+                                        &name,
+                                        &init,
+                                        bot_color,
+                                        &ts,
+                                        txt,
+                                    );
+                                    st_cx.notify();
+                                });
+                            });
+                        }
+                    }
+                    Ok(HermesEvent::Commentary { item_id, text }) => {
+                        close_open_thought(
+                            now_ms,
+                            &mut open_thought_span_idx,
+                            &mut open_thought_step_idx,
+                            &mut trace_spans,
+                            &mut live_steps,
+                        );
+                        thought_buf.clear();
+                        last_thought_heading.clear();
+
+                        let trimmed = text.trim().to_string();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        // Reuse streaming bubble nonce for either phase-aware commentary or
+                        // non-phase pre-tool TextDelta so there is zero duplicate bubble!
+                        let (nonce, start_ms) = if let Some(pair) = commentary_nonces.remove(&item_id)
+                        {
+                            pair
+                        } else if let Some(stream_nonce) = active_text_stream_nonce.take() {
+                            let st_ms = active_text_stream_start_ms
+                                .take()
+                                .unwrap_or(now_ms.saturating_sub(20));
+                            active_text_accumulated.clear();
+                            (stream_nonce, st_ms)
+                        } else {
+                            let n = (client.next_client_nonce() & (i64::MAX as u64)).max(1);
+                            (n, now_ms.saturating_sub(20))
+                        };
+
+                        span_seq += 1;
+                        trace_spans.push(TraceSpanItem {
+                            id: format!("commentary-{span_seq}"),
+                            parent_id: None,
+                            depth: 0,
+                            kind: TraceSpanKind::Model,
+                            icon: TraceSpanIcon::Text,
+                            label: truncate_preview(&trimmed, 42),
+                            detail: None,
+                            start_ms,
+                            end_ms: now_ms.max(start_ms.saturating_add(10)),
+                            hue_band: TraceSpanKind::Model.default_hue_band()
+                                % TRACE_HUE_BANDS.len(),
+                            failed: false,
+                            tokens: None,
+                            cached_input: None,
+                            cost_usd: None,
+                            collapsed: false,
+                        });
+
+                        last_commentary_nonce = Some(nonce);
+                        last_commentary_text = Some(trimmed.clone());
+
+                        let ts = format_authoritative_timestamp(Some(
+                            chrono::Utc::now().timestamp_millis(),
+                        ));
+                        let txt_ui = trimmed.clone();
+                        let name = bot_name_ui.clone();
+                        let init = bot_initials.clone();
+                        let _ = weak.update(app, |shell, cx| {
+                            if !fence.is_valid(shell) {
+                                return;
+                            }
+                            shell.sidebar.update(cx, |sb, sb_cx| {
+                                if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == chat_id) {
+                                    d.last_message =
+                                        super::shell_pts_updates::format_sidebar_preview(&txt_ui);
+                                    d.timestamp = ts.clone();
+                                    d.delivery_status = DialogDeliveryStatus::Read;
+                                }
+                                sb_cx.notify();
+                            });
+                            shell.stage.update(cx, |st, st_cx| {
+                                st.upsert_streaming_bot_message(
+                                    chat_id,
+                                    nonce,
+                                    sender_uid,
+                                    &name,
+                                    &init,
+                                    bot_color,
+                                    &ts,
+                                    txt_ui,
+                                );
+                                st_cx.notify();
+                            });
+                        });
+
+                        // Archive each staged update bubble in background so history stays intact.
+                        spawn_archive_bubble(
+                            nonce,
+                            trimmed,
+                            weak.clone(),
+                            app,
+                            fence.clone(),
+                            runtime.clone(),
+                            remapped_nonces.clone(),
+                        );
+                    }
+                    Ok(HermesEvent::PlanUpdated { title, steps }) => {
+                        if steps.is_empty() {
+                            continue;
+                        }
+                        let card_nonce = *plan_card_nonce.get_or_insert_with(|| {
+                            (client.next_client_nonce() & (i64::MAX as u64)).max(1)
+                        });
+                        let mapped_steps: Vec<AgentPlanStepItem> = steps
+                            .into_iter()
+                            .map(|s| AgentPlanStepItem {
+                                id: s.id,
+                                text: s.text,
+                                status: match s.status {
+                                    HermesPlanStepStatus::Pending => AgentPlanStepStatus::Pending,
+                                    HermesPlanStepStatus::InProgress => {
+                                        AgentPlanStepStatus::InProgress
+                                    }
+                                    HermesPlanStepStatus::Completed => {
+                                        AgentPlanStepStatus::Completed
+                                    }
+                                },
+                            })
+                            .collect();
+                        let plan_model = AgentPlanCardModel {
+                            plan_id: format!("{turn_id_for_plan}:plan"),
+                            title,
+                            steps: mapped_steps,
+                            collapsed: false,
+                        };
+                        let ts = format_authoritative_timestamp(Some(
+                            chrono::Utc::now().timestamp_millis(),
+                        ));
+                        let name = bot_name_ui.clone();
+                        let init = bot_initials.clone();
+                        let _ = weak.update(app, |shell, cx| {
+                            if !fence.is_valid(shell) {
+                                return;
+                            }
+                            shell.stage.update(cx, |st, st_cx| {
+                                st.upsert_agent_plan_card(
+                                    chat_id,
+                                    card_nonce,
+                                    sender_uid,
+                                    &name,
+                                    &init,
+                                    bot_color,
+                                    &ts,
+                                    plan_model,
+                                );
+                                st_cx.notify();
+                            });
+                        });
+                    }
+                    Ok(HermesEvent::ToolStart {
+                        tool_call_id,
+                        tool_name,
+                        arguments,
+                    }) => {
+                        close_open_thought(
+                            now_ms,
+                            &mut open_thought_span_idx,
+                            &mut open_thought_step_idx,
+                            &mut trace_spans,
+                            &mut live_steps,
+                        );
+                        thought_buf.clear();
+                        last_thought_heading.clear();
+
+                        // Detach any earlier streaming text bubble so post-tool text starts clean.
+                        active_text_stream_nonce = None;
+                        active_text_stream_start_ms = None;
+                        active_text_accumulated.clear();
+
+                        let (human_label, activity_kind) =
+                            human_step_label(&tool_name, &arguments, is_zh);
+                        let cmd_preview = extract_command_preview(&tool_name, &arguments);
+                        let trace_label = cmd_preview
+                            .clone()
+                            .unwrap_or_else(|| human_label.clone());
+                        let trace_icon = tool_name_to_trace_icon(&tool_name);
+
+                        let step_idx = live_steps.len();
+                        live_steps.push(AgentStepEntry {
+                            id: tool_call_id.clone(),
+                            kind: AgentStepKind::Progress,
+                            label: human_label.clone(),
+                            detail: cmd_preview,
+                            failed: false,
+                            stderr: None,
+                            memory_op: None,
+                            previous_text: None,
+                            duration_ms: None,
+                        });
+
+                        let sp_idx = trace_spans.len();
+                        trace_spans.push(TraceSpanItem {
+                            id: tool_call_id.clone(),
+                            parent_id: None,
+                            depth: 0,
+                            kind: TraceSpanKind::Tool,
+                            icon: trace_icon,
+                            label: trace_label,
+                            detail: None,
+                            start_ms: now_ms,
+                            end_ms: now_ms,
+                            hue_band: (TraceSpanKind::Tool.default_hue_band() + sp_idx)
+                                % TRACE_HUE_BANDS.len(),
+                            failed: false,
+                            tokens: None,
+                            cached_input: None,
+                            cost_usd: None,
+                            collapsed: false,
+                        });
+                        open_tools.insert(tool_call_id, (step_idx, sp_idx, now_ms));
+
+                        let steps_snap = live_steps.clone();
+                        let act_detail = human_label.clone();
+                        let typing_txt = human_label;
+                        let _ = weak.update(app, |shell, cx| {
+                            if !fence.is_valid(shell) {
+                                return;
+                            }
+                            shell.sidebar.update(cx, |sb, sb_cx| {
+                                sb.set_typing(chat_id, Some(typing_txt));
+                                sb_cx.notify();
+                            });
+                            shell.stage.update(cx, |st, st_cx| {
+                                if st.active_chat_id == Some(chat_id) {
+                                    st.set_live_agent_steps(steps_snap);
+                                    st.set_bot_activity(activity_kind, Some(act_detail));
+                                    st_cx.notify();
+                                }
+                            });
+                        });
+                    }
+                    Ok(HermesEvent::ToolResult {
+                        tool_call_id,
+                        tool_name,
+                        success,
+                        output,
+                        duration_ms,
+                        ..
+                    }) => {
+                        let stderr_opt = (!success).then(|| truncate_stderr_snippet(&output));
+                        if let Some((step_idx, sp_idx, start_ms)) = open_tools.remove(&tool_call_id)
+                        {
+                            if let Some(step) = live_steps.get_mut(step_idx) {
+                                step.duration_ms = Some(duration_ms);
+                                step.failed = !success;
+                                step.stderr = stderr_opt.clone();
+                            }
+                            if let Some(sp) = trace_spans.get_mut(sp_idx) {
+                                sp.end_ms = now_ms
+                                    .max(start_ms.saturating_add(duration_ms.max(1)));
+                                sp.failed = !success;
+                                if stderr_opt.is_some() {
+                                    sp.detail = stderr_opt;
+                                }
+                            }
+                        }
+
+                        let review_lbl = tool_review_label(&tool_name, is_zh);
+                        let steps_snap = live_steps.clone();
+                        let _ = weak.update(app, |shell, cx| {
+                            if !fence.is_valid(shell) {
+                                return;
+                            }
+                            shell.sidebar.update(cx, |sb, sb_cx| {
+                                sb.set_typing(chat_id, Some(review_lbl.clone()));
+                                sb_cx.notify();
+                            });
+                            shell.stage.update(cx, |st, st_cx| {
+                                if st.active_chat_id == Some(chat_id) {
+                                    st.set_live_agent_steps(steps_snap);
+                                    st.set_bot_activity("thinking", Some(review_lbl));
+                                    st_cx.notify();
+                                }
+                            });
+                        });
+                    }
+                    Ok(HermesEvent::TextDelta { accumulated, .. }) => {
+                        close_open_thought(
+                            now_ms,
+                            &mut open_thought_span_idx,
+                            &mut open_thought_step_idx,
+                            &mut trace_spans,
+                            &mut live_steps,
+                        );
+                        thought_buf.clear();
+                        last_thought_heading.clear();
+
+                        active_text_accumulated = accumulated;
+                        if active_text_stream_start_ms.is_none() {
+                            active_text_stream_start_ms = Some(now_ms);
+                        }
+                        if active_text_accumulated.trim().is_empty() {
+                            continue;
+                        }
+                        let nonce = *active_text_stream_nonce.get_or_insert_with(|| {
+                            (client.next_client_nonce() & (i64::MAX as u64)).max(1)
+                        });
+                        if last_stream_flush.elapsed() >= stream_flush_interval {
+                            last_stream_flush = std::time::Instant::now();
+                            let ts = format_authoritative_timestamp(Some(
+                                chrono::Utc::now().timestamp_millis(),
+                            ));
+                            let txt = active_text_accumulated.clone();
+                            let name = bot_name_ui.clone();
+                            let init = bot_initials.clone();
+                            let _ = weak.update(app, |shell, cx| {
+                                if !fence.is_valid(shell) {
+                                    return;
+                                }
+                                shell.stage.update(cx, |st, st_cx| {
+                                    st.upsert_streaming_bot_message(
+                                        chat_id,
+                                        nonce,
+                                        sender_uid,
+                                        &name,
+                                        &init,
+                                        bot_color,
+                                        &ts,
+                                        txt,
+                                    );
+                                    st_cx.notify();
+                                });
+                            });
+                        }
+                    }
+                    Ok(HermesEvent::Done {
+                        response_text,
+                        iterations,
+                        tool_calls_count,
+                        usage,
+                        ..
+                    }) => {
+                        turn_finished = true;
+                        close_open_thought(
+                            now_ms,
+                            &mut open_thought_span_idx,
+                            &mut open_thought_step_idx,
+                            &mut trace_spans,
+                            &mut live_steps,
+                        );
+                        // Close any dangling open tool spans defensively
+                        for (_, (step_idx, sp_idx, start_ms)) in open_tools.drain() {
+                            let dur = now_ms.saturating_sub(start_ms);
+                            if let Some(step) = live_steps.get_mut(step_idx) {
+                                step.duration_ms.get_or_insert(dur);
+                            }
+                            if let Some(sp) = trace_spans.get_mut(sp_idx) {
+                                sp.end_ms = now_ms.max(sp.start_ms.saturating_add(1));
+                            }
+                        }
+
+                        let reply_text = if response_text.trim().is_empty() {
+                            active_text_accumulated.trim().to_string()
+                        } else {
+                            response_text.trim().to_string()
+                        };
+                        let total_duration_ms = now_ms.max(1);
+
+                        // Check if this turn ended with commentary-only text already shown in a bubble
+                        let reuse_last_commentary = (reply_text.is_empty()
+                            || last_commentary_text
+                                .as_deref()
+                                .map(str::trim)
+                                .is_some_and(|c| c == reply_text.as_str()))
+                            && last_commentary_nonce.is_some();
+
+                        if !reply_text.is_empty() && !reuse_last_commentary {
+                            span_seq += 1;
+                            let ans_start = active_text_stream_start_ms
+                                .take()
+                                .unwrap_or_else(|| now_ms.saturating_sub(50));
+                            trace_spans.push(TraceSpanItem {
+                                id: format!("answer-{span_seq}"),
+                                parent_id: None,
+                                depth: 0,
+                                kind: TraceSpanKind::Model,
+                                icon: TraceSpanIcon::Text,
+                                label: if is_zh {
+                                    "回答".to_string()
+                                } else {
+                                    "Answer".to_string()
+                                },
+                                detail: None,
+                                start_ms: ans_start,
+                                end_ms: now_ms.max(ans_start.saturating_add(10)),
+                                hue_band: TraceSpanKind::Model.default_hue_band()
+                                    % TRACE_HUE_BANDS.len(),
+                                failed: false,
+                                tokens: (usage.total_tokens > 0).then_some(usage.total_tokens),
+                                cached_input: (usage.cache_read_tokens > 0)
+                                    .then_some(usage.cache_read_tokens),
+                                cost_usd: (usage.estimated_cost_usd > 0.0)
+                                    .then_some(usage.estimated_cost_usd),
+                                collapsed: false,
+                            });
+                        }
+
+                        let mut chunk_pairs: Vec<(u64, String)> = Vec::new();
+                        if !reuse_last_commentary && !reply_text.is_empty() {
+                            let chunks = split_text_chunks(&reply_text, 4096);
+                            for (idx, chunk) in chunks.into_iter().enumerate() {
+                                let nonce = if idx == 0 {
+                                    active_text_stream_nonce.take().unwrap_or_else(|| {
+                                        (client.next_client_nonce() & (i64::MAX as u64)).max(1)
+                                    })
+                                } else {
+                                    (client.next_client_nonce() & (i64::MAX as u64)).max(1)
+                                };
+                                chunk_pairs.push((nonce, chunk));
+                            }
+                        }
+
+                        let attach_target_nonce = if let Some((last_nonce, _)) = chunk_pairs.last()
+                        {
+                            Some(*last_nonce)
+                        } else if let Some(cn) = last_commentary_nonce {
+                            Some(remapped_nonces.lock().get(&cn).copied().unwrap_or(cn))
+                        } else {
+                            None
+                        };
+
+                        let model_spans_cnt = trace_spans
+                            .iter()
+                            .filter(|s| s.kind == TraceSpanKind::Model)
+                            .count();
+                        let tool_spans_cnt = trace_spans
+                            .iter()
+                            .filter(|s| s.kind == TraceSpanKind::Tool)
+                            .count();
+                        let failed_cnt = trace_spans.iter().filter(|s| s.failed).count();
+                        let has_trace_payload = !live_steps.is_empty()
+                            || !trace_spans.is_empty()
+                            || tool_calls_count > 0;
+                        let trace_state = has_trace_payload.then(|| TraceWaterfallState {
+                            open: false,
+                            title: if is_zh {
+                                "追踪".to_string()
+                            } else {
+                                "Trace".to_string()
+                            },
+                            agent_name: bot_name_ui.clone(),
+                            spans: trace_spans.clone(),
+                            search_query: String::new(),
+                            replay_speed: "1".to_string(),
+                            replay_cursor_ms: 0,
+                            playing: false,
+                            total_tokens: usage.total_tokens,
+                            cached_input_tokens: usage.cache_read_tokens,
+                            total_cost_usd: usage.estimated_cost_usd,
+                            llm_calls: iterations.max(model_spans_cnt),
+                            tool_calls: tool_calls_count.max(tool_spans_cnt),
+                            error_count: failed_cnt,
+                            total_duration_ms_override: Some(total_duration_ms),
+                            root_collapsed: false,
+                            expanded_error_span_ids: std::collections::HashSet::new(),
+                            selected_span_id: None,
+                        });
+
+                        let pairs_for_ui = chunk_pairs.clone();
+                        let final_steps = live_steps.clone();
+                        let session_for_cookies = session_id.clone();
+                        let name = bot_name_ui.clone();
+                        let init = bot_initials.clone();
+                        let last_preview_text = pairs_for_ui
+                            .last()
+                            .map(|(_, t)| t.clone())
+                            .or_else(|| last_commentary_text.clone());
+
+                        let _ = weak.update(app, |shell, cx| {
+                            if !fence.is_valid(shell) {
+                                return;
+                            }
+                            let ts = format_authoritative_timestamp(Some(
+                                chrono::Utc::now().timestamp_millis(),
+                            ));
+                            shell.sidebar.update(cx, |sb, sb_cx| {
+                                sb.set_typing(chat_id, None);
+                                sb.set_bot_execution_state(chat_id, "responded");
+                                if let Some(ref last_txt) = last_preview_text {
+                                    if let Some(d) =
+                                        sb.dialogs.iter_mut().find(|d| d.id == chat_id)
+                                    {
+                                        d.last_message =
+                                            super::shell_pts_updates::format_sidebar_preview(
+                                                last_txt,
+                                            );
+                                        d.timestamp = ts.clone();
+                                        d.delivery_status = DialogDeliveryStatus::Read;
+                                    }
+                                }
+                                sb_cx.notify();
+                            });
+                            shell.stage.update(cx, |st, st_cx| {
+                                if st.active_chat_id == Some(chat_id) {
+                                    st.set_live_agent_steps(Vec::new());
+                                    st.set_bot_activity("idle", None);
+                                }
+                                for (nonce, chunk_txt) in &pairs_for_ui {
+                                    st.upsert_streaming_bot_message(
+                                        chat_id,
+                                        *nonce,
+                                        sender_uid,
+                                        &name,
+                                        &init,
+                                        bot_color,
+                                        &ts,
+                                        chunk_txt.clone(),
+                                    );
+                                }
+                                if let Some(target_id) = attach_target_nonce {
+                                    if !final_steps.is_empty() {
+                                        st.attach_steps_to_message(target_id, final_steps);
+                                    }
+                                    if let Some(trace) = trace_state {
+                                        st.attach_trace_to_message(
+                                            target_id,
+                                            trace,
+                                            total_duration_ms,
+                                        );
+                                    }
+                                }
+                                st_cx.notify();
+                            });
+                            shell.push_browser_cookies_for_session_if_unlocked(
+                                Some(session_for_cookies),
+                                cx,
+                            );
+                            if shell.openbot_workspace.as_ref().is_some_and(|ws| {
+                                ws.read(cx).active_page
+                                    == crate::views::openbot::OpenBotPage::Usage
+                            }) {
+                                shell.refresh_openbot_usage_and_credits(cx);
+                            } else {
+                                shell.refresh_live_provider_usage_rings(cx);
+                            }
+                            cx.spawn(async move |weak_reset: WeakEntity<Self>,
+                                                 app_reset: &mut AsyncApp| {
+                                app_reset
+                                    .background_executor()
+                                    .timer(Duration::from_secs(5))
+                                    .await;
+                                let _ = weak_reset.update(app_reset, |shell_reset, cx_reset| {
+                                    shell_reset.sidebar.update(cx_reset, |sb, sb_cx| {
+                                        if sb
+                                            .bot_execution_states
+                                            .get(&chat_id)
+                                            .is_some_and(|st| st == "responded")
+                                        {
+                                            sb.set_bot_execution_state(chat_id, "idle");
+                                            sb_cx.notify();
+                                        }
+                                    });
+                                });
+                            })
+                            .detach();
+                            cx.notify();
+                        });
+
+                        // Archive final answer chunks in background; remap_message_id carries
+                        // steps, trace waterfall, and turn duration over to the server ID.
+                        for (nonce, chunk_txt) in chunk_pairs {
+                            spawn_archive_bubble(
+                                nonce,
+                                chunk_txt,
+                                weak.clone(),
+                                app,
+                                fence.clone(),
+                                runtime.clone(),
+                                remapped_nonces.clone(),
+                            );
+                        }
+                        break;
+                    }
+                    Ok(HermesEvent::Error { message, .. }) | Err(message) => {
+                        turn_finished = true;
+                        let name = bot_name_ui.clone();
+                        let _ = weak.update(app, |shell, cx| {
+                            if !fence.is_valid(shell) {
+                                return;
+                            }
+                            shell.stage.update(cx, |st, st_cx| {
+                                if st.active_chat_id == Some(chat_id) {
+                                    st.set_live_agent_steps(Vec::new());
+                                    st_cx.notify();
+                                }
+                            });
+                            shell.apply_local_fabushi_turn_error_to_shell(
+                                chat_id,
+                                bot_user_id,
+                                &name,
+                                &message,
+                                cx,
+                            );
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+
+            // Defensive cleanup if the stream dropped without Done or Error.
+            if !turn_finished {
+                let _ = weak.update(app, |shell, cx| {
+                    if !fence.is_valid(shell) {
+                        return;
+                    }
+                    shell.sidebar.update(cx, |sb, sb_cx| {
+                        sb.set_typing(chat_id, None);
+                        sb.set_bot_execution_state(chat_id, "idle");
+                        sb_cx.notify();
+                    });
+                    shell.stage.update(cx, |st, st_cx| {
+                        if st.active_chat_id == Some(chat_id) {
+                            st.set_live_agent_steps(Vec::new());
+                            st.set_bot_activity("idle", None);
+                            st_cx.notify();
+                        }
+                    });
+                });
             }
         })
         .detach();

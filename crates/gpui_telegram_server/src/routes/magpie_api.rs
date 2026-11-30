@@ -1700,7 +1700,8 @@ fn format_sse_event(
     st: &mut StreamSseState,
 ) -> Option<String> {
     match ev {
-        ProviderStreamEvent::TextDelta(delta) => {
+        ProviderStreamEvent::TextDelta(delta)
+        | ProviderStreamEvent::CommentaryDelta { delta, .. } => {
             if delta.is_empty() {
                 return None;
             }
@@ -1729,6 +1730,7 @@ fn format_sse_event(
                 _ => Some(format_sse_delta(format, id, model, &delta, created)),
             }
         }
+        ProviderStreamEvent::CommentaryDone { .. } => None,
         ProviderStreamEvent::ThinkingDelta(thinking) => {
             if thinking.is_empty() {
                 return None;

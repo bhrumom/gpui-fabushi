@@ -379,6 +379,14 @@ pub struct ProviderResponse {
 pub enum ProviderStreamEvent {
     ThinkingDelta(String),
     TextDelta(String),
+    CommentaryDelta {
+        item_id: String,
+        delta: String,
+    },
+    CommentaryDone {
+        item_id: String,
+        text: String,
+    },
     ToolCallReady(ProviderToolCall),
     Usage(TokenUsage),
 }
@@ -4653,6 +4661,8 @@ impl ProviderRouter {
                 let handle = tokio::spawn(async move {
                     let mut text_unmasker = StreamingUnmasker::new();
                     let mut think_unmasker = StreamingUnmasker::new();
+                    let mut commentary_unmasker = StreamingUnmasker::new();
+                    let mut last_commentary_item_id: Option<String> = None;
                     loop {
                         let ev_opt = tokio::select! {
                             biased;
@@ -4673,6 +4683,60 @@ impl ProviderRouter {
                                     emitted_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                                     if outer_clone
                                         .send(ProviderStreamEvent::TextDelta(clean))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            ProviderStreamEvent::CommentaryDelta { item_id, delta } => {
+                                last_commentary_item_id = Some(item_id.clone());
+                                let clean = if let Some(ref eng) = eng_opt {
+                                    commentary_unmasker.push(&delta, eng)
+                                } else {
+                                    delta
+                                };
+                                if !clean.is_empty() {
+                                    emitted_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    if outer_clone
+                                        .send(ProviderStreamEvent::CommentaryDelta {
+                                            item_id,
+                                            delta: clean,
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            ProviderStreamEvent::CommentaryDone { item_id, text } => {
+                                if let Some(ref eng) = eng_opt {
+                                    let rem = commentary_unmasker.finish(eng);
+                                    if !rem.is_empty() {
+                                        let _ = outer_clone
+                                            .send(ProviderStreamEvent::CommentaryDelta {
+                                                item_id: item_id.clone(),
+                                                delta: rem,
+                                            })
+                                            .await;
+                                    }
+                                    commentary_unmasker = StreamingUnmasker::new();
+                                }
+                                last_commentary_item_id = None;
+                                let clean_text = if let Some(ref eng) = eng_opt {
+                                    eng.unmask_text(&text)
+                                } else {
+                                    text
+                                };
+                                if !clean_text.trim().is_empty() {
+                                    emitted_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    if outer_clone
+                                        .send(ProviderStreamEvent::CommentaryDone {
+                                            item_id,
+                                            text: clean_text,
+                                        })
                                         .await
                                         .is_err()
                                     {
@@ -4724,6 +4788,18 @@ impl ProviderRouter {
                             let _ = outer_clone
                                 .send(ProviderStreamEvent::ThinkingDelta(rem_think))
                                 .await;
+                        }
+                        if let Some(cid) = last_commentary_item_id {
+                            let rem_commentary = commentary_unmasker.finish(eng);
+                            if !rem_commentary.is_empty() {
+                                emitted_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                                let _ = outer_clone
+                                    .send(ProviderStreamEvent::CommentaryDelta {
+                                        item_id: cid,
+                                        delta: rem_commentary,
+                                    })
+                                    .await;
+                            }
                         }
                         let rem_text = text_unmasker.finish(eng);
                         if !rem_text.is_empty() {
@@ -8187,17 +8263,55 @@ struct CodexSseParserState {
     acc_reasoning: String,
     tool_calls: Vec<ProviderToolCall>,
     in_progress_calls: HashMap<String, ProviderToolCall>,
+    message_phases: HashMap<String, String>,
+    active_message_id: Option<String>,
+    active_message_phase: Option<String>,
+    commentary_buffers: HashMap<String, String>,
+    emitted_commentary_ids: Vec<String>,
+    commentary_texts: Vec<String>,
     usage: TokenUsage,
     saw_sse_data: bool,
     saw_output_text_delta: bool,
 }
 
 impl CodexSseParserState {
+    fn resolve_message_item_id(&self, val: &Value) -> String {
+        val.get("item_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| self.active_message_id.clone())
+            .or_else(|| {
+                val.get("output_index")
+                    .and_then(Value::as_u64)
+                    .map(|i| format!("msg_idx_{i}"))
+            })
+            .unwrap_or_else(|| "msg_0".to_string())
+    }
+
+    fn is_commentary_item(&self, item_id: &str) -> bool {
+        self.message_phases
+            .get(item_id)
+            .or(self.active_message_phase.as_ref())
+            .is_some_and(|p| p.eq_ignore_ascii_case("commentary"))
+    }
+
     fn into_provider_response(
         mut self,
         provider_id: &str,
         model: &str,
     ) -> Result<ProviderResponse, ProviderError> {
+        // Flush any unclosed commentary buffers before finalizing.
+        for (id, buf) in self.commentary_buffers.drain() {
+            if !buf.trim().is_empty() && !self.emitted_commentary_ids.contains(&id) {
+                self.emitted_commentary_ids.push(id);
+                self.commentary_texts.push(buf);
+            }
+        }
+        if self.acc_content.is_empty() && !self.commentary_texts.is_empty() {
+            self.acc_content = self.commentary_texts.join("\n\n");
+        }
+
         if self.acc_content.is_empty()
             && self.acc_reasoning.is_empty()
             && self.tool_calls.is_empty()
@@ -8326,20 +8440,49 @@ fn process_codex_responses_sse_line(
         "response.output_text.delta" => {
             if let Some(delta) = val.get("delta").and_then(Value::as_str) {
                 if !delta.is_empty() {
-                    state.saw_output_text_delta = true;
-                    state.acc_content.push_str(delta);
-                    events.push(ProviderStreamEvent::TextDelta(delta.to_string()));
+                    let item_id = state.resolve_message_item_id(&val);
+                    if state.is_commentary_item(&item_id) {
+                        state
+                            .commentary_buffers
+                            .entry(item_id.clone())
+                            .or_default()
+                            .push_str(delta);
+                        events.push(ProviderStreamEvent::CommentaryDelta {
+                            item_id,
+                            delta: delta.to_string(),
+                        });
+                    } else {
+                        state.saw_output_text_delta = true;
+                        state.acc_content.push_str(delta);
+                        events.push(ProviderStreamEvent::TextDelta(delta.to_string()));
+                    }
                 }
             }
         }
         "response.output_text.done" => {
-            if !state.saw_output_text_delta && state.acc_content.is_empty() {
-                if let Some(text) = val.get("text").and_then(Value::as_str) {
-                    if !text.is_empty() {
+            if let Some(text) = val.get("text").and_then(Value::as_str) {
+                if !text.is_empty() {
+                    let item_id = state.resolve_message_item_id(&val);
+                    if state.is_commentary_item(&item_id) {
+                        let entry = state.commentary_buffers.entry(item_id.clone()).or_default();
+                        if entry.is_empty() {
+                            entry.push_str(text);
+                            events.push(ProviderStreamEvent::CommentaryDelta {
+                                item_id,
+                                delta: text.to_string(),
+                            });
+                        }
+                    } else if !state.saw_output_text_delta && state.acc_content.is_empty() {
                         state.acc_content.push_str(text);
                         events.push(ProviderStreamEvent::TextDelta(text.to_string()));
                     }
                 }
+            }
+        }
+        "response.reasoning_summary_part.added" => {
+            if !state.acc_reasoning.is_empty() && !state.acc_reasoning.ends_with("\n\n") {
+                state.acc_reasoning.push_str("\n\n");
+                events.push(ProviderStreamEvent::ThinkingDelta("\n\n".to_string()));
             }
         }
         "response.reasoning_summary_text.delta"
@@ -8354,43 +8497,70 @@ fn process_codex_responses_sse_line(
         }
         "response.output_item.added" => {
             if let Some(item) = val.get("item") {
-                if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                    let key = item
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string)
-                        .or_else(|| {
-                            val.get("output_index")
-                                .and_then(Value::as_u64)
-                                .map(|i| format!("idx_{i}"))
-                        })
-                        .unwrap_or_else(|| "idx_0".to_string());
-                    let call_id = item
-                        .get("call_id")
-                        .or_else(|| item.get("id"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("call_1")
-                        .to_string();
-                    let name = item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let arguments = item
-                        .get("arguments")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    state.in_progress_calls.insert(
-                        key,
-                        ProviderToolCall {
-                            id: call_id,
-                            name,
-                            arguments,
-                            thought_signature: None,
-                        },
-                    );
+                match item.get("type").and_then(Value::as_str) {
+                    Some("function_call") => {
+                        let key = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                            .or_else(|| {
+                                val.get("output_index")
+                                    .and_then(Value::as_u64)
+                                    .map(|i| format!("idx_{i}"))
+                            })
+                            .unwrap_or_else(|| "idx_0".to_string());
+                        let call_id = item
+                            .get("call_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("call_1")
+                            .to_string();
+                        let name = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let arguments = item
+                            .get("arguments")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        state.in_progress_calls.insert(
+                            key,
+                            ProviderToolCall {
+                                id: call_id,
+                                name,
+                                arguments,
+                                thought_signature: None,
+                            },
+                        );
+                    }
+                    Some("message") => {
+                        let item_id = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .or_else(|| {
+                                val.get("output_index")
+                                    .and_then(Value::as_u64)
+                                    .map(|i| format!("msg_idx_{i}"))
+                            })
+                            .unwrap_or_else(|| "msg_0".to_string());
+                        let phase = item
+                            .get("phase")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        if let Some(ref p) = phase {
+                            state.message_phases.insert(item_id.clone(), p.clone());
+                        }
+                        state.active_message_id = Some(item_id);
+                        state.active_message_phase = phase;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -8480,12 +8650,49 @@ fn process_codex_responses_sse_line(
                         }
                     }
                     Some("message") => {
-                        if !state.saw_output_text_delta && state.acc_content.is_empty() {
+                        let item_id = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .or_else(|| state.active_message_id.clone())
+                            .or_else(|| {
+                                val.get("output_index")
+                                    .and_then(Value::as_u64)
+                                    .map(|i| format!("msg_idx_{i}"))
+                            })
+                            .unwrap_or_else(|| "msg_0".to_string());
+                        let item_phase = item
+                            .get("phase")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let is_commentary = item_phase
+                            .is_some_and(|p| p.eq_ignore_ascii_case("commentary"))
+                            || state.is_commentary_item(&item_id);
+                        if is_commentary {
+                            let text = state
+                                .commentary_buffers
+                                .remove(&item_id)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| extract_codex_message_item_text(item));
+                            if !text.trim().is_empty()
+                                && !state.emitted_commentary_ids.contains(&item_id)
+                            {
+                                state.emitted_commentary_ids.push(item_id.clone());
+                                state.commentary_texts.push(text.clone());
+                                events.push(ProviderStreamEvent::CommentaryDone { item_id: item_id.clone(), text });
+                            }
+                        } else if !state.saw_output_text_delta && state.acc_content.is_empty() {
                             let text = extract_codex_message_item_text(item);
                             if !text.is_empty() {
                                 state.acc_content.push_str(&text);
                                 events.push(ProviderStreamEvent::TextDelta(text));
                             }
+                        }
+                        if state.active_message_id.as_deref() == Some(item_id.as_str()) {
+                            state.active_message_id = None;
+                            state.active_message_phase = None;
                         }
                     }
                     _ => {}
@@ -8510,7 +8717,7 @@ fn process_codex_responses_sse_line(
                 }
             }
             if let Some(items) = resp.get("output").and_then(Value::as_array) {
-                for item in items {
+                for (out_idx, item) in items.iter().enumerate() {
                     match item.get("type").and_then(Value::as_str) {
                         Some("function_call") => {
                             let id = item
@@ -8543,7 +8750,34 @@ fn process_codex_responses_sse_line(
                             }
                         }
                         Some("message") => {
-                            if !state.saw_output_text_delta && state.acc_content.is_empty() {
+                            let item_id = item
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| format!("msg_idx_{out_idx}"));
+                            let is_commentary = item
+                                .get("phase")
+                                .and_then(Value::as_str)
+                                .is_some_and(|p| p.eq_ignore_ascii_case("commentary"))
+                                || state.is_commentary_item(&item_id);
+                            if is_commentary {
+                                if !state.emitted_commentary_ids.contains(&item_id) {
+                                    let text = state
+                                        .commentary_buffers
+                                        .remove(&item_id)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| extract_codex_message_item_text(item));
+                                    if !text.trim().is_empty() {
+                                        state.emitted_commentary_ids.push(item_id.clone());
+                                        state.commentary_texts.push(text.clone());
+                                        events.push(ProviderStreamEvent::CommentaryDone {
+                                            item_id,
+                                            text,
+                                        });
+                                    }
+                                }
+                            } else if !state.saw_output_text_delta && state.acc_content.is_empty() {
                                 let text = extract_codex_message_item_text(item);
                                 if !text.is_empty() {
                                     state.acc_content.push_str(&text);
@@ -13050,5 +13284,80 @@ http_headers = { "x-openai-actor-authorization" = "magpie", "X-Custom" = "yes" }
             0,
             "Google Vertex must NEVER be called when gpt-5.4 is requested and ChatGPT/Codex is usable"
         );
+    }
+
+    #[test]
+    fn codex_responses_sse_parses_commentary_and_final_answer_phases() {
+        let mut st = CodexSseParserState::default();
+
+        let lines = [
+            r#"data: {"type":"response.reasoning_summary_part.added","item_id":"rs_1"}"#,
+            r#"data: {"type":"response.reasoning_summary_text.delta","delta":"**Checking disk usage**\nLooking at caches"}"#,
+            r#"data: {"type":"response.output_item.added","item":{"id":"msg_c1","type":"message","role":"assistant","phase":"commentary","content":[]}}"#,
+            r#"data: {"type":"response.output_text.delta","item_id":"msg_c1","delta":"我先检查磁盘空间，"}"#,
+            r#"data: {"type":"response.output_text.delta","item_id":"msg_c1","delta":"找出主要占用。"}"#,
+            r#"data: {"type":"response.output_text.done","item_id":"msg_c1","text":"我先检查磁盘空间，找出主要占用。"}"#,
+            r#"data: {"type":"response.output_item.done","item":{"id":"msg_c1","type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"我先检查磁盘空间，找出主要占用。"}]}}"#,
+            r#"data: {"type":"response.output_item.added","item":{"id":"msg_f1","type":"message","role":"assistant","phase":"final_answer","content":[]}}"#,
+            r#"data: {"type":"response.output_text.delta","item_id":"msg_f1","delta":"已清理 6.6 GB 缓存。"}"#,
+            r#"data: {"type":"response.output_item.done","item":{"id":"msg_f1","type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"已清理 6.6 GB 缓存。"}]}}"#,
+            r#"data: {"type":"response.completed","response":{"id":"resp_99","model":"gpt-5.4","status":"completed","output":[{"id":"msg_c1","type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"我先检查磁盘空间，找出主要占用。"}]},{"id":"msg_f1","type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"已清理 6.6 GB 缓存。"}]}],"usage":{"input_tokens":100,"output_tokens":30,"total_tokens":130}}}"#,
+        ];
+
+        let mut commentary_deltas = Vec::new();
+        let mut commentary_dones = Vec::new();
+        let mut text_deltas = Vec::new();
+        let mut thinking_deltas = Vec::new();
+        for line in lines {
+            for ev in process_codex_responses_sse_line(line, &mut st).expect("parse sse") {
+                match ev {
+                    ProviderStreamEvent::CommentaryDelta { item_id, delta } => {
+                        commentary_deltas.push((item_id, delta));
+                    }
+                    ProviderStreamEvent::CommentaryDone { item_id, text } => {
+                        commentary_dones.push((item_id, text));
+                    }
+                    ProviderStreamEvent::TextDelta(t) => text_deltas.push(t),
+                    ProviderStreamEvent::ThinkingDelta(t) => thinking_deltas.push(t),
+                    _ => {}
+                }
+            }
+        }
+
+        assert_eq!(commentary_deltas.len(), 2);
+        assert_eq!(
+            commentary_dones,
+            vec![("msg_c1".to_string(), "我先检查磁盘空间，找出主要占用。".to_string())],
+            "commentary item must emit exactly one CommentaryDone without duplication"
+        );
+        assert_eq!(text_deltas, vec!["已清理 6.6 GB 缓存。".to_string()]);
+        assert_eq!(st.acc_content, "已清理 6.6 GB 缓存。");
+        assert!(thinking_deltas.iter().any(|t| t.contains("Checking disk usage")));
+    }
+
+    #[test]
+    fn codex_responses_sse_preserves_commentary_in_content_when_no_final_answer() {
+        let mut st = CodexSseParserState::default();
+
+        let lines = [
+            r#"data: {"type":"response.output_item.added","item":{"id":"msg_c2","type":"message","role":"assistant","phase":"commentary","content":[]}}"#,
+            r#"data: {"type":"response.output_text.delta","item_id":"msg_c2","delta":"我先检查一下磁盘占用。"}"#,
+            r#"data: {"type":"response.output_item.done","item":{"id":"msg_c2","type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"我先检查一下磁盘占用。"}]}}"#,
+            r#"data: {"type":"response.completed","response":{"id":"resp_100","model":"gpt-5.4","status":"completed","output":[{"id":"msg_c2","type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"我先检查一下磁盘占用。"}]}]}}"#,
+        ];
+
+        let mut dones = 0usize;
+        for line in lines {
+            for ev in process_codex_responses_sse_line(line, &mut st).expect("parse sse") {
+                if matches!(ev, ProviderStreamEvent::CommentaryDone { .. }) {
+                    dones += 1;
+                }
+            }
+        }
+
+        assert!(st.acc_content.is_empty());
+        assert_eq!(dones, 1);
+        let resp = st.into_provider_response("codex", "gpt-5.4").expect("into_provider_response");
+        assert_eq!(resp.content, "我先检查一下磁盘占用。");
     }
 }

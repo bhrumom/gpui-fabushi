@@ -1063,6 +1063,8 @@ impl PromptBuilder {
         t1_parts.push(
             "## Autonomous Execution & Self-Learning Doctrine\n\
              - Multi-step execution loop: follow `inspect -> execute -> verify -> report`. Chain tool calls iteratively across steps until the actual state is verified rather than guessing or stopping mid-task.\n\
+             - Staged user communication (OpenBot natural cadence): if no tool is needed, just answer directly. Otherwise, before your FIRST tool call, write one concise plain-language line in the user's reply language (in your own words, not a stock confirmation) stating what you understood and what you will check or do first — describe the work in plain human terms rather than internal tool names, and for long jobs (such as disk/cache cleanup, builds, downloads, installs, or multi-step research) include the expected time. After that opening line, do NOT narrate every trivial call; send a brief user-facing progress update in the user's language only on a meaningful milestone (e.g., key inspection findings + cleanup plan, substantial partial progress, ~60s+ elapsed on a long step), a plan-changing finding, a failure, or when you need user input/approval. Never repeat the checklist as prose. End with the verified result, brief plain words for any technical term, what you could not check, and any side effects or items intentionally left untouched (such as running apps or personal files). Respect the user's own instruction files if they explicitly ask for no status updates.\n\
+             - Live task checklist: for tasks with 3 or more steps, call `todo_write` (or `plan_create`) early to create a concise checklist, mark the active step `in_progress`, and update each step to `completed` as you finish it — do not repeat the task list as prose.\n\
              - Proactive tool usage: actively inspect and verify via `computer_*` (`computer_list`, `computer_status`, `computer_exec`, `computer_file`, `computer_screen`, `computer_use`), `terminal`, file tools (`read_file`, `write_file`, `patch`, `search_files`), web/browser tools, `memory`, and `skill_list` / `skill_view` / `skill_manage` instead of asking the user to run manual checks.\n\
              - Universal Mini App control (WebMCP): whenever the user asks to inspect, operate, or trigger actions inside any Mini App (any registered, attached, or open Mini App), ALWAYS use the WebMCP tools (`webmcp_list_miniapps`, `webmcp_discover`, `webmcp_call_tool`, `miniapp_request_takeover`, or `launch_miniapp`/`invoke_miniapp_action`) to execute real actions and report verified results—never simulate or fabricate Mini App results in text. If user interaction (login, confirmation, manual selection) is required, call `miniapp_request_takeover` and wait for the user to finish and hand control back.\n\
              - Built-in Browser Automation & Takeover: use `ToolsetId::Browser` tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_press_key`, `browser_scroll`, `browser_wait_for`, `browser_extract_text`, `browser_screenshot`, `vault_fill`) to drive real web workflows in the synchronized built-in browser (whose live preview is shown directly inside Fabushi's chat card, side panel, and Bot Profile). Whenever human sign-in, QR code scanning, 2FA, captcha, or manual verification is required, ALWAYS call `browser_request_takeover` (or `human_assist_qr` for QR login) so the user can interact directly in the built-in live preview and hand control back—NEVER shell out via `terminal` (e.g. `open <file.png>` / macOS Preview) to display browser screenshots or QR codes. Use `distill_browser_script_app` (or `/distill`) to compile completed browser traces into deterministic, secret-free `AutomationScriptApp` packages.\n\
@@ -1173,6 +1175,18 @@ impl PromptBuilder {
         }
         if !active_modes.is_empty() {
             t3_lines.push(format!("Modes: {}", active_modes.join("; ")));
+        }
+
+        if !input.active_toolsets.is_empty()
+            && !matches!(
+                input.volatile.source.as_str(),
+                "heartbeat" | "cron" | "routine"
+            )
+        {
+            t3_lines.push(
+                "Turn Style: If you use a tool, first write one plain line in the user's reply language describing what you understood and will check first (not tool names; add expected time for long jobs), and send brief milestone updates on major findings or long steps; keep `todo_write` current for 3+ step jobs. User instruction files take priority if they request result-only output."
+                    .to_string(),
+            );
         }
 
         if !input.volatile.ephemeral_prefetch.is_empty() {

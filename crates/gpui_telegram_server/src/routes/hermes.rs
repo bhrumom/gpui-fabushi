@@ -1881,6 +1881,8 @@ struct StreamConsumerState {
     last_kb_json: Option<String>,
     last_edit_at: Option<Instant>,
     dirty: bool,
+    pending_staged_commentaries: Vec<String>,
+    plan_status_md: Option<String>,
 }
 
 impl StreamConsumerState {
@@ -1902,6 +1904,8 @@ impl StreamConsumerState {
             last_kb_json: None,
             last_edit_at: None,
             dirty: false,
+            pending_staged_commentaries: Vec::new(),
+            plan_status_md: None,
         }
     }
 
@@ -1911,6 +1915,45 @@ impl StreamConsumerState {
             HermesEvent::ThinkingDelta { text } => {
                 self.thinking_buf.push_str(&text);
                 self.bot_msg_id.is_none() && !self.thinking_buf.trim().is_empty()
+            }
+            HermesEvent::CommentaryDelta { .. } => false,
+            HermesEvent::Commentary { text, .. } => {
+                let clean = strip_state_patches_for_display(&text);
+                let trimmed = clean.trim();
+                if !trimmed.is_empty() {
+                    self.pending_staged_commentaries.push(trimmed.to_string());
+                    self.round_answer_buf.clear();
+                    true
+                } else {
+                    false
+                }
+            }
+            HermesEvent::PlanUpdated { title, steps } => {
+                if steps.is_empty() {
+                    self.plan_status_md = None;
+                    return false;
+                }
+                let done = steps
+                    .iter()
+                    .filter(|s| s.status == gpui_telegram_agent::hermes::HermesPlanStepStatus::Completed)
+                    .count();
+                let header = title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|t| format!("📋 **{t} ({done}/{})**", steps.len()))
+                    .unwrap_or_else(|| format!("📋 **任务 ({done}/{})**", steps.len()));
+                let mut lines = vec![header];
+                for s in &steps {
+                    let mark = match s.status {
+                        gpui_telegram_agent::hermes::HermesPlanStepStatus::Completed => "✅",
+                        gpui_telegram_agent::hermes::HermesPlanStepStatus::InProgress => "⏳",
+                        gpui_telegram_agent::hermes::HermesPlanStepStatus::Pending => "○",
+                    };
+                    lines.push(format!("{mark} {}", s.text));
+                }
+                self.plan_status_md = Some(lines.join("\n"));
+                true
             }
             HermesEvent::GoalProgress {
                 iteration,
@@ -2208,6 +2251,10 @@ impl StreamConsumerState {
             let bounded = tail_chars(self.thinking_buf.trim(), 700);
             let quoted = bounded.replace('\n', "\n> ");
             sections.push(format!("💭 **思考过程**\n> {quoted}"));
+        }
+
+        if let Some(ref plan_md) = self.plan_status_md {
+            sections.push(plan_md.clone());
         }
 
         if let Some(steps_md) = self.render_steps_block() {
@@ -2520,6 +2567,28 @@ fn flush_streamed_bot_message(
                 );
             }
         }
+    }
+
+    if !consumer.pending_staged_commentaries.is_empty() {
+        let staged_items: Vec<String> = consumer.pending_staged_commentaries.drain(..).collect();
+        for staged_text in staged_items {
+            if staged_text.trim().is_empty() {
+                continue;
+            }
+            let mut staged_msg = MessageItem::new(
+                MsgId(0),
+                params.chat_id,
+                params.bot_user_id,
+                PeerId::Chat(params.chat_id),
+                MessageContent::plain_text(&staged_text),
+            );
+            staged_msg.flags.is_out = false;
+            if let Ok(pts_update) = state.message_pipeline.process_incoming_message(staged_msg) {
+                broadcast_chat_pts(state, params.chat_id, pts_update);
+            }
+        }
+        // If no live progress message was started yet, keep bot_msg_id None so the final answer
+        // lands below the staged commentary bubbles cleanly.
     }
 
     let rendered = consumer.render_with_apps(
@@ -3013,11 +3082,24 @@ pub(crate) async fn execute_bot_turn_streamed(
     let update_bot_activity = |ev: &HermesEvent, last: &mut (String, Option<String>)| {
         let next: Option<(&str, Option<String>)> = match ev {
             HermesEvent::ThinkingDelta { .. } => Some(("thinking", None)),
-            HermesEvent::ToolStart { tool_name, .. } => {
-                Some(("tool", Some(tool_name.clone())))
+            HermesEvent::ToolStart {
+                tool_name,
+                arguments,
+                ..
+            } => {
+                let (label, activity_kind) =
+                    gpui_telegram_agent::hermes::human_step_label(tool_name, arguments, true);
+                Some((activity_kind, Some(label)))
             }
-            HermesEvent::ToolResult { .. } => {
-                Some(("thinking", Some("正在整理执行结果...".to_string())))
+            HermesEvent::ToolResult { tool_name, .. } => Some((
+                "thinking",
+                Some(gpui_telegram_agent::hermes::tool_review_label(tool_name, true)),
+            )),
+            HermesEvent::PlanUpdated { .. } => {
+                Some(("thinking", Some("正在更新任务清单…".to_string())))
+            }
+            HermesEvent::CommentaryDelta { text, .. } if !text.trim().is_empty() => {
+                Some(("writing", Some("正在同步阶段进展…".to_string())))
             }
             HermesEvent::TextDelta { text, .. } if !text.trim().is_empty() => {
                 Some(("writing", None))
@@ -3025,7 +3107,7 @@ pub(crate) async fn execute_bot_turn_streamed(
             _ => None,
         };
         if let Some((act, det)) = next {
-            if last.0 != act || (act == "tool" && last.1 != det) {
+            if last.0 != act || last.1 != det {
                 *last = (act.to_string(), det.clone());
                 BotTypingGuard::emit_activity(state, params.chat_id, params.bot_user_id, act, det);
             }
@@ -9463,5 +9545,39 @@ mod tests {
             unresolved[0].webmcp_subtool.as_deref(),
             Some("fabushi_send_dharma")
         );
+    }
+
+    #[test]
+    fn stream_consumer_queues_staged_commentary_and_renders_plan_checklist() {
+        let mut consumer = StreamConsumerState::new();
+        consumer.apply_event(HermesEvent::Commentary {
+            item_id: "c1".into(),
+            text: "我先检查运行内存和磁盘空间，预计需要几分钟。".into(),
+        });
+        assert_eq!(consumer.pending_staged_commentaries.len(), 1);
+        assert_eq!(
+            consumer.pending_staged_commentaries[0],
+            "我先检查运行内存和磁盘空间，预计需要几分钟。"
+        );
+
+        consumer.apply_event(HermesEvent::PlanUpdated {
+            title: Some("清理任务".into()),
+            steps: vec![
+                gpui_telegram_agent::hermes::HermesPlanStep {
+                    id: "1".into(),
+                    text: "检查磁盘和运行内存".into(),
+                    status: gpui_telegram_agent::hermes::HermesPlanStepStatus::Completed,
+                },
+                gpui_telegram_agent::hermes::HermesPlanStep {
+                    id: "2".into(),
+                    text: "清理可再生缓存".into(),
+                    status: gpui_telegram_agent::hermes::HermesPlanStepStatus::InProgress,
+                },
+            ],
+        });
+        let rendered = consumer.render_with_apps(false, None, &[]);
+        assert!(rendered.contains("清理任务 (1/2)"));
+        assert!(rendered.contains("检查磁盘和运行内存"));
+        assert!(rendered.contains("清理可再生缓存"));
     }
 }

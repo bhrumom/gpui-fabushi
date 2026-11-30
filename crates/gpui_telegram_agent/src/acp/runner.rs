@@ -862,7 +862,29 @@ impl AcpRunner {
         tokio::spawn(async move {
             while let Some(ev) = hrx.recv().await {
                 match ev {
-                    HermesEvent::Meta { .. } | HermesEvent::InlineButtons { .. } => {}
+                    HermesEvent::Meta { .. }
+                    | HermesEvent::InlineButtons { .. }
+                    | HermesEvent::CommentaryDelta { .. } => {}
+                    HermesEvent::Commentary { text, .. } => {
+                        let _ = tx
+                            .send(AgentTurnOutput::Thinking {
+                                token: text,
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                            })
+                            .await;
+                    }
+                    HermesEvent::PlanUpdated { steps, .. } => {
+                        let completed = steps
+                            .iter()
+                            .filter(|s| s.status == crate::hermes::HermesPlanStepStatus::Completed)
+                            .count();
+                        let _ = tx
+                            .send(AgentTurnOutput::Thinking {
+                                token: format!("[plan {completed}/{}]", steps.len()),
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                            })
+                            .await;
+                    }
                     HermesEvent::ThinkingDelta { text } => {
                         let _ = tx
                             .send(AgentTurnOutput::Thinking {

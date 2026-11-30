@@ -77,6 +77,15 @@ impl ConversationStage {
                 MessageContent::Poll { question, .. } => question.clone(),
                 MessageContent::Location { title, address, .. } => format!("{} {}", title, address),
                 MessageContent::LocalBotAssistCard(_) => "[安全存储卡片]".to_string(),
+                MessageContent::AgentPlanCard(plan) => {
+                    let steps_txt = plan
+                        .steps
+                        .iter()
+                        .map(|s| s.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("{} {}", plan.title.as_deref().unwrap_or(""), steps_txt)
+                }
                 _ => msg.sender_name.clone(),
             };
             if hay.to_lowercase().contains(&q) || msg.sender_name.to_lowercase().contains(&q) {
@@ -113,6 +122,64 @@ impl ConversationStage {
 
     pub(crate) fn handle_stage_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
+        if self.active_trace_modal.is_some() {
+            if (ks.modifiers.platform || ks.modifiers.control)
+                && ks.key.eq_ignore_ascii_case("f")
+            {
+                self.trace_modal_search_focused = true;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if ks.key == "escape" {
+                if self.trace_modal_search_focused {
+                    if let Some(ref mut trace) = self.active_trace_modal {
+                        if !trace.search_query.is_empty() {
+                            trace.search_query.clear();
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+                self.close_turn_trace_modal();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if self.trace_modal_search_focused {
+                if ks.key == "backspace" {
+                    if let Some(ref mut trace) = self.active_trace_modal {
+                        trace.search_query.pop();
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if !ks.modifiers.platform
+                    && !ks.modifiers.control
+                    && !ks.modifiers.alt
+                {
+                    if let Some(ch) = ks.key_char.as_deref() {
+                        if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
+                            if let Some(ref mut trace) = self.active_trace_modal {
+                                trace.search_query.push_str(ch);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+            } else if ks.key == "space" {
+                self.handle_trace_modal_action(
+                    crate::views::openbot::steps_and_trace::TraceModalAction::TogglePlay,
+                    cx,
+                );
+                cx.stop_propagation();
+                return;
+            }
+        }
         if (ks.modifiers.platform || ks.modifiers.control)
             && !ks.modifiers.shift
             && ks.key.eq_ignore_ascii_case("c")
@@ -1186,6 +1253,17 @@ impl ConversationStage {
                 }
                 self.row_height_cache.mark_dirty();
             }
+            BubbleUiAction::OpenTurnTrace(msg_id) => {
+                if !self.open_turn_trace_modal(msg_id) {
+                    if !self.expanded_steps_msg_ids.insert(msg_id) {
+                        self.expanded_steps_msg_ids.remove(&msg_id);
+                    }
+                    self.row_height_cache.mark_dirty();
+                }
+            }
+            BubbleUiAction::TogglePlanCard(msg_id) => {
+                self.toggle_plan_card(msg_id);
+            }
             BubbleUiAction::ToggleLongMessage(msg_id) => {
                 if !self.expanded_long_msg_ids.insert(msg_id) {
                     self.expanded_long_msg_ids.remove(&msg_id);
@@ -1349,6 +1427,7 @@ impl ConversationStage {
                         MessageContent::LocalBotAssistCard(_) => {
                             if is_zh { "[安全存储卡片]".to_string() } else { "[Secure Vault Card]".to_string() }
                         }
+                        MessageContent::AgentPlanCard(plan) => plan.summary_text(is_zh),
                         _ => if is_zh { "消息".to_string() } else { "Message".to_string() },
                     };
                     let collapsed: String = raw_snippet

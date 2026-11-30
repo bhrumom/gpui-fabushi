@@ -35,7 +35,10 @@ use crate::components::tool_permission_dock::{
 use crate::theme::{
     solid_bubble_takes_dark_text, solid_bubble_text_rgb, TdesktopThemePalette,
 };
-use crate::views::openbot::steps_and_trace::AgentStepEntry;
+use crate::views::openbot::steps_and_trace::{
+    render_interactive_trace_waterfall_modal, AgentStepEntry, AgentStepKind, TraceModalAction,
+    TraceSpanIcon, TraceSpanItem, TraceSpanKind, TraceWaterfallState, TRACE_HUE_BANDS,
+};
 use crate::views::stage::history_drag_area::HistoryDragArea;
 use crate::views::stage::history_view_highlight_manager::{
     ChatPaintHighlight, HistoryViewHighlightManager,
@@ -259,6 +262,13 @@ impl RowHeightCache {
                     AssistCardPayload::BrowserLivePreview { .. } => 316.0,
                 };
                 h + margin
+            }
+            MessageContent::AgentPlanCard(plan) => {
+                if plan.collapsed || plan.steps.is_empty() {
+                    54.0 + margin
+                } else {
+                    (52.0 + (plan.steps.len() as f32 * 26.0) + margin).clamp(64.0, 420.0)
+                }
             }
         };
         estimated.clamp(24.0, 600.0)
@@ -744,9 +754,15 @@ pub struct ConversationStage {
     pub can_override_bot_model: bool,
     pub can_edit_thinking_effort: bool,
     pub bot_activity_started_at_ms: Option<u64>,
+    pub bot_activity_tick_gen: u64,
     pub bot_activity_steps_expanded: bool,
     pub live_agent_steps: Vec<AgentStepEntry>,
     pub message_agent_steps: HashMap<u64, Vec<AgentStepEntry>>,
+    pub message_turn_traces: HashMap<u64, TraceWaterfallState>,
+    pub message_turn_durations_ms: HashMap<u64, u64>,
+    pub active_trace_modal: Option<TraceWaterfallState>,
+    pub trace_modal_search_focused: bool,
+    pub trace_modal_replay_gen: u64,
     pub expanded_error_msg_ids: HashSet<u64>,
     pub expanded_steps_msg_ids: HashSet<u64>,
     pub expanded_long_msg_ids: HashSet<u64>,
@@ -926,9 +942,15 @@ impl ConversationStage {
             can_override_bot_model: false,
             can_edit_thinking_effort: false,
             bot_activity_started_at_ms: None,
+            bot_activity_tick_gen: 0,
             bot_activity_steps_expanded: false,
             live_agent_steps: Vec::new(),
             message_agent_steps: HashMap::new(),
+            message_turn_traces: HashMap::new(),
+            message_turn_durations_ms: HashMap::new(),
+            active_trace_modal: None,
+            trace_modal_search_focused: false,
+            trace_modal_replay_gen: 0,
             expanded_error_msg_ids: HashSet::new(),
             expanded_steps_msg_ids: HashSet::new(),
             expanded_long_msg_ids: HashSet::new(),
@@ -1570,8 +1592,405 @@ impl ConversationStage {
         }
     }
 
+    pub fn attach_trace_to_message(
+        &mut self,
+        msg_id: u64,
+        trace: TraceWaterfallState,
+        duration_ms: u64,
+    ) {
+        if duration_ms > 0 {
+            self.message_turn_durations_ms.insert(msg_id, duration_ms);
+        }
+        self.message_turn_traces.insert(msg_id, trace);
+    }
+
+    /// Opens the interactive OpenBot `追踪` (`TraceWaterfallDialog`) modal for `msg_id`.
+    /// Falls back to synthesizing a waterfall from `message_agent_steps` if only steps exist.
+    pub fn open_turn_trace_modal(&mut self, msg_id: u64) -> bool {
+        let trace_opt = self.message_turn_traces.get(&msg_id).cloned().or_else(|| {
+            let steps = self.message_agent_steps.get(&msg_id)?;
+            if steps.is_empty() {
+                return None;
+            }
+            let mut cursor_ms = 0u64;
+            let mut spans = Vec::with_capacity(steps.len());
+            let mut llm_calls = 0usize;
+            let mut tool_calls = 0usize;
+            let mut error_count = 0usize;
+            for (idx, step) in steps.iter().enumerate() {
+                let dur = step.duration_ms.unwrap_or(250).max(10);
+                let (kind, icon) = match step.kind {
+                    AgentStepKind::Thinking => {
+                        llm_calls += 1;
+                        (TraceSpanKind::Model, TraceSpanIcon::Thinking)
+                    }
+                    AgentStepKind::Progress => {
+                        tool_calls += 1;
+                        (TraceSpanKind::Tool, TraceSpanIcon::Command)
+                    }
+                    AgentStepKind::Memory | AgentStepKind::MemorySummary => {
+                        tool_calls += 1;
+                        (TraceSpanKind::Tool, TraceSpanIcon::Read)
+                    }
+                };
+                if step.failed {
+                    error_count += 1;
+                }
+                spans.push(TraceSpanItem {
+                    id: step.id.clone(),
+                    parent_id: None,
+                    depth: 0,
+                    kind,
+                    icon,
+                    label: step.label.clone(),
+                    detail: step.stderr.clone().or_else(|| step.detail.clone()),
+                    start_ms: cursor_ms,
+                    end_ms: cursor_ms.saturating_add(dur),
+                    hue_band: (kind.default_hue_band() + idx) % TRACE_HUE_BANDS.len(),
+                    failed: step.failed,
+                    tokens: None,
+                    cached_input: None,
+                    cost_usd: None,
+                    collapsed: false,
+                });
+                cursor_ms = cursor_ms.saturating_add(dur);
+            }
+            let agent_name = self
+                .messages
+                .iter()
+                .find(|m| m.id == msg_id)
+                .map(|m| m.sender_name.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| self.chat_title.clone());
+            Some(TraceWaterfallState {
+                open: true,
+                title: agent_name.clone(),
+                agent_name,
+                spans,
+                llm_calls,
+                tool_calls,
+                error_count,
+                total_duration_ms_override: self.message_turn_durations_ms.get(&msg_id).copied(),
+                ..TraceWaterfallState::default()
+            })
+        });
+        if let Some(mut trace) = trace_opt {
+            trace.open = true;
+            trace.playing = false;
+            trace.replay_cursor_ms = 0;
+            self.active_trace_modal = Some(trace);
+            self.trace_modal_search_focused = false;
+            self.trace_modal_replay_gen = self.trace_modal_replay_gen.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn close_turn_trace_modal(&mut self) -> bool {
+        if self.active_trace_modal.is_some() {
+            self.active_trace_modal = None;
+            self.trace_modal_search_focused = false;
+            self.trace_modal_replay_gen = self.trace_modal_replay_gen.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle_plan_card(&mut self, msg_id: u64) -> bool {
+        let mut toggled = false;
+        if let Some(m) = self.messages.iter_mut().find(|m| m.id == msg_id) {
+            if let MessageContent::AgentPlanCard(ref mut plan) = m.content {
+                plan.collapsed = !plan.collapsed;
+                toggled = true;
+            }
+        }
+        if let Some(cid) = self.active_chat_id {
+            if let Some(hist) = self.chat_histories.get_mut(&cid) {
+                if let Some(m) = hist.iter_mut().find(|m| m.id == msg_id) {
+                    if let MessageContent::AgentPlanCard(ref mut plan) = m.content {
+                        plan.collapsed = !plan.collapsed;
+                    }
+                }
+            }
+        }
+        if toggled {
+            self.row_height_cache.mark_dirty();
+            self.row_height_cache.rebuild_prefix_sums(&self.messages);
+        }
+        toggled
+    }
+
+    /// Inserts or updates a live collapsible OpenBot `任务 done/total` card in-place for a turn,
+    /// preserving any user collapse state when updating steps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_agent_plan_card(
+        &mut self,
+        chat_id: u64,
+        msg_id: u64,
+        sender_id: u64,
+        sender_name: &str,
+        avatar_initials: &str,
+        avatar_color: u32,
+        timestamp: &str,
+        mut plan: AgentPlanCardModel,
+    ) {
+        let preserve_collapsed = |list: &mut Vec<MessageItemModel>, new_plan: &mut AgentPlanCardModel| -> bool {
+            if let Some(existing) = list.iter_mut().find(|m| m.id == msg_id) {
+                if let MessageContent::AgentPlanCard(ref old_plan) = existing.content {
+                    new_plan.collapsed = old_plan.collapsed;
+                }
+                existing.content = MessageContent::AgentPlanCard(new_plan.clone());
+                true
+            } else {
+                false
+            }
+        };
+        let make_model = |p: AgentPlanCardModel| MessageItemModel {
+            id: msg_id,
+            sender_id,
+            sender_name: sender_name.to_string(),
+            avatar_initials: avatar_initials.to_string(),
+            avatar_color,
+            direction: MessageDirection::Incoming,
+            timestamp: timestamp.to_string(),
+            delivery_status: DeliveryStatus::Read,
+            reply_to: None,
+            reactions: Vec::new(),
+            content: MessageContent::AgentPlanCard(p),
+            bot_keyboard: None,
+            is_pinned: false,
+        };
+        if self.active_chat_id == Some(chat_id) {
+            if !preserve_collapsed(&mut self.messages, &mut plan) {
+                self.add_message(make_model(plan.clone()));
+            } else {
+                let hist = self.chat_histories.entry(chat_id).or_default();
+                let mut hist_plan = plan;
+                if !preserve_collapsed(hist, &mut hist_plan) {
+                    hist.push(make_model(hist_plan));
+                }
+                self.row_height_cache.mark_dirty();
+                self.row_height_cache.rebuild_prefix_sums(&self.messages);
+                if self.is_anchored_to_bottom {
+                    self.scroll_to_bottom();
+                }
+            }
+        } else {
+            let hist = self.chat_histories.entry(chat_id).or_default();
+            if !preserve_collapsed(hist, &mut plan) {
+                hist.push(make_model(plan));
+            }
+        }
+    }
+
+    /// Inserts or updates a streaming incoming bot text bubble in-place (for both staged
+    /// `commentary` updates and final answer streaming).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_streaming_bot_message(
+        &mut self,
+        chat_id: u64,
+        msg_id: u64,
+        sender_id: u64,
+        sender_name: &str,
+        avatar_initials: &str,
+        avatar_color: u32,
+        timestamp: &str,
+        text: String,
+    ) {
+        let make_model = |t: String| MessageItemModel {
+            id: msg_id,
+            sender_id,
+            sender_name: sender_name.to_string(),
+            avatar_initials: avatar_initials.to_string(),
+            avatar_color,
+            direction: MessageDirection::Incoming,
+            timestamp: timestamp.to_string(),
+            delivery_status: DeliveryStatus::Read,
+            reply_to: None,
+            reactions: Vec::new(),
+            content: MessageContent::Text {
+                text: t,
+                is_edited: false,
+            },
+            bot_keyboard: None,
+            is_pinned: false,
+        };
+        if self.active_chat_id == Some(chat_id) {
+            if let Some(existing) = self.messages.iter_mut().find(|m| m.id == msg_id) {
+                existing.content = MessageContent::Text {
+                    text: text.clone(),
+                    is_edited: false,
+                };
+                if let Some(hist) = self.chat_histories.get_mut(&chat_id) {
+                    if let Some(hm) = hist.iter_mut().find(|m| m.id == msg_id) {
+                        hm.content = MessageContent::Text {
+                            text,
+                            is_edited: false,
+                        };
+                    }
+                }
+                self.row_height_cache.mark_dirty();
+                self.row_height_cache.rebuild_prefix_sums(&self.messages);
+                if self.is_anchored_to_bottom {
+                    self.scroll_to_bottom();
+                }
+            } else {
+                self.add_message(make_model(text));
+            }
+        } else {
+            let hist = self.chat_histories.entry(chat_id).or_default();
+            if let Some(hm) = hist.iter_mut().find(|m| m.id == msg_id) {
+                hm.content = MessageContent::Text {
+                    text,
+                    is_edited: false,
+                };
+            } else {
+                hist.push(make_model(text));
+            }
+        }
+    }
+
+    /// Starts a lightweight 1-second GPUI timer that refreshes the live elapsed clock (`0:01`, `1:23`)
+    /// while `bot_activity_state` is active, and stops automatically once the bot returns to `"idle"`.
+    pub fn start_bot_activity_ticker(&mut self, cx: &mut Context<Self>) {
+        self.bot_activity_tick_gen = self.bot_activity_tick_gen.wrapping_add(1);
+        let tick_gen = self.bot_activity_tick_gen;
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            loop {
+                app.background_executor()
+                    .timer(Duration::from_secs(1))
+                    .await;
+                let keep_going = weak
+                    .update(app, |this, cx| {
+                        if this.bot_activity_tick_gen != tick_gen
+                            || this.bot_activity_state == "idle"
+                            || this.bot_activity_started_at_ms.is_none()
+                        {
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Handles clicks and replay actions inside the interactive OpenBot `追踪` modal.
+    pub fn handle_trace_modal_action(&mut self, action: TraceModalAction, cx: &mut Context<Self>) {
+        match action {
+            TraceModalAction::Close => {
+                self.close_turn_trace_modal();
+            }
+            TraceModalAction::ToggleRoot => {
+                if let Some(ref mut trace) = self.active_trace_modal {
+                    trace.root_collapsed = !trace.root_collapsed;
+                }
+            }
+            TraceModalAction::SelectOrToggleSpan(span_id) => {
+                if let Some(ref mut trace) = self.active_trace_modal {
+                    trace.toggle_span_detail(&span_id);
+                }
+            }
+            TraceModalAction::FocusSearch(focused) => {
+                self.trace_modal_search_focused = focused;
+            }
+            TraceModalAction::ClearSearch => {
+                if let Some(ref mut trace) = self.active_trace_modal {
+                    trace.search_query.clear();
+                }
+            }
+            TraceModalAction::ResetReplay => {
+                self.trace_modal_replay_gen = self.trace_modal_replay_gen.wrapping_add(1);
+                if let Some(ref mut trace) = self.active_trace_modal {
+                    trace.playing = false;
+                    trace.replay_cursor_ms = 0;
+                }
+            }
+            TraceModalAction::CycleSpeed => {
+                if let Some(ref mut trace) = self.active_trace_modal {
+                    trace.cycle_replay_speed();
+                }
+            }
+            TraceModalAction::TogglePlay => {
+                let start_timer = if let Some(ref mut trace) = self.active_trace_modal {
+                    if trace.playing {
+                        trace.playing = false;
+                        false
+                    } else {
+                        let total = trace.total_duration_ms();
+                        if trace.replay_cursor_ms >= total {
+                            trace.replay_cursor_ms = 0;
+                        }
+                        trace.playing = true;
+                        true
+                    }
+                } else {
+                    false
+                };
+                self.trace_modal_replay_gen = self.trace_modal_replay_gen.wrapping_add(1);
+                if start_timer {
+                    let replay_gen = self.trace_modal_replay_gen;
+                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                        let tick_ms = 60u64;
+                        loop {
+                            app.background_executor()
+                                .timer(Duration::from_millis(tick_ms))
+                                .await;
+                            let keep_going = weak
+                                .update(app, |this, cx| {
+                                    if this.trace_modal_replay_gen != replay_gen {
+                                        return false;
+                                    }
+                                    let Some(ref mut trace) = this.active_trace_modal else {
+                                        return false;
+                                    };
+                                    if !trace.playing {
+                                        return false;
+                                    }
+                                    let total = trace.total_duration_ms();
+                                    // Scale playback so even 5-minute traces finish smoothly at 1x (~8s)
+                                    let base_step = ((total as f64 / 8_000.0).max(1.0)
+                                        * tick_ms as f64
+                                        * trace.replay_speed_multiplier())
+                                    .round()
+                                    .max(tick_ms as f64)
+                                        as u64;
+                                    trace.replay_cursor_ms =
+                                        trace.replay_cursor_ms.saturating_add(base_step);
+                                    if trace.replay_cursor_ms >= total {
+                                        trace.replay_cursor_ms = total;
+                                        trace.playing = false;
+                                        cx.notify();
+                                        return false;
+                                    }
+                                    cx.notify();
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !keep_going {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub fn close_openbot_popovers(&mut self) -> bool {
         let mut closed = false;
+        if self.close_turn_trace_modal() {
+            closed = true;
+        }
         if self.pinned_popover_open {
             self.pinned_popover_open = false;
             closed = true;
@@ -1668,9 +2087,13 @@ impl ConversationStage {
         self.bot_activity_state = "idle".to_string();
         self.bot_activity_detail = None;
         self.bot_activity_started_at_ms = None;
+        self.bot_activity_tick_gen = self.bot_activity_tick_gen.wrapping_add(1);
         self.bot_activity_steps_expanded = false;
         self.live_agent_steps.clear();
         self.message_agent_steps.clear();
+        self.message_turn_traces.clear();
+        self.message_turn_durations_ms.clear();
+        self.close_turn_trace_modal();
         self.expanded_error_msg_ids.clear();
         self.expanded_steps_msg_ids.clear();
         self.expanded_long_msg_ids.clear();
@@ -1831,6 +2254,7 @@ impl ConversationStage {
         if is_now_idle {
             self.bot_activity_started_at_ms = None;
             self.bot_activity_steps_expanded = false;
+            self.bot_activity_tick_gen = self.bot_activity_tick_gen.wrapping_add(1);
         } else if was_idle || self.bot_activity_started_at_ms.is_none() {
             self.bot_activity_started_at_ms = Some(stage_now_ms());
         }
@@ -2487,6 +2911,8 @@ impl ConversationStage {
                     steps_expanded: self.expanded_steps_msg_ids.contains(&msg.id),
                     long_expanded: self.expanded_long_msg_ids.contains(&msg.id),
                     turn_steps,
+                    turn_duration_ms: self.message_turn_durations_ms.get(&msg.id).copied(),
+                    has_turn_trace: self.message_turn_traces.contains_key(&msg.id),
                     text_selection: text_selection_ctx.as_ref(),
                 },
                 &row_palette,
@@ -3845,6 +4271,18 @@ impl Render for ConversationStage {
                 &self.lang_id,
                 cx,
                 |this, action, cx| this.handle_topbar_action(action, cx),
+            ));
+        }
+
+        if let Some(ref trace) = self.active_trace_modal {
+            let ob_palette = self.palette.openbot_palette();
+            root = root.child(render_interactive_trace_waterfall_modal(
+                trace,
+                self.trace_modal_search_focused,
+                &ob_palette,
+                &self.lang_id,
+                cx,
+                |this, action, cx| this.handle_trace_modal_action(action, cx),
             ));
         }
 

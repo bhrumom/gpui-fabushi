@@ -537,6 +537,24 @@ impl ConversationStage {
                 *sel = server_id;
             }
         }
+        if let Some(steps) = self.message_agent_steps.remove(&local_id) {
+            self.message_agent_steps.insert(server_id, steps);
+        }
+        if let Some(trace) = self.message_turn_traces.remove(&local_id) {
+            self.message_turn_traces.insert(server_id, trace);
+        }
+        if let Some(dur) = self.message_turn_durations_ms.remove(&local_id) {
+            self.message_turn_durations_ms.insert(server_id, dur);
+        }
+        if self.expanded_steps_msg_ids.remove(&local_id) {
+            self.expanded_steps_msg_ids.insert(server_id);
+        }
+        if self.expanded_error_msg_ids.remove(&local_id) {
+            self.expanded_error_msg_ids.insert(server_id);
+        }
+        if self.expanded_long_msg_ids.remove(&local_id) {
+            self.expanded_long_msg_ids.insert(server_id);
+        }
     }
 
     pub fn enqueue_reaction_toggle(&mut self, msg_id: u64, emoji: String) {
@@ -796,6 +814,7 @@ impl ConversationStage {
                 snippet_opt = match &m.content {
                     MessageContent::Text { text, .. } => Some(text.lines().next().unwrap_or(text).to_string()),
                     MessageContent::LocalBotAssistCard(_) => Some("[安全存储卡片]".to_string()),
+                    MessageContent::AgentPlanCard(plan) => Some(plan.summary_text(self.lang_id.starts_with("zh"))),
                     _ => Some("Pinned message".to_string()),
                 };
             }
@@ -806,6 +825,7 @@ impl ConversationStage {
             self.pinned_message = self.messages.iter().find(|m| m.is_pinned).and_then(|m| match &m.content {
                 MessageContent::Text { text, .. } => Some(text.lines().next().unwrap_or(text).to_string()),
                 MessageContent::LocalBotAssistCard(_) => Some("[安全存储卡片]".to_string()),
+                MessageContent::AgentPlanCard(plan) => Some(plan.summary_text(self.lang_id.starts_with("zh"))),
                 _ => Some("Pinned message".to_string()),
             });
         }
@@ -821,6 +841,10 @@ impl ConversationStage {
 
     pub fn delete_message(&mut self, msg_id: u64) {
         self.messages.retain(|m| m.id != msg_id);
+        self.message_agent_steps.remove(&msg_id);
+        self.message_turn_traces.remove(&msg_id);
+        self.message_turn_durations_ms.remove(&msg_id);
+        self.expanded_steps_msg_ids.remove(&msg_id);
         if let Some(cid) = self.active_chat_id {
             if let Some(hist) = self.chat_histories.get_mut(&cid) {
                 hist.retain(|m| m.id != msg_id);

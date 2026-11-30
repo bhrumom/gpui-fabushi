@@ -2173,13 +2173,16 @@ impl AppShell {
                     .collect();
 
                 // Refresh live transcript before each wave so handoff targets see prior bot replies.
-                let wave_transcript: Vec<GroupTranscriptEntry> = weak
+                let (wave_transcript, wave_is_zh): (Vec<GroupTranscriptEntry>, bool) = weak
                     .read_with(app, |shell, cx| {
                         let bot_id_set: HashSet<i64> =
                             bots.iter().map(|b| b.bot_user_id).collect();
-                        shell.capture_group_transcript(chat_id, &bot_id_set, cx)
+                        (
+                            shell.capture_group_transcript(chat_id, &bot_id_set, cx),
+                            shell.active_lang_id().starts_with("zh"),
+                        )
                     })
-                    .unwrap_or_else(|_| initial_transcript.clone());
+                    .unwrap_or_else(|_| (initial_transcript.clone(), true));
 
                 let (sig_tx, mut sig_rx) =
                     tokio::sync::mpsc::unbounded_channel::<GroupBotStreamSignal>();
@@ -2388,10 +2391,41 @@ impl AppShell {
                                                 });
                                             }
                                         }
-                                        HermesEvent::ToolStart { tool_name, .. } => {
+                                        HermesEvent::Commentary { text, .. } => {
+                                            let trimmed = text.trim().to_string();
+                                            if !trimmed.is_empty() {
+                                                last_accumulated.clear();
+                                                let _ = tx.send(GroupBotStreamSignal::Commentary {
+                                                    bot: bot.clone(),
+                                                    text: trimmed,
+                                                    reply_to_msg_id: bot_reply_to,
+                                                    reply_to_ref: bot_reply_ref.clone(),
+                                                });
+                                            }
+                                        }
+                                        HermesEvent::ToolStart {
+                                            tool_name,
+                                            arguments,
+                                            ..
+                                        } => {
+                                            let (human_label, _) = gpui_telegram_agent::hermes::progress::human_step_label(
+                                                &tool_name,
+                                                &arguments,
+                                                wave_is_zh,
+                                            );
                                             let _ = tx.send(GroupBotStreamSignal::ToolActivity {
                                                 bot_user_id: bot.bot_user_id,
-                                                tool_name,
+                                                tool_name: human_label,
+                                            });
+                                        }
+                                        HermesEvent::ToolResult { tool_name, .. } => {
+                                            let review_label = gpui_telegram_agent::hermes::progress::tool_review_label(
+                                                &tool_name,
+                                                wave_is_zh,
+                                            );
+                                            let _ = tx.send(GroupBotStreamSignal::ToolActivity {
+                                                bot_user_id: bot.bot_user_id,
+                                                tool_name: review_label,
                                             });
                                         }
                                         HermesEvent::Done { response_text, .. } => {
@@ -2573,6 +2607,114 @@ impl AppShell {
                                     cx,
                                 );
                             });
+                        }
+                        GroupBotStreamSignal::Commentary {
+                            bot,
+                            text,
+                            reply_to_msg_id,
+                            reply_to_ref,
+                        } => {
+                            let clean_update =
+                                clean_group_bot_reply_text(&text, &bot.display_name);
+                            if clean_update.is_empty() {
+                                continue;
+                            }
+                            let comm_nonce =
+                                (fence.client.next_client_nonce() & (i64::MAX as u64)).max(1);
+                            let txt_ui = clean_update.clone();
+                            let _ = weak.update(app, |shell, cx| {
+                                if !fence.is_valid(shell) {
+                                    return;
+                                }
+                                upsert_group_bot_stage_message(
+                                    shell,
+                                    chat_id,
+                                    comm_nonce,
+                                    &bot,
+                                    txt_ui,
+                                    reply_to_ref,
+                                    DeliveryStatus::Read,
+                                    cx,
+                                );
+                            });
+                            let runtime_arch = runtime.clone();
+                            let fence_arch = fence.clone();
+                            let weak_arch = weak.clone();
+                            let bot_uid = bot.bot_user_id;
+                            app.spawn(async move |app_arch| {
+                                if !fence_arch.preflight_ui(&weak_arch, app_arch).await {
+                                    return;
+                                }
+                                let req = ArchiveLocalBotReplyRequest {
+                                    bot_user_id: bot_uid,
+                                    text: clean_update,
+                                    reply_to_msg_id,
+                                    client_nonce: Some(comm_nonce),
+                                };
+                                if let Ok(Ok(archived)) = runtime_arch
+                                    .spawn({
+                                        let f = fence_arch.clone();
+                                        async move {
+                                            f.client
+                                                .archive_local_bot_reply_with_token(
+                                                    &f.token,
+                                                    f.client_epoch,
+                                                    chat_id as i64,
+                                                    &req,
+                                                )
+                                                .await
+                                        }
+                                    })
+                                    .await
+                                {
+                                    let server_id = u64::try_from(archived.message_id).unwrap_or(0);
+                                    let pts = archived.pts;
+                                    let _ = weak_arch.update(app_arch, |shell, cx| {
+                                        if !fence_arch.is_valid(shell) {
+                                            return;
+                                        }
+                                        if pts > 0 {
+                                            shell
+                                                .client
+                                                .sync_coordinator
+                                                .set_pts(ChatId(chat_id as i64), pts);
+                                        }
+                                        if server_id > 0 {
+                                            shell.stage.update(cx, |st, st_cx| {
+                                                let mut changed = false;
+                                                if st.active_chat_id == Some(chat_id)
+                                                    && reconcile_stage_message_list(
+                                                        &mut st.messages,
+                                                        comm_nonce,
+                                                        server_id,
+                                                        DeliveryStatus::Read,
+                                                    )
+                                                {
+                                                    st.remap_message_id(comm_nonce, server_id);
+                                                    st.row_height_cache
+                                                        .rebuild_prefix_sums(&st.messages);
+                                                    changed = true;
+                                                }
+                                                if let Some(hist) =
+                                                    st.chat_histories.get_mut(&chat_id)
+                                                {
+                                                    reconcile_stage_message_list(
+                                                        hist,
+                                                        comm_nonce,
+                                                        server_id,
+                                                        DeliveryStatus::Read,
+                                                    );
+                                                }
+                                                if changed {
+                                                    st_cx.notify();
+                                                }
+                                            });
+                                        }
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                            .detach();
                         }
                         GroupBotStreamSignal::Completed {
                             bot,
@@ -2939,6 +3081,12 @@ enum GroupBotStreamSignal {
         bot: GroupBotMember,
         bubble_nonce: u64,
         accumulated_text: String,
+        reply_to_ref: Option<ReplyReference>,
+    },
+    Commentary {
+        bot: GroupBotMember,
+        text: String,
+        reply_to_msg_id: Option<i64>,
         reply_to_ref: Option<ReplyReference>,
     },
     Completed {

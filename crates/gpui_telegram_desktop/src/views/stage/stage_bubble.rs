@@ -15,12 +15,15 @@ use crate::views::app_shell::provider_reauth::{
     classify_provider_recovery, infer_subscription_kind, UnavailableBadgeTone,
 };
 use crate::views::openbot::conversation::compute_message_preview;
-use crate::views::openbot::steps_and_trace::{AgentStepEntry, AgentStepKind, STEPS_MAX_HEIGHT};
+use crate::views::openbot::steps_and_trace::{
+    format_turn_duration, render_radial_progress, AgentStepEntry, AgentStepKind, STEPS_MAX_HEIGHT,
+};
 use super::cards::bot_assist_card::{
     render_bot_assist_card, BotAssistClickDraft, BotAssistLoginDraft, BotAssistLoginField,
 };
 use super::cards::models::{
-    DeliveryStatus, MessageContent, MessageDirection, MessageItemModel,
+    AgentPlanCardModel, AgentPlanStepStatus, DeliveryStatus, MessageContent, MessageDirection,
+    MessageItemModel,
 };
 use super::cards_interactive::{
     render_call_card, render_inline_bot_keyboard, render_invoice_card, render_location_card,
@@ -261,6 +264,8 @@ pub enum BubbleUiAction {
     // Additive M3 OpenBot actions (UI-F10 / UI-F11)
     ToggleErrorDetails(u64),
     ToggleAgentSteps(u64),
+    OpenTurnTrace(u64),
+    TogglePlanCard(u64),
     ToggleLongMessage(u64),
     CopyMessageText(u64),
     CopyRawText(String),
@@ -292,6 +297,8 @@ pub struct OpenBotBubbleExtra<'a> {
     pub steps_expanded: bool,
     pub long_expanded: bool,
     pub turn_steps: &'a [AgentStepEntry],
+    pub turn_duration_ms: Option<u64>,
+    pub has_turn_trace: bool,
     pub text_selection: Option<&'a RichTextSelectionContext>,
 }
 
@@ -967,6 +974,7 @@ pub fn render_message_row_openbot<V: 'static>(
     };
 
     let is_local_bot_card = matches!(msg.content, MessageContent::LocalBotAssistCard(_));
+    let is_agent_plan_card = matches!(msg.content, MessageContent::AgentPlanCard(_));
     let structured_error = if is_apple && !is_outgoing {
         match &msg.content {
             MessageContent::Text { text, .. } => extract_structured_error_payload(text),
@@ -977,6 +985,7 @@ pub fn render_message_row_openbot<V: 'static>(
     };
     let is_apple_fullbleed_media = is_apple
         && !is_local_bot_card
+        && !is_agent_plan_card
         && structured_error.is_none()
         && meta.map_or(true, |m| {
             m.document.is_none() && m.contact.is_none() && m.forward_from.is_none()
@@ -1086,6 +1095,8 @@ pub fn render_message_row_openbot<V: 'static>(
     };
     let definite_w = if structured_error.is_some() {
         Some(eff_max_w.min(640.0).max(320.0))
+    } else if is_agent_plan_card {
+        Some(eff_max_w.min(480.0).max(280.0))
     } else {
         compute_definite_bubble_width(
             msg,
@@ -1117,22 +1128,28 @@ pub fn render_message_row_openbot<V: 'static>(
         .when(definite_w.is_none(), |el| {
             el.min_w(px(eff_min_w)).max_w(px(eff_max_w))
         })
-        .when(is_apple_media_no_caption || structured_error.is_some(), |el| {
-            el.px(px(0.0)).py(px(0.0))
-        })
+        .when(
+            is_apple_media_no_caption || structured_error.is_some() || is_agent_plan_card,
+            |el| el.px(px(0.0)).py(px(0.0)),
+        )
         .when(is_apple_fullbleed_media && !is_apple_media_no_caption, |el| {
             el.px(px(0.0)).pt(px(0.0)).pb(px(palette.scaled_px(8.0)))
         })
-        .when(!is_apple_fullbleed_media && structured_error.is_none(), |el| {
-            el.px(px(if is_apple { 12.0 } else { palette.scaled_px(11.0) }))
-                .py(px(if is_apple { 8.0 } else { palette.scaled_px(7.0) }))
-        })
+        .when(
+            !is_apple_fullbleed_media && structured_error.is_none() && !is_agent_plan_card,
+            |el| {
+                el.px(px(if is_apple { 12.0 } else { palette.scaled_px(11.0) }))
+                    .py(px(if is_apple { 8.0 } else { palette.scaled_px(7.0) }))
+            },
+        )
         .rounded_tl(px(tl))
         .rounded_tr(px(tr))
         .rounded_br(px(br))
         .rounded_bl(px(bl));
 
-    bubble = if (is_apple_media_no_caption || structured_error.is_some()) && !is_selected {
+    bubble = if (is_apple_media_no_caption || structured_error.is_some() || is_agent_plan_card)
+        && !is_selected
+    {
         bubble
     } else if is_apple && !is_local_bot_card {
         bubble
@@ -1799,32 +1816,53 @@ pub fn render_message_row_openbot<V: 'static>(
     }
 
     if is_apple && !has_any_selection {
-        let has_steps = !is_outgoing && !extra.turn_steps.is_empty();
+        let has_steps = !is_outgoing && (!extra.turn_steps.is_empty() || extra.has_turn_trace);
         if has_steps {
             let a_steps = on_action.clone();
             let hover_bg = ob.hover();
-            let total_ms: u64 = extra
+            let is_zh = lang_id.starts_with("zh");
+            let sum_step_ms: u64 = extra
                 .turn_steps
                 .iter()
                 .filter_map(|s| s.duration_ms)
                 .sum();
+            let display_duration_ms = extra
+                .turn_duration_ms
+                .or_else(|| (sum_step_ms > 0).then_some(sum_step_ms));
             let count = extra.turn_steps.len();
-            let steps_lbl = if total_ms >= 1000 {
-                format!(
-                    "{} {} · {}s",
-                    count,
-                    tr_str(lang_id, "步", "steps"),
-                    total_ms / 1000
-                )
+            let failed_count = extra.turn_steps.iter().filter(|s| s.failed).count();
+            let opens_trace = extra.has_turn_trace;
+            let steps_lbl = if count > 0 {
+                if is_zh {
+                    format!("{count} 个步骤")
+                } else if count == 1 {
+                    "1 step".to_string()
+                } else {
+                    format!("{count} steps")
+                }
+            } else if is_zh {
+                "执行追踪".to_string()
             } else {
-                format!("{} {}", count, tr_str(lang_id, "步", "steps"))
+                "Trace".to_string()
             };
+            let fail_lbl = if failed_count > 0 {
+                Some(if is_zh {
+                    format!("{failed_count} 个失败")
+                } else {
+                    format!("{failed_count} failed")
+                })
+            } else {
+                None
+            };
+            let dur_lbl = display_duration_ms.map(|ms| format_turn_duration(ms, is_zh));
+            let a_inline = on_action.clone();
             stack = stack.child(
                 div()
                     .id(SharedString::from(format!("msg-steps-row-{}", msg_id)))
                     .pt(px(3.0))
                     .flex()
                     .items_center()
+                    .gap(px(4.0))
                     .child(
                         div()
                             .id(SharedString::from(format!("msg-steps-toggle-{}", msg_id)))
@@ -1835,22 +1873,43 @@ pub fn render_message_row_openbot<V: 'static>(
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(8.0))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    a_steps(this, BubbleUiAction::ToggleAgentSteps(msg_id), cx);
+                                    if opens_trace {
+                                        a_steps(this, BubbleUiAction::OpenTurnTrace(msg_id), cx);
+                                    } else {
+                                        a_steps(this, BubbleUiAction::ToggleAgentSteps(msg_id), cx);
+                                    }
                                 }),
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(12.5))
                                     .text_color(ob.text_muted())
                                     .child(steps_lbl),
                             )
+                            .when_some(fail_lbl, |row, lbl| {
+                                row.child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ob.danger())
+                                        .child(lbl),
+                                )
+                            })
+                            .when_some(dur_lbl, |row, lbl| {
+                                row.child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(ob.text_muted())
+                                        .child(lbl),
+                                )
+                            })
                             .child(openbot_stage_icon(
-                                if extra.steps_expanded {
+                                if !opens_trace && extra.steps_expanded {
                                     OpenBotStageIcon::ChevronDown
                                 } else {
                                     OpenBotStageIcon::ChevronRight
@@ -1858,10 +1917,43 @@ pub fn render_message_row_openbot<V: 'static>(
                                 12.0,
                                 ob.text_muted(),
                             )),
-                    ),
+                    )
+                    .when(opens_trace && !extra.turn_steps.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!("msg-steps-inline-{}", msg_id)))
+                                .h(px(22.0))
+                                .px(px(5.0))
+                                .rounded(px(5.0))
+                                .hover(move |s| s.bg(hover_bg))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        a_inline(
+                                            this,
+                                            BubbleUiAction::ToggleAgentSteps(msg_id),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(openbot_stage_icon(
+                                    if extra.steps_expanded {
+                                        OpenBotStageIcon::ChevronDown
+                                    } else {
+                                        OpenBotStageIcon::ListTasks
+                                    },
+                                    11.5,
+                                    ob.text_dim(),
+                                )),
+                        )
+                    }),
             );
 
-            if extra.steps_expanded {
+            if extra.steps_expanded && !extra.turn_steps.is_empty() {
                 stack = stack.child(render_openbot_agent_step_list(
                     msg_id,
                     extra.turn_steps,
@@ -2454,8 +2546,233 @@ fn render_bubble_inner_content_ext<V: 'static>(
                 move |this, ia, cx| a_i(this, BubbleUiAction::Interactive(ia), cx),
             )
         }
+        MessageContent::AgentPlanCard(plan) => {
+            render_agent_plan_card(msg_id, plan, palette, lang_id, cx, on_action)
+        }
         MessageContent::Service { text, .. } => div().text_size(px(12.0)).child(text.clone()).into_any_element(),
     }
+}
+
+/// Renders an OpenBot-aligned collapsible `任务 done/total` live checklist card (`TaskList.tsx`).
+pub fn render_agent_plan_card<V: 'static>(
+    msg_id: u64,
+    plan: &AgentPlanCardModel,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, BubbleUiAction, &mut Context<V>) + Clone + 'static,
+) -> AnyElement {
+    let ob = palette.openbot_palette();
+    let is_zh = lang_id.starts_with("zh");
+    let (done, total) = plan.progress_counts();
+    let all_done = total > 0 && done >= total;
+    let progress = if total > 0 {
+        done as f32 / total as f32
+    } else {
+        0.0
+    };
+    let active_step_label = plan
+        .active_step()
+        .map(|s| s.text.as_str());
+    let fallback_title = plan
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| if is_zh { "任务".to_string() } else { "Tasks".to_string() });
+    let header_title = if plan.collapsed {
+        active_step_label
+            .map(ToString::to_string)
+            .unwrap_or(fallback_title)
+    } else {
+        fallback_title
+    };
+
+    let check_badge_bg = if palette.mode.is_dark() {
+        rgb(0x454549)
+    } else {
+        rgb(0xD4D4D8)
+    };
+    let check_glyph_fg = if palette.mode.is_dark() {
+        rgb(0x18181B)
+    } else {
+        rgb(0xFFFFFF)
+    };
+    let hover_bg = ob.hover();
+    let act_toggle = on_action.clone();
+
+    let header_icon: AnyElement = if all_done {
+        div()
+            .w(px(16.0))
+            .h(px(16.0))
+            .rounded_full()
+            .bg(check_badge_bg)
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(openbot_stage_icon(
+                OpenBotStageIcon::Check,
+                10.0,
+                check_glyph_fg,
+            ))
+            .into_any_element()
+    } else {
+        render_radial_progress(progress, 16.0, ob.border_hairline(), ob.accent()).into_any_element()
+    };
+
+    let mut card = div()
+        .id(SharedString::from(format!("agent-plan-card-{msg_id}")))
+        .w_full()
+        .rounded(px(14.0))
+        .bg(ob.bg_surface())
+        .border_1()
+        .border_color(ob.border_hairline())
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id(SharedString::from(format!("agent-plan-header-{msg_id}")))
+                .w_full()
+                .px(px(13.0))
+                .py(px(10.0))
+                .hover(move |s| s.bg(hover_bg))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        act_toggle(this, BubbleUiAction::TogglePlanCard(msg_id), cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(header_icon)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ob.text_primary())
+                                .child(header_title),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(ob.text_muted())
+                                .child(format!("{done}/{total}")),
+                        )
+                        .child(openbot_stage_icon(
+                            if plan.collapsed {
+                                OpenBotStageIcon::ChevronRight
+                            } else {
+                                OpenBotStageIcon::ChevronDown
+                            },
+                            12.0,
+                            ob.text_muted(),
+                        )),
+                ),
+        );
+
+    if !plan.collapsed && !plan.steps.is_empty() {
+        let mut rows = div()
+            .w_full()
+            .px(px(13.0))
+            .pb(px(11.0))
+            .pt(px(2.0))
+            .flex()
+            .flex_col()
+            .gap(px(7.0));
+        for step in &plan.steps {
+            let icon_el: AnyElement = match step.status {
+                AgentPlanStepStatus::Completed => div()
+                    .w(px(15.0))
+                    .h(px(15.0))
+                    .rounded_full()
+                    .bg(check_badge_bg)
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(openbot_stage_icon(
+                        OpenBotStageIcon::Check,
+                        9.5,
+                        check_glyph_fg,
+                    ))
+                    .into_any_element(),
+                AgentPlanStepStatus::InProgress => div()
+                    .w(px(15.0))
+                    .h(px(15.0))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(ob.accent())
+                    .flex_shrink_0()
+                    .into_any_element(),
+                AgentPlanStepStatus::Pending => div()
+                    .w(px(15.0))
+                    .h(px(15.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(ob.text_dim())
+                    .flex_shrink_0()
+                    .into_any_element(),
+            };
+            let is_done = step.status == AgentPlanStepStatus::Completed;
+            let is_active = step.status == AgentPlanStepStatus::InProgress;
+            rows = rows.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .gap(px(8.0))
+                    .child(div().pt(px(2.0)).child(icon_el))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(13.0))
+                            .line_height(relative(1.38))
+                            .font_weight(if is_active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_done {
+                                ob.text_muted()
+                            } else if is_active {
+                                ob.text_primary()
+                            } else {
+                                ob.text_secondary()
+                            })
+                            .when(is_done, |el| el.line_through())
+                            .child(step.text.clone()),
+                    ),
+            );
+        }
+        card = card.child(rows);
+    }
+
+    card.into_any_element()
 }
 
 fn render_bottom_meta_strip(

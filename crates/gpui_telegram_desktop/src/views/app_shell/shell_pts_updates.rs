@@ -426,6 +426,7 @@ fn extract_stage_message_snippet(msg: &MessageItemModel) -> Option<String> {
         MessageContent::Invoice { title, .. } => Some(title.clone()),
         MessageContent::Service { text, .. } => Some(text.clone()),
         MessageContent::LocalBotAssistCard(_) => Some("[安全存储卡片]".to_string()),
+        MessageContent::AgentPlanCard(plan) => Some(plan.summary_text(true)),
         _ => Some("Pinned message".to_string()),
     }
 }

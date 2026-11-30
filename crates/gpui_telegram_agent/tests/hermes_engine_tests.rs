@@ -1780,3 +1780,155 @@ fn test_real_token_cost_estimation_and_usage_events_persistence() {
     assert_eq!(bot2_only[0].model, "gpt-4o");
 }
 
+#[tokio::test]
+async fn test_hermes_stream_emits_staged_commentary_and_plan_updated() {
+    use gpui_telegram_agent::hermes::progress::HermesPlanStepStatus;
+    use gpui_telegram_agent::hermes::providers::ProviderConfig;
+    use gpui_telegram_agent::hermes::HermesEvent;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock llm");
+    let addr = listener.local_addr().expect("local addr");
+    let turn_counter = Arc::new(AtomicUsize::new(0));
+    let turn_counter_srv = turn_counter.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let call_idx = turn_counter_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32 * 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = if call_idx == 0 {
+                    serde_json::json!({
+                        "id": "chatcmpl-1",
+                        "model": "gpt-4o",
+                        "choices": [{
+                            "index": 0,
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": "我先检查磁盘空间和缓存占用，预计需要几分钟。",
+                                "tool_calls": [{
+                                    "id": "tc_todo_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "todo_write",
+                                        "arguments": serde_json::json!({
+                                            "todos": [
+                                                {"id": "1", "content": "检查磁盘和运行内存", "status": "completed"},
+                                                {"id": "2", "content": "清理可再生缓存", "status": "in_progress"},
+                                                {"id": "3", "content": "复核空间变化", "status": "pending"}
+                                            ]
+                                        }).to_string()
+                                    }
+                                }]
+                            }
+                        }],
+                        "usage": {"prompt_tokens": 120, "completion_tokens": 45, "total_tokens": 165}
+                    })
+                } else {
+                    serde_json::json!({
+                        "id": "chatcmpl-2",
+                        "model": "gpt-4o",
+                        "choices": [{
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "已清理约 6.6 GB 旧缓存，磁盘可用空间增至 13 GB。"
+                            }
+                        }],
+                        "usage": {"prompt_tokens": 180, "completion_tokens": 30, "total_tokens": 210}
+                    })
+                };
+                let body_str = body.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = TempDir::new().expect("temp dir");
+    let engine = HermesEngine::open(dir.path(), dir.path()).expect("open engine");
+    engine.providers().set_allow_local_fallback(false);
+    let cfg = ProviderConfig::openai_compatible(
+        "mock_openai",
+        "Mock OpenAI",
+        format!("http://{addr}/v1"),
+        "gpt-4o",
+        "sk-mock-key",
+    );
+    engine.providers().register_provider(cfg);
+    engine
+        .providers()
+        .set_active("mock_openai", Some("gpt-4o"))
+        .expect("activate mock");
+
+    let mut req = HermesTurnRequest::new("帮我清理这台电脑的垃圾")
+        .with_session("staged_progress_e2e")
+        .with_chat_bot(200, "502");
+    req.preset = Some(ToolsetPreset::Full);
+
+    let mut rx = engine
+        .run_turn_stream(req)
+        .await
+        .expect("start streaming turn");
+
+    let mut commentary_idx = None;
+    let mut tool_start_idx = None;
+    let mut plan_updated_idx = None;
+    let mut commentary_text = String::new();
+    let mut plan_steps_count = 0usize;
+    let mut plan_done_count = 0usize;
+    let mut final_text = String::new();
+    let mut idx = 0usize;
+
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            HermesEvent::Commentary { text, .. } => {
+                commentary_idx = Some(idx);
+                commentary_text = text;
+            }
+            HermesEvent::ToolStart { tool_name, .. } if tool_name == "todo_write" => {
+                tool_start_idx = Some(idx);
+            }
+            HermesEvent::PlanUpdated { steps, .. } => {
+                plan_updated_idx = Some(idx);
+                plan_steps_count = steps.len();
+                plan_done_count = steps
+                    .iter()
+                    .filter(|s| s.status == HermesPlanStepStatus::Completed)
+                    .count();
+            }
+            HermesEvent::Done { response_text, .. } => {
+                final_text = response_text;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+
+    assert!(
+        commentary_idx.is_some() && tool_start_idx.is_some() && commentary_idx < tool_start_idx,
+        "Commentary must be emitted BEFORE ToolStart (commentary={commentary_idx:?}, tool_start={tool_start_idx:?})"
+    );
+    assert_eq!(commentary_text, "我先检查磁盘空间和缓存占用，预计需要几分钟。");
+    assert!(
+        plan_updated_idx.is_some() && plan_updated_idx > tool_start_idx,
+        "PlanUpdated must be emitted AFTER todo_write executes"
+    );
+    assert_eq!(plan_steps_count, 3);
+    assert_eq!(plan_done_count, 1);
+    assert_eq!(final_text, "已清理约 6.6 GB 旧缓存，磁盘可用空间增至 13 GB。");
+}
+
+

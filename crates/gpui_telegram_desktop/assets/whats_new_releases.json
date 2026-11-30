@@ -1,5 +1,52 @@
 [
   {
+    "version": "2.1.9",
+    "date": "2026-11-30",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.9",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面对齐 OpenBot 阶段性进度汇报体验：AI 助手在执行长耗时任务前会先发一条简短自然语言气泡说明理解到的目标、第一步检查动作及预计耗时，并在关键发现、阶段节点、长时间操作与收尾确认时分段发送独立进度气泡，彻底告别“闷头干活不说话”。",
+            "新增对话流内联可折叠任务清单卡片（`任务 done/total`）：当助手调用 `todo_write` / `plan_create` 拆分多步任务时，实时展示进度环、进行中状态、已完成勾选与删除线，并原地更新进度、支持折叠/展开。",
+            "新增交互式「追踪」（`TraceWaterfallDialog`）执行甘特图弹窗：回答气泡下方展示 OpenBot 风格摘要脚注（如 `25 个步骤  1 个失败  5 分 34 秒 >`），点击即可打开全功能追踪弹窗，查看耗时/费用/Token/缓存输入/LLM 调用/工具调用/错误 7 项指标、折叠根助手总览条、搜索过滤步骤（⌘F）、`最慢` 耗时标记、失败错误详情展开，以及 `1x/2x/5x/10x` 播放回放控制。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "将桌面端本地 Fabushi 助手对话从阻塞式 `run_turn` 全面升级为实时流式事件管线（`start_turn_stream_with_handle`），同步接入自然语言步骤标签（如“正在检查磁盘空间”“正在统计文件夹大小”“正在查看执行结果…”）、每秒跳动的实时计时器、实时可展开步骤列表与群聊多助手阶段汇报。",
+            "完善 OpenAI/Codex Responses API 的 `phase: \"commentary\"` 与 `phase: \"final_answer\"` 原生分相流式解析，同时兼容 Claude/Gemini/ChatCompletions 等无分相模型的工具前阶段性说明与服务端流式同步。",
+            "修复云端归档消息 ID 重映射（`remap_message_id`）时未迁移步骤与执行追踪的问题，确保本地乐观消息归档后步骤脚注与追踪弹窗始终可用。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Aligned staged progress updates with OpenBot: bots now send a short natural-language opening bubble before long tool runs (stating what was understood, the first check, and expected duration) and post concise milestone updates as independent chat bubbles instead of working silently until the end.",
+            "Added inline collapsible Task Checklist cards (`Tasks done/total`): calling `todo_write` or `plan_create` renders and updates a live progress checklist in-place with a radial progress ring, active step indicator, completed checkmarks with strikethrough, and collapse toggle.",
+            "Added an interactive Trace Waterfall modal (`TraceWaterfallDialog`): completed bot replies display an OpenBot-style footer (`N steps · M failed · Xm Ys >`) that opens a full interactive Gantt waterfall with 7 summary metrics (Duration, Cost, Tokens, Cached Input, LLM Calls, Tool Calls, Errors), collapsible root overview track, live step search (`Cmd+F`), `Slowest` span badge, expandable error details, and `1x/2x/5x/10x` replay playback."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Upgraded local desktop Fabushi bot turns from blocking `run_turn` to real-time streaming (`start_turn_stream_with_handle`), adding human-readable OpenBot step labels, a live 1-second elapsed timer, live expandable agent steps, and staged group-chat bot updates.",
+            "Added native OpenAI/Codex Responses API `phase: \"commentary\"` vs `phase: \"final_answer\"` streaming support alongside pre-tool commentary promotion for Claude/Gemini/ChatCompletions and server-side Hermes stream sync.",
+            "Updated `remap_message_id` to preserve attached steps, trace waterfalls, and turn durations across cloud message archival."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.8",
     "date": "2026-11-30",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.8",

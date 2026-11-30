@@ -10,6 +10,7 @@ pub mod browser_session;
 pub mod commands;
 pub mod context;
 pub mod memory;
+pub mod progress;
 pub mod providers;
 pub mod security;
 pub mod skills;
@@ -21,6 +22,12 @@ pub mod tools_web_media;
 pub mod toolsets;
 pub mod trajectory;
 pub mod user_providers;
+
+pub use progress::{
+    HermesPlanStep, HermesPlanStepStatus, extract_command_preview, extract_thought_title,
+    human_step_label, is_meaningful_narration, parse_plan_steps_from_tool_result,
+    tool_review_label,
+};
 
 use crate::computer::{ComputerCloudProvider, ComputerLeaseBroker};
 use crate::mcp::{McpRegistry, ToolPermissionDock};
@@ -215,6 +222,23 @@ pub enum HermesEvent {
     TextDelta {
         text: String,
         accumulated: String,
+    },
+    /// Streaming staged progress update emitted mid-turn (e.g. Responses API `phase: "commentary"`).
+    CommentaryDelta {
+        item_id: String,
+        text: String,
+        accumulated: String,
+    },
+    /// Finalized staged progress update bubble emitted before or between tool calls.
+    Commentary {
+        item_id: String,
+        text: String,
+    },
+    /// Live structured task checklist update emitted by `todo_write` / `plan_create`.
+    PlanUpdated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        steps: Vec<HermesPlanStep>,
     },
     ThinkingDelta {
         text: String,
@@ -5384,6 +5408,8 @@ impl HermesEngine {
         let mut guardrails = ToolGuardrailTracker::default();
         let mut empty_recovery_attempted = false;
         let mut grace_synthesis_reason: Option<&'static str> = None;
+        let mut shown_narrations: HashSet<String> = HashSet::new();
+        let mut commentary_seq = 0usize;
 
         for iter in 1..=max_iters {
             if cancel_flag.load(Ordering::SeqCst) {
@@ -5432,9 +5458,12 @@ impl HermesEngine {
 
             let (ptx, mut prx) = mpsc::channel::<ProviderStreamEvent>(64);
             let tx_stream = tx.clone();
+            let mut seen_in_iter = shown_narrations.clone();
             let mut forwarder_guard = AbortJoinOnDrop(Some(tokio::spawn(async move {
                 let mut stream_events = Vec::new();
                 let mut acc = String::new();
+                let mut commentary_acc: HashMap<String, String> = HashMap::new();
+                let mut emitted_commentaries: Vec<String> = Vec::new();
                 loop {
                     let sev_opt = tokio::select! {
                         biased;
@@ -5463,10 +5492,38 @@ impl HermesEngine {
                                 break;
                             }
                         }
+                        ProviderStreamEvent::CommentaryDelta { item_id, delta } => {
+                            let buf = commentary_acc.entry(item_id.clone()).or_default();
+                            buf.push_str(&delta);
+                            let ev = HermesEvent::CommentaryDelta {
+                                item_id,
+                                text: delta,
+                                accumulated: buf.clone(),
+                            };
+                            stream_events.push(ev.clone());
+                            if tx_stream.send(ev).await.is_err() {
+                                break;
+                            }
+                        }
+                        ProviderStreamEvent::CommentaryDone { item_id, text } => {
+                            commentary_acc.remove(&item_id);
+                            let trimmed = text.trim().to_string();
+                            if is_meaningful_narration(&trimmed, &mut seen_in_iter) {
+                                emitted_commentaries.push(trimmed.clone());
+                                let ev = HermesEvent::Commentary {
+                                    item_id,
+                                    text: trimmed,
+                                };
+                                stream_events.push(ev.clone());
+                                if tx_stream.send(ev).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
                         ProviderStreamEvent::ToolCallReady(_) | ProviderStreamEvent::Usage(_) => {}
                     }
                 }
-                stream_events
+                (stream_events, emitted_commentaries)
             })));
 
             let comp_res = tokio::select! {
@@ -5477,11 +5534,14 @@ impl HermesEngine {
                 }
                 res = turn_providers.complete(prov_req, Some(ptx)) => res,
             };
-            let streamed_evs = if let Some(h) = forwarder_guard.0.take() {
+            let (streamed_evs, iter_commentaries) = if let Some(h) = forwarder_guard.0.take() {
                 h.await.unwrap_or_default()
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
+            for c in &iter_commentaries {
+                let _ = is_meaningful_narration(c, &mut shown_narrations);
+            }
             recorded.extend(streamed_evs);
 
             let resp = match comp_res {
@@ -5585,6 +5645,21 @@ impl HermesEngine {
                 break;
             }
 
+            // Emit staged commentary bubble before tool execution for providers that don't tag
+            // `phase: "commentary"` explicitly (e.g. Claude, Gemini, OpenAI ChatCompletions).
+            if iter_commentaries.is_empty() {
+                let candidate = resp.content.trim();
+                if is_meaningful_narration(candidate, &mut shown_narrations) {
+                    commentary_seq += 1;
+                    let c_ev = HermesEvent::Commentary {
+                        item_id: format!("{turn_id}:narration:{commentary_seq}"),
+                        text: candidate.to_string(),
+                    };
+                    recorded.push(c_ev.clone());
+                    let _ = tx.send(c_ev).await;
+                }
+            }
+
             // Fill empty/blank tool call IDs deterministically (`call_<iter>_<idx>`) before persisting
             // the assistant message so assistant `tool_calls` and tool responses stay paired.
             let mut normalized_calls = resp.tool_calls.clone();
@@ -5656,7 +5731,7 @@ impl HermesEngine {
                 let start_ev = HermesEvent::ToolStart {
                     tool_call_id: tc.id.clone(),
                     tool_name: tc.name.clone(),
-                    arguments: start_args_val,
+                    arguments: start_args_val.clone(),
                 };
                 recorded.push(start_ev.clone());
                 let _ = tx.send(start_ev).await;
@@ -5775,6 +5850,21 @@ impl HermesEngine {
                     let _ = tx.send(btn_ev).await;
                 }
 
+                if result.success {
+                    if let Some((plan_title, plan_steps)) = parse_plan_steps_from_tool_result(
+                        &tc.name,
+                        &start_args_val,
+                        result.structured.as_ref(),
+                    ) {
+                        let plan_ev = HermesEvent::PlanUpdated {
+                            title: plan_title,
+                            steps: plan_steps,
+                        };
+                        recorded.push(plan_ev.clone());
+                        let _ = tx.send(plan_ev).await;
+                    }
+                }
+
                 let res_ev = HermesEvent::ToolResult {
                     tool_call_id: tc.id.clone(),
                     tool_name: tc.name.clone(),
@@ -5882,7 +5972,19 @@ impl HermesEngine {
                                     break;
                                 }
                             }
-                            ProviderStreamEvent::ToolCallReady(_)
+                            ProviderStreamEvent::CommentaryDelta { delta, .. } => {
+                                acc.push_str(&delta);
+                                let ev = HermesEvent::TextDelta {
+                                    text: delta,
+                                    accumulated: acc.clone(),
+                                };
+                                stream_events.push(ev.clone());
+                                if tx_stream.send(ev).await.is_err() {
+                                    break;
+                                }
+                            }
+                            ProviderStreamEvent::CommentaryDone { .. }
+                            | ProviderStreamEvent::ToolCallReady(_)
                             | ProviderStreamEvent::Usage(_) => {}
                         }
                     }

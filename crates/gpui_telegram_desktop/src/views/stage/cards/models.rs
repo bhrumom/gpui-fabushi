@@ -110,6 +110,64 @@ pub struct InlineKeyboardButton {
     pub button_type: InlineButtonType,
 }
 
+/// Status of a step inside an inline OpenBot-style task plan card (`任务 done/total`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentPlanStepStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+/// Single step item inside [`AgentPlanCardModel`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPlanStepItem {
+    pub id: String,
+    pub text: String,
+    pub status: AgentPlanStepStatus,
+}
+
+/// Inline collapsible task checklist card rendered in the conversation timeline (`任务 3/3`),
+/// aligned with OpenBot's `TaskList.tsx` / `${turnId}:plan` message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPlanCardModel {
+    pub plan_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub steps: Vec<AgentPlanStepItem>,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+impl AgentPlanCardModel {
+    pub fn completed_count(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|s| s.status == AgentPlanStepStatus::Completed)
+            .count()
+    }
+
+    pub fn progress_counts(&self) -> (usize, usize) {
+        (self.completed_count(), self.steps.len())
+    }
+
+    pub fn active_step(&self) -> Option<&AgentPlanStepItem> {
+        self.steps
+            .iter()
+            .find(|s| s.status == AgentPlanStepStatus::InProgress)
+    }
+
+    pub fn summary_text(&self, is_zh: bool) -> String {
+        let label = self
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if is_zh { "任务" } else { "Tasks" });
+        format!("{} ({}/{})", label, self.completed_count(), self.steps.len())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum MessageContent {
     /// 1. Canonical Text Message
@@ -194,6 +252,8 @@ pub enum MessageContent {
     GenerativeCard(gpui_telegram_proto::cards::GenerativeCard),
     /// 13. Strictly Local Bot-Browser Assist Card (never synced to cloud/MTProto)
     LocalBotAssistCard(super::bot_assist_card::BotAssistCardModel),
+    /// 14. Inline OpenBot-aligned live task checklist card (`任务 done/total`)
+    AgentPlanCard(AgentPlanCardModel),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -219,8 +279,10 @@ impl MessageItemModel {
     }
 
     pub fn is_local_only(&self) -> bool {
-        matches!(self.content, MessageContent::LocalBotAssistCard(_))
-            || self.id >= BOT_ASSIST_LOCAL_MSG_ID_BASE
+        matches!(
+            self.content,
+            MessageContent::LocalBotAssistCard(_) | MessageContent::AgentPlanCard(_)
+        ) || self.id >= BOT_ASSIST_LOCAL_MSG_ID_BASE
     }
 
     pub fn toggle_reaction(&mut self, emoji: &str) {

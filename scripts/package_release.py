@@ -815,8 +815,12 @@ def build_dmgbuild_settings(
     background_png: Path | None,
 ) -> dict[str, object]:
     """Constructs the dmgbuild settings dictionary for the clean 2-icon drag-to-Applications popup."""
+    # Note: Do NOT include app_dir.name in `hide_extensions`. Calling `SetFile -a E` on an
+    # already-signed `.app` bundle adds a `com.apple.FinderInfo` xattr that causes
+    # `codesign --verify --deep --strict` to fail ("Disallowed xattr com.apple.FinderInfo").
+    # macOS Finder hides `.app` extensions automatically on application bundles.
     settings: dict[str, object] = {
-        "format": "UDZO",
+        "format": "ULFO",
         "filesystem": "HFS+",
         "files": [str(app_dir)],
         "symlinks": {"Applications": "/Applications"},
@@ -970,7 +974,7 @@ def create_macos_dmg(
                     str(stage_dir),
                     "-ov",
                     "-format",
-                    "UDZO",
+                    "ULFO",
                     str(dmg_path),
                 ],
                 check=True,
@@ -1009,6 +1013,7 @@ def create_macos_pkg(
     arch: str,
     installer_sign_identity: str | None = None,
     notarize: bool = False,
+    binary_name: str = "gpui_telegram_desktop",
 ) -> Path | None:
     if platform.system() != "Darwin" or not shutil.which("pkgbuild"):
         log("pkgbuild unavailable on this host, skipping .pkg creation.")
@@ -1072,6 +1077,8 @@ fi
 
 if [ -x "$APP_PATH/Contents/Helpers/fabushi" ]; then
   mkdir -p /usr/local/bin && ln -sf "/Applications/{app_name}.app/Contents/Helpers/fabushi" /usr/local/bin/fabushi
+elif [ -x "$APP_PATH/Contents/MacOS/{binary_name}" ]; then
+  mkdir -p /usr/local/bin && ln -sf "/Applications/{app_name}.app/Contents/MacOS/{binary_name}" /usr/local/bin/fabushi
 fi
 
 DAEMON_PLIST="/Library/LaunchDaemons/com.ombhrum.fabushi.daemon.plist"
@@ -1232,7 +1239,7 @@ def generate_release_notes(
 - **Release Timestamp**: `{now_utc}`
 - **Git Commit**: `{git_commit}`
 - **Target Platform**: macOS Darwin ({arch})
-- **Build Mode**: Production Release (`opt-level=3`, `panic=abort`, `debug=0`, `strip=debuginfo`, `lto=thin`, `incremental=false`)
+- **Build Mode**: Production Release (`opt-level=3`, `panic=abort`, `debug=0`, `strip=symbols`, `lto=thin`, `incremental=false`)
 
 ## Production Cloud Endpoints
 The {app_name} desktop client connects directly to the production cloud infrastructure on Google Cloud Platform:
@@ -1244,8 +1251,8 @@ The {app_name} desktop client connects directly to the production cloud infrastr
 - `{app_name}-{version}-macos-{arch}.dmg`: Drag-and-drop macOS disk image containing `{app_name}.app` and `/Applications` shortcut.
 - `{app_name}-{version}-macos-{arch}.zip`: Self-contained app bundle archive used by the in-app one-click updater.
 - `latest-mac.json`: Auto-updater release manifest pointing to `https://github.com/{GITHUB_REPO}/releases`.
-- `{app_name}.app/`: Standalone macOS Application Bundle (`com.ombhrum.fabushi`) with bundled `Contents/Helpers/fabushi` & `Contents/Helpers/fabushi-remote-daemon`.
-- `bin/gpui_telegram_desktop`, `bin/fabushi`, `bin/fabushi-remote-daemon`: Standalone executable binaries.
+- `{app_name}.app/`: Standalone macOS Application Bundle (`com.ombhrum.fabushi`) with multi-call `Contents/MacOS/gpui_telegram_desktop` (serving both GUI and `fabushi` CLI) & `Contents/Helpers/fabushi-remote-daemon`.
+- `bin/gpui_telegram_desktop`, `bin/fabushi-remote-daemon`: Standalone executable binaries.
 - `SHA256SUMS`: Cryptographic digests for all deliverables.
 """
     with open(notes_path, "w", encoding="utf-8") as f:
@@ -1337,6 +1344,7 @@ def install_to_applications(
     app_name: str,
     sign_identity: str | None = None,
     entitlements: Path | None = None,
+    binary_name: str = "gpui_telegram_desktop",
 ):
     if platform.system() != "Darwin":
         log("--install-to-applications is macOS-only; skipping.")
@@ -1383,6 +1391,8 @@ def install_to_applications(
         log("Triggered Spotlight metadata indexing via mdimport.")
 
     bundled_cli = target_app / "Contents" / "Helpers" / "fabushi"
+    if not bundled_cli.is_file():
+        bundled_cli = target_app / "Contents" / "MacOS" / binary_name
     if bundled_cli.is_file():
         linked = False
         sys_cli = Path("/usr/local/bin/fabushi")
@@ -1441,9 +1451,11 @@ def main():
 
     log(f"Verified release binary: {release_bin} ({release_bin.stat().st_size} bytes)")
 
-    # Step 2b: Resolve unified CLI (`fabushi`) & remote daemon (`fabushi-remote-daemon`) helpers
+    # Step 2b: Resolve remote daemon (`fabushi-remote-daemon`) helper.
+    # The unified `fabushi` CLI is served directly via multi-call `Contents/MacOS/gpui_telegram_desktop`
+    # (dispatched when invoked via `/usr/local/bin/fabushi` symlink), eliminating ~35 MB of duplicate bundling.
     helper_bins: list[Path] = []
-    for helper_name in ("fabushi", "fabushi-remote-daemon"):
+    for helper_name in ("fabushi-remote-daemon",):
         helper_path = target_dir / "release" / helper_name
         if not helper_path.exists() and args.build_if_missing:
             log(f"Helper {helper_path} not found. Invoking 'cargo build --release --bin {helper_name}'...")
@@ -1537,6 +1549,7 @@ def main():
         arch,
         installer_sign_identity=args.installer_sign_identity,
         notarize=args.notarize,
+        binary_name=args.binary_name,
     )
     generate_latest_mac_manifest(dist_dir, version, arch, zip_path, dmg_path, pkg_path)
 
@@ -1560,6 +1573,7 @@ def main():
             args.app_name,
             sign_identity=effective_sign_identity,
             entitlements=entitlements_path,
+            binary_name=args.binary_name,
         )
 
     # Step 11: Post-packaging hygiene cleanup

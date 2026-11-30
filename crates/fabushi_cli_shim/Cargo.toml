@@ -1,0 +1,13 @@
+[package]
+name = "fabushi_cli_shim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fabushi-cli-shim"
+path = "src/main.rs"
+
+# Intentionally zero dependencies so the console launcher shim compiles to ~180 KB
+# instead of duplicating the 35 MB OpenBot + desktop runtime inside desktop installers.
+[dependencies]

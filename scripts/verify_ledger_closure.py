@@ -337,7 +337,9 @@ def is_target_referenced_in_runtime(
         return True
 
     runtime_roots = [
+        "crates/fabushi_app/src/main.rs",
         "crates/gpui_telegram_desktop/src/main.rs",
+        "crates/gpui_telegram_desktop/src/app/launcher.rs",
         "crates/gpui_telegram_desktop/src/app/mod.rs",
         "crates/gpui_telegram_desktop/src/views/shell.rs",
         "crates/gpui_telegram_server/src/server.rs",

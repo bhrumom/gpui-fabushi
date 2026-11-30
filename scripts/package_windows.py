@@ -3,7 +3,7 @@
 Automated Windows release packager for Fabushi (GPUI Telegram Desktop Client).
 
 Produces in dist/:
-1. Fabushi-{version}-windows-x86_64.zip              (portable archive with Fabushi.exe, bin/fabushi.exe, bin/fabushi-remote-daemon.exe, gpui_telegram_server.exe)
+1. Fabushi-{version}-windows-x86_64.zip              (portable archive with Fabushi.exe, thin bin/fabushi.exe launcher, bin/fabushi-remote-daemon.exe)
 2. Fabushi-{version}-windows-x86_64-setup.exe        (1-click Inno Setup installer with PATH registration)
 3. fabushi-cli-v{version}-windows-x86_64.exe         (standalone unified Fabushi CLI)
 4. fabushi-remote-daemon-v{version}-windows-x86_64.exe (standalone remote daemon)
@@ -95,6 +95,7 @@ def main() -> int:
     desktop_exe = target_dir / "gpui_telegram_desktop.exe"
     server_exe = target_dir / "gpui_telegram_server.exe"
     cli_exe = target_dir / "fabushi.exe"
+    cli_shim_exe = target_dir / "fabushi-cli-shim.exe"
     daemon_exe = target_dir / "fabushi-remote-daemon.exe"
 
     if not desktop_exe.is_file():
@@ -112,21 +113,17 @@ def main() -> int:
     log(f"Staged {fabushi_exe} ({fabushi_exe.stat().st_size:,} bytes)")
 
     staged_files = [fabushi_exe]
-    if cli_exe.is_file():
+    bundled_cli_src = cli_shim_exe if cli_shim_exe.is_file() else cli_exe
+    if bundled_cli_src.is_file():
         dst = bin_stage_dir / "fabushi.exe"
-        shutil.copy2(cli_exe, dst)
+        shutil.copy2(bundled_cli_src, dst)
         staged_files.append(dst)
-        log(f"Staged {dst}")
+        log(f"Staged {dst} from {bundled_cli_src.name} ({dst.stat().st_size:,} bytes)")
     if daemon_exe.is_file():
         dst = bin_stage_dir / "fabushi-remote-daemon.exe"
         shutil.copy2(daemon_exe, dst)
         staged_files.append(dst)
-        log(f"Staged {dst}")
-    if server_exe.is_file():
-        dst = stage_dir / "gpui_telegram_server.exe"
-        shutil.copy2(server_exe, dst)
-        staged_files.append(dst)
-        log(f"Staged {dst}")
+        log(f"Staged {dst} ({dst.stat().st_size:,} bytes)")
 
     readme_path = stage_dir / "README.txt"
     readme_path.write_text(

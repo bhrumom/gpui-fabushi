@@ -3,13 +3,10 @@ name = "gpui_telegram_desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+autobins = false
 
 [lib]
 path = "src/lib.rs"
-
-[[bin]]
-name = "gpui_telegram_desktop"
-path = "src/main.rs"
 
 [dependencies]
 openbot_contracts = { workspace = true }
@@ -56,6 +53,3 @@ objc = "0.2.7"
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
-
-[target.'cfg(windows)'.build-dependencies]
-winresource = "0.1"

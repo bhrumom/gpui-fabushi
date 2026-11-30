@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.1.5",
+    "date": "2026-11-30",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.5",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "大幅瘦身全平台桌面端安装包体积（macOS `.dmg` 与 Windows 安装包/便携包直降 40%+）：将桌面端主程序升级为单二进制多入口架构（`fabushi_app`），macOS 与 Linux 直接通过 `/usr/local/bin/fabushi` 软链复用主二进制，Windows 使用零依赖轻量控制台跳板（~360 KB `fabushi-cli-shim`），彻底消除 35 MB `fabushi` CLI 重复打包 OpenBot 运行时与桌面库代码的问题，且 100% 保留全部 CLI 子命令。",
+            "在 Release 构建配置启用 `strip = \"symbols\"` 剥离冗余非动态符号表，减少约 38 MB 安装后磁盘占用；macOS `.dmg` 升级为原生 LZFSE（`ULFO`）高压缩率镜像；Windows 桌面端便携与自动更新 ZIP 移除冗余的服务端二进制（独立服务端仍在 Release 单独提供）。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复内置更新日志 `whats_new_releases.json` 中 `v2.1.0` 条目使用了非标准分组类型 `removed` 导致离线更新日志无法反序列化的问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "Dramatically reduced desktop installer size across all platforms (40%+ smaller macOS `.dmg` and Windows installers/auto-update archives): unified desktop GUI and CLI into a single multi-call binary (`fabushi_app`), using direct `fabushi` symlinks on macOS/Linux and a zero-dependency ~360 KB console launcher shim (`fabushi-cli-shim`) on Windows—completely eliminating ~35 MB of duplicate OpenBot runtime and desktop library bundling with zero CLI feature loss.",
+            "Enabled `strip = \"symbols\"` in `[profile.release]` to strip non-dynamic symbol tables (~38 MB smaller installed footprint), upgraded macOS `.dmg` images to native LZFSE (`ULFO`) compression, and removed the redundant server executable from the Windows desktop portable/auto-update ZIP (still published as its own standalone asset)."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed an invalid `removed` group type in the `v2.1.0` entry of `whats_new_releases.json` that prevented the bundled What's New catalog from deserializing."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.4",
     "date": "2026-11-30",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.4",

@@ -1,6 +1,7 @@
 //! Module definitions for `crates/gpui_telegram_desktop/src/app`
 
 pub mod cli_installer;
+pub mod launcher;
 pub mod main;
 pub mod main_account;
 pub mod main_app_config;
@@ -15,6 +16,7 @@ pub mod session;
 pub mod updater;
 pub mod whats_new;
 
+pub use launcher::run_desktop_gui;
 pub use main::Main;
 pub use main_account::MainAccount;
 pub use main_app_config::MainAppConfig;

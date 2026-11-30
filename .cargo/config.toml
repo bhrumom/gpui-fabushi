@@ -24,7 +24,7 @@ rustflags = ["-C", "link-arg=-Wl,-dead_strip_dylibs"]
 rustflags = ["-C", "link-arg=-Wl,-dead_strip_dylibs"]
 
 [alias]
-dcheck = "check -p gpui_telegram_desktop --bin gpui_telegram_desktop"
-fcheck = "check -p gpui_telegram_desktop -p gpui_telegram_server -p gpui_telegram_client --bins"
+dcheck = "check -p fabushi_app --bin gpui_telegram_desktop"
+fcheck = "check -p fabushi_app -p gpui_telegram_server -p gpui_telegram_client --bins"
 frun = "run --profile release-fast --bin gpui_telegram_desktop"
 ftest = "nextest run -p gpui_telegram_desktop --test tdesktop_full_parity_integration_tests --test desktop_views_tests"

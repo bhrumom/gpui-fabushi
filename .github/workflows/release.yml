@@ -238,9 +238,17 @@ jobs:
           installed_app="/Applications/Fabushi.app"
           rm -rf "$installed_app"
           /usr/bin/ditto "$mount_point/Fabushi.app" "$installed_app"
+          test ! -e "$installed_app/Contents/Helpers/fabushi"
           codesign --verify --deep --strict --verbose=2 "$installed_app"
           xcrun stapler validate -v "$installed_app"
           spctl --assess --type execute --verbose=4 "$installed_app"
+
+          cli_link="$RUNNER_TEMP/fabushi"
+          ln -sf "$installed_app/Contents/MacOS/gpui_telegram_desktop" "$cli_link"
+          cli_ver="$("$cli_link" --version)"
+          echo "Verified multi-call macOS CLI symlink: $cli_ver"
+          echo "$cli_ver" | grep -qi "fabushi"
+          rm -f "$cli_link"
       - uses: actions/upload-artifact@v4
         with:
           name: gpui-telegram-macos-arm64
@@ -323,9 +331,18 @@ jobs:
           shared-key: "ubuntu-24-release-lto16-v1"
       - name: Build Parallel ThinLTO Linux Binaries
         run: |
+          set -euo pipefail
           TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
-          cargo build --release --bin gpui_telegram_desktop --bin gpui_telegram_server --bin fabushi --bin fabushi-remote-daemon
-          tar -czf "gpui_telegram-${TAG_NAME}-linux-x86_64.tar.gz" -C target/release gpui_telegram_desktop gpui_telegram_server fabushi fabushi-remote-daemon
+          cargo build --release --bin gpui_telegram_desktop --bin gpui_telegram_server --bin fabushi-remote-daemon
+          stage_dir="$RUNNER_TEMP/linux-stage"
+          rm -rf "$stage_dir"
+          mkdir -p "$stage_dir"
+          cp target/release/gpui_telegram_desktop target/release/gpui_telegram_server target/release/fabushi-remote-daemon "$stage_dir/"
+          ln -s gpui_telegram_desktop "$stage_dir/fabushi"
+          cli_ver="$("$stage_dir/fabushi" --version)"
+          echo "Verified multi-call Linux CLI symlink: $cli_ver"
+          echo "$cli_ver" | grep -qi "fabushi"
+          tar -czf "gpui_telegram-${TAG_NAME}-linux-x86_64.tar.gz" -C "$stage_dir" gpui_telegram_desktop gpui_telegram_server fabushi fabushi-remote-daemon
           sccache --show-stats || true
       - uses: actions/upload-artifact@v4
         with:
@@ -369,7 +386,7 @@ jobs:
           set -euo pipefail
           TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
           VERSION="${TAG_NAME#v}"
-          cargo build --release --bin gpui_telegram_desktop --bin gpui_telegram_server --bin fabushi --bin fabushi-remote-daemon
+          cargo build --release --bin gpui_telegram_desktop --bin gpui_telegram_server --bin fabushi --bin fabushi-cli-shim --bin fabushi-remote-daemon
           python scripts/package_windows.py --version "$VERSION" --require-installer
       - name: Smoke Test Windows Release Artifacts
         shell: bash
@@ -380,8 +397,11 @@ jobs:
           test -f dist/latest-windows.json
           test -f dist/SHA256SUMS-windows.txt
           ./target/release/fabushi.exe --version
+          shim_ver="$(./dist/windows-stage/bin/fabushi.exe --version)"
+          echo "Verified Windows console shim CLI: $shim_ver"
+          echo "$shim_ver" | grep -qi "fabushi"
           ./target/release/fabushi-remote-daemon.exe --version
-          ls -lh dist/
+          ls -lh dist/ dist/windows-stage/ dist/windows-stage/bin/
       - uses: actions/upload-artifact@v4
         with:
           name: gpui-telegram-windows-x86_64

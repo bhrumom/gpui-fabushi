@@ -13,6 +13,8 @@ members = [
     "crates/gpui_telegram_client",
     "crates/gpui_telegram_desktop",
     "crates/gpui_telegram_cli",
+    "crates/fabushi_app",
+    "crates/fabushi_cli_shim",
     "crates/gpui_telegram_test_harness",
     "crates/fabushi_remote_engine",
     "crates/fabushi_remote_daemon",
@@ -50,7 +52,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "2.1.4"
+version = "2.1.5"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Teamwork GPUI Telegram Contributors"]
@@ -179,7 +181,7 @@ lto = "thin"
 codegen-units = 16
 panic = "abort"
 debug = 0
-strip = "debuginfo"
+strip = "symbols"
 incremental = false
 
 [patch.crates-io]

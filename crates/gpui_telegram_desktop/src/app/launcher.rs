@@ -1,15 +1,15 @@
-#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
-
 use gpui::*;
 use gpui_telegram_client::{
     AccountScopeKey, ClientConfig, TelegramClient, ensure_rustls_crypto_provider,
 };
-use gpui_telegram_desktop::theme::TelegramAssetSource;
-use gpui_telegram_desktop::views::app_shell::account_isolation::AccountStorageLayout;
-use gpui_telegram_desktop::views::AppShell;
+use crate::theme::TelegramAssetSource;
+use crate::views::app_shell::account_isolation::AccountStorageLayout;
+use crate::views::AppShell;
 use std::sync::Arc;
 
-fn main() {
+/// Launches the Fabushi GPUI desktop application (including desktop `--version`, `--help`,
+/// and `--probe-macos-permissions` flags).
+pub fn run_desktop_gui() {
     ensure_rustls_crypto_provider();
 
     let args: Vec<String> = std::env::args().collect();
@@ -34,9 +34,11 @@ fn main() {
         println!();
         println!("USAGE:");
         println!("    gpui_telegram_desktop [OPTIONS]");
+        println!("    fabushi <COMMAND> [ARGS...]");
         println!();
         println!("OPTIONS:");
         println!("    -s, --server-url <URL>    Set the remote server URL");
+        println!("    --fabushi-cli <ARGS...>   Run the unified Fabushi CLI");
         println!("    -h, --help                Print help information");
         println!("    -V, --version             Print version information");
         std::process::exit(0);
@@ -66,49 +68,49 @@ fn main() {
     Application::new()
         .with_assets(TelegramAssetSource::new())
         .run(move |cx: &mut App| {
-        cx.activate(true);
-        let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
-        let app_client = client.clone();
-        let root_dir = app_root_dir.clone();
+            cx.activate(true);
+            let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+            let app_client = client.clone();
+            let root_dir = app_root_dir.clone();
 
-        let titlebar = if cfg!(target_os = "macos") {
-            Some(TitlebarOptions {
-                title: None,
-                appears_transparent: true,
-                traffic_light_position: Some(point(px(16.0), px(18.0))),
-            })
-        } else {
-            Some(TitlebarOptions {
-                title: Some(SharedString::from(if cfg!(target_os = "windows") {
-                    "Fabushi"
-                } else {
-                    ""
-                })),
-                ..Default::default()
-            })
-        };
-        let window_background = if cfg!(target_os = "macos") {
-            WindowBackgroundAppearance::Blurred
-        } else {
-            WindowBackgroundAppearance::Opaque
-        };
+            let titlebar = if cfg!(target_os = "macos") {
+                Some(TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(16.0), px(18.0))),
+                })
+            } else {
+                Some(TitlebarOptions {
+                    title: Some(SharedString::from(if cfg!(target_os = "windows") {
+                        "Fabushi"
+                    } else {
+                        ""
+                    })),
+                    ..Default::default()
+                })
+            };
+            let window_background = if cfg!(target_os = "macos") {
+                WindowBackgroundAppearance::Blurred
+            } else {
+                WindowBackgroundAppearance::Opaque
+            };
 
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar,
-                window_background,
-                focus: true,
-                show: true,
-                window_min_size: Some(size(px(800.0), px(560.0))),
-                ..Default::default()
-            },
-            |window, cx| {
-                window.activate_window();
-                cx.new(|cx| AppShell::new_with_app_dir(root_dir.clone(), app_client, cx))
-            },
-        )
-        .expect("Failed to open main window");
-        cx.activate(true);
-    });
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar,
+                    window_background,
+                    focus: true,
+                    show: true,
+                    window_min_size: Some(size(px(800.0), px(560.0))),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    window.activate_window();
+                    cx.new(|cx| AppShell::new_with_app_dir(root_dir.clone(), app_client, cx))
+                },
+            )
+            .expect("Failed to open main window");
+            cx.activate(true);
+        });
 }

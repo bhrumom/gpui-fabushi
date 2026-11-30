@@ -10,7 +10,7 @@ final class InstallerWindowController: NSWindowController {
     private var isInstalling = false
 
     private let appVersion: String = {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.4"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.5"
     }()
 
     init() {
@@ -150,9 +150,11 @@ final class InstallerWindowController: NSWindowController {
     private func copyWithAdminPrivileges(sourcePath: String, targetPath: String) -> (Int32, String) {
         let escapedSrc = sourcePath.replacingOccurrences(of: "'", with: "'\\''")
         let escapedDst = targetPath.replacingOccurrences(of: "'", with: "'\\''")
-        let cliPath = "\(targetPath)/Contents/Helpers/fabushi"
-        let escapedCli = cliPath.replacingOccurrences(of: "'", with: "'\\''")
-        let shellCmd = "rm -rf '\(escapedDst)' && /usr/bin/ditto '\(escapedSrc)' '\(escapedDst)' && (xattr -dr com.apple.quarantine '\(escapedDst)' 2>/dev/null || true) && ([ ! -x '\(escapedCli)' ] || (mkdir -p /usr/local/bin && ln -sf '\(escapedCli)' /usr/local/bin/fabushi))"
+        let helperCliPath = "\(targetPath)/Contents/Helpers/fabushi"
+        let multicallCliPath = "\(targetPath)/Contents/MacOS/gpui_telegram_desktop"
+        let escapedHelperCli = helperCliPath.replacingOccurrences(of: "'", with: "'\\''")
+        let escapedMulticallCli = multicallCliPath.replacingOccurrences(of: "'", with: "'\\''")
+        let shellCmd = "rm -rf '\(escapedDst)' && /usr/bin/ditto '\(escapedSrc)' '\(escapedDst)' && (xattr -dr com.apple.quarantine '\(escapedDst)' 2>/dev/null || true) && (if [ -x '\(escapedHelperCli)' ]; then mkdir -p /usr/local/bin && ln -sf '\(escapedHelperCli)' /usr/local/bin/fabushi; elif [ -x '\(escapedMulticallCli)' ]; then mkdir -p /usr/local/bin && ln -sf '\(escapedMulticallCli)' /usr/local/bin/fabushi; fi)"
         let appleScript = "do shell script \"\(shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"
         return runProcess("/usr/bin/osascript", ["-e", appleScript])
     }
@@ -175,7 +177,9 @@ final class InstallerWindowController: NSWindowController {
     @discardableResult
     private func installCliSymlink(targetApp: URL) -> String? {
         let fm = FileManager.default
-        let cliBinary = targetApp.appendingPathComponent("Contents/Helpers/fabushi")
+        let helperCli = targetApp.appendingPathComponent("Contents/Helpers/fabushi")
+        let multicallCli = targetApp.appendingPathComponent("Contents/MacOS/gpui_telegram_desktop")
+        let cliBinary = fm.fileExists(atPath: helperCli.path) ? helperCli : multicallCli
         guard fm.fileExists(atPath: cliBinary.path) else {
             return nil
         }

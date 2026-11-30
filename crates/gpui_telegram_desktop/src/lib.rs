@@ -8,7 +8,7 @@ pub mod theme;
 pub mod ui;
 pub mod views;
 
-pub use app::TelegramApp;
+pub use app::{TelegramApp, run_desktop_gui};
 pub use domain::*;
 
 pub mod i18n;

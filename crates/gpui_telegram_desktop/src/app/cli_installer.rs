@@ -58,6 +58,15 @@ pub fn locate_bundled_fabushi_cli_from_exe(exe: &Path) -> Option<PathBuf> {
             return Some(cand.canonicalize().unwrap_or(cand));
         }
     }
+
+    // Multi-call desktop binary fallback on Unix (macOS/Linux):
+    // `Contents/MacOS/gpui_telegram_desktop` dispatches CLI mode whenever invoked via a
+    // `fabushi` symlink (argv[0] basename == "fabushi"), avoiding duplicate ~35 MB CLI bundling.
+    #[cfg(not(windows))]
+    if exe.is_file() {
+        return Some(exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf()));
+    }
+
     None
 }
 
@@ -372,5 +381,25 @@ mod tests {
         let target = tmp.path().join("bin/fabushi");
         let err = install_cli_to_target(&missing, &target).unwrap_err();
         assert!(err.contains("does not exist"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_cli_installer_falls_back_to_multicall_desktop_executable() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let exe = tmp.path().join("Fabushi.app/Contents/MacOS/gpui_telegram_desktop");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"multicall-bin").unwrap();
+
+        let detected = locate_bundled_fabushi_cli_from_exe(&exe).expect("multicall fallback");
+        assert_eq!(detected, exe.canonicalize().unwrap());
+
+        let target = tmp.path().join("user_bin/fabushi");
+        let installed = install_cli_to_target(&detected, &target).expect("symlink to multicall");
+        assert_eq!(installed, target);
+        assert_eq!(
+            std::fs::read_link(&target).unwrap(),
+            exe.canonicalize().unwrap()
+        );
     }
 }

@@ -82,7 +82,7 @@ class TestCreateMacosDmgSigning(unittest.TestCase):
                         dist_dir=dist_dir,
                         app_dir=app_dir,
                         app_name="Fabushi",
-                        version="2.1.1",
+                        version="2.1.5",
                         arch="arm64",
                         sign_identity=sign_identity,
                         notarize=False,
@@ -127,11 +127,11 @@ class TestCreateMacosDmgSigning(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIn("--timestamp", calls[0])
         self.assertEqual(dmgbuild_args[0], "-s")
-        self.assertEqual(dmgbuild_args[2], "Fabushi 2.1.1")
-        self.assertTrue(dmgbuild_args[3].endswith("Fabushi-2.1.1-macos-arm64.dmg"))
+        self.assertEqual(dmgbuild_args[2], "Fabushi 2.1.5")
+        self.assertTrue(dmgbuild_args[3].endswith("Fabushi-2.1.5-macos-arm64.dmg"))
 
         assert settings is not None
-        self.assertEqual(settings["format"], "UDZO")
+        self.assertEqual(settings["format"], "ULFO")
         self.assertEqual(settings["filesystem"], "HFS+")
         self.assertEqual(len(settings["files"]), 1)
         self.assertTrue(str(settings["files"][0]).endswith("Fabushi.app"))
@@ -174,7 +174,7 @@ class TestCreateMacosDmgSigning(unittest.TestCase):
                         dist_dir=dist_dir,
                         app_dir=app_dir,
                         app_name="Fabushi",
-                        version="2.1.1",
+                        version="2.1.5",
                         arch="arm64",
                         repo_root=REPO_ROOT,
                         require_styled_dmg=True,
@@ -192,6 +192,58 @@ class TestCreateMacosDmgSigning(unittest.TestCase):
         with Image.open(bg_1x) as im_1x, Image.open(bg_2x) as im_2x:
             self.assertEqual(im_1x.size, (600, 440))
             self.assertEqual(im_2x.size, (1200, 880))
+
+    def test_windows_packager_uses_thin_cli_shim_and_omits_server_from_portable_zip(self):
+        import subprocess
+        import zipfile
+
+        with tempfile.TemporaryDirectory(prefix="gpui_win_pkg_test_") as tmp:
+            tmp_path = Path(tmp)
+            target_dir = tmp_path / "target"
+            dist_dir = tmp_path / "dist"
+            target_dir.mkdir()
+            (target_dir / "gpui_telegram_desktop.exe").write_bytes(b"DESKTOP_BIN")
+            (target_dir / "gpui_telegram_server.exe").write_bytes(b"SERVER_BIN")
+            (target_dir / "fabushi.exe").write_bytes(b"FULL_STANDALONE_CLI_BIN")
+            (target_dir / "fabushi-cli-shim.exe").write_bytes(b"THIN_SHIM")
+            (target_dir / "fabushi-remote-daemon.exe").write_bytes(b"DAEMON_BIN")
+
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "package_windows.py"),
+                    "--version",
+                    "2.1.5",
+                    "--target-dir",
+                    str(target_dir),
+                    "--dist-dir",
+                    str(dist_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("fabushi-cli-shim.exe", res.stdout)
+
+            zip_path = dist_dir / "Fabushi-2.1.5-windows-x86_64.zip"
+            self.assertTrue(zip_path.is_file())
+            with zipfile.ZipFile(zip_path) as zf:
+                names = set(zf.namelist())
+                self.assertIn("Fabushi/Fabushi.exe", names)
+                self.assertIn("Fabushi/bin/fabushi.exe", names)
+                self.assertIn("Fabushi/bin/fabushi-remote-daemon.exe", names)
+                self.assertNotIn("Fabushi/gpui_telegram_server.exe", names)
+                self.assertEqual(zf.read("Fabushi/bin/fabushi.exe"), b"THIN_SHIM")
+
+            # Standalone CLI and server assets remain intact for GitHub Releases
+            self.assertEqual(
+                (dist_dir / "fabushi-cli-v2.1.5-windows-x86_64.exe").read_bytes(),
+                b"FULL_STANDALONE_CLI_BIN",
+            )
+            self.assertEqual(
+                (dist_dir / "gpui_telegram_server-v2.1.5-windows-x86_64.exe").read_bytes(),
+                b"SERVER_BIN",
+            )
 
 
 if __name__ == "__main__":

@@ -527,9 +527,16 @@ fn locate_daemon_binary() -> Option<std::path::PathBuf> {
     };
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join(bin_name);
-            if sibling.is_file() {
-                return Some(sibling);
+            for cand in [
+                dir.join(bin_name),
+                // Multi-call desktop binary inside macOS .app bundle: Contents/MacOS -> Contents/Helpers
+                dir.join("..").join("Helpers").join(bin_name),
+                // Multi-call desktop binary in Windows install dir: Fabushi.exe -> bin/fabushi-remote-daemon.exe
+                dir.join("bin").join(bin_name),
+            ] {
+                if cand.is_file() {
+                    return Some(cand.canonicalize().unwrap_or(cand));
+                }
             }
         }
     }
@@ -571,11 +578,38 @@ async fn handle_app(
             }
             #[cfg(target_os = "linux")]
             {
-                let _ = std::process::Command::new("gpui_telegram_desktop").spawn();
+                let mut launched = false;
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(dir) = exe.parent() {
+                        let cand = dir.join("gpui_telegram_desktop");
+                        if cand.is_file() && std::process::Command::new(&cand).spawn().is_ok() {
+                            launched = true;
+                        }
+                    }
+                }
+                if !launched {
+                    let _ = std::process::Command::new("gpui_telegram_desktop").spawn();
+                }
             }
             #[cfg(target_os = "windows")]
             {
-                let _ = std::process::Command::new("Fabushi.exe").spawn();
+                let mut launched = false;
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(dir) = exe.parent() {
+                        for cand in [
+                            dir.join("Fabushi.exe"),
+                            dir.join("..").join("Fabushi.exe"),
+                        ] {
+                            if cand.is_file() && std::process::Command::new(&cand).spawn().is_ok() {
+                                launched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !launched {
+                    let _ = std::process::Command::new("Fabushi.exe").spawn();
+                }
             }
             render_output(opts, json!({ "opened": true, "app": "Fabushi" }), |_| {
                 "Launched Fabushi Desktop".to_string()

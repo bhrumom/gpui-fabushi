@@ -65,6 +65,8 @@ impl TerminalBackendKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalBackendConfig {
     pub kind: TerminalBackendKind,
+    #[serde(default)]
+    pub local_desktop_mode: bool,
     pub docker_container: Option<String>,
     pub docker_image: Option<String>,
     pub docker_user: Option<String>,
@@ -83,6 +85,7 @@ impl Default for TerminalBackendConfig {
     fn default() -> Self {
         Self {
             kind: TerminalBackendKind::Local,
+            local_desktop_mode: false,
             docker_container: std::env::var("HERMES_DOCKER_CONTAINER").ok(),
             docker_image: std::env::var("HERMES_DOCKER_IMAGE").ok(),
             docker_user: std::env::var("HERMES_DOCKER_USER").ok(),
@@ -151,12 +154,16 @@ impl TerminalBackend for ConfiguredTerminalBackend {
 
     fn build_command_spec(&self, cmd: &str, cwd: &Path) -> Result<BackendCommandSpec, String> {
         match self.config.kind {
-            TerminalBackendKind::Local => Ok(BackendCommandSpec {
-                backend: TerminalBackendKind::Local,
-                program: "/bin/sh".into(),
-                args: vec!["-c".into(), cmd.to_string()],
-                cwd: Some(cwd.to_path_buf()),
-            }),
+            TerminalBackendKind::Local => {
+                let shell = gpui_telegram_core::shell_env::resolve_local_exec_shell();
+                let args = shell.args_for_command(cmd);
+                Ok(BackendCommandSpec {
+                    backend: TerminalBackendKind::Local,
+                    program: shell.program,
+                    args,
+                    cwd: Some(cwd.to_path_buf()),
+                })
+            }
             TerminalBackendKind::Docker => {
                 if let Some(container) = self
                     .config
@@ -346,8 +353,13 @@ impl TerminalBackend for ConfiguredTerminalBackend {
         Box::pin(async move {
             let spec = self.build_command_spec(cmd, cwd)?;
             let started = Instant::now();
-            let mut command = build_tokio_command(&spec, env_scrub);
+            let mut command =
+                build_tokio_command(&spec, env_scrub, self.config.local_desktop_mode);
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            #[cfg(unix)]
+            {
+                command.process_group(0);
+            }
 
             let mut child = command.spawn().map_err(|e| {
                 format!(
@@ -356,6 +368,7 @@ impl TerminalBackend for ConfiguredTerminalBackend {
                     spec.program
                 )
             })?;
+            let child_pid = child.id();
 
             let mut stdout_pipe = child.stdout.take();
             let mut stderr_pipe = child.stderr.take();
@@ -388,6 +401,21 @@ impl TerminalBackend for ConfiguredTerminalBackend {
                 }
                 Err(_) => {
                     timed_out = true;
+                    #[cfg(unix)]
+                    if let Some(pid) = child_pid {
+                        let kill_bin = if Path::new("/bin/kill").is_file() {
+                            "/bin/kill"
+                        } else {
+                            "kill"
+                        };
+                        let _ = std::process::Command::new(kill_bin)
+                            .args(["-KILL", "--", &format!("-{pid}")])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                    let _ = child_pid;
                     let _ = child.kill().await;
                     let _ = child.wait().await;
                     124
@@ -412,8 +440,82 @@ impl TerminalBackend for ConfiguredTerminalBackend {
     }
 }
 
-fn is_sensitive_env_var(name: &str) -> bool {
+/// Non-secret user CLI configuration/profile/path env vars that must NEVER be scrubbed so
+/// `gcloud`, `aws`, `kubectl`, `docker`, and corporate TLS bundles keep working everywhere.
+fn is_safe_user_cli_config_var(upper: &str) -> bool {
+    matches!(
+        upper,
+        "GOOGLE_APPLICATION_CREDENTIALS"
+            | "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"
+            | "CLOUDSDK_CORE_PROJECT"
+            | "CLOUDSDK_CONFIG"
+            | "CLOUDSDK_PYTHON"
+            | "CLOUDSDK_ACTIVE_CONFIG_NAME"
+            | "AWS_PROFILE"
+            | "AWS_DEFAULT_PROFILE"
+            | "AWS_REGION"
+            | "AWS_DEFAULT_REGION"
+            | "AWS_CONFIG_FILE"
+            | "AWS_SHARED_CREDENTIALS_FILE"
+            | "AWS_CA_BUNDLE"
+            | "AWS_SDK_LOAD_CONFIG"
+            | "KUBECONFIG"
+            | "DOCKER_HOST"
+            | "DOCKER_CONTEXT"
+            | "DOCKER_CONFIG"
+            | "DOCKER_CERT_PATH"
+            | "DOCKER_TLS_VERIFY"
+            | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR"
+            | "REQUESTS_CA_BUNDLE"
+            | "NODE_EXTRA_CA_CERTS"
+    )
+}
+
+/// Internal host/LLM/database secret env vars scrubbed in ALL modes (including local desktop).
+fn is_internal_host_secret_var(upper: &str) -> bool {
+    if matches!(
+        upper,
+        "OPENAI_API_KEY"
+            | "OPENAI_ADMIN_KEY"
+            | "ANTHROPIC_API_KEY"
+            | "DEEPSEEK_API_KEY"
+            | "OPENROUTER_API_KEY"
+            | "GEMINI_API_KEY"
+            | "XAI_API_KEY"
+            | "GROK_API_KEY"
+            | "DATABASE_URL"
+            | "TELEGRAM_BOT_TOKEN"
+            | "JWT_SECRET"
+            | "SESSION_SECRET"
+    ) {
+        return true;
+    }
+    let is_app_prefix = upper.starts_with("FABUSHI_")
+        || upper.starts_with("HERMES_")
+        || upper.starts_with("MAGPIE_");
+    is_app_prefix
+        && (upper.contains("KEY")
+            || upper.contains("SECRET")
+            || upper.contains("TOKEN")
+            || upper.contains("PASSWORD")
+            || upper.contains("CREDENTIAL"))
+}
+
+fn is_sensitive_env_var(name: &str, local_desktop_mode: bool) -> bool {
     let upper = name.to_ascii_uppercase();
+    if is_safe_user_cli_config_var(&upper) {
+        return false;
+    }
+    if is_internal_host_secret_var(&upper) {
+        return true;
+    }
+    if local_desktop_mode {
+        // On the user's own local desktop machine, preserve the user's local CLI toolchain auth
+        // env (e.g. `CLOUDSDK_*`, `GH_TOKEN`, `AWS_*`) just like OpenBot / Dot; stdout/stderr
+        // still pass through `scan_content_for_injection` secret redaction before reaching the LLM.
+        return false;
+    }
     upper.contains("KEY")
         || upper.contains("SECRET")
         || upper.contains("TOKEN")
@@ -427,15 +529,38 @@ fn is_sensitive_env_var(name: &str) -> bool {
         || upper == "DATABASE_URL"
 }
 
-fn build_tokio_command(spec: &BackendCommandSpec, env_scrub: bool) -> Command {
-    let mut command = Command::new(&spec.program);
+fn build_tokio_command(
+    spec: &BackendCommandSpec,
+    env_scrub: bool,
+    local_desktop_mode: bool,
+) -> Command {
+    let resolved_program = if spec.backend == TerminalBackendKind::Local {
+        PathBuf::from(&spec.program)
+    } else {
+        gpui_telegram_core::shell_env::resolve_executable(&spec.program)
+            .unwrap_or_else(|| PathBuf::from(&spec.program))
+    };
+    let mut command = Command::new(&resolved_program);
     command.args(&spec.args);
     if let Some(dir) = &spec.cwd {
-        command.current_dir(dir);
+        if dir.is_dir() {
+            command.current_dir(dir);
+        } else if let Some(home) = gpui_telegram_core::shell_env::user_home_dir().filter(|h| h.is_dir()) {
+            command.current_dir(home);
+        }
     }
+
+    // Hydrate login-shell PATH and safe user CLI environment variables (macOS/Linux/Windows)
+    // so GUI-launched desktop apps find `gcloud`, `gh`, `brew`, `kubectl`, `docker`, etc.
+    for (k, v) in gpui_telegram_core::shell_env::launch_env_pairs(Some(&resolved_program), &[]) {
+        if !env_scrub || !is_sensitive_env_var(&k, local_desktop_mode) {
+            command.env(k, v);
+        }
+    }
+
     if env_scrub {
         for (k, _) in std::env::vars() {
-            if is_sensitive_env_var(&k) {
+            if is_sensitive_env_var(&k, local_desktop_mode) {
                 command.env_remove(&k);
             }
         }
@@ -559,7 +684,7 @@ impl ProcessRegistry {
     ) -> Result<ProcessSummary, String> {
         let backend = ConfiguredTerminalBackend::new(backend_cfg.clone());
         let spec = backend.build_command_spec(cmd, cwd)?;
-        let mut command = build_tokio_command(&spec, env_scrub);
+        let mut command = build_tokio_command(&spec, env_scrub, backend_cfg.local_desktop_mode);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1087,10 +1212,22 @@ async fn run_subprocess_sandbox(
         })
         .unwrap_or_default();
 
-    let (program, prog_args): (&str, Vec<&str>) = match language {
-        "python" | "python3" => ("python3", vec!["-I", "-c", code]),
-        "node" | "javascript" | "js" => ("node", vec!["-e", code]),
-        "sh" | "bash" => ("/bin/sh", vec!["-c", code]),
+    let (program, prog_args): (PathBuf, Vec<&str>) = match language {
+        "python" | "python3" => (
+            gpui_telegram_core::shell_env::resolve_executable("python3")
+                .unwrap_or_else(|| PathBuf::from("python3")),
+            vec!["-I", "-c", code],
+        ),
+        "node" | "javascript" | "js" => (
+            gpui_telegram_core::shell_env::resolve_executable("node")
+                .unwrap_or_else(|| PathBuf::from("node")),
+            vec!["-e", code],
+        ),
+        "sh" | "bash" => {
+            let shell = gpui_telegram_core::shell_env::resolve_local_exec_shell();
+            let flag = if cfg!(windows) { "/c" } else { "-c" };
+            (PathBuf::from(shell.program), vec![flag, code])
+        }
         _ => return HermesToolResult::err("execute_code", "Unsupported interpreter"),
     };
 
@@ -1107,11 +1244,19 @@ async fn run_subprocess_sandbox(
     }
     let _guard = SandboxDirGuard(sandbox_dir.clone());
 
-    let mut cmd = Command::new(program);
+    let resolved_path =
+        gpui_telegram_core::shell_env::resolved_launch_path_string(Some(&program), &[]);
+    let effective_path = if resolved_path.trim().is_empty() {
+        "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin".to_string()
+    } else {
+        resolved_path
+    };
+
+    let mut cmd = Command::new(&program);
     cmd.args(&prog_args)
         .current_dir(&sandbox_dir)
         .env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin")
+        .env("PATH", effective_path)
         .env("TMPDIR", sandbox_dir.to_string_lossy().as_ref())
         .env("LANG", "C.UTF-8")
         .env("HERMES_INPUT_JSON", input_val.to_string())
@@ -1119,13 +1264,16 @@ async fn run_subprocess_sandbox(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(home) = gpui_telegram_core::shell_env::user_home_dir() {
+        cmd.env("HOME", home);
+    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             return HermesToolResult::err(
                 "execute_code",
-                format!("Failed to launch sandboxed '{program}': {e}"),
+                format!("Failed to launch sandboxed '{}': {e}", program.display()),
             )
         }
     };
@@ -1800,5 +1948,114 @@ mod tests {
         .await;
         assert!(res.success, "{}", res.output);
         assert_eq!(res.output, "50");
+    }
+
+    #[test]
+    fn test_sensitive_env_var_preserves_cloud_cli_vars_and_scrubs_internal_secrets() {
+        // Cloud CLI config/path/profile vars MUST NEVER be scrubbed in either mode
+        for safe_cli_var in [
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "CLOUDSDK_CORE_PROJECT",
+            "CLOUDSDK_CONFIG",
+            "CLOUDSDK_PYTHON",
+            "AWS_PROFILE",
+            "AWS_REGION",
+            "AWS_DEFAULT_REGION",
+            "KUBECONFIG",
+            "DOCKER_HOST",
+            "SSL_CERT_FILE",
+        ] {
+            assert!(
+                !is_sensitive_env_var(safe_cli_var, true),
+                "{safe_cli_var} must be preserved in local desktop mode"
+            );
+            assert!(
+                !is_sensitive_env_var(safe_cli_var, false),
+                "{safe_cli_var} must be preserved in server mode"
+            );
+        }
+
+        // User CLI auth vars are kept on local desktop, scrubbed in shared server mode
+        for user_cli_auth in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "CLOUDSDK_AUTH_ACCESS_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+        ] {
+            assert!(
+                !is_sensitive_env_var(user_cli_auth, true),
+                "{user_cli_auth} must be preserved in local desktop mode"
+            );
+            assert!(
+                is_sensitive_env_var(user_cli_auth, false),
+                "{user_cli_auth} must be scrubbed in server mode"
+            );
+        }
+
+        // Internal app/LLM/DB secrets MUST ALWAYS be scrubbed in both modes
+        for internal_secret in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "DATABASE_URL",
+            "FABUSHI_SECRET_KEY",
+            "TELEGRAM_BOT_TOKEN",
+        ] {
+            assert!(
+                is_sensitive_env_var(internal_secret, true),
+                "{internal_secret} must always be scrubbed in local desktop mode"
+            );
+            assert!(
+                is_sensitive_env_var(internal_secret, false),
+                "{internal_secret} must always be scrubbed in server mode"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_local_desktop_terminal_executes_with_hydrated_path_and_user_shell() {
+        let tmp = std::env::temp_dir().join(format!("hermes_gcloud_{}", uuid::Uuid::new_v4().simple()));
+        let gcloud_bin = tmp.join("google-cloud-sdk").join("bin");
+        std::fs::create_dir_all(&gcloud_bin).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = gcloud_bin.join("gcloud");
+            std::fs::write(&script, "#!/bin/sh\necho \"mock-gcloud-ok:$1\"\n").unwrap();
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+
+            let mut cfg = TerminalBackendConfig::default();
+            cfg.local_desktop_mode = true;
+            let backend = ConfiguredTerminalBackend::new(cfg);
+
+            // Execute using PATH extended with mock google-cloud-sdk/bin and verify PATH is hydrated
+            let cmd = format!(
+                "PATH=\"{}:$PATH\" gcloud --version",
+                gcloud_bin.display()
+            );
+            let out = backend
+                .execute(&cmd, &tmp, 5_000, 64 * 1024, true)
+                .await
+                .expect("execute mock gcloud");
+            assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+            assert!(
+                out.stdout.contains("mock-gcloud-ok:--version"),
+                "unexpected stdout: {}",
+                out.stdout
+            );
+
+            // Also verify hydrated PATH is non-empty when running without manual export
+            let path_out = backend
+                .execute("printf '%s' \"$PATH\"", &tmp, 5_000, 64 * 1024, true)
+                .await
+                .expect("inspect hydrated PATH");
+            assert_eq!(path_out.exit_code, 0);
+            assert!(!path_out.stdout.trim().is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

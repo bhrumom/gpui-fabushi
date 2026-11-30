@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.1.15",
+    "date": "2026-11-30",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.15",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "新增跨平台统一的登录 Shell 环境解析层（`gpui_telegram_core::shell_env`，对标 OpenBot 设计）：在应用启动时后台预热并缓存用户交互式登录 Shell（macOS/Linux `-lic` + `/etc/paths.d/*`、Windows 注册表 `HKCU`/`HKLM` `Path` 及 `%VAR%` 展开）与常用工具目录（Google Cloud SDK、Homebrew、Caskroom、`~/.local/bin`、`~/.cargo/bin`、`nvm`/`fnm`/`mise`/`asdf`/`pyenv`/`bun` 等），为本机终端、Bot 子进程、AI 编程代理（Codex/Claude/ACP）、Stdio MCP、Git/GH、`op`/`bw`/`pass-cli` 连接器及远程电脑命令统一注入完整的 `PATH` 与安全 CLI 环境变量。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "从根本上修复 macOS/Windows GUI 启动后本地 Bot 找不到 `gcloud`、`gh`、`aws`、`kubectl` 等已安装 CLI 工具并被迫回退到内置浏览器登录控制台的问题：本机终端工具从裸 `/bin/sh -c` 升级为用户登录 Shell + 水合后的完整 `PATH` 与进程组超时清理。",
+            "修复终端环境变量清洗规则误删云 CLI 配置变量的问题：不再误杀 `GOOGLE_APPLICATION_CREDENTIALS`、`CLOUDSDK_*`、`AWS_PROFILE`、`AWS_REGION`、`KUBECONFIG`、`DOCKER_*`、`SSL_CERT_FILE` 等安全配置项；在桌面本机模式下保留用户 CLI 认证环境，同时始终严格隔离内部 LLM API Key、数据库密码及应用密钥。",
+            "修复自定义 Bot 在桌面模式下工作目录误落到只读 `/`（macOS Finder 启动时的进程 `cwd`）以及无法继承桌面本机终端模式、外部路径权限与 `SmartApprove` 审批策略的问题：为每个自定义 Bot 创建独立可写 `agent_dir/workspace`，支持 `~` 路径展开以正常读取 `~/.config/gcloud` 等本地配置（仍严格拦截 `/etc/shadow` 等系统敏感文件），并强化“本地 CLI 优先”提示词规范与自适应工具集关键词识别。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Added a unified cross-platform login-shell environment resolver (`gpui_telegram_core::shell_env`, modeled on OpenBot): warms and caches the user's interactive login shell (`-lic` + `/etc/paths.d/*` on macOS/Linux, Windows Registry `HKCU`/`HKLM` `Path` with `%VAR%` expansion) and well-known SDK/CLI paths (Google Cloud SDK, Homebrew, Caskroom, `~/.local/bin`, `~/.cargo/bin`, `nvm`/`fnm`/`mise`/`asdf`/`pyenv`/`bun`, etc.), hydrating `PATH` and safe CLI variables across local Bot terminals, coding agent drivers (Codex `shell_environment_policy.set.PATH`, Claude, ACP), stdio MCP servers, Git/GH, vault connectors (`op`/`bw`/`pass-cli`), and local computer shell execution."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Root-cause fix for GUI-launched desktop bots failing to discover locally installed CLIs (`gcloud`, `gh`, `aws`, `kubectl`, etc.) and falling back to built-in browser console login: upgraded local terminal execution from bare `/bin/sh -c` to the user's shell with hydrated login-shell `PATH` and Unix process-group timeout cleanup.",
+            "Fixed terminal environment scrubbing stripping cloud CLI configuration variables: `GOOGLE_APPLICATION_CREDENTIALS`, `CLOUDSDK_*`, `AWS_PROFILE`, `AWS_REGION`, `KUBECONFIG`, `DOCKER_*`, and `SSL_CERT_FILE` are preserved across all modes, and local desktop mode retains user CLI auth vars while strictly scrubbing internal LLM API keys, database URLs, and app secrets.",
+            "Fixed custom bots defaulting to read-only `/` on macOS Finder launches and failing to inherit desktop `local_desktop_mode`, `allow_external_paths`, and `SmartApprove`: each custom bot now gets its own writable `agent_dir/workspace`, expands `~` paths cleanly (allowing `~/.config/gcloud` while still hard-blocking OS auth files like `/etc/shadow`), retains `ToolsetId::Terminal` for short CLI prompts, and follows a Local CLI & Shell First doctrine."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.14",
     "date": "2026-11-30",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.14",

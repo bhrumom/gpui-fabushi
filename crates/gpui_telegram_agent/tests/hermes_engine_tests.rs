@@ -628,6 +628,7 @@ async fn test_tools_toolsets_patch_rollback_backends_processes_security_tts_kanb
     for kind in TerminalBackendKind::ALL {
         let cfg = TerminalBackendConfig {
             kind,
+            local_desktop_mode: false,
             docker_container: Some("hermes-box".into()),
             docker_image: None,
             docker_user: None,

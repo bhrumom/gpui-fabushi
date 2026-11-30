@@ -621,21 +621,20 @@ async fn execute_local_computer_op_inner(
             cwd,
             timeout_ms,
         } => {
-            #[cfg(windows)]
-            let mut cmd = {
-                let mut c = tokio::process::Command::new("cmd");
-                c.arg("/C").arg(command);
-                c
-            };
-            #[cfg(not(windows))]
-            let mut cmd = {
-                let mut c = tokio::process::Command::new("sh");
-                c.arg("-c").arg(command);
-                c
-            };
+            let shell = gpui_telegram_core::shell_env::resolve_local_exec_shell();
+            let mut cmd = tokio::process::Command::new(&shell.program);
+            cmd.args(shell.args_for_command(command));
+            for (k, v) in gpui_telegram_core::shell_env::launch_env_pairs(None, &[]) {
+                cmd.env(k, v);
+            }
 
             if let Some(dir) = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                cmd.current_dir(dir);
+                let expanded = gpui_telegram_core::shell_env::expand_leading_tilde(dir);
+                cmd.current_dir(expanded);
+            } else if let Some(home) = gpui_telegram_core::shell_env::user_home_dir() {
+                if home.is_dir() {
+                    cmd.current_dir(home);
+                }
             }
             cmd.kill_on_drop(true);
 

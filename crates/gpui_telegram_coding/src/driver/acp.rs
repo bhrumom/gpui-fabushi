@@ -75,6 +75,9 @@ impl CodingProviderDriver for AcpDriver {
 
         let mut cmd = Command::new(&spec.program);
         cmd.current_dir(&req.cwd).args(&spec.args);
+        for (k, v) in gpui_telegram_core::shell_env::launch_env_pairs(Some(&spec.program), &[]) {
+            cmd.env(k, v);
+        }
 
         let (mut child, mut stdin, mut stdout) = match ManagedChild::spawn(cmd) {
             Ok(parts) => parts,

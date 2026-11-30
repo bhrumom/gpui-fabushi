@@ -13,15 +13,17 @@ pub(crate) fn run_git_raw(
     args: &[&str],
     extra_env: &[(&str, &std::ffi::OsStr)],
 ) -> Result<Output, String> {
-    let mut cmd = Command::new("git");
+    let git_bin = gpui_telegram_core::shell_env::resolve_executable("git")
+        .unwrap_or_else(|| std::path::PathBuf::from("git"));
+    let mut cmd = Command::new(&git_bin);
     cmd.arg("-C")
         .arg(cwd)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C");
+        .stderr(Stdio::piped());
+    gpui_telegram_core::shell_env::apply_launch_env_to_std_command(&mut cmd, Some(&git_bin), &[]);
+    cmd.env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C");
     for (k, v) in extra_env {
         cmd.env(k, v);
     }

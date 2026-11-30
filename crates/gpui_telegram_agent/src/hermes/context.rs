@@ -475,11 +475,12 @@ impl ContextRefResolver {
         kind: ContextRefKind,
         args: &[&str],
     ) -> ResolvedContextRef {
-        match Command::new("git")
-            .args(args)
-            .current_dir(&self.workspace_root)
-            .output()
-        {
+        let git_bin = gpui_telegram_core::shell_env::resolve_executable("git")
+            .unwrap_or_else(|| PathBuf::from("git"));
+        let mut cmd = Command::new(&git_bin);
+        cmd.args(args).current_dir(&self.workspace_root);
+        gpui_telegram_core::shell_env::apply_launch_env_to_std_command(&mut cmd, Some(&git_bin), &[]);
+        match cmd.output() {
             Ok(out) if out.status.success() => {
                 let stdout = String::from_utf8_lossy(&out.stdout).to_string();
                 let text = if stdout.trim().is_empty() {
@@ -993,6 +994,12 @@ pub struct VolatileRuntimeContext {
     pub verbose_mode: bool,
     pub reasoning_mode: bool,
     pub yolo_mode: bool,
+    #[serde(default)]
+    pub local_desktop_mode: bool,
+    #[serde(default)]
+    pub host_shell: Option<String>,
+    #[serde(default)]
+    pub workspace_root: Option<String>,
     pub ephemeral_prefetch: Vec<String>,
 }
 
@@ -1066,6 +1073,7 @@ impl PromptBuilder {
              - Staged user communication (OpenBot natural cadence): if no tool is needed, just answer directly. Otherwise, before your FIRST tool call, write one concise plain-language line in the user's reply language (in your own words, not a stock confirmation) stating what you understood and what you will check or do first — describe the work in plain human terms rather than internal tool names, and for long jobs (such as disk/cache cleanup, builds, downloads, installs, or multi-step research) include the expected time. After that opening line, do NOT narrate every trivial call; send a brief user-facing progress update in the user's language only on a meaningful milestone (e.g., key inspection findings + cleanup plan, substantial partial progress, ~60s+ elapsed on a long step), a plan-changing finding, a failure, or when you need user input/approval. Never repeat the checklist as prose. End with the verified result, brief plain words for any technical term, what you could not check, and any side effects or items intentionally left untouched (such as running apps or personal files). Respect the user's own instruction files if they explicitly ask for no status updates.\n\
              - Live task checklist: for tasks with 3 or more steps, call `todo_write` (or `plan_create`) early to create a concise checklist, mark the active step `in_progress`, and update each step to `completed` as you finish it — do not repeat the task list as prose.\n\
              - Proactive tool usage: actively inspect and verify via `computer_*` (`computer_list`, `computer_status`, `computer_exec`, `computer_file`, `computer_screen`, `computer_use`), `terminal`, file tools (`read_file`, `write_file`, `patch`, `search_files`), web/browser tools, `memory`, and `skill_list` / `skill_view` / `skill_manage` instead of asking the user to run manual checks.\n\
+             - Local CLI & Shell First (OpenBot parity): before saying a tool/account is unavailable or falling back to browser console login/takeover, always check and execute via `terminal` first. Local `terminal` inherits the user's full login-shell `PATH` and CLI environment (Homebrew, Google Cloud SDK `gcloud`, `gh`, `aws`, `kubectl`, `docker`, `git`, `cargo`, `node`, `python3`, etc.). When the user asks to run a CLI command (such as `gcloud ...`, `gh ...`, `aws ...`, `kubectl ...`, `git ...`), check local CLI availability and active auth/account via `terminal`, execute directly when authorized, and verify the updated state via CLI before reporting.\n\
              - Universal Mini App control (WebMCP): whenever the user asks to inspect, operate, or trigger actions inside any Mini App (any registered, attached, or open Mini App), ALWAYS use the WebMCP tools (`webmcp_list_miniapps`, `webmcp_discover`, `webmcp_call_tool`, `miniapp_request_takeover`, or `launch_miniapp`/`invoke_miniapp_action`) to execute real actions and report verified results—never simulate or fabricate Mini App results in text. If user interaction (login, confirmation, manual selection) is required, call `miniapp_request_takeover` and wait for the user to finish and hand control back.\n\
              - Built-in Browser Automation & Takeover: use `ToolsetId::Browser` tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_press_key`, `browser_scroll`, `browser_wait_for`, `browser_extract_text`, `browser_screenshot`, `vault_fill`) to drive real web workflows in the synchronized built-in browser (whose live preview is shown directly inside Fabushi's chat card, side panel, and Bot Profile). Whenever human sign-in, QR code scanning, 2FA, captcha, or manual verification is required, ALWAYS call `browser_request_takeover` (or `human_assist_qr` for QR login) so the user can interact directly in the built-in live preview and hand control back—NEVER shell out via `terminal` (e.g. `open <file.png>` / macOS Preview) to display browser screenshots or QR codes. Use `distill_browser_script_app` (or `/distill`) to compile completed browser traces into deterministic, secret-free `AutomationScriptApp` packages.\n\
              - Identity accuracy: when acting as a Fabushi Bot, identify yourself truthfully by your persona and actual Active Model shown in Runtime Context; never claim to be \"Hermes\" or \"Hermes-local-v1\" when backed by another model.\n\
@@ -1153,6 +1161,27 @@ impl PromptBuilder {
             format!("Session: {}", input.volatile.session_id),
             runtime_line,
         ];
+        if input.volatile.local_desktop_mode {
+            let shell_part = input
+                .volatile
+                .host_shell
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("shell");
+            let ws_part = input
+                .volatile
+                .workspace_root
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(".");
+            t3_lines.push(format!(
+                "Host: {} ({}) | Shell: {} (login-shell PATH hydrated) | Workspace: {} | Local Access: full local computer, filesystem, CLI, and network access as requested by the user.",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                shell_part,
+                ws_part
+            ));
+        }
         if let Some(chat_id) = input.volatile.chat_id {
             t3_lines.push(format!("Chat ID: {chat_id}"));
         }
@@ -1320,5 +1349,63 @@ mod tests {
         assert!(prompt.tier1_stable.content.contains("computer_exec"));
         assert!(prompt.tier1_stable.content.contains("skill_manage"));
         assert!(prompt.tier1_stable.content.contains("5+ tool calls"));
+    }
+
+    #[test]
+    fn test_prompt_builder_local_cli_doctrine_and_tier3_desktop_context() {
+        let builder = PromptBuilder::new();
+        let toolsets = vec!["terminal".to_string(), "browser".to_string()];
+
+        let desktop_prompt = builder.build(PromptBuildInput {
+            active_toolsets: &toolsets,
+            volatile: VolatileRuntimeContext {
+                session_id: "sess_desktop".into(),
+                source: "desktop_local_fabushi".into(),
+                model: "gpt-6.2-sol".into(),
+                timestamp_utc: Some("2026-11-30T10:00:00Z".into()),
+                local_desktop_mode: true,
+                host_shell: Some("/bin/zsh".into()),
+                workspace_root: Some("/Users/demo/.fabushi/agents/github/workspace".into()),
+                ..Default::default()
+            },
+            enable_prompt_caching: true,
+            ..Default::default()
+        });
+
+        let server_prompt = builder.build(PromptBuildInput {
+            active_toolsets: &toolsets,
+            volatile: VolatileRuntimeContext {
+                session_id: "sess_server".into(),
+                source: "telegram".into(),
+                model: "gpt-6.2-sol".into(),
+                timestamp_utc: Some("2026-11-30T10:00:05Z".into()),
+                local_desktop_mode: false,
+                ..Default::default()
+            },
+            enable_prompt_caching: true,
+            ..Default::default()
+        });
+
+        // Tier 1 remains byte-stable across desktop vs server volatile fields
+        assert_eq!(desktop_prompt.tier1_hash, server_prompt.tier1_hash);
+        assert!(desktop_prompt
+            .tier1_stable
+            .content
+            .contains("Local CLI & Shell First"));
+        assert!(desktop_prompt.tier1_stable.content.contains("gcloud"));
+
+        // Tier 3 exposes desktop host/shell/workspace without polluting Tier 1 cache
+        assert!(desktop_prompt
+            .tier3_volatile
+            .content
+            .contains("Shell: /bin/zsh (login-shell PATH hydrated)"));
+        assert!(desktop_prompt
+            .tier3_volatile
+            .content
+            .contains("Workspace: /Users/demo/.fabushi/agents/github/workspace"));
+        assert!(!server_prompt
+            .tier3_volatile
+            .content
+            .contains("login-shell PATH hydrated"));
     }
 }

@@ -1993,9 +1993,9 @@ fn resolve_command_in_paths(command: &str, extra_dirs: &[PathBuf]) -> Option<Pat
     if trimmed.is_empty() || trimmed.contains('\0') {
         return None;
     }
-    let direct = Path::new(trimmed);
+    let direct = gpui_telegram_core::shell_env::expand_leading_tilde(trimmed);
     if direct.components().count() > 1 {
-        return is_executable_file(direct).then(|| direct.to_path_buf());
+        return is_executable_file(&direct).then_some(direct);
     }
     for dir in extra_dirs {
         let candidate = dir.join(trimmed);
@@ -2003,30 +2003,7 @@ fn resolve_command_in_paths(command: &str, extra_dirs: &[PathBuf]) -> Option<Pat
             return Some(candidate);
         }
     }
-    if let Some(path_os) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_os) {
-            let candidate = dir.join(trimmed);
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    let home = env::var_os("HOME").map(PathBuf::from);
-    let known_dirs: Vec<PathBuf> = [
-        home.as_ref().map(|h| h.join(".local").join("bin")),
-        Some(PathBuf::from("/usr/local/bin")),
-        Some(PathBuf::from("/opt/homebrew/bin")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    for dir in known_dirs {
-        let candidate = dir.join(trimmed);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+    gpui_telegram_core::shell_env::resolve_executable(trimmed)
 }
 
 fn is_executable_file(path: &Path) -> bool {

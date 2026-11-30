@@ -82,7 +82,8 @@ use std::time::Instant;
 use tokio::sync::{broadcast, mpsc};
 use tools_agentic::LocalAgenticStore;
 use tools_file::{FileCheckpointManager, RollbackReport, TodoStore};
-use tools_terminal::{ProcessRegistry, TerminalBackendConfig};
+use tools_terminal::ProcessRegistry;
+pub use tools_terminal::{TerminalBackendConfig, TerminalBackendKind};
 use toolsets::{
     AgenticStateBackend, BoxFuture, HermesInlineButton, HermesStateBridge, HermesToolCall,
     HermesToolContext, HermesToolExecutor, HermesToolResult, HermesToolSpec, HermesUiAction,
@@ -111,6 +112,8 @@ pub struct HermesEngineConfig {
     pub default_max_tokens: Option<u32>,
     pub default_temperature: Option<f32>,
     pub terminal_backend: TerminalBackendConfig,
+    #[serde(default)]
+    pub allow_external_paths: bool,
 }
 
 impl Default for HermesEngineConfig {
@@ -128,6 +131,7 @@ impl Default for HermesEngineConfig {
             default_max_tokens: None,
             default_temperature: None,
             terminal_backend: TerminalBackendConfig::default(),
+            allow_external_paths: false,
         }
     }
 }
@@ -1816,15 +1820,31 @@ impl CommandHost for EngineCommandHost<'_> {
     }
 
     fn diff_workspace(&self) -> std::result::Result<String, String> {
-        let out = std::process::Command::new("git")
+        let git_bin = gpui_telegram_core::shell_env::resolve_executable("git")
+            .unwrap_or_else(|| PathBuf::from("git"));
+        let mut status_cmd = std::process::Command::new(&git_bin);
+        status_cmd
             .args(["status", "-sb"])
-            .current_dir(&self.engine.inner.config.workspace_root)
+            .current_dir(&self.engine.inner.config.workspace_root);
+        gpui_telegram_core::shell_env::apply_launch_env_to_std_command(
+            &mut status_cmd,
+            Some(&git_bin),
+            &[],
+        );
+        let out = status_cmd
             .output()
             .map_err(|e| format!("Failed to inspect workspace git status: {e}"))?;
         let status_txt = String::from_utf8_lossy(&out.stdout).to_string();
-        let diff_out = std::process::Command::new("git")
+        let mut diff_cmd = std::process::Command::new(&git_bin);
+        diff_cmd
             .args(["diff", "--stat"])
-            .current_dir(&self.engine.inner.config.workspace_root)
+            .current_dir(&self.engine.inner.config.workspace_root);
+        gpui_telegram_core::shell_env::apply_launch_env_to_std_command(
+            &mut diff_cmd,
+            Some(&git_bin),
+            &[],
+        );
+        let diff_out = diff_cmd
             .output()
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
@@ -3424,8 +3444,11 @@ impl HermesEngine {
             }
         }
 
-        let security = SecurityEngine::new(config.workspace_root.clone())
+        let mut security = SecurityEngine::new(config.workspace_root.clone())
             .with_mode(config.default_approval_mode);
+        if config.allow_external_paths {
+            security.allow_external_paths(true);
+        }
 
         let user_providers = Arc::new(user_providers::UserProviderRegistry::new(
             store.clone(),
@@ -6238,6 +6261,12 @@ impl HermesEngine {
             .unwrap_or("fabushi_bot")
             .to_string();
 
+        let local_desktop_mode = self.inner.config.terminal_backend.local_desktop_mode;
+        let host_shell = local_desktop_mode
+            .then(|| gpui_telegram_core::shell_env::resolve_local_exec_shell().program);
+        let workspace_root = local_desktop_mode
+            .then(|| self.inner.config.workspace_root.display().to_string());
+
         PromptBuilder::new().build(PromptBuildInput {
             soul: Some(&soul),
             active_toolsets: &active_toolsets,
@@ -6256,6 +6285,9 @@ impl HermesEngine {
                 verbose_mode: settings.verbose_mode,
                 reasoning_mode: settings.reasoning_mode,
                 yolo_mode: settings.yolo_mode || approval_mode == ApprovalMode::Yolo,
+                local_desktop_mode,
+                host_shell,
+                workspace_root,
                 ephemeral_prefetch: ephemeral_prefetch.to_vec(),
             },
             enable_prompt_caching: self.inner.config.enable_prompt_caching,

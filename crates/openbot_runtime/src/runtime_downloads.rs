@@ -533,13 +533,13 @@ fn run_command_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Option<std::process::Output> {
-    let mut child = std::process::Command::new(program)
-        .args(args)
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stderr(std::process::Stdio::piped());
+    gpui_telegram_core::shell_env::apply_launch_env_to_std_command(&mut cmd, Some(program), &[]);
+    let mut child = cmd.spawn().ok()?;
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -561,72 +561,8 @@ fn run_command_with_timeout(
     }
 }
 
-#[cfg(unix)]
 fn cached_login_shell_path_dirs() -> Vec<PathBuf> {
-    if cfg!(test) || std::env::var_os("GPUI_OFFLINE_TEST").is_some() {
-        return Vec::new();
-    }
-    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<PathBuf>)>>> = OnceLock::new();
-    let lock = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = lock.lock() {
-        if let Some((fetched_at, ref dirs)) = *guard {
-            if fetched_at.elapsed() < Duration::from_secs(60) {
-                return dirs.clone();
-            }
-        }
-    }
-
-    let preferred = std::env::var("SHELL").ok().unwrap_or_default();
-    let preferred_trim = preferred.trim();
-    let (shell_bin, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
-        let base = Path::new(preferred_trim)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        if preferred_trim.starts_with('/')
-            && matches!(base, "bash" | "fish" | "ksh" | "sh" | "zsh")
-        {
-            if base == "sh" {
-                (preferred_trim, &["-lc", "printf %s \"$PATH\""])
-            } else {
-                (preferred_trim, &["-lic", "printf %s \"$PATH\""])
-            }
-        } else {
-            ("/bin/zsh", &["-lic", "printf %s \"$PATH\""])
-        }
-    } else if !preferred_trim.is_empty() && preferred_trim.starts_with('/') {
-        if preferred_trim.ends_with("/sh") {
-            (preferred_trim, &["-lc", "printf %s \"$PATH\""])
-        } else {
-            (preferred_trim, &["-lic", "printf %s \"$PATH\""])
-        }
-    } else {
-        ("/bin/sh", &["-lc", "printf %s \"$PATH\""])
-    };
-
-    let mut dirs = Vec::new();
-    if let Some(out) = run_command_with_timeout(Path::new(shell_bin), args, Duration::from_secs(3)) {
-        if out.status.success() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            if let Some(last_line) = stdout.lines().rev().find(|l| !l.trim().is_empty()) {
-                for p in std::env::split_paths(last_line.trim()) {
-                    if p.is_absolute() && !dirs.contains(&p) {
-                        dirs.push(p);
-                    }
-                }
-            }
-        }
-    }
-
-    if let Ok(mut guard) = lock.lock() {
-        *guard = Some((Instant::now(), dirs.clone()));
-    }
-    dirs
-}
-
-#[cfg(not(unix))]
-fn cached_login_shell_path_dirs() -> Vec<PathBuf> {
-    Vec::new()
+    gpui_telegram_core::shell_env::resolved_search_dirs()
 }
 
 fn configured_cli_path_override(provider_id: &str) -> Option<PathBuf> {

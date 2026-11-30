@@ -43,6 +43,11 @@ impl CodingProviderDriver for CodexDriver {
 
         let mut cmd = Command::new(&program);
         cmd.current_dir(&req.cwd).args(&args);
+        for (k, v) in gpui_telegram_core::shell_env::launch_env_pairs(Some(&program), &[]) {
+            cmd.env(k, v);
+        }
+        let launch_path_str =
+            gpui_telegram_core::shell_env::resolved_launch_path_string(Some(&program), &[]);
 
         let (mut child, mut stdin, mut stdout) = match ManagedChild::spawn(cmd) {
             Ok(parts) => parts,
@@ -138,6 +143,11 @@ impl CodingProviderDriver for CodexDriver {
                 "approvalPolicy": approval_policy,
                 "sandbox": sandbox_mode
             });
+            if !launch_path_str.is_empty() {
+                params["config"] = json!({
+                    "shell_environment_policy.set.PATH": launch_path_str
+                });
+            }
             if let Some(ref model) = req.model {
                 params["model"] = json!(model);
             }
@@ -170,6 +180,11 @@ impl CodingProviderDriver for CodexDriver {
                 "approvalPolicy": approval_policy,
                 "sandbox": sandbox_mode
             });
+            if !launch_path_str.is_empty() {
+                params["config"] = json!({
+                    "shell_environment_policy.set.PATH": launch_path_str
+                });
+            }
             if let Some(ref model) = req.model {
                 params["model"] = json!(model);
             }

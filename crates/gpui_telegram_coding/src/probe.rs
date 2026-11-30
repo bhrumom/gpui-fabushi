@@ -5,7 +5,6 @@
 //! timeout so probing never hangs or launches interactive browsers/MCP servers.
 
 use gpui_telegram_proto::{CodingProviderKind, DetectedCodingProvider};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -49,56 +48,10 @@ pub fn login_hint_for(kind: CodingProviderKind) -> &'static str {
     }
 }
 
-/// Collects deduplicated directories to search for coding CLI executables.
+/// Collects deduplicated directories to search for coding CLI executables
+/// (login shell `PATH` -> process `PATH` -> OS path tables -> well-known CLI/SDK directories).
 pub fn default_search_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut seen = HashSet::new();
-
-    let mut push_dir = |p: PathBuf| {
-        if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
-            dirs.push(p);
-        }
-    };
-
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            push_dir(dir);
-        }
-    }
-
-    for fixed in ["/opt/homebrew/bin", "/usr/local/bin"] {
-        push_dir(PathBuf::from(fixed));
-    }
-
-    if let Some(home) = home_dir() {
-        for rel in [
-            ".local/bin",
-            ".npm-global/bin",
-            ".bun/bin",
-            ".cargo/bin",
-        ] {
-            push_dir(home.join(rel));
-        }
-    }
-
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        if !appdata.is_empty() {
-            push_dir(PathBuf::from(appdata).join("npm"));
-        }
-    }
-
-    dirs
-}
-
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
+    gpui_telegram_core::shell_env::resolved_search_dirs()
 }
 
 /// Resolves an executable path if `bin` is an explicit path or a name in `dirs`.
@@ -193,8 +146,9 @@ pub fn probe_binary_version_sync(binary: &Path, timeout: Duration) -> BinaryVers
     cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("NO_COLOR", "1")
+        .stderr(Stdio::piped());
+    gpui_telegram_core::shell_env::apply_launch_env_to_std_command(&mut cmd, Some(binary), &[]);
+    cmd.env("NO_COLOR", "1")
         .env("CI", "1")
         .env("TERM", "dumb");
 
@@ -473,7 +427,7 @@ pub fn check_provider_login_status(
 }
 
 fn passive_auth_hint(kind: CodingProviderKind) -> String {
-    let home = home_dir();
+    let home = gpui_telegram_core::shell_env::user_home_dir();
     match kind {
         CodingProviderKind::ClaudeCode => {
             let has_env = std::env::var_os("ANTHROPIC_API_KEY")

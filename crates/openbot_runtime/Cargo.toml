@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 # Internal workspace crates
+gpui_telegram_core = { workspace = true }
 openbot_contracts = { workspace = true }
 openbot_storage = { workspace = true }
 bot-browser = { workspace = true }

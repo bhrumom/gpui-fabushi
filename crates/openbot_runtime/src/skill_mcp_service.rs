@@ -2773,8 +2773,10 @@ impl McpGateway {
         let raw_out = tokio::time::timeout(
             Duration::from_secs(20),
             tokio::task::spawn_blocking(move || -> RuntimeResult<String> {
-                let resolved_cmd = expand_leading_tilde(&cfg.command);
-                let mut cmd = Command::new(&resolved_cmd);
+                let expanded_cmd = expand_leading_tilde(&cfg.command);
+                let resolved_path = gpui_telegram_core::shell_env::resolve_executable(&expanded_cmd)
+                    .unwrap_or_else(|| PathBuf::from(&expanded_cmd));
+                let mut cmd = Command::new(&resolved_path);
                 cmd.args(&cfg.args)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
@@ -2782,18 +2784,27 @@ impl McpGateway {
                 if !cfg.working_directory.trim().is_empty() {
                     cmd.current_dir(expand_leading_tilde(&cfg.working_directory));
                 }
-                for pair in &cfg.env {
-                    cmd.env(&pair.key, &pair.value);
-                }
+                // Inject hydrated login-shell PATH + safe CLI env first (matching OpenBot
+                // `mcpLaunchEnvironment` + `agentLaunchPath`), then apply explicit `env_passthrough`
+                // and `cfg.env` overrides with highest precedence.
+                gpui_telegram_core::shell_env::apply_launch_env_to_std_command(
+                    &mut cmd,
+                    Some(&resolved_path),
+                    &[],
+                );
                 for key in &cfg.env_passthrough {
-                    if let Ok(val) = std::env::var(key) {
+                    if let Some(val) = gpui_telegram_core::shell_env::resolve_env_var(key) {
                         cmd.env(key, val);
                     }
+                }
+                for pair in &cfg.env {
+                    cmd.env(&pair.key, &pair.value);
                 }
                 let mut child = cmd.spawn().map_err(|e| {
                     OpenBotRuntimeError::Execution(format!(
                         "Failed to launch stdio MCP server '{}' (`{}`): {e}",
-                        cfg.name, resolved_cmd
+                        cfg.name,
+                        resolved_path.display()
                     ))
                 })?;
 

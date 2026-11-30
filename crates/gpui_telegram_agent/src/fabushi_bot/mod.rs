@@ -926,6 +926,27 @@ impl FabushiBotHost {
                 "server",
                 "ssh",
                 "computer",
+                "gcloud",
+                "gcp",
+                "iam",
+                "service-account",
+                "service_account",
+                "kubectl",
+                "docker",
+                "terraform",
+                "aws ",
+                "gh ",
+                "git ",
+                "brew ",
+                "cargo ",
+                "python",
+                "node ",
+                "npm ",
+                "pnpm ",
+                "bash",
+                "zsh",
+                "cli",
+                "curl ",
                 "写代码",
                 "修改文件",
                 "排查",
@@ -933,10 +954,14 @@ impl FabushiBotHost {
                 "深度思考",
                 "详细分析",
                 "执行命令",
+                "运行命令",
+                "命令",
                 "终端",
                 "服务器",
                 "部署",
                 "编译",
+                "本地",
+                "本机",
             ]
             .iter()
             .any(|kw| lower.contains(kw) || trimmed.contains(kw));
@@ -1043,6 +1068,7 @@ impl FabushiBotHost {
     pub fn normalize_approval_mode_name(raw: Option<&str>) -> String {
         match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
             "autonomous" | "auto" | "full" | "yolo" | "always" => "autonomous".to_string(),
+            "smart" | "smart_approve" => "smart".to_string(),
             "strict" | "deny" | "off" => "strict".to_string(),
             _ => "prompt".to_string(),
         }
@@ -1406,13 +1432,22 @@ impl FabushiBotHost {
             }
             (engine, self.acp_runner())
         } else {
-            let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let core_cfg = self.core_engine.config();
+            let workspace_root = agent_dir.join("workspace");
+            let _ = std::fs::create_dir_all(&workspace_root);
+            let effective_approval_mode = if spec.approval_mode.is_some() {
+                Self::approval_mode_for_name(&approval_mode)
+            } else {
+                core_cfg.default_approval_mode
+            };
             let bot_hermes_cfg = HermesEngineConfig {
                 workspace_root,
                 data_dir: Some(agent_dir.clone()),
                 default_model: preferred_model.clone(),
                 default_preset: Self::toolset_preset_for_name(&toolset_preset),
-                default_approval_mode: Self::approval_mode_for_name(&approval_mode),
+                default_approval_mode: effective_approval_mode,
+                terminal_backend: core_cfg.terminal_backend.clone(),
+                allow_external_paths: core_cfg.allow_external_paths,
                 ..Default::default()
             };
             let engine = Arc::new(HermesEngine::new(bot_hermes_cfg)?);

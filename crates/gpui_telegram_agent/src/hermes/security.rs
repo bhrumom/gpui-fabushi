@@ -1236,10 +1236,14 @@ pub fn normalize_lexical_path(path: &Path) -> PathBuf {
 
 /// Canonicalizes an existing path or the deepest existing ancestor joined with the remaining suffix.
 pub fn resolve_safe_target_path(raw: &Path, workspace_root: &Path) -> PathBuf {
-    let joined = if raw.is_absolute() {
-        raw.to_path_buf()
+    let expanded = raw
+        .to_str()
+        .map(gpui_telegram_core::shell_env::expand_leading_tilde)
+        .unwrap_or_else(|| raw.to_path_buf());
+    let joined = if expanded.is_absolute() {
+        expanded
     } else {
-        workspace_root.join(raw)
+        workspace_root.join(&expanded)
     };
     let lexical = normalize_lexical_path(&joined);
 
@@ -1960,5 +1964,38 @@ mod tests {
             &serde_json::json!({"path": "../../../etc/shadow"}),
         );
         assert!(matches!(verdict, TirVerdict::Block { .. }));
+    }
+
+    #[test]
+    fn test_tir_tilde_expansion_and_local_desktop_external_paths() {
+        let tmp = TempDirGuard::new("tir_tilde");
+        let mut engine = SecurityEngine::new(&tmp.0);
+        engine.tir_policy.allow_external_paths = true;
+
+        // `~` expands to user home dir rather than `<workspace>/~`
+        let home = gpui_telegram_core::shell_env::user_home_dir()
+            .expect("test environment must have home dir");
+        let resolved = engine
+            .validate_path(Path::new("~/.config/gcloud/configurations/config_default"))
+            .expect("desktop mode must allow reading ~/.config/gcloud");
+        assert!(
+            resolved.starts_with(&home),
+            "expected resolved path {:?} to start with home {:?}",
+            resolved,
+            home
+        );
+
+        let allow_verdict = engine.pre_execute_check(
+            "read_file",
+            &serde_json::json!({"path": "~/.config/gcloud/configurations/config_default"}),
+        );
+        assert!(matches!(allow_verdict, TirVerdict::Allow));
+
+        // Even with allow_external_paths = true, OS auth files remain hard-blocked
+        let blocked_shadow = engine.pre_execute_check(
+            "read_file",
+            &serde_json::json!({"path": "/etc/shadow"}),
+        );
+        assert!(matches!(blocked_shadow, TirVerdict::Block { .. }));
     }
 }

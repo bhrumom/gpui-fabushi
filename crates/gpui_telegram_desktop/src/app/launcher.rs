@@ -11,6 +11,10 @@ use std::sync::Arc;
 /// and `--probe-macos-permissions` flags).
 pub fn run_desktop_gui() {
     ensure_rustls_crypto_provider();
+    // Pre-warm the user's login-shell PATH & CLI env cache asynchronously (zero UI startup delay)
+    // so Finder/Dock-launched macOS/Linux/Windows desktop sessions immediately find `gcloud`,
+    // `gh`, Homebrew, and local developer CLIs on the first bot turn or MCP launch.
+    gpui_telegram_core::shell_env::warm_login_shell_env_background();
 
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--probe-macos-permissions") {

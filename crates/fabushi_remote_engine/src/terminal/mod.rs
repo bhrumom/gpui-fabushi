@@ -212,17 +212,7 @@ impl Default for PtyMuxServer {
 }
 
 fn default_shell() -> String {
-    #[cfg(windows)]
-    {
-        std::env::var("COMSPEC").unwrap_or_else(|_| "powershell.exe".to_string())
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var("SHELL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "/bin/sh".to_string())
-    }
+    gpui_telegram_core::shell_env::resolve_local_exec_shell().program
 }
 
 impl PtyMuxServer {

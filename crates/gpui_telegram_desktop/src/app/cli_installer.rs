@@ -193,7 +193,7 @@ pub fn inspect_cli_status_with(
 pub fn detect_cli_install_status() -> CliInstallStatus {
     let bundled = locate_bundled_fabushi_cli();
     let candidates = default_candidate_install_paths();
-    let path_env = std::env::var("PATH").unwrap_or_default();
+    let path_env = gpui_telegram_core::shell_env::resolved_launch_path_string(None, &[]);
     inspect_cli_status_with(bundled, &candidates, &path_env)
 }
 

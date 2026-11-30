@@ -544,12 +544,16 @@ pub fn build_local_fabushi_host(
     let workspace_root = fabushi_dir.join("workspace");
     fs::create_dir_all(&workspace_root)
         .map_err(|e| format!("Failed creating local Fabushi workspace dir: {e}"))?;
+    let mut terminal_backend = gpui_telegram_agent::hermes::TerminalBackendConfig::default();
+    terminal_backend.local_desktop_mode = true;
     let cfg = HermesEngineConfig {
         workspace_root,
         data_dir: None,
         default_model: "hermes-local-v1".to_string(),
         default_preset: ToolsetPreset::Full,
         default_approval_mode: ApprovalMode::SmartApprove,
+        terminal_backend,
+        allow_external_paths: true,
         ..Default::default()
     };
     let host = Arc::new(

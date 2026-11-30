@@ -161,9 +161,12 @@ async fn run_gh_command(gh_bin: &Path, cwd: &Path, args: &[&str]) -> Result<Stri
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
         .kill_on_drop(true);
+    for (k, v) in gpui_telegram_core::shell_env::launch_env_pairs(Some(gh_bin), &[]) {
+        cmd.env(k, v);
+    }
+    cmd.env("GH_PROMPT_DISABLED", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
 
     let child = cmd
         .spawn()

@@ -87,6 +87,9 @@ impl CodingProviderDriver for ClaudeDriver {
         cmd.current_dir(&req.cwd)
             .args(&args)
             .env_remove("CLAUDECODE");
+        for (k, v) in gpui_telegram_core::shell_env::launch_env_pairs(Some(&program), &[]) {
+            cmd.env(k, v);
+        }
 
         let (mut child, mut stdin, mut stdout) = match ManagedChild::spawn(cmd) {
             Ok(parts) => parts,

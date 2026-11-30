@@ -303,78 +303,7 @@ pub fn open_external_url_in_system_browser(url: &str) -> Result<(), String> {
 /// Resolves a CLI binary across `$PATH` plus standard macOS / Linux / Windows SDK locations
 /// (important when the GUI desktop app is launched from Finder/Dock with a minimal `$PATH`).
 pub fn resolve_cli_binary(program: &str) -> Option<PathBuf> {
-    let trimmed = program.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let direct = PathBuf::from(trimmed);
-    if direct.components().count() > 1 && direct.is_file() {
-        return Some(direct);
-    }
-
-    let mut search_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(path_var) = std::env::var_os("PATH") {
-        search_dirs.extend(std::env::split_paths(&path_var));
-    }
-    let home = std::env::var_os("HOME")
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()))
-        .map(PathBuf::from);
-    if let Some(ref h) = home {
-        search_dirs.push(h.join(".local").join("bin"));
-        search_dirs.push(h.join(".claude").join("local"));
-        search_dirs.push(h.join(".opencode").join("bin"));
-        search_dirs.push(h.join(".grok").join("bin"));
-        search_dirs.push(h.join(".kimi-code").join("bin"));
-        search_dirs.push(h.join(".cargo").join("bin"));
-        search_dirs.push(h.join(".npm-global").join("bin"));
-        search_dirs.push(h.join(".volta").join("bin"));
-        search_dirs.push(h.join(".bun").join("bin"));
-        #[cfg(target_os = "macos")]
-        search_dirs.push(h.join("Library").join("pnpm"));
-        #[cfg(not(target_os = "macos"))]
-        search_dirs.push(h.join(".local").join("share").join("pnpm"));
-        search_dirs.push(h.join(".local").join("share").join("mise").join("shims"));
-        search_dirs.push(h.join(".asdf").join("shims"));
-        search_dirs.push(h.join("google-cloud-sdk").join("bin"));
-        search_dirs.push(
-            h.join("Library")
-                .join("Application Support")
-                .join("google-cloud-sdk")
-                .join("bin"),
-        );
-        search_dirs.push(h.join("bin"));
-    }
-    #[cfg(unix)]
-    {
-        search_dirs.push(PathBuf::from("/opt/homebrew/bin"));
-        search_dirs.push(PathBuf::from("/opt/homebrew/share/google-cloud-sdk/bin"));
-        search_dirs.push(PathBuf::from("/usr/local/bin"));
-        search_dirs.push(PathBuf::from("/usr/local/share/google-cloud-sdk/bin"));
-        search_dirs.push(PathBuf::from("/usr/lib/google-cloud-sdk/bin"));
-        search_dirs.push(PathBuf::from("/snap/bin"));
-        search_dirs.push(PathBuf::from("/usr/bin"));
-    }
-
-    #[cfg(windows)]
-    let candidates: Vec<String> = vec![
-        trimmed.to_string(),
-        format!("{trimmed}.exe"),
-        format!("{trimmed}.cmd"),
-        format!("{trimmed}.bat"),
-    ];
-    #[cfg(not(windows))]
-    let candidates: Vec<String> = vec![trimmed.to_string()];
-
-    for dir in search_dirs {
-        for cand in &candidates {
-            let full = dir.join(cand);
-            if full.is_file() {
-                return Some(full);
-            }
-        }
-    }
-    None
+    gpui_telegram_core::shell_env::resolve_executable(program)
 }
 
 /// Generated OAuth2 PKCE (S256) pair.
@@ -922,6 +851,9 @@ async fn run_managed_cli_login(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    for (k, v) in gpui_telegram_core::shell_env::launch_env_pairs(Some(&bin_path), &[]) {
+        cmd.env(k, v);
+    }
     for (k, v) in extra_envs {
         cmd.env(k, v);
     }

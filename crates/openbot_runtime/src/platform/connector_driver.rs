@@ -16,6 +16,28 @@ use serde_json::{Value as JsonValue, json};
 use crate::error::{OpenBotRuntimeError, RuntimeResult};
 use crate::skill_mcp_service::McpDiscoveredTool;
 
+/// Builds a blocking `std::process::Command` for a local connector CLI (`op`, `bw`, `pass-cli`)
+/// resolved via the user's login-shell `PATH` and well-known package-manager directories
+/// (matching OpenBot's `onepassword-connector-service.ts` + `cli.ts`), with hydrated launch env.
+fn resolved_cli_command(bin: &str) -> Command {
+    let resolved = gpui_telegram_core::shell_env::resolve_executable(bin)
+        .unwrap_or_else(|| std::path::PathBuf::from(bin));
+    let mut cmd = Command::new(&resolved);
+    gpui_telegram_core::shell_env::apply_launch_env_to_std_command(&mut cmd, Some(&resolved), &[]);
+    cmd
+}
+
+/// Async (`tokio::process::Command`) counterpart of [`resolved_cli_command`].
+fn resolved_tokio_cli_command(bin: &str) -> tokio::process::Command {
+    let resolved = gpui_telegram_core::shell_env::resolve_executable(bin)
+        .unwrap_or_else(|| std::path::PathBuf::from(bin));
+    let mut cmd = tokio::process::Command::new(&resolved);
+    for (k, v) in gpui_telegram_core::shell_env::launch_env_pairs(Some(&resolved), &[]) {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeConnectorVerified {
@@ -692,7 +714,7 @@ pub async fn verify_native_connector(
             let token_opt = credential.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
             let label_hint = account_label.trim().to_string();
             let check = tokio::task::spawn_blocking(move || -> RuntimeResult<String> {
-                let mut cmd = Command::new("op");
+                let mut cmd = resolved_cli_command("op");
                 if let Some(ref tok) = token_opt {
                     cmd.env("OP_SERVICE_ACCOUNT_TOKEN", tok);
                     cmd.args(["vault", "list", "--format=json"]);
@@ -739,7 +761,7 @@ pub async fn verify_native_connector(
         "bitwarden" => {
             let session_opt = credential.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
             let check = tokio::task::spawn_blocking(move || -> RuntimeResult<String> {
-                let mut cmd = Command::new("bw");
+                let mut cmd = resolved_cli_command("bw");
                 if let Some(ref sess) = session_opt {
                     cmd.env("BW_SESSION", sess);
                 }
@@ -776,7 +798,7 @@ pub async fn verify_native_connector(
         }
         "protonpass" => {
             let check = tokio::task::spawn_blocking(move || -> RuntimeResult<String> {
-                let out = Command::new("pass-cli")
+                let out = resolved_cli_command("pass-cli")
                     .args(["vault", "list"])
                     .output()
                     .map_err(|e| {
@@ -1026,7 +1048,7 @@ pub async fn execute_native_connector_tool(
         ("onepassword", "onepassword_list_vaults") => {
             let tok = credential.to_string();
             tokio::task::spawn_blocking(move || {
-                let mut cmd = Command::new("op");
+                let mut cmd = resolved_cli_command("op");
                 if !tok.is_empty() { cmd.env("OP_SERVICE_ACCOUNT_TOKEN", tok); }
                 let out = cmd.args(["vault", "list", "--format=json"]).output()
                     .map_err(|e| OpenBotRuntimeError::Execution(format!("op CLI failed: {e}")))?;
@@ -1037,7 +1059,7 @@ pub async fn execute_native_connector_tool(
         ("bitwarden", "bitwarden_status") => {
             let tok = credential.to_string();
             tokio::task::spawn_blocking(move || {
-                let mut cmd = Command::new("bw");
+                let mut cmd = resolved_cli_command("bw");
                 if !tok.is_empty() { cmd.env("BW_SESSION", tok); }
                 let out = cmd.arg("status").output()
                     .map_err(|e| OpenBotRuntimeError::Execution(format!("bw CLI failed: {e}")))?;
@@ -1047,7 +1069,7 @@ pub async fn execute_native_connector_tool(
         }
         ("protonpass", "protonpass_list_vaults") => {
             tokio::task::spawn_blocking(move || {
-                let out = Command::new("pass-cli").args(["vault", "list"]).output()
+                let out = resolved_cli_command("pass-cli").args(["vault", "list"]).output()
                     .map_err(|e| OpenBotRuntimeError::Execution(format!("pass-cli failed: {e}")))?;
                 Ok(json!({ "stdout": String::from_utf8_lossy(&out.stdout).trim() }))
             }).await.map_err(|e| OpenBotRuntimeError::Execution(e.to_string()))?
@@ -1887,7 +1909,7 @@ pub async fn probe_vault_cli_status(connector_id: &str) -> VaultCliProbeStatus {
     let cid = connector_id.trim().to_ascii_lowercase();
     tokio::task::spawn_blocking(move || match cid.as_str() {
         "onepassword" => {
-            let ver = Command::new("op").arg("--version").output().ok();
+            let ver = resolved_cli_command("op").arg("--version").output().ok();
             let installed = ver.as_ref().is_some_and(|o| o.status.success());
             let version = ver
                 .filter(|o| o.status.success())
@@ -1904,7 +1926,7 @@ pub async fn probe_vault_cli_status(connector_id: &str) -> VaultCliProbeStatus {
                     detail: Some("未检测到 1Password CLI (`op`)".into()),
                 };
             }
-            let acct = Command::new("op")
+            let acct = resolved_cli_command("op")
                 .args(["account", "list", "--format=json"])
                 .output()
                 .ok();
@@ -1946,7 +1968,7 @@ pub async fn probe_vault_cli_status(connector_id: &str) -> VaultCliProbeStatus {
             }
         }
         "bitwarden" => {
-            let ver = Command::new("bw").arg("--version").output().ok();
+            let ver = resolved_cli_command("bw").arg("--version").output().ok();
             let installed = ver.as_ref().is_some_and(|o| o.status.success());
             let version = ver
                 .filter(|o| o.status.success())
@@ -1963,7 +1985,7 @@ pub async fn probe_vault_cli_status(connector_id: &str) -> VaultCliProbeStatus {
                     detail: Some("未检测到 Bitwarden CLI (`bw`)".into()),
                 };
             }
-            let st_out = Command::new("bw").arg("status").output().ok();
+            let st_out = resolved_cli_command("bw").arg("status").output().ok();
             let (authenticated, account_summary, detail) = match st_out {
                 Some(o) => {
                     let val: JsonValue =
@@ -1999,7 +2021,7 @@ pub async fn probe_vault_cli_status(connector_id: &str) -> VaultCliProbeStatus {
             }
         }
         "protonpass" => {
-            let ver = Command::new("pass-cli").arg("--version").output().ok();
+            let ver = resolved_cli_command("pass-cli").arg("--version").output().ok();
             let installed = ver.as_ref().is_some_and(|o| o.status.success());
             let version = ver
                 .filter(|o| o.status.success())
@@ -2016,7 +2038,7 @@ pub async fn probe_vault_cli_status(connector_id: &str) -> VaultCliProbeStatus {
                     detail: Some("未检测到 Proton Pass CLI (`pass-cli`)".into()),
                 };
             }
-            let vl = Command::new("pass-cli").args(["vault", "list"]).output().ok();
+            let vl = resolved_cli_command("pass-cli").args(["vault", "list"]).output().ok();
             let (authenticated, account_summary, detail) = match vl {
                 Some(o) if o.status.success() => (true, Some("Proton Pass".into()), None),
                 Some(o) => (
@@ -2065,7 +2087,7 @@ pub async fn probe_vault_cli_status(connector_id: &str) -> VaultCliProbeStatus {
 pub async fn run_proton_pass_browser_login() -> RuntimeResult<String> {
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(180),
-        tokio::process::Command::new("pass-cli")
+        resolved_tokio_cli_command("pass-cli")
             .arg("login")
             .output(),
     )

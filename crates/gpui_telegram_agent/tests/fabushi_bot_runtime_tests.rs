@@ -451,3 +451,71 @@ fn test_adaptive_turn_classifier_selects_depth_and_tools_automatically() {
     assert_eq!(explicit_high.tier, "high");
     assert_eq!(explicit_high.thinking_budget_tokens, Some(12_288));
 }
+
+#[test]
+fn test_custom_bot_inherits_desktop_terminal_and_keeps_terminal_for_gcloud_prompts() {
+    use gpui_telegram_agent::hermes::security::ApprovalMode;
+    use gpui_telegram_agent::hermes::toolsets::ToolsetId;
+    use gpui_telegram_agent::hermes::TerminalBackendConfig;
+
+    let root = TempDir::new().expect("temp dir");
+    let mut terminal_backend = TerminalBackendConfig::default();
+    terminal_backend.local_desktop_mode = true;
+    let host_cfg = HermesEngineConfig {
+        workspace_root: root.path().join("workspace"),
+        data_dir: Some(root.path().join("host_hermes")),
+        default_model: "gpt-6.2-sol".to_string(),
+        default_approval_mode: ApprovalMode::SmartApprove,
+        terminal_backend,
+        allow_external_paths: true,
+        ..Default::default()
+    };
+    let host_hermes = Arc::new(HermesEngine::new(host_cfg).expect("init desktop host hermes"));
+    let fabushi_host = FabushiBotHost::new_with_dir(root.path().join("agents"), host_hermes)
+        .expect("init fabushi host");
+
+    let custom_bot = fabushi_host
+        .provision_or_sync_bot(FabushiBotProvisionSpec {
+            bot_user_id: 600_999,
+            owner_user_id: 100_001,
+            username: "github".to_string(),
+            display_name: "github".to_string(),
+            description: "DevOps & cloud CLI assistant".to_string(),
+            title: "Cloud Bot".to_string(),
+            agent_id: Some("github".to_string()),
+            avatar_shape: None,
+            avatar_color: None,
+            preferred_model: Some("gpt-6.2-sol".to_string()),
+            thinking_level: None,
+            approval_mode: None,
+            toolset_preset: None,
+            commands: vec![],
+            inline_mode_enabled: false,
+        })
+        .expect("provision custom github bot");
+
+    let bot_hermes = custom_bot.hermes();
+    let bot_cfg = bot_hermes.config();
+    assert_eq!(bot_cfg.workspace_root, custom_bot.agent_dir.join("workspace"));
+    assert!(bot_cfg.workspace_root.is_dir());
+    assert!(bot_cfg.terminal_backend.local_desktop_mode);
+    assert!(bot_cfg.allow_external_paths);
+    assert_eq!(bot_cfg.default_approval_mode, ApprovalMode::SmartApprove);
+
+    // Short gcloud prompt must never strip Terminal toolset into chat-only fast tier
+    let gcloud_profile = FabushiBotHost::classify_adaptive_turn(
+        "运行 gcloud iam service-accounts add-iam-policy-binding",
+        "gpt-6.2-sol",
+        "medium",
+        false,
+        false,
+    );
+    assert_ne!(gcloud_profile.tier, "fast");
+    if let Some(sets) = gcloud_profile.toolsets.as_ref() {
+        assert!(
+            sets.contains(&ToolsetId::Terminal),
+            "gcloud prompt must retain Terminal toolset, got: {:?}",
+            sets
+        );
+    }
+}

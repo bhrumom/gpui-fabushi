@@ -184,6 +184,7 @@ jobs:
           [[ "$VM_HOST_KEY" =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+$ ]]
           ssh_dir="$(mktemp -d "$RUNNER_TEMP/gpui-gce.XXXXXX")"
           trap 'rm -rf -- "$ssh_dir"' EXIT
+          ssh-keygen -q -t rsa -b 3072 -N '' -f "$ssh_dir/key"
           mkdir -p "$HOME/.ssh"
           chmod 700 "$HOME/.ssh"
           printf '%s %s\n' "compute.$VM_ID" "$VM_HOST_KEY" > "$HOME/.ssh/google_compute_known_hosts"
@@ -197,8 +198,11 @@ jobs:
             exit 0
           fi
 
-          stage="$(gcloud compute ssh "$dest" "${gce_flags[@]}" --command 'mktemp -d /tmp/gpui-release.XXXXXXXX')"
-          [[ "$stage" =~ ^/tmp/gpui-release\.[A-Za-z0-9]+$ ]]
+          stage="$(gcloud compute ssh "$dest" "${gce_flags[@]}" --command 'mktemp -d /tmp/gpui-release.XXXXXXXX' | tr -d '\r' | tail -n 1)"
+          if [[ ! "$stage" =~ ^/tmp/gpui-release\.[A-Za-z0-9]+$ ]]; then
+            echo "::error::Unexpected staging directory path from VM: ${stage}"
+            exit 1
+          fi
           gcloud compute scp "${gce_flags[@]}" \
             target/release/gpui_telegram_server \
             target/release/fabushi_miniapp_server \
@@ -312,7 +316,7 @@ jobs:
           done
           sudo systemctl daemon-reload
           sudo systemctl restart "${SVC}"
-          if sudo systemctl list-unit-files | grep -q "^fabushi-miniapp-server.service"; then
+          if sudo systemctl cat fabushi-miniapp-server.service >/dev/null 2>&1; then
             sudo systemctl restart fabushi-miniapp-server
             sudo systemctl is-active --quiet fabushi-miniapp-server
           fi

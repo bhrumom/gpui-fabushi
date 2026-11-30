@@ -9,13 +9,14 @@ use crate::views::settings::sections::{
     settings_notifications::BadgeCountType,
     settings_notifications_reactions::ReactionsNotifySource,
     SettingsActiveSessionsSections, SettingsAdvancedSections, SettingsAiProvidersSections,
-    SettingsBlockedPeersSections, SettingsBusinessSections, SettingsCallsSections,
-    SettingsChatSections, SettingsComputersSections, SettingsCreditsSections,
-    SettingsFoldersSections, SettingsGlobalTtlSections, SettingsInformationSections,
-    SettingsLocalPasscodeSections, SettingsLocalStorageSections, SettingsMainSections,
-    SettingsNotificationsReactionsSections, SettingsNotificationsSections,
-    SettingsNotificationsTypeSections, SettingsPasskeysSections, SettingsPremiumSections,
-    SettingsPrivacySecuritySections, SettingsShortcutsSections, SettingsWebsitesSections,
+    SettingsBlockedPeersSections, SettingsBrowserEvent, SettingsBrowserSections,
+    SettingsBusinessSections, SettingsCallsSections, SettingsChatSections,
+    SettingsComputersSections, SettingsCreditsSections, SettingsFoldersSections,
+    SettingsGlobalTtlSections, SettingsInformationSections, SettingsLocalPasscodeSections,
+    SettingsLocalStorageSections, SettingsMainSections, SettingsNotificationsReactionsSections,
+    SettingsNotificationsSections, SettingsNotificationsTypeSections, SettingsPasskeysSections,
+    SettingsPremiumSections, SettingsPrivacySecuritySections, SettingsShortcutsSections,
+    SettingsWebsitesSections,
 };
 use crate::views::settings::settings_power_saving::SettingsPowerSaving;
 use crate::views::settings::settings_search::SettingsSearch;
@@ -987,6 +988,30 @@ impl SettingsRouter {
                 router.sync_active_input_key(cx);
                 if let Some(ev) = ev {
                     cx.emit(SettingsRouterEvent::AiProviders(ev));
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+    }
+
+    /// Subscribes to Browser settings actions (engine lifecycle, prefs, imports, permissions, data)
+    /// and forwards events to `AppShell`.
+    pub(super) fn observe_browser(
+        ent: &Entity<SettingsBrowserSections>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.observe(
+            ent,
+            |router: &mut SettingsRouter,
+             sb: Entity<SettingsBrowserSections>,
+             cx: &mut Context<SettingsRouter>| {
+                let ev = sb.update(cx, |s, _| s.take_event());
+                if let Some(ev) = ev {
+                    if let SettingsBrowserEvent::UpdatePrefs(ref prefs) = ev {
+                        router.preferences.browser = prefs.clone();
+                    }
+                    cx.emit(SettingsRouterEvent::Browser(ev));
                     cx.notify();
                 }
             },

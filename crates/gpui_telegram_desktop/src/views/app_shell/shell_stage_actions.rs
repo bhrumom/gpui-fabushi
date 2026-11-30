@@ -2176,7 +2176,7 @@ impl AppShell {
         );
         let (
             (call_v, call_vid),
-            (media_single, open_url_req, media_gal, iv_url),
+            (media_single, open_url_req, open_url_external, media_gal, iv_url),
             (reply_req, edit_req, fwd_ids, del_ids, pin_req, tr_id, poll_vote, react_reqs),
             (voice_play, dl_req, drops, open_prof),
             (clear_hist, export_chat, toggle_mute, change_wallpaper, toggle_pin_chat, set_ttl_secs, toggle_block_peer, delete_or_leave_chat),
@@ -2184,7 +2184,13 @@ impl AppShell {
         ) = self.stage.update(cx, |st, _| {
             (
                 (mem::take(&mut st.pending_call_request), mem::take(&mut st.pending_video_call)),
-                (st.pending_media_url.take(), st.pending_open_url.take(), st.pending_media_viewer.take(), st.pending_iv_url.take()),
+                (
+                    st.pending_media_url.take(),
+                    st.pending_open_url.take(),
+                    mem::take(&mut st.pending_open_url_external),
+                    st.pending_media_viewer.take(),
+                    st.pending_iv_url.take(),
+                ),
                 (
                     st.pending_reply.take(),
                     st.pending_edit_message.take(), st.pending_forward_message_ids.take(),
@@ -2240,14 +2246,24 @@ impl AppShell {
                     cx,
                 )
             {
-                cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-                #[cfg(target_os = "macos")]
-                let _ = std::process::Command::new("open").arg(&url).spawn();
-                self.show_toast(
-                    format!("{}: {}", tr_str(lang, "已复制链接", "Copied URL"), url),
-                    2400,
-                    cx,
-                );
+                let trimmed = url.trim();
+                let is_http = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+                if is_http
+                    && self.preferences.browser.open_links_in_builtin_browser
+                    && !open_url_external
+                {
+                    self.open_url_in_builtin_browser(trimmed, cx);
+                } else {
+                    cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                    if is_http {
+                        let _ = crate::views::app_shell::provider_reauth::open_external_url_in_system_browser(trimmed);
+                    }
+                    self.show_toast(
+                        format!("{}: {}", tr_str(lang, "已打开链接", "Opened URL"), url),
+                        2400,
+                        cx,
+                    );
+                }
             }
         }
         if let Some((items, idx)) = media_gal {

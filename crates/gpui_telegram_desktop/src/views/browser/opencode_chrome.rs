@@ -39,7 +39,7 @@ use crate::views::browser::recorder_panel::BrowserLogLevel;
 use crate::views::browser::workspace::{
     ActiveBrowserInput, BrowserInspectorTab, BrowserWorkspace,
 };
-use crate::views::browser::BrowserEngineKind;
+use crate::views::browser::{BrowserEngineKind, BrowserWorkspaceEvent};
 
 /// Persistent UI overlay state for OpenCode browser panels & popovers.
 #[derive(Debug, Clone, Default)]
@@ -2499,6 +2499,43 @@ impl BrowserWorkspace {
                                 ),
                         ),
                 )
+                .child(oc_divider(ob))
+                .child(
+                    div()
+                        .id("browser-site-open-settings")
+                        .px(px(12.0))
+                        .py(px(7.0))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(ob.bg_control()))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.close_all_browser_popovers();
+                                cx.emit(BrowserWorkspaceEvent::OpenBrowserSettings);
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(ob.text_secondary())
+                                .child(if is_zh {
+                                    "管理全部浏览器设置与权限…"
+                                } else {
+                                    "Manage browser settings & permissions…"
+                                }),
+                        )
+                        .child(openbot_browser_icon(
+                            OpenBotBrowserIcon::ChevronRight,
+                            12.0,
+                            ob.text_muted(),
+                        )),
+                )
                 .into_any_element()
         };
 
@@ -2784,13 +2821,13 @@ impl BrowserWorkspace {
                 }),
             ))
             .child(oc_divider(ob))
-            // Engine & Settings
+            // Browser settings (opens Settings > Browser, matching OpenCode options.luau)
             .child(oc_menu_row(
                 "browser-menu-settings",
                 if is_zh {
-                    format!("浏览器引擎 · {engine_badge}")
+                    format!("浏览器设置 · {engine_badge}")
                 } else {
-                    format!("Browser · {engine_badge}")
+                    format!("Browser settings · {engine_badge}")
                 },
                 None,
                 true,
@@ -2799,12 +2836,7 @@ impl BrowserWorkspace {
                 ob,
                 cx.listener(|this, _, _, cx| {
                     this.close_all_browser_popovers();
-                    if this.active_engine != BrowserEngineKind::CefEngine {
-                        this.set_engine_kind(BrowserEngineKind::CefEngine, cx);
-                    } else {
-                        this.inspector_open = true;
-                        this.set_inspector_tab(BrowserInspectorTab::Session, cx);
-                    }
+                    cx.emit(BrowserWorkspaceEvent::OpenBrowserSettings);
                     cx.notify();
                     cx.stop_propagation();
                 }),

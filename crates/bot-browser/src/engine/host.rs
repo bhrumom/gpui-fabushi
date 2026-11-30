@@ -19,29 +19,38 @@ use tokio::sync::oneshot;
 #[cfg(windows)]
 use uds_windows::UnixStream;
 
-use crate::engine::address::resolve_address;
+use crate::engine::address::{SearchEngine, resolve_address_with_search_engine};
 use crate::engine::device::Device;
+use crate::engine::engine_log::{self, Ended, StderrTail};
 use crate::engine::find::{FindEvent, FindState};
 use crate::engine::frame::{FrameWaker, SurfaceMap, TabSurfaceFrame};
 use crate::engine::history::HistoryStore;
+use crate::engine::import_sources::{
+    DetectedBrowserProfile, ExternalBrowserEngine, read_history_from_profile,
+};
 use crate::engine::installer::{
-    ENV_ENGINE_PROFILE, ENV_ENGINE_SOCKET, EngineFailure, EngineStatus, Fault, InstalledEngine,
-    current_target_key, download_and_install_engine, locate_installed_engine,
-    resolve_engine_source_url,
+    ENV_ENGINE_PROFILE, ENV_ENGINE_SOCKET, EngineFailure, EngineInstallInfo, EngineStatus, Fault,
+    InstalledEngine, current_target_key, discard_engine_version, download_and_install_engine_in_root,
+    engine_root_dir, expected_engine_version, fit_socket_path, inspect_engine_install,
+    locate_installed_engine, locate_installed_engine_in_root, prepare_spawn_socket,
+    resolve_engine_source_url, uninstall_all_engines,
 };
 use crate::engine::prompts::{
-    MAX_SIGN_IN_ATTEMPTS, PermissionDecision, PermissionScope, RefusalNotice, SitePermissions,
-    SiteSetting, TabPromptState,
+    MAX_SIGN_IN_ATTEMPTS, PermissionDecision, PermissionScope, RefusalNotice, SiteDecision,
+    SitePermissions, SiteSetting, TabPromptState,
 };
 use crate::engine::protocol::{
     ContextKind, ContextMenuCommand, CursorKind, DownloadFile, EngineCapabilities, EngineMsg,
-    HostMsg, PageContextMenu, PermissionKind, PickedElement, PointerBtn, TabSnapshot, WireCookie,
+    HostMsg, PageContextMenu, PermissionKind, PickedElement, PointerBtn, SitePermissionEntry,
+    TabSnapshot, WireCookie,
 };
 use crate::engine::residency::{ResidencyEvent, TabResidency, step_residency};
 use crate::engine::site::{SiteInfoEffect, SiteInfoEvent, SiteInfoState};
 use crate::engine::site_zoom::{SiteZoomStore, clamp_zoom, zoom_step_in, zoom_step_out};
 
-const CONNECT_DEADLINE: Duration = Duration::from_secs(30);
+/// How long a freshly spawned engine may take to bind its socket and print `"listening\n"`.
+/// Matches OpenCode's 60s `LISTEN_TIMEOUT` to tolerate cold OS Gatekeeper/Defender first scans.
+const LISTEN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Pending async responses keyed by `request_id`.
 enum PendingRequest {
@@ -50,6 +59,24 @@ enum PendingRequest {
     ProfileCookies(oneshot::Sender<Result<Vec<WireCookie>, String>>),
     ProfileAction(oneshot::Sender<Result<bool, String>>),
     ProfileCookiesImported(oneshot::Sender<Result<u32, String>>),
+}
+
+/// Snapshot of browser engine installation, live status, and diagnostics for Settings > Browser.
+#[derive(Clone, Debug)]
+pub struct EngineDiagnosticsSnapshot {
+    pub status: EngineStatus,
+    pub install_info: EngineInstallInfo,
+    pub profile_dir: PathBuf,
+    pub socket_path: Option<PathBuf>,
+    pub host_log_path: PathBuf,
+    pub stderr_log_path: PathBuf,
+    pub recent_stderr: Option<String>,
+    pub chromium_major: u32,
+    pub engine_pid: u32,
+    pub tab_count: usize,
+    pub history_count: usize,
+    pub permission_count: usize,
+    pub search_engine: SearchEngine,
 }
 
 /// Complete OpenCode-aligned state for one CEF browser tab.
@@ -99,9 +126,11 @@ pub enum CefHostUiEvent {
 }
 
 struct ConnectionHandle {
+    _generation: u64,
     outbox: mpsc::Sender<HostMsg>,
-    child: Option<Child>,
+    child_pid: Option<u32>,
     sock_path: PathBuf,
+    stderr_tail: Option<StderrTail>,
     _writer_thread: Option<JoinHandle<()>>,
     _reader_thread: Option<JoinHandle<()>>,
     #[cfg(target_os = "macos")]
@@ -110,13 +139,17 @@ struct ConnectionHandle {
 
 struct InnerState {
     data_dir: PathBuf,
+    engine_root: PathBuf,
     profile_dir: PathBuf,
+    locale: String,
+    search_engine: SearchEngine,
     status: EngineStatus,
     caps: EngineCapabilities,
     tabs: Vec<CefTabState>,
     focused_tab: Option<u64>,
     last_viewport: ((f32, f32), f32),
     dark_mode: bool,
+    share_sign_ins: bool,
     pending_opens: Vec<(u64, String)>,
     pending_requests: HashMap<u64, PendingRequest>,
     ui_events: Vec<CefHostUiEvent>,
@@ -124,8 +157,35 @@ struct InnerState {
     site_zoom: SiteZoomStore,
     site_permissions: SitePermissions,
     conn: Option<ConnectionHandle>,
+    connect_generation: u64,
+    last_socket_path: Option<PathBuf>,
+    last_stderr_tail: Option<StderrTail>,
     waker: Option<FrameWaker>,
     download_in_flight: bool,
+    prefetch_started: bool,
+}
+
+impl InnerState {
+    fn resolve_installed(&self) -> Option<InstalledEngine> {
+        locate_installed_engine_in_root(&self.engine_root).or_else(|| {
+            let legacy = engine_root_dir(&self.data_dir);
+            if legacy != self.engine_root {
+                locate_installed_engine(&self.data_dir)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn requeue_tabs(&mut self) {
+        for tab in &mut self.tabs {
+            if !tab.has_engine_tab
+                && !self.pending_opens.iter().any(|(id, _)| *id == tab.id)
+            {
+                self.pending_opens.push((tab.id, tab.url.clone()));
+            }
+        }
+    }
 }
 
 /// Thread-safe pure-Rust controller for the standalone CEF 156 Browser Engine sidecar.
@@ -149,18 +209,36 @@ impl std::fmt::Debug for CefEngineHost {
 impl CefEngineHost {
     pub fn new(data_dir: impl AsRef<Path>) -> Arc<Self> {
         let data_dir = data_dir.as_ref().to_path_buf();
+        let engine_root = engine_root_dir(&data_dir);
+        Self::new_with_engine_root(data_dir, engine_root)
+    }
+
+    /// Creates a `CefEngineHost` with a shared `engine_root` (so the ~300 MB CEF binary is
+    /// installed once across accounts) while keeping profile, cookies, history, zoom, and site
+    /// permissions strictly isolated inside `data_dir`.
+    pub fn new_with_engine_root(
+        data_dir: impl AsRef<Path>,
+        engine_root: impl AsRef<Path>,
+    ) -> Arc<Self> {
+        let data_dir = data_dir.as_ref().to_path_buf();
+        let engine_root = engine_root.as_ref().to_path_buf();
         let profile_dir = std::env::var_os(ENV_ENGINE_PROFILE)
             .or_else(|| std::env::var_os("OPENCODE_BROWSER_PROFILE"))
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join("browser-profile"));
-        let initial_status = if current_target_key().is_none() {
+
+        let has_installed = locate_installed_engine_in_root(&engine_root).is_some()
+            || (engine_root != engine_root_dir(&data_dir)
+                && locate_installed_engine(&data_dir).is_some());
+        let has_sock_env = std::env::var_os(ENV_ENGINE_SOCKET)
+            .or_else(|| std::env::var_os("OPENCODE_BROWSER_SOCKET"))
+            .filter(|v| !v.is_empty())
+            .is_some();
+
+        let initial_status = if current_target_key().is_none() && !has_sock_env {
             EngineStatus::Unsupported
-        } else if locate_installed_engine(&data_dir).is_some()
-            || std::env::var_os(ENV_ENGINE_SOCKET)
-                .filter(|v| !v.is_empty())
-                .is_some()
-        {
+        } else if has_installed || has_sock_env {
             EngineStatus::Installed
         } else {
             EngineStatus::NotInstalled
@@ -175,13 +253,17 @@ impl CefEngineHost {
         Arc::new(Self {
             inner: Arc::new(Mutex::new(InnerState {
                 data_dir,
+                engine_root,
                 profile_dir,
+                locale: "zh-CN".to_owned(),
+                search_engine: SearchEngine::Google,
                 status: initial_status,
                 caps: EngineCapabilities::default(),
                 tabs: Vec::new(),
                 focused_tab: None,
                 last_viewport: ((1280.0, 800.0), 2.0),
                 dark_mode: true,
+                share_sign_ins: false,
                 pending_opens: Vec::new(),
                 pending_requests: HashMap::new(),
                 ui_events: Vec::new(),
@@ -189,8 +271,12 @@ impl CefEngineHost {
                 site_zoom,
                 site_permissions,
                 conn: None,
+                connect_generation: 0,
+                last_socket_path: None,
+                last_stderr_tail: None,
                 waker: None,
                 download_in_flight: false,
+                prefetch_started: false,
             })),
             surfaces: Arc::new(Mutex::new(HashMap::new())),
             next_tab_id: AtomicU64::new(1),
@@ -228,6 +314,20 @@ impl CefEngineHost {
             .unwrap_or_default()
     }
 
+    pub fn engine_root(&self) -> PathBuf {
+        self.inner
+            .lock()
+            .map(|g| g.engine_root.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn profile_dir(&self) -> PathBuf {
+        self.inner
+            .lock()
+            .map(|g| g.profile_dir.clone())
+            .unwrap_or_default()
+    }
+
     pub fn status(&self) -> EngineStatus {
         self.inner
             .lock()
@@ -247,11 +347,53 @@ impl CefEngineHost {
     }
 
     pub fn is_installed(&self) -> bool {
-        let data_dir = self.data_dir();
-        locate_installed_engine(&data_dir).is_some()
-            || std::env::var_os(ENV_ENGINE_SOCKET)
-                .filter(|v| !v.is_empty())
-                .is_some()
+        let has_sock = std::env::var_os(ENV_ENGINE_SOCKET)
+            .or_else(|| std::env::var_os("OPENCODE_BROWSER_SOCKET"))
+            .filter(|v| !v.is_empty())
+            .is_some();
+        if has_sock {
+            return true;
+        }
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|g| g.resolve_installed().is_some())
+    }
+
+    pub fn set_locale(&self, locale: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.locale = locale.trim().to_owned();
+        }
+    }
+
+    pub fn set_search_engine(&self, engine: SearchEngine) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.search_engine = engine;
+        }
+    }
+
+    pub fn search_engine(&self) -> SearchEngine {
+        self.inner
+            .lock()
+            .map(|g| g.search_engine)
+            .unwrap_or_default()
+    }
+
+    pub fn set_share_sign_ins(&self, enabled: bool) {
+        let outbox = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            guard.share_sign_ins = enabled;
+            if guard.caps.cookies {
+                guard.conn.as_ref().map(|c| c.outbox.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(tx) = outbox {
+            let _ = tx.send(HostMsg::SetShareSignIns { enabled });
+        }
     }
 
     pub fn set_mock_status(&self, status: EngineStatus) {
@@ -284,33 +426,211 @@ impl CefEngineHost {
             .unwrap_or_default()
     }
 
-    /// Re-checks installed engine on disk and connects if installed.
-    pub fn refresh_installed_status(&self) -> EngineStatus {
-        let data_dir = self.data_dir();
-        let next = if current_target_key().is_none() {
-            EngineStatus::Unsupported
-        } else if locate_installed_engine(&data_dir).is_some()
-            || std::env::var_os(ENV_ENGINE_SOCKET)
-                .filter(|v| !v.is_empty())
-                .is_some()
-        {
-            EngineStatus::Installed
-        } else {
-            EngineStatus::NotInstalled
+    /// Returns an up-to-date diagnostics & install snapshot for Settings > Browser.
+    pub fn engine_diagnostics(&self) -> EngineDiagnosticsSnapshot {
+        let (
+            status,
+            engine_root,
+            data_dir,
+            profile_dir,
+            socket_path,
+            recent_stderr,
+            caps,
+            tab_count,
+            history_count,
+            permission_count,
+            search_engine,
+        ) = match self.inner.lock() {
+            Ok(g) => {
+                let tail = g
+                    .conn
+                    .as_ref()
+                    .and_then(|c| c.stderr_tail.as_ref())
+                    .or(g.last_stderr_tail.as_ref())
+                    .and_then(StderrTail::brief);
+                let sock = g
+                    .conn
+                    .as_ref()
+                    .map(|c| c.sock_path.clone())
+                    .or_else(|| g.last_socket_path.clone());
+                (
+                    g.status.clone(),
+                    g.engine_root.clone(),
+                    g.data_dir.clone(),
+                    g.profile_dir.clone(),
+                    sock,
+                    tail,
+                    g.caps.clone(),
+                    g.tabs.len(),
+                    g.history.as_ref().map(|h| h.count()).unwrap_or(0),
+                    g.site_permissions.list().len(),
+                    g.search_engine,
+                )
+            }
+            Err(_) => {
+                return EngineDiagnosticsSnapshot {
+                    status: EngineStatus::Unsupported,
+                    install_info: EngineInstallInfo {
+                        expected_version: expected_engine_version(),
+                        target_key: current_target_key().map(str::to_owned),
+                        installed: false,
+                        install_dir: None,
+                        executable: None,
+                        disk_bytes: 0,
+                        is_env_override: false,
+                    },
+                    profile_dir: PathBuf::new(),
+                    socket_path: None,
+                    host_log_path: PathBuf::new(),
+                    stderr_log_path: PathBuf::new(),
+                    recent_stderr: None,
+                    chromium_major: 0,
+                    engine_pid: 0,
+                    tab_count: 0,
+                    history_count: 0,
+                    permission_count: 0,
+                    search_engine: SearchEngine::Google,
+                };
+            }
         };
+        let mut install_info = inspect_engine_install(&engine_root);
+        if !install_info.installed && engine_root != engine_root_dir(&data_dir) {
+            install_info = inspect_engine_install(&engine_root_dir(&data_dir));
+        }
+        EngineDiagnosticsSnapshot {
+            status,
+            install_info,
+            host_log_path: engine_log::host_log_path(&profile_dir),
+            stderr_log_path: engine_log::stderr_log_path(&profile_dir),
+            profile_dir,
+            socket_path,
+            recent_stderr,
+            chromium_major: caps.chromium_major,
+            engine_pid: caps.pid,
+            tab_count,
+            history_count,
+            permission_count,
+            search_engine,
+        }
+    }
+
+    /// Re-checks installed engine on disk without blocking UI.
+    pub fn refresh_installed_status(&self) -> EngineStatus {
+        let has_sock = std::env::var_os(ENV_ENGINE_SOCKET)
+            .or_else(|| std::env::var_os("OPENCODE_BROWSER_SOCKET"))
+            .filter(|v| !v.is_empty())
+            .is_some();
         if let Ok(mut guard) = self.inner.lock() {
-            if !guard.download_in_flight && guard.conn.is_none() {
+            let next = if current_target_key().is_none() && !has_sock {
+                EngineStatus::Unsupported
+            } else if guard.resolve_installed().is_some() || has_sock {
+                EngineStatus::Installed
+            } else {
+                EngineStatus::NotInstalled
+            };
+            if !guard.download_in_flight
+                && guard.conn.is_none()
+                && !matches!(guard.status, EngineStatus::Connecting)
+            {
                 guard.status = next.clone();
             }
             return guard.status.clone();
         }
-        next
+        EngineStatus::Unsupported
+    }
+
+    /// Quietly downloads and warms the CEF 156 engine in the background if not yet installed
+    /// (OpenCode `fetch_in_background` pattern). Never blocks UI or disrupts active connections.
+    pub fn prefetch_in_background(self: &Arc<Self>, handle: &tokio::runtime::Handle) {
+        let engine_root = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            if guard.prefetch_started || guard.download_in_flight || guard.conn.is_some() {
+                return;
+            }
+            if current_target_key().is_none() {
+                return;
+            }
+            if guard.resolve_installed().is_some() {
+                guard.prefetch_started = true;
+                return;
+            }
+            guard.prefetch_started = true;
+            guard.download_in_flight = true;
+            guard.engine_root.clone()
+        };
+
+        let host = Arc::clone(self);
+        let source_url = resolve_engine_source_url();
+        handle.spawn(async move {
+            let host_for_cb = Arc::clone(&host);
+            let res = download_and_install_engine_in_root(&engine_root, &source_url, move |st| {
+                if let Ok(mut g) = host_for_cb.inner.lock() {
+                    // Only project background progress if a tab is waiting or status was NotInstalled.
+                    if !g.tabs.is_empty()
+                        || matches!(
+                            g.status,
+                            EngineStatus::Downloading { .. } | EngineStatus::Verifying
+                        )
+                    {
+                        g.status = st;
+                    }
+                }
+                host_for_cb.wake();
+            })
+            .await;
+
+            match res {
+                Ok(installed) => {
+                    let should_connect = {
+                        let Ok(mut g) = host.inner.lock() else {
+                            return;
+                        };
+                        g.download_in_flight = false;
+                        if g.conn.is_none() {
+                            g.status = EngineStatus::Installed;
+                        }
+                        !g.tabs.is_empty() && g.conn.is_none()
+                    };
+                    host.wake();
+                    if should_connect {
+                        host.connect_async();
+                    } else {
+                        // Warm dynamic libraries once off the UI thread (`--print-cef-dir`),
+                        // paying macOS Gatekeeper / Defender first-load cost ahead of first tab.
+                        let bin = installed.executable;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = Command::new(&bin)
+                                .arg("--print-cef-dir")
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                        })
+                        .await;
+                    }
+                }
+                Err(_) => {
+                    if let Ok(mut g) = host.inner.lock() {
+                        g.download_in_flight = false;
+                        if matches!(
+                            g.status,
+                            EngineStatus::Downloading { .. } | EngineStatus::Verifying
+                        ) {
+                            g.status = EngineStatus::NotInstalled;
+                        }
+                    }
+                    host.wake();
+                }
+            }
+        });
     }
 
     /// Starts downloading & installing the CEF 156 engine asynchronously, updating `EngineStatus`
-    /// and automatically connecting upon completion.
+    /// and connecting on a background thread upon completion (NEVER blocks the UI thread).
     pub fn start_install(self: &Arc<Self>, handle: &tokio::runtime::Handle) {
-        {
+        let engine_root = {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
             };
@@ -320,10 +640,16 @@ impl CefEngineHost {
             if matches!(guard.status, EngineStatus::Ready | EngineStatus::Connecting) {
                 return;
             }
-            if locate_installed_engine(&guard.data_dir).is_some() {
+            guard.requeue_tabs();
+            if guard.resolve_installed().is_some()
+                || std::env::var_os(ENV_ENGINE_SOCKET)
+                    .or_else(|| std::env::var_os("OPENCODE_BROWSER_SOCKET"))
+                    .filter(|v| !v.is_empty())
+                    .is_some()
+            {
                 guard.status = EngineStatus::Installed;
                 drop(guard);
-                let _ = self.ensure_connected();
+                self.connect_async();
                 return;
             }
             guard.download_in_flight = true;
@@ -331,15 +657,15 @@ impl CefEngineHost {
                 downloaded_bytes: 0,
                 total_bytes: None,
             };
-        }
+            guard.engine_root.clone()
+        };
         self.wake();
 
         let host = Arc::clone(self);
-        let data_dir = self.data_dir();
         let source_url = resolve_engine_source_url();
         handle.spawn(async move {
             let host_for_cb = Arc::clone(&host);
-            let res = download_and_install_engine(&data_dir, &source_url, move |st| {
+            let res = download_and_install_engine_in_root(&engine_root, &source_url, move |st| {
                 if let Ok(mut g) = host_for_cb.inner.lock() {
                     g.status = st;
                 }
@@ -352,9 +678,10 @@ impl CefEngineHost {
                     if let Ok(mut g) = host.inner.lock() {
                         g.download_in_flight = false;
                         g.status = EngineStatus::Installed;
+                        g.requeue_tabs();
                     }
                     host.wake();
-                    let _ = host.ensure_connected();
+                    host.connect_async();
                 }
                 Err(fault) => {
                     if let Ok(mut g) = host.inner.lock() {
@@ -367,9 +694,113 @@ impl CefEngineHost {
         });
     }
 
+    /// Cleanly stops any running engine, discards the installed version directory (including any
+    /// legacy non-`ditto` install), and triggers a fresh download & connect.
+    pub fn reinstall_engine(self: &Arc<Self>, handle: &tokio::runtime::Handle) {
+        self.stop_active_connection_only();
+        let (engine_root, legacy_root) = match self.inner.lock() {
+            Ok(mut g) => {
+                g.download_in_flight = false;
+                g.requeue_tabs();
+                (g.engine_root.clone(), engine_root_dir(&g.data_dir))
+            }
+            Err(_) => return,
+        };
+        let ver = expected_engine_version();
+        discard_engine_version(&engine_root, &ver);
+        if legacy_root != engine_root {
+            discard_engine_version(&legacy_root, &ver);
+        }
+        if let Ok(mut g) = self.inner.lock() {
+            g.status = EngineStatus::NotInstalled;
+        }
+        self.wake();
+        self.start_install(handle);
+    }
+
+    /// Cleanly stops the running engine and removes installed engine binaries to reclaim disk space.
+    /// Preserves user cookies, history, zoom, and site permissions.
+    pub fn uninstall_engine(&self) -> Result<(), String> {
+        self.stop_active_connection_only();
+        let (engine_root, legacy_root) = match self.inner.lock() {
+            Ok(mut g) => {
+                g.download_in_flight = false;
+                g.status = EngineStatus::NotInstalled;
+                g.requeue_tabs();
+                (g.engine_root.clone(), engine_root_dir(&g.data_dir))
+            }
+            Err(_) => return Err("engine mutex poisoned".to_owned()),
+        };
+        let mut res = uninstall_all_engines(&engine_root);
+        if legacy_root != engine_root {
+            if let Err(e) = uninstall_all_engines(&legacy_root) {
+                if res.is_ok() {
+                    res = Err(e);
+                }
+            }
+        }
+        self.wake();
+        res
+    }
+
+    /// Gracefully restarts the browser engine process and reopens all current tabs.
+    pub fn restart_engine(self: &Arc<Self>) {
+        self.stop_active_connection_only();
+        if let Ok(mut g) = self.inner.lock() {
+            g.requeue_tabs();
+            if g.resolve_installed().is_some() {
+                g.status = EngineStatus::Installed;
+            }
+        }
+        self.wake();
+        self.connect_async();
+    }
+
+    fn stop_active_connection_only(&self) {
+        let conn = self.inner.lock().ok().and_then(|mut g| {
+            g.connect_generation = g.connect_generation.wrapping_add(1);
+            for tab in &mut g.tabs {
+                tab.has_engine_tab = false;
+                tab.loading = false;
+                tab.prompts.reset_for_engine();
+            }
+            g.conn.take()
+        });
+        if let Some(handle) = conn {
+            let _ = handle.outbox.send(HostMsg::Shutdown);
+            if let Some(pid) = handle.child_pid {
+                let deadline = Instant::now() + Duration::from_millis(800);
+                while Instant::now() < deadline && pid_alive(pid) {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                if pid_alive(pid) {
+                    kill_pid(pid);
+                }
+            }
+            let _ = std::fs::remove_file(&handle.sock_path);
+        }
+    }
+
+    /// Non-blocking connection launcher: spawns `fabushi-browser-connect` off the UI thread.
+    pub fn connect_async(self: &Arc<Self>) {
+        let host = Arc::clone(self);
+        let spawned = thread::Builder::new()
+            .name("fabushi-browser-connect".into())
+            .spawn(move || {
+                let _ = host.ensure_connected();
+            });
+        if let Err(e) = spawned {
+            self.set_failed_with_detail(
+                Fault::Launch(format!("spawn connect thread: {e}")),
+                None,
+            );
+        }
+    }
+
     /// Connects to an existing sidecar socket (env override) or spawns the installed CEF 156 sidecar.
+    /// Callers on UI threads should prefer [`Self::connect_async`].
     pub fn ensure_connected(self: &Arc<Self>) -> Result<(), Fault> {
-        let (data_dir, profile_dir, dark_mode) = {
+        let (generation, data_dir, engine_root, profile_dir, dark_mode, locale, installed_opt) = {
             let mut guard = self
                 .inner
                 .lock()
@@ -380,11 +811,22 @@ impl CefEngineHost {
             if guard.download_in_flight {
                 return Ok(());
             }
+            if matches!(guard.status, EngineStatus::Connecting) {
+                return Ok(());
+            }
+            guard.connect_generation = guard.connect_generation.wrapping_add(1);
+            let generation = guard.connect_generation;
             guard.status = EngineStatus::Connecting;
+            guard.requeue_tabs();
+            let installed = guard.resolve_installed();
             (
+                generation,
                 guard.data_dir.clone(),
+                guard.engine_root.clone(),
                 guard.profile_dir.clone(),
                 guard.dark_mode,
+                guard.locale.clone(),
+                installed,
             )
         };
         self.wake();
@@ -394,35 +836,139 @@ impl CefEngineHost {
             .filter(|v| !v.is_empty())
         {
             let sock_path = PathBuf::from(ext_sock);
-            return self.attach_socket(sock_path, None, dark_mode);
+            engine_log::log(
+                Some(&profile_dir),
+                &format!("gen={generation} attach-env-socket sock={}", sock_path.display()),
+            );
+            return self.attach_socket(generation, sock_path, None, None, None, &profile_dir, dark_mode);
         }
 
-        let Some(installed) = locate_installed_engine(&data_dir) else {
+        let Some(installed) = installed_opt else {
             if let Ok(mut g) = self.inner.lock() {
-                g.status = EngineStatus::NotInstalled;
+                if g.connect_generation == generation {
+                    g.status = EngineStatus::NotInstalled;
+                }
             }
             self.wake();
             return Err(Fault::NotPublished);
         };
 
         let _ = std::fs::create_dir_all(&profile_dir);
-        let sock_dir = data_dir.join("run");
-        let _ = std::fs::create_dir_all(&sock_dir);
-        let sock_path = sock_dir.join(format!("browser-engine-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&sock_path);
+        wait_profile_unlocked(&profile_dir, Duration::from_millis(1500));
+        if !self.is_current_generation(generation) {
+            return Ok(());
+        }
 
-        let child = spawn_engine_process(&installed, &sock_path, &profile_dir)?;
-        self.attach_socket(sock_path, Some(child), dark_mode)
+        // Compute an OS sun_path-safe socket path (`<= 103` bytes on macOS, `<= 107` on Linux/Windows).
+        let preferred_sock = data_dir
+            .join("run")
+            .join(format!("browser-engine-{}.sock", std::process::id()));
+        let unique_seed = format!("{}|{}|{generation}", profile_dir.display(), std::process::id());
+        let base_sock = match fit_socket_path(preferred_sock, &unique_seed) {
+            Ok(p) => p,
+            Err(fault) => {
+                engine_log::log(
+                    Some(&profile_dir),
+                    &format!("gen={generation} socket-path-failed fault={fault:?}"),
+                );
+                self.set_failed_for_gen(generation, fault.clone(), None);
+                return Err(fault);
+            }
+        };
+        let sock_path = prepare_spawn_socket(&base_sock);
+        if let Ok(mut g) = self.inner.lock() {
+            if g.connect_generation == generation {
+                g.last_socket_path = Some(sock_path.clone());
+            }
+        }
+
+        #[cfg(windows)]
+        if let Some(bundle_dir) = installed.executable.parent() {
+            if let Err(e) = crate::engine::installer::grant_windows_sandbox_rx(bundle_dir) {
+                let fault = Fault::Launch(format!("sandbox permissions: {e}"));
+                engine_log::log(
+                    Some(&profile_dir),
+                    &format!("gen={generation} sandbox-acl-failed err={e}"),
+                );
+                self.set_failed_for_gen(generation, fault.clone(), None);
+                return Err(fault);
+            }
+        }
+
+        engine_log::log(
+            Some(&profile_dir),
+            &format!(
+                "gen={generation} spawn bin={} sock={} (len={}) lang={}",
+                installed.executable.display(),
+                sock_path.display(),
+                sock_path.as_os_str().len(),
+                chromium_locale(&locale),
+            ),
+        );
+
+        let mut child = match spawn_engine_process(&installed, &sock_path, &profile_dir, &locale) {
+            Ok(child) => child,
+            Err(e) => {
+                let fault = classify_spawn_error(&installed, &e);
+                engine_log::log(
+                    Some(&profile_dir),
+                    &format!("gen={generation} spawn-err fault={fault:?} os_err={e}"),
+                );
+                if matches!(fault, Fault::Damaged(_)) && !installed.is_env_override {
+                    discard_engine_version(&engine_root, &installed.version);
+                    let legacy = engine_root_dir(&data_dir);
+                    if legacy != engine_root {
+                        discard_engine_version(&legacy, &installed.version);
+                    }
+                }
+                self.set_failed_for_gen(generation, fault.clone(), Some(e.to_string()));
+                return Err(fault);
+            }
+        };
+
+        let stderr_tail = child
+            .stderr
+            .take()
+            .map(|stderr| engine_log::capture_stderr(stderr, profile_dir.clone()));
+        if let Ok(mut g) = self.inner.lock() {
+            if g.connect_generation == generation {
+                g.last_stderr_tail = stderr_tail.clone();
+            }
+        }
+
+        self.attach_socket(
+            generation,
+            sock_path,
+            Some(child),
+            stderr_tail,
+            Some((installed, engine_root, data_dir)),
+            &profile_dir,
+            dark_mode,
+        )
     }
 
+    fn is_current_generation(&self, generation: u64) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|g| g.connect_generation == generation)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn attach_socket(
         self: &Arc<Self>,
+        generation: u64,
         sock_path: PathBuf,
         mut child: Option<Child>,
+        stderr_tail: Option<StderrTail>,
+        installed_ctx: Option<(InstalledEngine, PathBuf, PathBuf)>,
+        profile_dir: &Path,
         dark_mode: bool,
     ) -> Result<(), Fault> {
+        let started = Instant::now();
         // Wait for "listening\n" on child stdout if we spawned it.
         if let Some(ref mut proc_child) = child {
+            let pid = proc_child.id();
             if let Some(stdout) = proc_child.stdout.take() {
                 let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
                 thread::Builder::new()
@@ -453,30 +999,89 @@ impl CefEngineHost {
                     })
                     .map_err(|e| Fault::Launch(e.to_string()))?;
 
-                match ready_rx.recv_timeout(CONNECT_DEADLINE) {
-                    Ok(Ok(())) => {}
-                    Ok(Err(msg)) => {
-                        let _ = proc_child.kill();
-                        let fault = Fault::Launch(msg);
-                        self.set_failed(fault.clone());
+                match ready_rx.recv_timeout(LISTEN_TIMEOUT) {
+                    Ok(Ok(())) => {
+                        engine_log::log(
+                            Some(profile_dir),
+                            &format!(
+                                "gen={generation} pid={pid} listening after {}ms",
+                                started.elapsed().as_millis()
+                            ),
+                        );
+                    }
+                    Ok(Err(_)) => {
+                        let fault = classify_early_exit(proc_child);
+                        // Give stderr drain thread a short beat to flush final panic/dyld lines.
+                        thread::sleep(Duration::from_millis(40));
+                        let tail = stderr_tail.as_ref().and_then(StderrTail::brief);
+                        engine_log::log(
+                            Some(profile_dir),
+                            &format!(
+                                "gen={generation} pid={pid} exited-before-listen after {}ms fault={fault:?}{}",
+                                started.elapsed().as_millis(),
+                                tail.as_deref()
+                                    .map(|t| format!(" stderr={t}"))
+                                    .unwrap_or_default(),
+                            ),
+                        );
+                        let _ = std::fs::remove_file(&sock_path);
+                        if should_discard_on_early_exit(&fault, tail.as_deref()) {
+                            if let Some((ref inst, ref root, ref ddir)) = installed_ctx {
+                                if !inst.is_env_override {
+                                    discard_engine_version(root, &inst.version);
+                                    let legacy = engine_root_dir(ddir);
+                                    if legacy != *root {
+                                        discard_engine_version(&legacy, &inst.version);
+                                    }
+                                }
+                            }
+                        }
+                        self.set_failed_for_gen(generation, fault.clone(), tail);
                         return Err(fault);
                     }
                     Err(_) => {
+                        let tail = stderr_tail.as_ref().and_then(StderrTail::brief);
+                        engine_log::log(
+                            Some(profile_dir),
+                            &format!(
+                                "gen={generation} pid={pid} listen-timeout ({}s){}",
+                                LISTEN_TIMEOUT.as_secs(),
+                                tail.as_deref()
+                                    .map(|t| format!(" stderr={t}"))
+                                    .unwrap_or_default(),
+                            ),
+                        );
                         let _ = proc_child.kill();
-                        self.set_failed(Fault::Hung);
+                        let _ = proc_child.wait();
+                        let _ = std::fs::remove_file(&sock_path);
+                        self.set_failed_for_gen(generation, Fault::Hung, tail);
                         return Err(Fault::Hung);
                     }
                 }
             }
         }
 
+        if !self.is_current_generation(generation) {
+            if let Some(ref mut c) = child {
+                let _ = c.kill();
+            }
+            return Ok(());
+        }
+
         let stream = connect_unix_socket_with_retry(&sock_path, Duration::from_secs(5))
             .map_err(|e| {
+                let tail = stderr_tail.as_ref().and_then(StderrTail::brief);
+                engine_log::log(
+                    Some(profile_dir),
+                    &format!("gen={generation} socket-connect-failed sock={} err={e}", sock_path.display()),
+                );
                 if let Some(ref mut c) = child {
                     let _ = c.kill();
+                    let _ = c.wait();
                 }
+                let _ = std::fs::remove_file(&sock_path);
                 let fault = Fault::Launch(e);
-                self.set_failed(fault.clone());
+                self.set_failed_for_gen(generation, fault.clone(), tail);
                 fault
             })?;
 
@@ -558,18 +1163,52 @@ impl CefEngineHost {
                         Err(_) => break,
                     }
                 }
-                host_for_reader.handle_disconnect();
+                host_for_reader.handle_disconnect(generation, None);
             })
             .ok();
+
+        let child_pid = child.as_ref().map(Child::id);
+
+        // Process watcher thread: reaps child cleanly and records exit code/signal + stderr tail on crash.
+        if let Some(mut watched_child) = child {
+            let host_for_watch = Arc::clone(self);
+            let watch_profile = profile_dir.to_path_buf();
+            let watch_sock = sock_path.clone();
+            let watch_tail = stderr_tail.clone();
+            let _ = thread::Builder::new()
+                .name("fabushi-browser-watch".into())
+                .spawn(move || {
+                    let ended = wait_child_ended(&mut watched_child);
+                    let tail = watch_tail.as_ref().and_then(StderrTail::brief);
+                    engine_log::log(
+                        Some(&watch_profile),
+                        &format!(
+                            "gen={generation} pid={} process-exited ended={ended:?}{}",
+                            watched_child.id(),
+                            tail.as_deref()
+                                .map(|t| format!(" stderr={t}"))
+                                .unwrap_or_default(),
+                        ),
+                    );
+                    let _ = std::fs::remove_file(&watch_sock);
+                    host_for_watch.handle_disconnect(generation, ended);
+                });
+        }
 
         {
             let Ok(mut guard) = self.inner.lock() else {
                 return Err(Fault::Launch("engine mutex poisoned".into()));
             };
+            if guard.connect_generation != generation {
+                let _ = outbox_tx.send(HostMsg::Shutdown);
+                return Ok(());
+            }
             guard.conn = Some(ConnectionHandle {
+                _generation: generation,
                 outbox: outbox_tx,
-                child,
+                child_pid,
                 sock_path,
+                stderr_tail,
                 _writer_thread: writer_thread,
                 _reader_thread: reader_thread,
                 #[cfg(target_os = "macos")]
@@ -581,52 +1220,88 @@ impl CefEngineHost {
         Ok(())
     }
 
-    fn set_failed(&self, fault: Fault) {
+    fn set_failed_with_detail(&self, fault: Fault, detail: Option<String>) {
         if let Ok(mut guard) = self.inner.lock() {
-            guard.status = EngineStatus::Failed(EngineFailure::from(fault));
+            guard.status = EngineStatus::Failed(EngineFailure::with_detail(fault, detail));
         }
         self.wake();
     }
 
-    fn handle_disconnect(&self) {
+    fn set_failed_for_gen(&self, generation: u64, fault: Fault, detail: Option<String>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.connect_generation == generation {
+                guard.status = EngineStatus::Failed(EngineFailure::with_detail(fault, detail));
+            }
+        }
+        self.wake();
+    }
+
+    fn handle_disconnect(&self, generation: u64, ended: Option<Ended>) {
         if self.shutting_down.load(Ordering::Relaxed) {
             return;
         }
         if let Ok(mut guard) = self.inner.lock() {
-            guard.conn = None;
-            let pending = std::mem::take(&mut guard.pending_requests);
-            for (_, req) in pending {
-                match req {
-                    PendingRequest::Cdp(tx) => {
-                        let _ = tx.send(Err("browser engine disconnected".into()));
-                    }
-                    PendingRequest::SiteCookies(tx) => {
-                        let _ = tx.send(Err("browser engine disconnected".into()));
-                    }
-                    PendingRequest::ProfileCookies(tx) => {
-                        let _ = tx.send(Err("browser engine disconnected".into()));
-                    }
-                    PendingRequest::ProfileAction(tx) => {
-                        let _ = tx.send(Err("browser engine disconnected".into()));
-                    }
-                    PendingRequest::ProfileCookiesImported(tx) => {
-                        let _ = tx.send(Err("browser engine disconnected".into()));
+            if guard.connect_generation != generation {
+                return;
+            }
+            let stderr_brief = guard
+                .conn
+                .as_ref()
+                .and_then(|c| c.stderr_tail.as_ref())
+                .or(guard.last_stderr_tail.as_ref())
+                .and_then(StderrTail::brief);
+            let had_conn = guard.conn.take().is_some();
+            if had_conn {
+                let pending = std::mem::take(&mut guard.pending_requests);
+                for (_, req) in pending {
+                    match req {
+                        PendingRequest::Cdp(tx) => {
+                            let _ = tx.send(Err("browser engine disconnected".into()));
+                        }
+                        PendingRequest::SiteCookies(tx) => {
+                            let _ = tx.send(Err("browser engine disconnected".into()));
+                        }
+                        PendingRequest::ProfileCookies(tx) => {
+                            let _ = tx.send(Err("browser engine disconnected".into()));
+                        }
+                        PendingRequest::ProfileAction(tx) => {
+                            let _ = tx.send(Err("browser engine disconnected".into()));
+                        }
+                        PendingRequest::ProfileCookiesImported(tx) => {
+                            let _ = tx.send(Err("browser engine disconnected".into()));
+                        }
                     }
                 }
-            }
-            for tab in &mut guard.tabs {
-                tab.loading = false;
-                tab.has_engine_tab = false;
-                tab.prompts.reset_for_engine();
+                for tab in &mut guard.tabs {
+                    tab.loading = false;
+                    tab.has_engine_tab = false;
+                    tab.prompts.reset_for_engine();
+                }
             }
             if guard.tabs.is_empty() {
-                guard.status = if locate_installed_engine(&guard.data_dir).is_some() {
-                    EngineStatus::Installed
-                } else {
-                    EngineStatus::NotInstalled
-                };
+                if had_conn {
+                    guard.status = if guard.resolve_installed().is_some() {
+                        EngineStatus::Installed
+                    } else {
+                        EngineStatus::NotInstalled
+                    };
+                }
             } else {
-                guard.status = EngineStatus::Failed(EngineFailure::from(Fault::Stopped));
+                let fault = match ended {
+                    Some(Ended::Code(c)) if is_oom_exit_code(c) => Fault::OutOfMemory,
+                    Some(end) => Fault::Exited(Some(end)),
+                    None => Fault::Stopped,
+                };
+                // Refine an already-reported generic `Stopped` when the watcher later reports the exact exit code/signal.
+                let should_update = had_conn
+                    || matches!(
+                        guard.status,
+                        EngineStatus::Failed(ref f) if matches!(f.fault, Fault::Stopped)
+                    );
+                if should_update {
+                    guard.status =
+                        EngineStatus::Failed(EngineFailure::with_detail(fault, stderr_brief));
+                }
             }
         }
         self.wake();
@@ -733,6 +1408,24 @@ impl CefEngineHost {
                         host_clipboard,
                         x11_clipboard,
                     };
+                    if permission_sync {
+                        let entries: Vec<SitePermissionEntry> = guard
+                            .site_permissions
+                            .list()
+                            .iter()
+                            .map(|d| SitePermissionEntry {
+                                origin: d.origin.clone(),
+                                kind: d.permission,
+                                allow: d.setting == SiteSetting::Allow,
+                            })
+                            .collect();
+                        followups.push(HostMsg::SyncSitePermissions { entries });
+                    }
+                    if cookies {
+                        followups.push(HostMsg::SetShareSignIns {
+                            enabled: guard.share_sign_ins,
+                        });
+                    }
                 }
                 EngineMsg::TabList { tabs } => {
                     for snap in tabs {
@@ -1080,8 +1773,9 @@ impl CefEngineHost {
 
     /// Opens a new browser tab, enforcing `browser_policy::refusal` and starting the CEF engine if needed.
     pub fn open_tab(self: &Arc<Self>, raw_url: &str, from_address: bool, agent_driven: bool) -> u64 {
+        let search_engine = self.search_engine();
         let candidate = if from_address {
-            resolve_address(raw_url)
+            resolve_address_with_search_engine(raw_url, search_engine)
         } else {
             browser_policy::with_scheme(raw_url)
         };
@@ -1188,7 +1882,7 @@ impl CefEngineHost {
                 });
             }
         } else if should_try_connect {
-            let _ = self.ensure_connected();
+            self.connect_async();
         }
         self.wake();
         tab_id
@@ -1240,8 +1934,9 @@ impl CefEngineHost {
     }
 
     pub fn navigate(&self, tab_id: u64, raw_url: &str, from_address: bool) -> Result<String, String> {
+        let search_engine = self.search_engine();
         let candidate = if from_address {
-            resolve_address(raw_url)
+            resolve_address_with_search_engine(raw_url, search_engine)
         } else {
             browser_policy::with_scheme(raw_url)
         };
@@ -1779,6 +2474,44 @@ impl CefEngineHost {
         cleared
     }
 
+    pub fn history_count(&self) -> usize {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.history.as_ref().map(|h| h.count()))
+            .unwrap_or(0)
+    }
+
+    /// Snapshots an external browser's history SQLite DB off-lock and records visits into Fabushi's history.
+    pub fn import_history_from_browser_profile(
+        &self,
+        profile: &DetectedBrowserProfile,
+        engine: ExternalBrowserEngine,
+        limit: usize,
+    ) -> Result<usize, String> {
+        let items = read_history_from_profile(profile, engine, limit)?;
+        let count = items.len();
+        if count > 0 {
+            if let Ok(guard) = self.inner.lock() {
+                if let Some(ref hist) = guard.history {
+                    for (url, title) in items {
+                        hist.record(&url, &title, None);
+                    }
+                }
+            }
+            self.wake();
+        }
+        Ok(count)
+    }
+
+    pub fn list_all_site_permissions(&self) -> Vec<SiteDecision> {
+        self.inner
+            .lock()
+            .ok()
+            .map(|g| g.site_permissions.list().to_vec())
+            .unwrap_or_default()
+    }
+
     pub fn site_permissions_for_origin(&self, origin: &str) -> Vec<(PermissionKind, SiteSetting)> {
         self.inner
             .lock()
@@ -1791,6 +2524,41 @@ impl CefEngineHost {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    pub fn set_site_permission(&self, origin: &str, kind: PermissionKind, setting: SiteSetting) {
+        let sync_entries = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            guard
+                .site_permissions
+                .set(origin.to_owned(), kind, setting);
+            if guard.caps.permission_sync && guard.conn.is_some() {
+                Some(
+                    guard
+                        .site_permissions
+                        .list()
+                        .iter()
+                        .map(|d| SitePermissionEntry {
+                            origin: d.origin.clone(),
+                            kind: d.permission,
+                            allow: d.setting == SiteSetting::Allow,
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                None
+            }
+        };
+        if let Some(entries) = sync_entries {
+            self.send(HostMsg::SyncSitePermissions { entries });
+        }
+        self.wake();
+    }
+
+    pub fn remove_site_permission(&self, origin: &str, kind: PermissionKind) {
+        self.reset_site_permission(origin, kind);
     }
 
     pub fn reset_site_permission(&self, origin: &str, kind: PermissionKind) {
@@ -1963,6 +2731,10 @@ impl CefEngineHost {
             .map_err(|_| "ProfileCookiesList channel dropped".to_string())?
     }
 
+    pub async fn cookie_count_async(&self) -> Result<usize, String> {
+        self.list_profile_cookies_async().await.map(|c| c.len())
+    }
+
     pub async fn import_profile_cookies_async(
         &self,
         cookies: Vec<WireCookie>,
@@ -1994,21 +2766,67 @@ impl CefEngineHost {
             .map_err(|_| "ProfileCookiesSet channel dropped".to_string())?
     }
 
+    /// Clears all cookies, caches, site storage, and browsing history (matching OpenCode's
+    /// "Clear browsing data") while preserving saved site permissions.
+    pub async fn clear_browsing_data_async(&self) -> Result<bool, String> {
+        let _ = self.clear_history();
+        let (connected, profile_dir) = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| "engine mutex poisoned".to_string())?;
+            (guard.conn.is_some(), guard.profile_dir.clone())
+        };
+
+        if connected {
+            let request_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = oneshot::channel();
+            {
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| "engine mutex poisoned".to_string())?;
+                if guard.conn.is_none() {
+                    clear_offline_profile_storage(&profile_dir);
+                    self.wake();
+                    return Ok(true);
+                }
+                guard
+                    .pending_requests
+                    .insert(request_id, PendingRequest::ProfileAction(tx));
+            }
+            if !self.send(HostMsg::ClearProfileData {
+                request_id,
+                sites: Vec::new(),
+            }) {
+                return Err("failed sending ClearProfileData".to_string());
+            }
+            let res = tokio::time::timeout(Duration::from_secs(35), rx)
+                .await
+                .map_err(|_| "ClearProfileData timed out".to_string())?
+                .map_err(|_| "ClearProfileData channel dropped".to_string())?;
+            self.wake();
+            res
+        } else {
+            clear_offline_profile_storage(&profile_dir);
+            self.wake();
+            Ok(true)
+        }
+    }
+
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Relaxed);
         let conn = self.inner.lock().ok().and_then(|mut g| g.conn.take());
-        if let Some(mut handle) = conn {
+        if let Some(handle) = conn {
             let _ = handle.outbox.send(HostMsg::Shutdown);
-            if let Some(ref mut child) = handle.child {
+            if let Some(pid) = handle.child_pid {
                 let deadline = Instant::now() + Duration::from_secs(2);
-                while Instant::now() < deadline {
-                    if child.try_wait().ok().flatten().is_some() {
-                        break;
-                    }
+                while Instant::now() < deadline && pid_alive(pid) {
                     thread::sleep(Duration::from_millis(25));
                 }
-                let _ = child.kill();
-                let _ = child.wait();
+                if pid_alive(pid) {
+                    kill_pid(pid);
+                }
             }
             let _ = std::fs::remove_file(&handle.sock_path);
         }
@@ -2021,19 +2839,94 @@ impl Drop for CefEngineHost {
     }
 }
 
+fn clear_offline_profile_storage(profile_dir: &Path) {
+    if !profile_dir.is_dir() || engine_log::is_reparse_or_symlink(profile_dir) {
+        return;
+    }
+    let targets = [
+        "Cookies",
+        "Cookies-journal",
+        "Network",
+        "Cache",
+        "Code Cache",
+        "GPUCache",
+        "DawnGraphiteCache",
+        "DawnWebGPUCache",
+        "Local Storage",
+        "Session Storage",
+        "IndexedDB",
+        "Service Worker",
+        "Shared Dictionary",
+        "SessionRestore",
+        "blob_storage",
+        "File System",
+        "WebStorage",
+        "Default/Cookies",
+        "Default/Cookies-journal",
+        "Default/Network",
+        "Default/Cache",
+        "Default/Code Cache",
+        "Default/GPUCache",
+        "Default/Local Storage",
+        "Default/Session Storage",
+        "Default/IndexedDB",
+        "Default/Service Worker",
+    ];
+    for rel in targets {
+        let p = profile_dir.join(rel);
+        if engine_log::is_reparse_or_symlink(&p) {
+            continue;
+        }
+        if p.is_dir() {
+            let _ = std::fs::remove_dir_all(&p);
+        } else if p.is_file() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+fn chromium_locale(locale: &str) -> String {
+    let trimmed = locale.trim();
+    if trimmed.is_empty() {
+        return "en-US".to_owned();
+    }
+    let normalized = trimmed.replace('_', "-");
+    let low = normalized.to_ascii_lowercase();
+    if low == "zh" || low.starts_with("zh-cn") || low.starts_with("zh-hans") {
+        return "zh-CN".to_owned();
+    }
+    if low.starts_with("zh-tw") || low.starts_with("zh-hk") || low.starts_with("zh-hant") {
+        return "zh-TW".to_owned();
+    }
+    if low == "en" {
+        return "en-US".to_owned();
+    }
+    normalized
+}
+
 fn spawn_engine_process(
     installed: &InstalledEngine,
     sock_path: &Path,
     profile_dir: &Path,
-) -> Result<Child, Fault> {
+    locale: &str,
+) -> Result<Child, std::io::Error> {
     let mut cmd = Command::new(&installed.executable);
     cmd.arg("--socket")
         .arg(sock_path)
+        .arg("--lang")
+        .arg(chromium_locale(locale))
         .env(ENV_ENGINE_PROFILE, profile_dir)
         .env("OPENCODE_BROWSER_PROFILE", profile_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(engine_log::stderr_stdio());
+    // Windows host renders BGRA CpuFrame; force CPU paint frames so pages never appear blank.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.arg("--cpu-frames").creation_flags(CREATE_NO_WINDOW);
+    }
     #[cfg(target_os = "linux")]
     {
         if let Some(parent) = installed.executable.parent() {
@@ -2047,7 +2940,184 @@ fn spawn_engine_process(
         }
     }
     cmd.spawn()
-        .map_err(|e| Fault::Launch(format!("spawn {}: {e}", installed.executable.display())))
+}
+
+/// Waits briefly if a previous CEF process is still releasing its profile singleton lock.
+fn wait_profile_unlocked(profile_dir: &Path, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    #[cfg(unix)]
+    {
+        let lock = profile_dir.join("SingletonLock");
+        while Instant::now() < deadline {
+            let Ok(target) = std::fs::read_link(&lock) else {
+                return;
+            };
+            let target_str = target.to_string_lossy();
+            let holder_pid = target_str
+                .rsplit_once('-')
+                .and_then(|(_, pid_s)| pid_s.parse::<u32>().ok());
+            match holder_pid {
+                Some(pid) if pid_alive(pid) => thread::sleep(Duration::from_millis(50)),
+                _ => {
+                    // Stale lock from a dead process; CEF cleans it or we can proceed immediately.
+                    return;
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let lock = profile_dir.join("lockfile");
+        while Instant::now() < deadline {
+            if !lock.exists() {
+                return;
+            }
+            if std::fs::OpenOptions::new().write(true).open(&lock).is_ok() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+fn classify_spawn_error(installed: &InstalledEngine, err: &std::io::Error) -> Fault {
+    let raw = err.raw_os_error();
+    #[cfg(unix)]
+    {
+        if matches!(raw, Some(libc::ENOEXEC) | Some(libc::ENOENT)) {
+            return Fault::Damaged(raw.map(|c| c as u32));
+        }
+        if matches!(raw, Some(libc::EACCES) | Some(libc::EPERM)) {
+            return Fault::Prevented(format!("{err} ({})", installed.executable.display()));
+        }
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_BAD_EXE_FORMAT (193), ERROR_MOD_NOT_FOUND (126), ERROR_FILE_CORRUPT (1392)
+        if matches!(raw, Some(193) | Some(126) | Some(1392)) {
+            return Fault::Damaged(raw.map(|c| c as u32));
+        }
+        // ERROR_ACCESS_DENIED (5), ERROR_VIRUS_INFECTED (225), ERROR_ACCESS_DISABLED_BY_POLICY (1260), ERROR_CODEINTEGRITY_POLICY (4551)
+        if matches!(raw, Some(5) | Some(225) | Some(1260) | Some(4551)) {
+            return Fault::Prevented(format!("{err} ({})", installed.executable.display()));
+        }
+    }
+    Fault::Launch(format!("spawn {}: {err}", installed.executable.display()))
+}
+
+fn wait_child_ended(child: &mut Child) -> Option<Ended> {
+    child.wait().ok().and_then(Ended::from_status)
+}
+
+fn classify_early_exit(child: &mut Child) -> Fault {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut ended = None;
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                ended = Ended::from_status(status);
+                break;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(_) => break,
+        }
+    }
+    if ended.is_none() {
+        let _ = child.kill();
+        ended = child.wait().ok().and_then(Ended::from_status);
+    }
+    match ended {
+        Some(Ended::Code(code)) if is_oom_exit_code(code) => Fault::OutOfMemory,
+        #[cfg(windows)]
+        Some(Ended::Code(code)) if matches!(code, 0xC000_0135 | 0xC000_007B | 0xC000_012F) => {
+            Fault::Damaged(Some(code))
+        }
+        #[cfg(target_os = "macos")]
+        Some(Ended::Signal(sig)) if sig == libc::SIGKILL => {
+            // macOS kills invalidly signed / truncated binaries on exec with SIGKILL (Code Signature Invalid).
+            Fault::Damaged(None)
+        }
+        other => Fault::Exited(other),
+    }
+}
+
+fn should_discard_on_early_exit(fault: &Fault, stderr_tail: Option<&str>) -> bool {
+    if matches!(fault, Fault::Damaged(_)) {
+        return true;
+    }
+    let Some(text) = stderr_tail else {
+        return false;
+    };
+    let low = text.to_ascii_lowercase();
+    low.contains("library not loaded")
+        || low.contains("code signature invalid")
+        || low.contains("image not found")
+        || low.contains("cannot open shared object file")
+        || low.contains("bad cpu type")
+}
+
+fn is_oom_exit_code(code: u32) -> bool {
+    // Chromium OOM exit codes & Linux SIGKILL/137.
+    matches!(
+        code,
+        137 | 0xE000_0008 | 0xC000_0017 | 0xC000_012D | 0x8000_0003
+    )
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` only checks process existence without delivering a signal.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(unix)]
+fn kill_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    // SAFETY: Sending SIGKILL to a child browser engine PID we spawned.
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+}
+
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if pid == 0 {
+        return false;
+    }
+    Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()))
+}
+
+#[cfg(windows)]
+fn kill_pid(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if pid == 0 {
+        return;
+    }
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 fn connect_unix_socket_with_retry(

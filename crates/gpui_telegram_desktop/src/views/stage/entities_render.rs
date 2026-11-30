@@ -22,6 +22,7 @@ pub enum RichTextAction {
     ToggleBlockquote(u64, usize),
     CopyCode(String),
     OpenUrl(String),
+    OpenUrlExternal(String),
     ClickMention(String),
     ClickHashtag(String),
     ClickBotCommand(String),
@@ -1072,8 +1073,13 @@ fn render_inline_text_run<V: 'static>(
             } else {
                 let weak = cx.weak_entity();
                 let act = on_action;
-                Some(Rc::new(move |range_ix, _window, app_cx| {
-                    if let Some(action) = clickable_actions.get(range_ix).cloned() {
+                Some(Rc::new(move |range_ix, window, app_cx| {
+                    if let Some(mut action) = clickable_actions.get(range_ix).cloned() {
+                        if window.modifiers().shift {
+                            if let RichTextAction::OpenUrl(url) = action {
+                                action = RichTextAction::OpenUrlExternal(url);
+                            }
+                        }
                         let _ = weak.update(app_cx, |this, view_cx| {
                             act(this, action, view_cx);
                         });
@@ -1109,8 +1115,13 @@ fn render_inline_text_run<V: 'static>(
             SharedString::from(format!("rich-txt-{}-{}", msg_id, block_key)),
             styled,
         )
-        .on_click(clickable_ranges, move |range_ix, _window, app_cx| {
-            if let Some(action) = clickable_actions.get(range_ix).cloned() {
+        .on_click(clickable_ranges, move |range_ix, window, app_cx| {
+            if let Some(mut action) = clickable_actions.get(range_ix).cloned() {
+                if window.modifiers().shift {
+                    if let RichTextAction::OpenUrl(url) = action {
+                        action = RichTextAction::OpenUrlExternal(url);
+                    }
+                }
                 let _ = weak.update(app_cx, |this, view_cx| {
                     act(this, action, view_cx);
                 });

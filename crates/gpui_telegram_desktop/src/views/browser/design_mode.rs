@@ -49,6 +49,8 @@ pub enum BrowserWorkspaceEvent {
     },
     /// Tab list, active tab, titles, or thumbnails changed so `AppShell` can refresh SidePanel previews.
     TabsUpdated,
+    /// User clicked "Browser settings" in the browser menu, site info popover, or engine failure screen.
+    OpenBrowserSettings,
 }
 
 /// Projected element rectangle in overlay-local pixels relative to `browser-cdp-viewport-host`.

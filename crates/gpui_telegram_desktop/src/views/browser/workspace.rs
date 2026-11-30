@@ -66,7 +66,7 @@ use crate::views::browser::recorder_panel::{
 use crate::views::browser::store_panel::{render_store_tab, StorePanelState};
 use crate::views::browser::{
     decode_png_to_render_image, map_point_contain, BrowserEngineKind, CdpViewportSurface,
-    CefEngineSurface,
+    CefEngineSurface, CefEngineSurfaceEvent,
 };
 use crate::views::tdesktop_theme::tr_str;
 
@@ -660,14 +660,16 @@ impl BrowserWorkspace {
         let cef_sub = cx.observe(&cef_surface, |this, surf, cx| {
             this.sync_from_cef_surface(&surf, cx);
         });
+        cx.subscribe(&cef_surface, |_, _, ev, cx| match ev {
+            CefEngineSurfaceEvent::OpenBrowserSettings => {
+                cx.emit(BrowserWorkspaceEvent::OpenBrowserSettings);
+            }
+        })
+        .detach();
 
         // Auto-connect if the CEF 156 sidecar is already installed locally (never blocks tests).
         if !Self::is_headless_or_offline_env() && cef_host.is_installed() {
-            let host_conn = Arc::clone(&cef_host);
-            let h = resolve_browser_tokio_handle(tokio_handle.as_ref());
-            h.spawn(async move {
-                let _ = tokio::task::spawn_blocking(move || host_conn.ensure_connected()).await;
-            });
+            cef_host.connect_async();
         }
 
         Self {
@@ -2219,12 +2221,7 @@ impl BrowserWorkspace {
                 };
                 let tid = self.ensure_cef_tab_for_key(&tab_key, &cur_url, cx);
                 if !Self::is_headless_or_offline_env() && self.cef_host.is_installed() {
-                    let host_conn = Arc::clone(&self.cef_host);
-                    let h = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
-                    h.spawn(async move {
-                        let _ =
-                            tokio::task::spawn_blocking(move || host_conn.ensure_connected()).await;
-                    });
+                    self.cef_host.connect_async();
                 }
                 let backend: Arc<dyn BrowserSessionBackend> =
                     Arc::new(bot_browser::engine::CefEngineBackend::new(
@@ -2309,7 +2306,16 @@ impl BrowserWorkspace {
         if trimmed.is_empty() {
             return;
         }
-        let target = browser_address_url(trimmed);
+        let target = if trimmed.eq_ignore_ascii_case("about:blank")
+            || trimmed.eq_ignore_ascii_case(BROWSER_NEW_TAB_URL)
+        {
+            browser_address_url(trimmed)
+        } else {
+            bot_browser::engine::resolve_address_with_search_engine(
+                trimmed,
+                self.cef_host.search_engine(),
+            )
+        };
         self.address_suggestions_open = false;
         self.address_suggestion_active_idx = None;
         self.url_input = target.clone();
@@ -2353,13 +2359,7 @@ impl BrowserWorkspace {
                         && self.cef_host.is_installed()
                         && !self.cef_host.is_connected()
                     {
-                        let host_conn = Arc::clone(&self.cef_host);
-                        let h = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
-                        h.spawn(async move {
-                            let _ =
-                                tokio::task::spawn_blocking(move || host_conn.ensure_connected())
-                                    .await;
-                        });
+                        self.cef_host.connect_async();
                     }
                 }
                 Err(code) => {

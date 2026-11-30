@@ -2118,6 +2118,7 @@ impl AppShell {
             SettingsRouterEvent::ToggleLanguage => self.toggle_language_pref(cx),
             SettingsRouterEvent::Computers(ev) => self.handle_computer_settings_event(ev, cx),
             SettingsRouterEvent::AiProviders(ev) => self.handle_ai_providers_settings_event(ev, cx),
+            SettingsRouterEvent::Browser(ev) => self.handle_browser_settings_event(ev, cx),
             SettingsRouterEvent::VaultCustody(act) => self.handle_settings_vault_action(act, cx),
             SettingsRouterEvent::ActiveInputFieldChanged => {
                 if self.is_settings_unoccluded(cx) {
@@ -2140,6 +2141,8 @@ impl AppShell {
                 } else if *sec == SettingsSectionType::AiProviders {
                     self.refresh_magpie_state(cx);
                     self.probe_provider_runtimes_and_sync(cx);
+                } else if *sec == SettingsSectionType::Browser {
+                    self.refresh_browser_settings_async(cx);
                 } else if *sec == SettingsSectionType::PrivacySecurity {
                     self.settings_router.update(cx, |r, rcx| {
                         let _ = r.ensure_privacy(rcx);

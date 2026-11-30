@@ -167,6 +167,42 @@ fn default_audio_output() -> String {
 fn default_camera_device() -> String {
     "Default Camera".to_string()
 }
+fn default_search_engine() -> String {
+    "google".to_string()
+}
+
+/// Built-in browser behavior, search engine, remote sign-in sharing, and engine prefetch preferences
+/// modeled after OpenCode's `Settings > Browser` design.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserPreferences {
+    /// Open links clicked in Fabushi inside the built-in browser (hold Shift to use system browser).
+    #[serde(default = "default_true")]
+    pub open_links_in_builtin_browser: bool,
+    /// Open the built-in browser automatically when an AI agent opens a page.
+    #[serde(default = "default_true")]
+    pub auto_open_agent_pages: bool,
+    /// Quietly download and warm the CEF 156 browser engine in the background.
+    #[serde(default = "default_true")]
+    pub background_prefetch_engine: bool,
+    /// Share sign-in cookies between the local browser profile and remote server partitions.
+    #[serde(default)]
+    pub share_signins_with_remote: bool,
+    /// Default address-bar search engine (`"google"`, `"bing"`, `"duckduckgo"`, `"baidu"`).
+    #[serde(default = "default_search_engine")]
+    pub default_search_engine: String,
+}
+
+impl Default for BrowserPreferences {
+    fn default() -> Self {
+        Self {
+            open_links_in_builtin_browser: true,
+            auto_open_agent_pages: true,
+            background_prefetch_engine: true,
+            share_signins_with_remote: false,
+            default_search_engine: default_search_engine(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppPreferences {
@@ -225,6 +261,8 @@ pub struct AppPreferences {
     pub shortcuts_enabled: bool,
     #[serde(default)]
     pub business_configured_tools: Vec<String>,
+    #[serde(default)]
+    pub browser: BrowserPreferences,
 }
 
 impl Default for AppPreferences {
@@ -261,6 +299,7 @@ impl Default for AppPreferences {
             shortcuts_filter: String::new(),
             shortcuts_enabled: true,
             business_configured_tools: Vec::new(),
+            browser: BrowserPreferences::default(),
         }
     }
 }

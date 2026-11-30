@@ -649,3 +649,217 @@ fn test_profile_namespace_deterministic_and_bounded() {
     let global = ProfileNamespace::profile_key_for("workspace_default", None);
     assert_eq!(global, "workspace_default__global");
 }
+
+#[test]
+fn test_socket_path_relocates_when_deep_account_dir_exceeds_sun_len() {
+    let deep = std::path::PathBuf::from(
+        "/Users/alice/Library/Application Support/Fabushi/accounts/prod-server-instance-1234567890/bot_browser/u99999999/cef_engine/run/browser-engine-99999.sock",
+    );
+    assert!(deep.as_os_str().len() > bot_browser::engine::SOCKET_PATH_MAX);
+
+    let fitted = bot_browser::engine::fit_socket_path(deep.clone(), "profile-seed-1")
+        .expect("fit_socket_path must relocate overly long socket paths");
+    let prepared = bot_browser::engine::prepare_spawn_socket(&fitted);
+    assert!(
+        prepared.as_os_str().len() <= bot_browser::engine::SOCKET_PATH_MAX,
+        "prepared socket path '{}' ({} bytes) exceeded SOCKET_PATH_MAX ({})",
+        prepared.display(),
+        prepared.as_os_str().len(),
+        bot_browser::engine::SOCKET_PATH_MAX,
+    );
+    assert_ne!(fitted, deep);
+}
+
+#[cfg(unix)]
+fn install_mock_engine_script(engine_root: &std::path::Path, script_body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let ver_dir = engine_root.join(expected_engine_version());
+    let bin_dir = ver_dir.join("OpenCode Browser Engine");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let exe = bin_dir.join("opencode-browser-engine");
+    std::fs::write(&exe, script_body).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ver_dir
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_early_exit_captures_stderr_exit_code_and_writes_diagnostic_logs() {
+    let dir = TempDir::new().unwrap();
+    // Create a deliberately deep >130-byte data_dir reproducing the macOS/Linux account path!
+    let deep_data_dir = dir
+        .path()
+        .join("accounts")
+        .join("very-long-production-account-scope-slug-1234567890abcdef")
+        .join("bot_browser")
+        .join("user_987654321")
+        .join("cef_engine");
+    std::fs::create_dir_all(&deep_data_dir).unwrap();
+    let engine_root = dir.path().join("global-browser-engine");
+    install_mock_engine_script(
+        &engine_root,
+        "#!/bin/sh\necho 'fatal: simulated sidecar panic before listening' >&2\nexit 42\n",
+    );
+
+    let host = CefEngineHost::new_with_engine_root(&deep_data_dir, &engine_root);
+    let err = host.ensure_connected().expect_err("mock exit 42 must fail");
+    assert!(
+        matches!(err, bot_browser::engine::Fault::Exited(Some(bot_browser::engine::Ended::Code(42)))),
+        "expected Fault::Exited(Code(42)), got {err:?}"
+    );
+
+    match host.status() {
+        EngineStatus::Failed(failure) => {
+            let detail = failure.detail.as_deref().unwrap_or("");
+            assert!(
+                detail.contains("fatal: simulated sidecar panic before listening"),
+                "expected captured stderr in EngineFailure.detail, got: {detail:?}"
+            );
+        }
+        other => panic!("expected EngineStatus::Failed, got {other:?}"),
+    }
+
+    let diag = host.engine_diagnostics();
+    assert!(diag.host_log_path.is_file(), "engine-host.log must be written");
+    assert!(diag.stderr_log_path.is_file(), "engine-stderr.log must be written");
+    let sock = diag.socket_path.expect("socket_path should be recorded");
+    assert!(
+        sock.as_os_str().len() <= bot_browser::engine::SOCKET_PATH_MAX,
+        "spawned socket path exceeded SOCKET_PATH_MAX: {}",
+        sock.display()
+    );
+    let stderr_log = std::fs::read_to_string(&diag.stderr_log_path).unwrap();
+    assert!(stderr_log.contains("fatal: simulated sidecar panic before listening"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_damaged_bundle_stderr_triggers_self_healing_discard() {
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    let engine_root = dir.path().join("shared-engine");
+    let ver_dir = install_mock_engine_script(
+        &engine_root,
+        "#!/bin/sh\necho 'dyld: Library not loaded: @rpath/Chromium Embedded Framework' >&2\nexit 134\n",
+    );
+    assert!(ver_dir.is_dir());
+
+    let host = CefEngineHost::new_with_engine_root(&data_dir, &engine_root);
+    let _ = host.ensure_connected();
+    assert!(
+        !ver_dir.exists(),
+        "damaged engine version dir must be automatically discarded for self-healing reinstall"
+    );
+}
+
+#[test]
+fn test_search_engine_resolution_supports_all_engines() {
+    use bot_browser::engine::{SearchEngine, resolve_address_with_search_engine};
+
+    assert_eq!(
+        resolve_address_with_search_engine("rust gpui", SearchEngine::Google),
+        "https://www.google.com/search?q=rust%20gpui"
+    );
+    assert_eq!(
+        resolve_address_with_search_engine("rust gpui", SearchEngine::Bing),
+        "https://www.bing.com/search?q=rust+gpui"
+    );
+    assert_eq!(
+        resolve_address_with_search_engine("rust gpui", SearchEngine::DuckDuckGo),
+        "https://duckduckgo.com/?q=rust+gpui"
+    );
+    assert_eq!(
+        resolve_address_with_search_engine("rust gpui", SearchEngine::Baidu),
+        "https://www.baidu.com/s?wd=rust+gpui"
+    );
+    assert_eq!(
+        resolve_address_with_search_engine("example.com", SearchEngine::Baidu),
+        "https://example.com"
+    );
+    assert_eq!(SearchEngine::from_id("baidu"), SearchEngine::Baidu);
+    assert_eq!(SearchEngine::from_id("unknown"), SearchEngine::Google);
+}
+
+#[test]
+fn test_external_browser_history_snapshot_import_and_cookie_file_parser() {
+    use bot_browser::engine::{
+        DetectedBrowserProfile, ExternalBrowserEngine, parse_cookie_file_to_wire,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let ext_dir = dir.path().join("mock-chrome-default");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    let hist_db = ext_dir.join("History");
+    {
+        let conn = rusqlite::Connection::open(&hist_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE urls (url TEXT, title TEXT, last_visit_time INTEGER);
+             INSERT INTO urls VALUES ('https://github.com/anomalyco/opencode-rune', 'OpenCode Rune', 100);
+             INSERT INTO urls VALUES ('https://docs.rs/gpui', 'GPUI Docs', 90);
+             INSERT INTO urls VALUES ('chrome://settings', 'Settings', 80);",
+        )
+        .unwrap();
+    }
+
+    let profile = DetectedBrowserProfile {
+        id: "Default".to_owned(),
+        name: "Default".to_owned(),
+        directory: ext_dir,
+        history_db: Some(hist_db.clone()),
+        cookies_db: None,
+        used_ms: 100,
+    };
+    let host = CefEngineHost::new(dir.path().join("fabushi-data"));
+    let imported = host
+        .import_history_from_browser_profile(&profile, ExternalBrowserEngine::Chromium, 50)
+        .expect("history import should succeed");
+    assert_eq!(imported, 2, "only http(s) URLs must be imported");
+    assert_eq!(host.history_count(), 2);
+
+    // Verify Netscape cookies.txt parser -> WireCookie
+    let cookie_file = dir.path().join("cookies.txt");
+    std::fs::write(
+        &cookie_file,
+        "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t1893456000\tsession_id\tabc123\n",
+    )
+    .unwrap();
+    let wire = parse_cookie_file_to_wire(&cookie_file).expect("parse Netscape cookies.txt");
+    assert_eq!(wire.len(), 1);
+    assert_eq!(wire[0].host, ".example.com");
+    assert_eq!(wire[0].name, "session_id");
+    assert_eq!(wire[0].value, "abc123");
+    assert!(wire[0].secure);
+}
+
+#[tokio::test]
+async fn test_clear_browsing_data_offline_preserves_saved_site_permissions() {
+    let dir = TempDir::new().unwrap();
+    let host = CefEngineHost::new(dir.path().join("fabushi-data"));
+
+    // Seed offline profile storage + site permission
+    let profile_dir = host.profile_dir();
+    std::fs::create_dir_all(profile_dir.join("Cache")).unwrap();
+    std::fs::write(profile_dir.join("Cookies"), b"mock-cookie-db").unwrap();
+    std::fs::write(profile_dir.join("Cache").join("entry1"), b"cached").unwrap();
+
+    host.set_site_permission(
+        "https://meet.example.com",
+        PermissionKind::Camera,
+        SiteSetting::Allow,
+    );
+    assert_eq!(host.list_all_site_permissions().len(), 1);
+
+    let cleared = host
+        .clear_browsing_data_async()
+        .await
+        .expect("offline clear_browsing_data_async must succeed");
+    assert!(cleared);
+    assert!(!profile_dir.join("Cookies").exists());
+    assert!(!profile_dir.join("Cache").exists());
+    // Saved site permissions MUST survive Clear browsing data (matching OpenCode)
+    let perms = host.list_all_site_permissions();
+    assert_eq!(perms.len(), 1);
+    assert_eq!(perms[0].origin, "https://meet.example.com");
+    assert_eq!(perms[0].setting, SiteSetting::Allow);
+}
+

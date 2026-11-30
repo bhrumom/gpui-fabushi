@@ -15,7 +15,8 @@ if [[ "${1:-}" != --isolated ]]; then
   [[ "$old_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$new_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
   [[ "$(stat -c '%a:%u:%g' "$backup")" == 700:0:0 && ! -L "$backup" ]]
   # Start a separate network, mount and PID namespace; a setup error is fatal.
-  exec timeout --signal=TERM --kill-after=10s 300s unshare \
+  echo "Starting isolated namespace"
+  exec timeout --signal=TERM --kill-after=8s 150s unshare \
     --mount --net --pid --fork --kill-child --mount-proc \
     /bin/bash "$0" --isolated "$backup" "$stage" "$old_version" "$new_version"
 fi
@@ -25,12 +26,14 @@ backup=$2
 stage=$3
 old_version=$4
 new_version=$5
+echo "Entered isolated namespace"
 mount --make-rprivate /
 ip link set lo up
 [[ "$(ip -o link show | wc -l)" -eq 1 ]]
 mount -t tmpfs -o nosuid,nodev,size=512M,mode=0711 tmpfs /dev/shm
 work=/dev/shm/gpui-rollback-check
 mkdir -m 0711 "$work"
+echo "Preparing disposable rehearsal state"
 for side in candidate restored; do
   dst="$work/$side"
   mkdir -m 0700 "$dst"
@@ -54,9 +57,33 @@ for target in /opt/fabushi /opt/dacheng-ai /home /root /run /tmp /var/tmp; do
   fi
 done
 
+echo "Private filesystems and loopback ready"
+
+reap_with_deadline() {
+  local pid=$1 label=$2 rc=0 state
+  local deadline=$((SECONDS + 10))
+  while kill -0 "$pid" 2>/dev/null; do
+    state="$(ps -p "$pid" -o stat= 2>/dev/null || true)"
+    [[ "$state" != Z* && -n "$state" ]] || break
+    if (( SECONDS >= deadline )); then
+      echo "$label did not exit on TERM" >&2
+      kill -KILL "$pid" 2>/dev/null || true
+      return 1
+    fi
+    sleep 0.2
+  done
+  wait "$pid" || rc=$?
+  if [[ "$rc" != 0 && "$rc" != 143 ]]; then
+    echo "$label exited unexpectedly ($rc)" >&2
+    return 1
+  fi
+  echo "$label stopped"
+}
+
 run_pair() {
   local side=$1 version=$2 want_pk=$3
   local dir="$work/$side" backend miniapp status got_pk
+  echo "Starting isolated $side services"
   cd "$dir"
   local -a identity=(setpriv --no-new-privs --reuid=nobody --regid=nogroup --clear-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all)
   local -a clean=(env -i PATH=/usr/bin:/bin HOME="$dir/home" TMPDIR=/tmp GPUI_OFFLINE_TEST=1 HERMES_ENABLE_PUBLIC_CLOUD_FALLBACK=0)
@@ -66,7 +93,7 @@ run_pair() {
   "${identity[@]}" "${clean[@]}" IM_SERVER_URL=http://127.0.0.1:18080 FABUSHI_BOT_TOKEN=offline-rehearsal-only "$dir/bin/fabushi_miniapp_server" \
     --listen 127.0.0.1:18090 --db-path "$dir/data/fabushi_miniapp.db" >"$dir/miniapp.log" 2>&1 &
   miniapp=$!
-  ready=false
+  local ready=false
   for _ in $(seq 1 35); do
     if ! kill -0 "$backend" 2>/dev/null || ! kill -0 "$miniapp" 2>/dev/null; then
       echo "$side process did not start"
@@ -76,19 +103,23 @@ run_pair() {
       fi
       return 1
     fi
-    if curl -fsS --max-time 2 http://127.0.0.1:18080/health >/dev/null 2>&1 &&
-       curl -fsS --max-time 2 http://127.0.0.1:18090/health >/dev/null 2>&1; then
+    if curl -fsS --noproxy "*" --max-time 2 http://127.0.0.1:18080/health >/dev/null 2>&1 &&
+       curl -fsS --noproxy "*" --max-time 2 http://127.0.0.1:18090/health >/dev/null 2>&1; then
       ready=true
       break
     fi
     sleep 1
   done
-  [[ "$ready" == true ]]
-  status="$(curl -fsS --max-time 3 http://127.0.0.1:18080/api/v1/status)"
+  [[ "$ready" == true ]] || { echo "$side health readiness timed out" >&2; return 1; }
+  echo "Isolated $side services ready"
+  status="$(curl -fsS --noproxy "*" --max-time 3 http://127.0.0.1:18080/api/v1/status)"
   jq -e --arg v "$version" '.status=="healthy" and .version==$v' <<<"$status" >/dev/null
-  kill -TERM "$miniapp" "$backend"
-  wait "$miniapp" || [[ $? == 143 ]]
-  wait "$backend"
+  echo "Stopping isolated $side services"
+  kill -TERM "$miniapp"
+  kill -TERM "$backend"
+  reap_with_deadline "$miniapp" "$side miniapp"
+  reap_with_deadline "$backend" "$side backend"
+  echo "Checking $side SQLite copies"
   for db in gpui_telegram.db fabushi_miniapp.db; do
     [[ "$(sqlite3 -readonly "$dir/data/$db" 'PRAGMA quick_check;')" == ok ]]
   done

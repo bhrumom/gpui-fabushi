@@ -135,7 +135,7 @@ fi
 
 cargo build --locked --release --bins
 bin=$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)/release
-cef=$("$bin/opencode-browser-engine" --print-cef-dir)
+cef=$(LD_LIBRARY_PATH="$cef_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$bin/opencode-browser-engine" --print-cef-dir)
 version=$(sed -n 's/^#define CEF_VERSION "\([0-9.]*\)+.*"/\1/p' "$cef/include/cef_version.h")
 revision=$(sed -n 's/^pub const ENGINE_REVISION: u32 = \([0-9]*\);/\1/p' ../../crates/bot-browser/src/engine/installer.rs)
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $revision =~ ^[0-9]+$ ]]

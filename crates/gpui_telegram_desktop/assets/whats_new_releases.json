@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.1.1",
+    "date": "2026-11-30",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "全面升级 macOS `.dmg` 安装包为 OpenBot 同款可视化拖拽安装弹窗：双击打开 `Fabushi-2.1.1-macos-arm64.dmg` 自动弹出隐藏工具栏与侧边栏的精简图标窗口，配备 1x/2x Retina 定制法布施主题背景与蓝色弧形引导箭头、定制卷标图标（`.VolumeIcon.icns`）与隐藏 `.app` 后缀，窗口内仅保留 `Fabushi` 与 `Applications` 两个图标，拖动即可完成安装，并原生兼容 macOS 15 Sequoia 与 macOS 26 Tahoe。",
+            "优化 GitHub Releases 产物命名，将独立命令行工具重命名为 `fabushi-cli-v2.1.1-*`，避免与桌面端 `.dmg` 安装包混淆。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复 Linux x86_64 CEF 156 浏览器引擎打包脚本执行 `--print-cef-dir` 时缺少 `LD_LIBRARY_PATH` 导致找不到 `libcef.so` 的 CI 发布问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "Upgraded the macOS `.dmg` installer to a clean OpenBot-style drag-to-Applications popup window: opening `Fabushi-2.1.1-macos-arm64.dmg` presents a toolbar-free Finder window with custom 1x/2x Retina Fabushi artwork, a curved drag-guidance arrow, custom volume icon (`.VolumeIcon.icns`), hidden `.app` extension, and only `Fabushi` + `Applications` icons—fully compatible with both macOS 15 Sequoia and macOS 26 Tahoe.",
+            "Renamed standalone CLI release binaries to `fabushi-cli-v2.1.1-*` so desktop users never mistake the raw CLI binary for the macOS `.dmg` installer."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed Linux x86_64 CEF 156 browser engine CI packaging (`package-linux.sh`) missing `LD_LIBRARY_PATH` when querying `--print-cef-dir`."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.0",
     "date": "2026-11-29",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.0",

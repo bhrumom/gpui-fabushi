@@ -93,7 +93,7 @@ jobs:
             echo "MACOS_INSTALLER_IDENTITY=$installer_identity" >> "$GITHUB_ENV"
             echo "Found Developer ID Installer identity: $installer_identity"
           else
-            echo "No Developer ID Installer identity in P12; will ship signed+notarized DMG with 1-click Install Fabushi.app."
+            echo "No Developer ID Installer identity in P12; will ship signed+notarized styled drag-to-Applications DMG."
           fi
 
           codesign_with_retry() {
@@ -123,18 +123,27 @@ jobs:
           echo "APPLE_TEAM_ID_RESOLVED=$team_id" >> "$GITHUB_ENV"
           echo "SIGNING_KEYCHAIN_PATH=$keychain" >> "$GITHUB_ENV"
           security find-identity -v -p codesigning "$keychain"
-      - name: Verify Metal Toolchain & Protobuf
+      - name: Verify Metal Toolchain, Protobuf & Styled DMG Tooling (dmgbuild)
         run: |
+          set -euo pipefail
           xcrun -sdk macosx metal -v >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain || true
           command -v protoc >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install protobuf
           command -v cmake >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install cmake
+          test -x /usr/bin/SetFile
+          test -x /usr/bin/tiffutil
+          DMGBUILD_PY="$(command -v python3.13 || command -v python3.12 || command -v python3.11 || command -v python3)"
+          "$DMGBUILD_PY" -m venv "$RUNNER_TEMP/dmgbuild-venv"
+          "$RUNNER_TEMP/dmgbuild-venv/bin/pip" install --upgrade pip "dmgbuild>=1.6.7"
+          "$RUNNER_TEMP/dmgbuild-venv/bin/python" -c "import dmgbuild, ds_store, mac_alias; print('dmgbuild:', getattr(dmgbuild, '__version__', 'installed'))"
+          echo "DMGBUILD_VENV=$RUNNER_TEMP/dmgbuild-venv" >> "$GITHUB_ENV"
+          echo "DMGBUILD_BIN=$RUNNER_TEMP/dmgbuild-venv/bin/dmgbuild" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
       - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
           shared-key: "macos-15-release-lto16-v1"
-      - name: Build, Sign & Notarize Fabushi.app, Install Fabushi.app & DMG
+      - name: Build, Sign & Notarize Fabushi.app & Styled Drag-to-Applications DMG
         env:
           MACOS_CODESIGN_IDENTITY: ${{ env.MACOS_CODESIGN_IDENTITY }}
           MACOS_INSTALLER_IDENTITY: ${{ env.MACOS_INSTALLER_IDENTITY }}
@@ -144,6 +153,7 @@ jobs:
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
           APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
           APP_STORE_CONNECT_API_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
+          DMGBUILD_BIN: ${{ env.DMGBUILD_BIN }}
           APPLE_NOTARIZE: "1"
         run: |
           set -euo pipefail
@@ -171,9 +181,9 @@ jobs:
           codesign_with_retry --force --options runtime --timestamp --sign "$MACOS_CODESIGN_IDENTITY" target/release/gpui_telegram_server
           codesign_with_retry --force --options runtime --timestamp --sign "$MACOS_CODESIGN_IDENTITY" target/release/fabushi
           codesign_with_retry --force --options runtime --timestamp --sign "$MACOS_CODESIGN_IDENTITY" target/release/fabushi-remote-daemon
-          python3 scripts/package_release.py --version "$VERSION" --skip-clean --notarize
+          python3 scripts/package_release.py --version "$VERSION" --skip-clean --notarize --require-styled-dmg --dmgbuild "$DMGBUILD_BIN"
           sccache --show-stats || true
-      - name: Verify Gatekeeper Assessment & /Applications Install Smoke Test
+      - name: Verify Styled DMG Layout, Gatekeeper Assessment & /Applications Install Smoke Test
         shell: bash
         run: |
           set -euo pipefail
@@ -185,14 +195,45 @@ jobs:
           hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount_point"
           trap 'hdiutil detach "$mount_point" -force || true' EXIT
           test -d "$mount_point/Fabushi.app"
-          test -d "$mount_point/Install Fabushi.app"
+          test ! -e "$mount_point/Install Fabushi.app"
           test -L "$mount_point/Applications"
+          test "$(readlink "$mount_point/Applications")" = "/Applications"
+          test -f "$mount_point/.DS_Store"
+          test -f "$mount_point/.VolumeIcon.icns"
+          test -f "$mount_point/.background.tiff" || test -f "$mount_point/.background.png"
+
+          "$DMGBUILD_VENV/bin/python" - "$mount_point/.DS_Store" <<'PY'
+          import sys
+          from pathlib import Path
+          from ds_store import DSStore
+
+          ds_path = Path(sys.argv[1])
+          raw = ds_path.read_bytes()
+          assert b"bybiplist" not in raw, "Found corrupt biplist signature in .DS_Store (breaks macOS 26 Finder)"
+          assert b"pBBk" not in raw, "Found legacy pBBk bookmark in .DS_Store (breaks macOS 26.2+ background image)"
+
+          with DSStore.open(str(ds_path), "r") as d:
+              bwsp = d["."]["bwsp"]
+              icvp = d["."]["icvp"]
+              iloc_app = d["Fabushi.app"]["Iloc"]
+              iloc_apps = d["Applications"]["Iloc"]
+
+          assert bwsp["ShowToolbar"] is False, f"Expected ShowToolbar=False, got {bwsp}"
+          assert bwsp["ShowSidebar"] is False, f"Expected ShowSidebar=False, got {bwsp}"
+          assert bwsp["ShowStatusBar"] is False, f"Expected ShowStatusBar=False, got {bwsp}"
+          assert bwsp["ShowPathbar"] is False, f"Expected ShowPathbar=False, got {bwsp}"
+          assert bwsp["WindowBounds"] == "{{380, 300}, {600, 448}}", f"Unexpected WindowBounds: {bwsp['WindowBounds']}"
+          assert icvp["backgroundType"] == 2, f"Expected image backgroundType=2, got {icvp}"
+          assert icvp.get("backgroundImageAlias"), "Missing backgroundImageAlias in .DS_Store icvp"
+          assert icvp["gridSpacing"] < 100, f"gridSpacing must be < 100 for Finder, got {icvp['gridSpacing']}"
+          assert iloc_app == (168, 196), f"Unexpected Fabushi.app position: {iloc_app}"
+          assert iloc_apps == (432, 196), f"Unexpected Applications position: {iloc_apps}"
+          print("Verified styled drag-to-Applications .DS_Store:", bwsp["WindowBounds"], iloc_app, iloc_apps)
+          PY
+
           codesign --verify --deep --strict --verbose=2 "$mount_point/Fabushi.app"
-          codesign --verify --deep --strict --verbose=2 "$mount_point/Install Fabushi.app"
           xcrun stapler validate -v "$mount_point/Fabushi.app"
-          xcrun stapler validate -v "$mount_point/Install Fabushi.app"
           spctl --assess --type execute --verbose=4 "$mount_point/Fabushi.app"
-          spctl --assess --type execute --verbose=4 "$mount_point/Install Fabushi.app"
 
           installed_app="/Applications/Fabushi.app"
           rm -rf "$installed_app"
@@ -225,9 +266,9 @@ jobs:
           shopt -s nullglob
           TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
           cp target/release/gpui_telegram_server "dist/gpui_telegram_server-${TAG_NAME}-macos-arm64"
-          cp target/release/fabushi "dist/fabushi-${TAG_NAME}-macos-arm64"
+          cp target/release/fabushi "dist/fabushi-cli-${TAG_NAME}-macos-arm64"
           cp target/release/fabushi-remote-daemon "dist/fabushi-remote-daemon-${TAG_NAME}-macos-arm64"
-          shasum -a 256 "dist/gpui_telegram_server-${TAG_NAME}-macos-arm64" "dist/fabushi-${TAG_NAME}-macos-arm64" "dist/fabushi-remote-daemon-${TAG_NAME}-macos-arm64" >> dist/SHA256SUMS
+          shasum -a 256 "dist/gpui_telegram_server-${TAG_NAME}-macos-arm64" "dist/fabushi-cli-${TAG_NAME}-macos-arm64" "dist/fabushi-remote-daemon-${TAG_NAME}-macos-arm64" >> dist/SHA256SUMS
           gh release view "$TAG_NAME" >/dev/null 2>&1 || gh release create "$TAG_NAME" --title "Fabushi ${TAG_NAME}" --generate-notes
           assets=(
             dist/Fabushi-*.dmg
@@ -236,7 +277,7 @@ jobs:
             dist/latest-mac.json
             dist/*.tar.gz
             "dist/gpui_telegram_server-${TAG_NAME}-macos-arm64"
-            "dist/fabushi-${TAG_NAME}-macos-arm64"
+            "dist/fabushi-cli-${TAG_NAME}-macos-arm64"
             "dist/fabushi-remote-daemon-${TAG_NAME}-macos-arm64"
             dist/SHA256SUMS
           )
@@ -347,7 +388,7 @@ jobs:
           path: |
             dist/Fabushi-*-windows-x86_64-setup.exe
             dist/Fabushi-*-windows-x86_64.zip
-            dist/fabushi-v[0-9]*-windows-x86_64.exe
+            dist/fabushi-cli-v[0-9]*-windows-x86_64.exe
             dist/fabushi-remote-daemon-*-windows-x86_64.exe
             dist/gpui_telegram_server-*-windows-x86_64.exe
             dist/latest-windows.json
@@ -366,7 +407,7 @@ jobs:
           assets=(
             "dist/Fabushi-${VERSION}-windows-x86_64-setup.exe"
             "dist/Fabushi-${VERSION}-windows-x86_64.zip"
-            "dist/fabushi-${TAG_NAME}-windows-x86_64.exe"
+            "dist/fabushi-cli-${TAG_NAME}-windows-x86_64.exe"
             "dist/fabushi-remote-daemon-${TAG_NAME}-windows-x86_64.exe"
             "dist/gpui_telegram_server-${TAG_NAME}-windows-x86_64.exe"
             "dist/latest-windows.json"

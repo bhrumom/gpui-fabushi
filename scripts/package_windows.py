@@ -5,7 +5,7 @@ Automated Windows release packager for Fabushi (GPUI Telegram Desktop Client).
 Produces in dist/:
 1. Fabushi-{version}-windows-x86_64.zip              (portable archive with Fabushi.exe, bin/fabushi.exe, bin/fabushi-remote-daemon.exe, gpui_telegram_server.exe)
 2. Fabushi-{version}-windows-x86_64-setup.exe        (1-click Inno Setup installer with PATH registration)
-3. fabushi-v{version}-windows-x86_64.exe             (standalone unified Fabushi CLI)
+3. fabushi-cli-v{version}-windows-x86_64.exe         (standalone unified Fabushi CLI)
 4. fabushi-remote-daemon-v{version}-windows-x86_64.exe (standalone remote daemon)
 5. gpui_telegram_server-v{version}-windows-x86_64.exe (standalone server binary)
 6. latest-windows.json                               (auto-updater manifest for Windows)
@@ -155,7 +155,7 @@ def main() -> int:
     # 2. Standalone CLI, daemon & server binaries for release upload
     artifacts: list[Path] = [zip_path]
     if cli_exe.is_file():
-        cli_out = dist_dir / f"fabushi-{tag_name}-windows-{arch}.exe"
+        cli_out = dist_dir / f"fabushi-cli-{tag_name}-windows-{arch}.exe"
         shutil.copy2(cli_exe, cli_out)
         artifacts.append(cli_out)
     if daemon_exe.is_file():

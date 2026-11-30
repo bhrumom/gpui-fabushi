@@ -262,6 +262,24 @@ pub trait BrowserSessionBackend: Send + Sync {
         None
     }
 
+    /// Resizes the live browser viewport (CSS pixels + device scale factor) to match the host UI
+    /// container edge-to-edge. Returns `Ok(true)` when a real viewport was resized (signaling that
+    /// the caller should capture a fresh frame), or `Ok(false)` for no-op/mock backends.
+    async fn set_viewport(
+        &self,
+        _width: u32,
+        _height: u32,
+        _device_scale_factor: f64,
+    ) -> Result<bool, BotBrowserError> {
+        Ok(false)
+    }
+
+    /// If backed by a live out-of-process `CefEngineHost` tab, returns `(host, tab_id)` so GPUI
+    /// can render the native BGRA8 `CefEngineSurface` directly instead of polling PNG screenshots.
+    fn cef_surface_target(&self) -> Option<(Arc<crate::engine::CefEngineHost>, u64)> {
+        None
+    }
+
     async fn close(&self) -> Result<(), BotBrowserError> {
         Ok(())
     }
@@ -1334,6 +1352,37 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         Some(&self.bridge)
     }
 
+    async fn set_viewport(
+        &self,
+        width: u32,
+        height: u32,
+        device_scale_factor: f64,
+    ) -> Result<bool, BotBrowserError> {
+        if let Some((host, tab_id)) = self.bridge.transport().cef_surface_target() {
+            let dpr = if device_scale_factor.is_finite() {
+                device_scale_factor.clamp(1.0, 4.0) as f32
+            } else {
+                1.0
+            };
+            host.resize(
+                tab_id,
+                width.clamp(240, 4096) as f32,
+                height.clamp(200, 4096) as f32,
+                dpr,
+            );
+            return Ok(true);
+        }
+        match self.bridge.set_viewport(width, height, device_scale_factor).await {
+            Ok(()) => Ok(true),
+            // Lightweight mock transports may not implement Emulation.setDeviceMetricsOverride.
+            Err(_) => Ok(false),
+        }
+    }
+
+    fn cef_surface_target(&self) -> Option<(Arc<crate::engine::CefEngineHost>, u64)> {
+        self.bridge.transport().cef_surface_target()
+    }
+
     async fn close(&self) -> Result<(), BotBrowserError> {
         let mut lifecycle = self.lifecycle.lock().await.take();
         if let Some(ref mut lc) = lifecycle {
@@ -1849,3 +1898,102 @@ fn map_named_key(raw: &str) -> (String, String, Option<String>, Option<u32>) {
         }
     }
 }
+
+#[cfg(test)]
+mod native_viewport_tests {
+    use super::*;
+    use crate::cdp::CdpTransport;
+    use crate::engine::{CefEngineBackend, CefEngineCdpTransport, CefEngineHost, CefEngineSessionFactory};
+    use serde_json::{json, Value};
+    use std::sync::Mutex;
+
+    struct RecordingCdpTransport {
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl RecordingCdpTransport {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl CdpTransport for RecordingCdpTransport {
+        async fn send_command(
+            &self,
+            method: &str,
+            params: Value,
+        ) -> Result<Value, BotBrowserError> {
+            self.calls
+                .lock()
+                .expect("lock calls")
+                .push((method.to_string(), params));
+            Ok(json!({}))
+        }
+
+        async fn current_endpoint(&self) -> Result<String, BotBrowserError> {
+            Ok("ws://127.0.0.1:9222/devtools/page/test".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn cdp_browser_backend_set_viewport_sends_clamped_device_metrics() {
+        let transport = Arc::new(RecordingCdpTransport::new());
+        let backend =
+            CdpBrowserBackend::from_transport(BrowserBackendKind::ChromeCdp, transport.clone());
+
+        assert!(backend.set_viewport(420, 760, 2.0).await.unwrap());
+        assert!(backend.set_viewport(80, 9999, 5.0).await.unwrap());
+
+        let calls = transport.calls.lock().expect("lock calls");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "Emulation.setDeviceMetricsOverride");
+        assert_eq!(calls[0].1["width"], 420);
+        assert_eq!(calls[0].1["height"], 760);
+        assert_eq!(calls[0].1["deviceScaleFactor"], 2.0);
+        assert_eq!(calls[0].1["mobile"], false);
+
+        assert_eq!(calls[1].0, "Emulation.setDeviceMetricsOverride");
+        assert_eq!(calls[1].1["width"], 240);
+        assert_eq!(calls[1].1["height"], 4096);
+        assert_eq!(calls[1].1["deviceScaleFactor"], 2.0);
+    }
+
+    #[tokio::test]
+    async fn cef_engine_transport_and_backend_expose_shared_host_and_resize() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let host = Arc::new(CefEngineHost::new(tmp.path()));
+        let tab_id = host.open_tab("https://github.com/bhrumom/gpui-telegram", false, false);
+
+        let transport = Arc::new(CefEngineCdpTransport::new(Arc::clone(&host), tab_id));
+        let (target_host, target_tid) = transport
+            .cef_surface_target()
+            .expect("CefEngineCdpTransport must expose shared CefEngineHost and tab_id");
+        assert!(Arc::ptr_eq(&target_host, &host));
+        assert_eq!(target_tid, tab_id);
+
+        let wrapped =
+            CdpBrowserBackend::from_transport(BrowserBackendKind::CefEngine, transport);
+        let (wrapped_host, wrapped_tid) = wrapped
+            .cef_surface_target()
+            .expect("CdpBrowserBackend wrapping CEF transport must forward cef_surface_target");
+        assert!(Arc::ptr_eq(&wrapped_host, &host));
+        assert_eq!(wrapped_tid, tab_id);
+        assert!(wrapped.set_viewport(480, 820, 2.0).await.unwrap());
+
+        let direct = CefEngineBackend::new(Arc::clone(&host), tab_id);
+        let (direct_host, direct_tid) = direct
+            .cef_surface_target()
+            .expect("CefEngineBackend must expose cef_surface_target");
+        assert!(Arc::ptr_eq(&direct_host, &host));
+        assert_eq!(direct_tid, tab_id);
+        assert!(direct.set_viewport(1280, 900, 1.5).await.unwrap());
+
+        // Factory checks shared host installation before isolated user dir
+        let factory = CefEngineSessionFactory::with_shared_host(Arc::clone(&host));
+        assert_eq!(factory.is_available_for(tmp.path()), host.is_installed());
+    }
+}
+

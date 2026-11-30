@@ -382,6 +382,23 @@ impl BrowserSessionBackend for SingleFlightNavBackend {
         self.inner.cdp_bridge()
     }
 
+    fn set_viewport<'life0, 'async_trait>(
+        &'life0 self,
+        width: u32,
+        height: u32,
+        device_scale_factor: f64,
+    ) -> NavBoxFuture<'async_trait, Result<bool, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.set_viewport(width, height, device_scale_factor)
+    }
+
+    fn cef_surface_target(&self) -> Option<(Arc<bot_browser::engine::CefEngineHost>, u64)> {
+        self.inner.cef_surface_target()
+    }
+
     fn close<'life0, 'async_trait>(
         &'life0 self,
     ) -> NavBoxFuture<'async_trait, Result<(), BotBrowserError>>
@@ -871,7 +888,14 @@ impl BrowserWorkspace {
 
     pub fn control_mode(&self) -> BrowserControlMode {
         match self.automation_session.as_ref().map(|s| s.control_mode()) {
-            Some(BrowserControlMode::Idle) | None => self.control_mode.clone(),
+            Some(BrowserControlMode::Idle) => {
+                if matches!(self.control_mode, BrowserControlMode::AiControlling { .. }) {
+                    BrowserControlMode::Idle
+                } else {
+                    self.control_mode.clone()
+                }
+            }
+            None => self.control_mode.clone(),
             Some(active) => active,
         }
     }
@@ -964,6 +988,14 @@ impl BrowserWorkspace {
     }
 
     pub fn set_side_panel_preview_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if active
+            && self.active_engine == BrowserEngineKind::CefEngine
+            && !Self::is_headless_or_offline_env()
+            && self.cef_host.is_installed()
+            && !self.cef_host.is_connected()
+        {
+            self.cef_host.connect_async();
+        }
         if self.side_panel_preview_active == active {
             if active {
                 if let Some(ref surface) = self.cdp_surface {
@@ -1043,6 +1075,26 @@ impl BrowserWorkspace {
 
     pub fn is_cdp_viewport_focused(&self, window: &Window, cx: &App) -> bool {
         if self.is_workspace_occluded() || self.active_input != ActiveBrowserInput::None {
+            return false;
+        }
+        match self.active_engine {
+            BrowserEngineKind::CefEngine => self
+                .cef_surface
+                .as_ref()
+                .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window)),
+            BrowserEngineKind::RustCdp => self
+                .cdp_surface
+                .as_ref()
+                .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window)),
+            BrowserEngineKind::WkWebView => false,
+        }
+    }
+
+    /// Returns `true` when the embedded Side Panel browser surface (`CefEngineSurface` or
+    /// `CdpViewportSurface`) holds GPUI window focus so typing into web inputs never leaks into
+    /// the chat composer or loses focus on the next frame.
+    pub fn is_side_panel_surface_focused(&self, window: &Window, cx: &App) -> bool {
+        if !self.side_panel_preview_active {
             return false;
         }
         match self.active_engine {
@@ -1956,54 +2008,76 @@ impl BrowserWorkspace {
 
         self.set_native_webview_hidden(true);
         self.active_session_id = trimmed_sid.clone();
-        self.active_engine = BrowserEngineKind::RustCdp;
         self.control_mode = control_mode.unwrap_or_else(|| session.control_mode());
 
-        let same_backend = self
-            .attached_raw_backend
-            .as_ref()
-            .is_some_and(|prev| Arc::ptr_eq(prev, &backend))
-            || self
-                .cdp_backend
-                .as_ref()
-                .is_some_and(|prev| Arc::ptr_eq(prev, &backend));
-        let need_new_surface = self.cdp_surface.is_none() || !same_backend;
+        let shared_cef_tab = backend
+            .cef_surface_target()
+            .and_then(|(host, tid)| Arc::ptr_eq(&host, &self.cef_host).then_some(tid));
 
-        if need_new_surface {
+        if let Some(cef_tid) = shared_cef_tab {
+            self.active_engine = BrowserEngineKind::CefEngine;
+            self.tab_cef_ids.insert(trimmed_sid.clone(), cef_tid);
+            self.cef_host.focus_tab(cef_tid);
+            if let Some(ref surface) = self.cef_surface {
+                surface.update(cx, |s, scx| s.set_tab_id(cef_tid, scx));
+            }
+            if !Self::is_headless_or_offline_env()
+                && self.cef_host.is_installed()
+                && !self.cef_host.is_connected()
+            {
+                self.cef_host.connect_async();
+            }
             self.attached_raw_backend = Some(Arc::clone(&backend));
-            self.cdp_nav_in_flight = false;
-            self.pending_cdp_nav = None;
-            self.pending_cdp_refresh = false;
-            let sf = Arc::new(SingleFlightNavBackend::new(Arc::clone(&backend)));
-            let wrapped: Arc<dyn BrowserSessionBackend> = sf as Arc<dyn BrowserSessionBackend>;
-            self.cdp_backend = Some(Arc::clone(&wrapped));
-            self.active_backend = Some(Arc::clone(&wrapped));
+            self.active_backend = Some(Arc::clone(&backend));
+        } else {
+            self.active_engine = BrowserEngineKind::RustCdp;
 
-            let handle = self.tokio_handle.clone();
-            let profile = Some(self.active_profile_id.clone());
-            let pal = self.palette;
-            let lang = self.language_id.clone();
-            let surface_backend = Arc::clone(&wrapped);
-            let initial_interactive = self.is_cdp_surface_visible()
-                && !matches!(self.control_mode(), BrowserControlMode::AiControlling { .. });
-            let surface = cx.new(|cx| {
-                let mut s = CdpViewportSurface::with_options(
-                    surface_backend,
-                    profile,
-                    (1280, 800),
-                    handle,
-                    cx,
-                );
-                s.set_interactive_enabled(initial_interactive);
-                s.set_palette(pal, lang, cx);
-                s
-            });
-            let sub = cx.observe(&surface, |this, surf, cx| {
-                this.sync_from_cdp_surface(&surf, cx);
-            });
-            self._cdp_surface_subscription = Some(sub);
-            self._cdp_focus_subscription = None;
-            self.cdp_surface = Some(surface);
+            let same_backend = self
+                .attached_raw_backend
+                .as_ref()
+                .is_some_and(|prev| Arc::ptr_eq(prev, &backend))
+                || self
+                    .cdp_backend
+                    .as_ref()
+                    .is_some_and(|prev| Arc::ptr_eq(prev, &backend));
+            let need_new_surface = self.cdp_surface.is_none() || !same_backend;
+
+            if need_new_surface {
+                self.attached_raw_backend = Some(Arc::clone(&backend));
+                self.cdp_nav_in_flight = false;
+                self.pending_cdp_nav = None;
+                self.pending_cdp_refresh = false;
+                let sf = Arc::new(SingleFlightNavBackend::new(Arc::clone(&backend)));
+                let wrapped: Arc<dyn BrowserSessionBackend> = sf as Arc<dyn BrowserSessionBackend>;
+                self.cdp_backend = Some(Arc::clone(&wrapped));
+                self.active_backend = Some(Arc::clone(&wrapped));
+
+                let handle = self.tokio_handle.clone();
+                let profile = Some(self.active_profile_id.clone());
+                let pal = self.palette;
+                let lang = self.language_id.clone();
+                let surface_backend = Arc::clone(&wrapped);
+                let initial_interactive = self.is_cdp_surface_visible()
+                    && !matches!(self.control_mode(), BrowserControlMode::AiControlling { .. });
+                let surface = cx.new(|cx| {
+                    let mut s = CdpViewportSurface::with_options(
+                        surface_backend,
+                        profile,
+                        (1280, 800),
+                        handle,
+                        cx,
+                    );
+                    s.set_interactive_enabled(initial_interactive);
+                    s.set_palette(pal, lang, cx);
+                    s
+                });
+                let sub = cx.observe(&surface, |this, surf, cx| {
+                    this.sync_from_cdp_surface(&surf, cx);
+                });
+                self._cdp_surface_subscription = Some(sub);
+                self._cdp_focus_subscription = None;
+                self.cdp_surface = Some(surface);
+            }
         }
 
         let should_attach_listener = self
@@ -2031,13 +2105,15 @@ impl BrowserWorkspace {
             .and_then(|bytes| decode_png_to_render_image(bytes).ok());
 
         if let Some((render_img, (w, h))) = decoded_frame {
-            if let Some(ref surface) = self.cdp_surface {
-                let img_for_surf = Arc::clone(&render_img);
-                let u_opt = target_url.clone();
-                let t_opt = target_title.clone();
-                surface.update(cx, |s, scx| {
-                    s.apply_external_frame(img_for_surf, (w, h), u_opt, t_opt, scx);
-                });
+            if shared_cef_tab.is_none() {
+                if let Some(ref surface) = self.cdp_surface {
+                    let img_for_surf = Arc::clone(&render_img);
+                    let u_opt = target_url.clone();
+                    let t_opt = target_title.clone();
+                    surface.update(cx, |s, scx| {
+                        s.apply_external_frame(img_for_surf, (w, h), u_opt, t_opt, scx);
+                    });
+                }
             }
             let now_ms = Utc::now().timestamp_millis().max(0) as u64;
             if let Some(tab) = self.session.tab_by_id_mut(&trimmed_sid) {
@@ -2067,7 +2143,7 @@ impl BrowserWorkspace {
         }
 
         self.sync_cdp_surface_interactivity(cx);
-        if self.is_cdp_surface_visible() {
+        if shared_cef_tab.is_none() && self.is_cdp_surface_visible() {
             if let Some(ref surface) = self.cdp_surface {
                 surface.update(cx, |s, scx| {
                     if !s.has_rendered_frame() && !s.is_refreshing() {

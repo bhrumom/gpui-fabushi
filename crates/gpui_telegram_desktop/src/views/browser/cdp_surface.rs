@@ -210,6 +210,8 @@ pub struct CdpViewportSurface {
     unchanged_frame_streak: u32,
     focus_handle: FocusHandle,
     viewport_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    last_sent_viewport: (u32, u32, u32),
+    viewport_resize_generation: u64,
     tokio_handle: Option<tokio::runtime::Handle>,
     palette: TdesktopThemePalette,
     language_id: String,
@@ -264,6 +266,8 @@ impl CdpViewportSurface {
             unchanged_frame_streak: 0,
             focus_handle: cx.focus_handle(),
             viewport_bounds: Arc::new(Mutex::new(None)),
+            last_sent_viewport: (0, 0, 0),
+            viewport_resize_generation: 0,
             tokio_handle,
             palette: TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x3b82f6, 14, 10),
             language_id: "en".to_string(),
@@ -284,6 +288,96 @@ impl CdpViewportSurface {
     pub fn set_viewport_size(&mut self, width: u32, height: u32, cx: &mut Context<Self>) {
         self.viewport_size = (width.max(1), height.max(1));
         cx.notify();
+    }
+
+    /// Synchronizes the live browser viewport (`Emulation.setDeviceMetricsOverride` / CEF resize)
+    /// to match the actual GPUI layout container bounds edge-to-edge so embedded side-panel and
+    /// full-view pages reflow natively without letterboxing.
+    pub fn sync_bounds_and_resize(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        scale_factor: f32,
+        cx: &mut Context<Self>,
+    ) {
+        *self.viewport_bounds.lock() = Some(bounds);
+        let raw_w = f32::from(bounds.size.width);
+        let raw_h = f32::from(bounds.size.height);
+        if !raw_w.is_finite() || !raw_h.is_finite() || raw_w < 120.0 || raw_h < 120.0 {
+            return;
+        }
+        let w = (raw_w.round() as u32).clamp(240, 4096);
+        let h = (raw_h.round() as u32).clamp(200, 4096);
+        let dpr = if scale_factor.is_finite() {
+            scale_factor.clamp(1.0, 2.0)
+        } else {
+            1.0
+        };
+        let scale_q = (dpr * 100.0).round() as u32;
+        if (w, h, scale_q) == self.last_sent_viewport {
+            return;
+        }
+        let (prev_w, prev_h, _) = self.last_sent_viewport;
+        let is_initial_or_large_jump = prev_w == 0
+            || prev_h == 0
+            || w.abs_diff(prev_w) >= 120
+            || h.abs_diff(prev_h) >= 120;
+        self.last_sent_viewport = (w, h, scale_q);
+        self.viewport_resize_generation = self.viewport_resize_generation.wrapping_add(1);
+        let gen_id = self.viewport_resize_generation;
+        let backend = Arc::clone(&self.backend);
+        let handle = resolve_tokio_handle(self.tokio_handle.as_ref());
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            if !is_initial_or_large_jump {
+                app.background_executor()
+                    .timer(Duration::from_millis(45))
+                    .await;
+                let still_current = weak
+                    .update(app, |this, _| this.viewport_resize_generation == gen_id)
+                    .unwrap_or(false);
+                if !still_current {
+                    return;
+                }
+            }
+            let res = run_on_tokio(&handle, async move {
+                backend.set_viewport(w, h, f64::from(dpr)).await
+            })
+            .await;
+            if matches!(res, Ok(Ok(true))) {
+                let _ = weak.update(app, |this, scx| {
+                    if this.viewport_resize_generation != gen_id {
+                        return;
+                    }
+                    this.viewport_size = (w, h);
+                    this.last_png_hash = None;
+                    this.unchanged_frame_streak = 0;
+                    this.refresh_frame(scx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Returns `true` when the latest captured frame's aspect ratio matches the current container
+    /// bounds (the steady state after dynamic viewport resize), allowing zero-seam `ObjectFit::Fill`.
+    pub fn frame_matches_bounds_aspect(&self) -> bool {
+        let Some((fw, fh)) = self.frame_pixel_size else {
+            return false;
+        };
+        if fw == 0 || fh == 0 {
+            return false;
+        }
+        let Some(bounds) = *self.viewport_bounds.lock() else {
+            return false;
+        };
+        let bw = f32::from(bounds.size.width);
+        let bh = f32::from(bounds.size.height);
+        if !bw.is_finite() || !bh.is_finite() || bw < 120.0 || bh < 120.0 {
+            return false;
+        }
+        let img_aspect = fw as f32 / fh as f32;
+        let box_aspect = bw / bh;
+        (img_aspect - box_aspect).abs() / box_aspect.max(0.01) <= 0.06
     }
 
     pub fn set_viewport_bounds_for_test(&self, bounds: Option<Bounds<Pixels>>) {
@@ -978,6 +1072,7 @@ impl CdpViewportSurface {
         if !self.interactive_enabled {
             return;
         }
+        self.unchanged_frame_streak = 0;
         let key_str = key.into();
         let backend = Arc::clone(&self.backend);
         let handle = resolve_tokio_handle(self.tokio_handle.as_ref());
@@ -999,6 +1094,12 @@ impl CdpViewportSurface {
             if let Ok(Err(err)) | Err(err) = res {
                 let _ = weak.update(app, |this, cx| {
                     this.set_input_error(err, cx);
+                });
+            } else {
+                let _ = weak.update(app, |this, cx| {
+                    if !this.is_refreshing() {
+                        this.refresh_frame(cx);
+                    }
                 });
             }
         })
@@ -1219,22 +1320,32 @@ impl Focusable for CdpViewportSurface {
 }
 
 impl Render for CdpViewportSurface {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = self.palette;
-        let vp_bounds_for_canvas = self.viewport_bounds.clone();
+        let ob = pal.openbot_palette();
+        let entity = cx.entity().clone();
+        let scale_factor = window.scale_factor();
         let bounds_tracker = canvas(
             |bounds, _, _| bounds,
-            move |bounds, _, _, _| {
-                *vp_bounds_for_canvas.lock() = Some(bounds);
+            move |bounds, _, _, cx| {
+                entity.update(cx, |this, scx| {
+                    this.sync_bounds_and_resize(bounds, scale_factor, scx);
+                });
             },
         )
         .absolute()
         .inset_0();
 
+        let fit_mode = if self.frame_matches_bounds_aspect() {
+            ObjectFit::Fill
+        } else {
+            ObjectFit::Contain
+        };
+
         let content = if let Some(ref frame) = self.rendered_frame {
             img(frame.clone())
                 .size_full()
-                .object_fit(ObjectFit::Contain)
+                .object_fit(fit_mode)
                 .into_any_element()
         } else if let Some(ref err) = self.last_error {
             div()
@@ -1255,16 +1366,16 @@ impl Render for CdpViewportSurface {
                 .into_any_element()
         } else {
             let label = if self.is_refreshing() {
-                tr_str(&self.language_id, "正在加载浏览器画面…", "Loading browser frame…")
+                tr_str(&self.language_id, "正在加载页面…", "Loading page…")
             } else {
-                tr_str(&self.language_id, "浏览器视口就绪", "Browser viewport ready")
+                tr_str(&self.language_id, "准备就绪", "Ready")
             };
             div()
                 .size_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(div().text_sm().text_color(rgb(pal.text_secondary)).child(label))
+                .child(div().text_sm().text_color(ob.text_secondary()).child(label))
                 .into_any_element()
         };
 
@@ -1273,12 +1384,12 @@ impl Render for CdpViewportSurface {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(pal.history_bg))
+            .bg(ob.bg_canvas())
+            .cursor(gpui::CursorStyle::Arrow)
             .track_focus(&self.focus_handle);
 
         if self.interactive_enabled {
             root = root
-                .cursor_pointer()
                 .on_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     this.focus_handle.focus(window);
                     let Some(button) = gpui_button_to_pointer(ev.button) else {
@@ -1390,10 +1501,23 @@ impl Render for CdpViewportSurface {
                     this.handle_scroll(x, y, -dx, -dy, modifiers, cx);
                 }))
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                    if ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control {
+                    let m = ev.keystroke.modifiers;
+                    let primary = if cfg!(target_os = "macos") {
+                        m.platform
+                    } else {
+                        m.control
+                    };
+                    if primary && !m.alt && !m.shift && ev.keystroke.key.eq_ignore_ascii_case("v") {
+                        if let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                            this.send_text_input(clip, cx);
+                            cx.stop_propagation();
+                        }
                         return;
                     }
-                    let modifiers = gpui_modifiers_to_cdp(ev.keystroke.modifiers);
+                    if m.platform || m.control {
+                        return;
+                    }
+                    let modifiers = gpui_modifiers_to_cdp(m);
                     let key_char = ev.keystroke.key_char.clone();
                     this.handle_key_down(
                         ev.keystroke.key.clone(),

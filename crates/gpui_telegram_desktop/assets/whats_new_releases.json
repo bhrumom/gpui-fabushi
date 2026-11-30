@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.1.10",
+    "date": "2026-11-30",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.10",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "全面重构内置浏览器分屏与全屏视图为真正原生浏览器体验：移除“浏览器运行中 / 控制浏览器”远程桌面横幅、冗余双标签栏与静态缩略图预览页，打开右侧浏览器即直接呈现全出血实时交互网页。",
+            "重构顶部标签栏与单行精简地址工具栏：页签直接展示网页标题与图标，`+` 紧贴标签右侧，工具栏统一为 `← → ↻`、居中圆角胶囊域名地址栏（点击即可原地编辑并回车导航）以及圆形 `•••` 页面菜单；展开全屏视图后右上角显示圆角「退出全屏视图」胶囊、工具栏提供「询问助手…」快捷入口，对话入口默认收起为右下角轻量化气泡按钮，避免遮挡网页内容。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "打通机器人自动化会话与桌面端共享的内置 CEF 156 渲染引擎（`CefEngineHost`），并在 CDP 后备模式下接入随窗口/侧栏尺寸实时同步的 `Emulation.setDeviceMetricsOverride` 动态视口重排与无缝填充渲染，彻底消除窄栏黑边、16:10 缩框与“远程连接电脑”观感。",
+            "修复右侧分屏内置浏览器点击网页后焦点被主窗口抢走导致无法在网页内直接输入的问题，并修复机器人任务结束后控制状态残留 `AiControlling` 的问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "Redesigned the docked Side Panel and Full-View built-in browser for a truly native browsing feel: removed the remote-desktop-style status banner, duplicate second tab strip, and static preview cards so opening Browser renders an edge-to-edge live interactive webpage immediately.",
+            "Streamlined the top tab strip and single-row browser toolbar: tabs display real webpage titles and favicons with `+` placed right beside tabs, paired with `← → ↻`, a centered pill URL bar editable inline in place, and a circular `•••` page menu. Full View adds a rounded `Exit full view` pill, an inline `Ask <Bot>…` toolbar button, and defaults the floating chat dock to a compact bottom-right icon so webpages remain unobstructed."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Shared the desktop `CefEngineHost` across all bot browser orchestrator instances so bot-opened pages render natively in CEF 156 without downgrading to fixed-size headless captures, and added dynamic `Emulation.setDeviceMetricsOverride` viewport resizing + edge-to-edge fill rendering for CDP fallback surfaces—eliminating black letterboxing bars in narrow split panes.",
+            "Fixed focus stealing so typing and pasting directly inside Side Panel webpages works natively, and fixed stale `AiControlling` control mode after bot automation finishes."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.9",
     "date": "2026-11-30",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.9",

@@ -40,6 +40,12 @@ const SENSITIVE_FIELD_MARKERS: &[&str] = &[
 pub trait CdpTransport: Send + Sync {
     async fn send_command(&self, method: &str, params: Value) -> Result<Value, BotBrowserError>;
     async fn current_endpoint(&self) -> Result<String, BotBrowserError>;
+
+    /// If backed by a live out-of-process `CefEngineHost` tab, exposes `(host, tab_id)` so UI
+    /// viewports can attach `CefEngineSurface` directly for native zero-PNG rendering.
+    fn cef_surface_target(&self) -> Option<(Arc<crate::engine::CefEngineHost>, u64)> {
+        None
+    }
 }
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -555,6 +561,36 @@ impl CdpBridge {
     ) -> Result<Value, BotBrowserError> {
         let _guard = self.acquire_public_guard()?;
         self.transport.send_command(method, params).await
+    }
+
+    /// Dynamically resizes the active browser viewport via `Emulation.setDeviceMetricsOverride`
+    /// so embedded panes reflow natively edge-to-edge without letterboxing.
+    pub async fn set_viewport(
+        &self,
+        width: u32,
+        height: u32,
+        device_scale_factor: f64,
+    ) -> Result<(), BotBrowserError> {
+        let _guard = self.acquire_public_guard()?;
+        let w = width.clamp(240, 4096);
+        let h = height.clamp(200, 4096);
+        let dpr = if device_scale_factor.is_finite() {
+            device_scale_factor.clamp(1.0, 2.0)
+        } else {
+            1.0
+        };
+        self.transport
+            .send_command(
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": w,
+                    "height": h,
+                    "deviceScaleFactor": dpr,
+                    "mobile": false
+                }),
+            )
+            .await
+            .map(|_| ())
     }
 
     /// Best-effort desktop viewport, locale, Accept-Language, and anti-headless stealth setup.

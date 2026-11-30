@@ -5479,9 +5479,11 @@ impl Render for AppShell {
                         }
                         if this.bot_fusion.side_panel.new_tab_search_focused
                             || this.bot_fusion.side_panel.custom_tab_editor_focused
+                            || this.bot_fusion.side_panel.browser_address_focused
                         {
                             this.bot_fusion.side_panel.new_tab_search_focused = false;
                             this.bot_fusion.side_panel.custom_tab_editor_focused = false;
+                            this.bot_fusion.side_panel.browser_address_focused = false;
                             cx.stop_propagation();
                             cx.notify();
                             return;

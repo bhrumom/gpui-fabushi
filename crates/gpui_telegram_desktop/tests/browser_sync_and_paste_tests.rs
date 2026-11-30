@@ -526,6 +526,9 @@ fn dispatch_headless_target(target: &str) -> ! {
                         "test_browser_live_preview_bot_profile_sync_and_clipboard_paste_e2e" => {
                             body_browser_live_preview_bot_profile_sync_and_clipboard_paste_e2e(cx);
                         }
+                        "test_v2110_native_browser_side_panel_live_cef_inline_address_and_control_mode_e2e" => {
+                            body_v2110_native_browser_side_panel_live_cef_inline_address_and_control_mode_e2e(cx);
+                        }
                         other => panic!("unknown headless sync/paste test target: {other}"),
                     }
                 }));
@@ -810,3 +813,198 @@ fn body_browser_live_preview_bot_profile_sync_and_clipboard_paste_e2e(cx: &mut A
         let _ = std::fs::remove_file(p);
     }
 }
+
+// ============================================================================
+// 5. v2.1.10 Native Browser Side Panel & Full View UX Regression Tests
+// ============================================================================
+
+#[test]
+fn test_v2110_native_browser_compact_host_label_and_full_view_dock_defaults() {
+    use gpui_telegram_desktop::views::app_shell::shell_bot_fusion::{
+        browser_compact_host_label, FullViewBotDockMode, OpenBotRightSidePanelState,
+    };
+
+    assert_eq!(
+        browser_compact_host_label(
+            "https://github.com/bhrumom/fabushi-chrome-extension/releases/tag/v0.6.23"
+        ),
+        "github.com"
+    );
+    assert_eq!(
+        browser_compact_host_label("https://www.google.com/search?q=gpui"),
+        "google.com"
+    );
+    assert_eq!(
+        browser_compact_host_label("https://mp.weixin.qq.com/cgi-bin/home"),
+        "mp.weixin.qq.com"
+    );
+    assert_eq!(browser_compact_host_label("about:blank"), "");
+    assert_eq!(browser_compact_host_label("   "), "");
+
+    // Entering Full View from Browser pane collapses Bot dock to subtle bottom-right MinimizedIcon (图3)
+    let mut sp = OpenBotRightSidePanelState::default();
+    sp.open_pane(SidePanelPaneKind::Browser);
+    sp.enter_full_view();
+    assert!(sp.state.maximized);
+    assert_eq!(sp.full_view_bot_dock_mode, FullViewBotDockMode::MinimizedIcon);
+
+    // Entering Full View from New Tab still preserves ComposerBar for Muse alignment tests
+    let mut sp_new = OpenBotRightSidePanelState::default();
+    sp_new.open_new_tab_page();
+    sp_new.enter_full_view();
+    assert!(sp_new.state.maximized);
+    assert_eq!(sp_new.full_view_bot_dock_mode, FullViewBotDockMode::ComposerBar);
+}
+
+#[test]
+fn test_v2110_native_browser_side_panel_live_cef_inline_address_and_control_mode_e2e() {
+    run_headless_subprocess(
+        "test_v2110_native_browser_side_panel_live_cef_inline_address_and_control_mode_e2e",
+    );
+}
+
+fn body_v2110_native_browser_side_panel_live_cef_inline_address_and_control_mode_e2e(cx: &mut App) {
+    use bot_browser::engine::CefEngineBackend;
+    use bot_browser::BrowserControlMode;
+    use gpui_telegram_desktop::views::app_shell::shell_bot_fusion::FullViewBotDockMode;
+    use gpui_telegram_desktop::views::browser::BrowserEngineKind;
+
+    let mut cfg = ClientConfig::default();
+    cfg.server_url = "http://127.0.0.1:9".to_string();
+    let client = Arc::new(TelegramClient::new(cfg));
+    let _rt = client.runtime().enter();
+
+    let shell: Entity<AppShell> = cx.new(|cx| {
+        let mut s = AppShell::new_with_client(client.clone(), cx);
+        s.is_authenticated = true;
+        s
+    });
+
+    // 1. Opening Browser in Side Panel activates live native CEF surface immediately (图1)
+    shell.update(cx, |s, scx| {
+        s.open_unified_side_panel_pane(SidePanelPaneKind::Browser, scx);
+    });
+    {
+        let s = shell.read(cx);
+        assert_eq!(s.active_panel, ActiveWorkspacePanel::Chats);
+        assert!(s.is_side_panel_browser_visible());
+        let bw = s
+            .browser_workspace()
+            .expect("BrowserWorkspace must exist")
+            .read(cx);
+        assert!(
+            bw.is_side_panel_preview_active(),
+            "Side Panel Browser must activate live native preview immediately on open"
+        );
+        assert!(bw.is_cdp_surface_visible());
+        assert_eq!(bw.active_engine, BrowserEngineKind::CefEngine);
+        assert!(bw.cef_surface().is_some());
+    }
+
+    // 2. Inline address bar editing right inside Side Panel (focus, Escape blur, Enter navigate in-place)
+    shell.update(cx, |s, scx| {
+        s.focus_side_panel_browser_address("https://google.com", scx);
+        assert!(s.bot_fusion.side_panel.browser_address_focused);
+        assert_eq!(s.bot_fusion.side_panel.browser_url_draft, "https://google.com");
+        s.blur_side_panel_browser_address(scx);
+        assert!(!s.bot_fusion.side_panel.browser_address_focused);
+
+        s.focus_side_panel_browser_address("https://google.com", scx);
+        s.bot_fusion.side_panel.browser_url_draft =
+            "https://github.com/bhrumom/gpui-telegram".to_string();
+        s.submit_side_panel_browser_address(scx);
+    });
+    {
+        let s = shell.read(cx);
+        assert!(!s.bot_fusion.side_panel.browser_address_focused);
+        assert_eq!(
+            s.active_panel,
+            ActiveWorkspacePanel::Chats,
+            "inline Side Panel address submit must navigate in-place without leaving Chats"
+        );
+        let bw = s.browser_workspace().unwrap().read(cx);
+        assert_eq!(bw.current_url, "https://github.com/bhrumom/gpui-telegram");
+    }
+
+    // 3. Full View expand (图3): MinimizedIcon bottom-right dock, Bot switch pauses, tab return resumes
+    shell.update(cx, |s, scx| {
+        s.toggle_unified_side_panel_maximize(scx);
+    });
+    {
+        let s = shell.read(cx);
+        assert!(s.bot_fusion.side_panel.state.maximized);
+        assert_eq!(
+            s.bot_fusion.side_panel.full_view_bot_dock_mode,
+            FullViewBotDockMode::MinimizedIcon
+        );
+        assert!(s.browser_workspace().unwrap().read(cx).is_side_panel_preview_active());
+    }
+    shell.update(cx, |s, scx| {
+        s.switch_full_view_to_bot(scx);
+    });
+    assert!(!shell.read(cx).browser_workspace().unwrap().read(cx).is_side_panel_preview_active());
+    shell.update(cx, |s, scx| {
+        s.switch_full_view_to_tabs(scx);
+    });
+    assert!(
+        shell.read(cx).browser_workspace().unwrap().read(cx).is_side_panel_preview_active(),
+        "returning from Bot to Browser tab in Full View must re-activate live browser surface"
+    );
+
+    // 4. Shared CefEngineHost live bot session preserves CefEngine (zero downgrade to RustCdp)
+    //    AND control_mode() clears stale AiControlling once automation_session returns to Idle.
+    let (shared_host, bot_tab_id, session) = shell.update(cx, |s, _| {
+        let host = s.ensure_cef_host();
+        let tab_id = host.open_tab("https://github.com/bhrumom/gpui-telegram/releases", false, false);
+        let backend: Arc<dyn BrowserSessionBackend> =
+            Arc::new(CefEngineBackend::new(Arc::clone(&host), tab_id));
+        let sess = s
+            .bot_browser
+            .browser_registry
+            .register_active_backend("bot_shared_cef_session".to_string(), backend);
+        (host, tab_id, sess)
+    });
+    let png = make_test_png(48, 32, [0x20, 0x60, 0xCC, 0xFF]);
+    let backend_for_attach: Arc<dyn BrowserSessionBackend> =
+        Arc::new(CefEngineBackend::new(Arc::clone(&shared_host), bot_tab_id));
+
+    let bw_ent = shell.read(cx).browser_workspace().cloned().unwrap();
+    bw_ent.update(cx, |bw, wcx| {
+        bw.attach_live_bot_session(
+            "bot_shared_cef_session".to_string(),
+            backend_for_attach,
+            session.clone(),
+            Some("https://github.com/bhrumom/gpui-telegram/releases".to_string()),
+            Some("Releases · gpui-telegram".to_string()),
+            Some(png),
+            Some(BrowserControlMode::AiControlling {
+                active_step: 1,
+                status_text: "Checking release".to_string(),
+            }),
+            wcx,
+        );
+    });
+    {
+        let bw = bw_ent.read(cx);
+        assert_eq!(
+            bw.active_engine,
+            BrowserEngineKind::CefEngine,
+            "shared CefEngineHost bot session must stay on native CefEngine instead of downgrading to RustCdp"
+        );
+        let surf_tid = bw.cef_surface().expect("cef_surface").read(cx).tab_id();
+        assert_eq!(
+            surf_tid, bot_tab_id,
+            "cef_surface must bind directly to the live bot CEF tab ID"
+        );
+    }
+
+    // Stale AiControlling clears immediately once automation_session transitions to Idle
+    session.user_cancel_ai();
+    assert_eq!(session.control_mode(), BrowserControlMode::Idle);
+    assert_eq!(
+        bw_ent.read(cx).control_mode(),
+        BrowserControlMode::Idle,
+        "BrowserWorkspace::control_mode must not stay stuck in AiControlling after automation finishes"
+    );
+}
+

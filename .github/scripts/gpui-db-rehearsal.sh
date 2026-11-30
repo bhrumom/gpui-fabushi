@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Run only via deploy-backend.yml's explicit rehearsal-only path.
+# All writes happen on disposable copies. Never restore anything to the live host.
+set -euo pipefail
+umask 077
+
+if [[ "${1:-}" != --isolated ]]; then
+  [[ $EUID == 0 && $# == 4 ]]
+  backup=$1
+  stage=$2
+  old_version=$3
+  new_version=$4
+  [[ "$backup" =~ ^/opt/fabushi/gpui-rehearsal-backup\.[a-zA-Z0-9]{8}$ ]]
+  [[ "$stage" =~ ^/tmp/gpui-release\.[a-zA-Z0-9]{8}$ ]]
+  [[ "$old_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$new_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+  [[ "$(stat -c '%a:%u:%g' "$backup")" == 700:0:0 && ! -L "$backup" ]]
+  # Start a separate network, mount and PID namespace; a setup error is fatal.
+  exec timeout --signal=TERM --kill-after=10s 300s unshare \
+    --mount --net --pid --fork --kill-child --mount-proc \
+    /bin/bash "$0" --isolated "$backup" "$stage" "$old_version" "$new_version"
+fi
+
+[[ $EUID == 0 && $# == 5 ]]
+backup=$2
+stage=$3
+old_version=$4
+new_version=$5
+mount --make-rprivate /
+ip link set lo up
+[[ "$(ip -o link show | wc -l)" -eq 1 ]]
+mount -t tmpfs -o nosuid,nodev,size=512M,mode=0711 tmpfs /dev/shm
+work=/dev/shm/gpui-rollback-check
+mkdir -m 0711 "$work"
+for side in candidate restored; do
+  dst="$work/$side"
+  mkdir -m 0700 "$dst"
+  cp -a -- "$backup/sqlite" "$dst/data"
+  mkdir -m 0700 "$dst/home" "$dst/bin"
+  src="$stage"
+  if [[ "$side" == restored ]]; then src="$backup/binaries"; fi
+  for bin in gpui_telegram_server fabushi_miniapp_server; do
+    [[ -f "$src/$bin" && ! -L "$src/$bin" ]]
+    install -m 0700 -- "$src/$bin" "$dst/bin/$bin"
+  done
+  [[ -s "$dst/data/gpui_telegram.db" && -s "$dst/data/fabushi_miniapp.db" ]]
+  chown -R nobody:nogroup "$dst"
+done
+# The application probes absolute .env fallbacks. Hide those paths and shared
+# sockets/temp dirs before either binary may run.
+for target in /opt/fabushi /opt/dacheng-ai /home /root /run /tmp /var/tmp; do
+  if [[ -d "$target" ]]; then
+    [[ ! -L "$target" ]]
+    mount -t tmpfs -o nosuid,nodev,noexec,size=16M,mode=1777 tmpfs "$target"
+  fi
+done
+
+run_pair() {
+  local side=$1 version=$2 want_pk=$3
+  local dir="$work/$side" backend miniapp status got_pk
+  cd "$dir"
+  local -a identity=(setpriv --no-new-privs --reuid=nobody --regid=nogroup --clear-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all)
+  local -a clean=(env -i PATH=/usr/bin:/bin HOME="$dir/home" TMPDIR=/tmp GPUI_OFFLINE_TEST=1 HERMES_ENABLE_PUBLIC_CLOUD_FALLBACK=0)
+  "${identity[@]}" "${clean[@]}" PORT=18080 "DATABASE_URL=sqlite://$dir/data/gpui_telegram.db" \
+    "MEDIA_STORAGE_PATH=$dir/media" "$dir/bin/gpui_telegram_server" >"$dir/backend.log" 2>&1 &
+  backend=$!
+  "${identity[@]}" "${clean[@]}" "$dir/bin/fabushi_miniapp_server" \
+    --listen 127.0.0.1:18090 --db-path "$dir/data/fabushi_miniapp.db" >"$dir/miniapp.log" 2>&1 &
+  miniapp=$!
+  ready=false
+  for _ in $(seq 1 35); do
+    kill -0 "$backend" "$miniapp" || { echo "$side process did not start"; return 1; }
+    if curl -fsS --max-time 2 http://127.0.0.1:18080/health >/dev/null 2>&1 &&
+       curl -fsS --max-time 2 http://127.0.0.1:18090/health >/dev/null 2>&1; then
+      ready=true
+      break
+    fi
+    sleep 1
+  done
+  [[ "$ready" == true ]]
+  status="$(curl -fsS --max-time 3 http://127.0.0.1:18080/api/v1/status)"
+  jq -e --arg v "$version" '.status=="healthy" and .version==$v' <<<"$status" >/dev/null
+  kill -TERM "$miniapp" "$backend"
+  wait "$miniapp" || [[ $? == 143 ]]
+  wait "$backend"
+  for db in gpui_telegram.db fabushi_miniapp.db; do
+    [[ "$(sqlite3 -readonly "$dir/data/$db" 'PRAGMA quick_check;')" == ok ]]
+  done
+  got_pk="$(sqlite3 -readonly "$dir/data/gpui_telegram.db" "select group_concat(name, ',') from (select name from pragma_table_info('mcp_servers_db') where pk > 0 order by pk);")"
+  [[ "$got_pk" == "$want_pk" ]]
+  echo "Isolated $side version $version passed health and SQLite checks"
+}
+
+# The restored binaries must use a separate baseline copy, never the migrated DB.
+run_pair candidate "$new_version" owner_user_id,server_id
+run_pair restored "$old_version" server_id
+echo 'Isolated forward migration and old-version restore rehearsal passed; live services were not touched'

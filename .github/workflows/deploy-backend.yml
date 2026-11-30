@@ -38,6 +38,10 @@ on:
         required: false
         default: true
         type: boolean
+      rehearsal_backup:
+        description: "Optional private VM snapshot for no-restart first-upgrade rollback rehearsal"
+        required: false
+        type: string
       verify_live_routes:
         description: "Run live post-deploy verification against Cloud VM & https://connect.ombhrum.com"
         required: false
@@ -72,6 +76,7 @@ jobs:
           persist-credentials: false
       - name: Parse workflow and check embedded Bash syntax
         run: |
+          bash -n .github/scripts/gpui-db-rehearsal.sh
           ruby -ryaml -ropen3 <<'RUBY'
           workflow = YAML.safe_load_file(".github/workflows/deploy-backend.yml", aliases: false)
           steps = workflow.fetch("jobs").fetch("build-and-deploy-backend").fetch("steps")
@@ -282,6 +287,7 @@ jobs:
           VM_HOST_KEY: ${{ vars.GPUI_BACKEND_VM_HOST_KEY }}
           PREFLIGHT_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.preflight_only }}
           VERIFY_LIVE: ${{ github.event_name != 'workflow_dispatch' || inputs.verify_live_routes }}
+          REHEARSAL_BACKUP: ${{ github.event_name == 'workflow_dispatch' && inputs.rehearsal_backup || '' }}
           FABUSHI_GITHUB_CLIENT_SECRET: ${{ secrets.FABUSHI_GITHUB_CLIENT_SECRET }}
         run: |
           set -euo pipefail
@@ -306,8 +312,31 @@ jobs:
           gce_flags=(--project="$VM_PROJECT" --zone="$VM_ZONE" --quiet
             --ssh-key-file="$ssh_dir/key" --ssh-key-expire-after=10m --strict-host-key-checking=yes)
           dest="ubuntu@$VM_NAME"
+          if [ -n "$REHEARSAL_BACKUP" ]; then
+            if [ "$PREFLIGHT_ONLY" != true ] ||
+               [[ ! "$REHEARSAL_BACKUP" =~ ^/opt/fabushi/gpui-rehearsal-backup\.[A-Za-z0-9]{8}$ ]]; then
+              echo "::error::A valid rehearsal backup requires preflight_only=true."
+              exit 1
+            fi
+          fi
           if [ "$PREFLIGHT_ONLY" = true ]; then
             gcloud compute ssh "$dest" "${gce_flags[@]}" --command 'sudo -n true && systemctl is-active gpui-telegram-server && curl -fsS http://127.0.0.1:8080/health >/dev/null'
+            if [ -n "$REHEARSAL_BACKUP" ]; then
+              stage="$(gcloud compute ssh "$dest" "${gce_flags[@]}" --command 'mktemp -d /tmp/gpui-release.XXXXXXXX')"
+              [[ "$stage" =~ ^/tmp/gpui-release\.[A-Za-z0-9]{8}$ ]]
+              cleanup_rehearsal() {
+                gcloud compute ssh "$dest" "${gce_flags[@]}" --command "rm -rf -- '$stage'" >/dev/null || true
+                rm -rf -- "$ssh_dir"
+              }
+              trap cleanup_rehearsal EXIT
+              gcloud compute scp "${gce_flags[@]}" target/release/gpui_telegram_server \
+                target/release/fabushi_miniapp_server .github/scripts/gpui-db-rehearsal.sh "$dest:$stage/"
+              [[ "$expected_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+              gcloud compute ssh "$dest" "${gce_flags[@]}" --command \
+                "sudo -n /bin/bash '$stage/gpui-db-rehearsal.sh' '$REHEARSAL_BACKUP' '$stage' 1.6.4 '$expected_version'"
+              gcloud compute ssh "$dest" "${gce_flags[@]}" --command "rm -rf -- '$stage'"
+              trap 'rm -rf -- "$ssh_dir"' EXIT
+            fi
             echo "Scoped VM preflight passed; services were not restarted"
             exit 0
           fi

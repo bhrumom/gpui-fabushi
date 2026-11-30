@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.1.11",
+    "date": "2026-11-30",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.11",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复弹出浏览器/安全助手本地卡片或系统提示（`sender_id = 0`）后，1 对 1 机器人单聊与私聊被误判为群聊的问题：顶部浮动头像不再退化为 `#` 频道图标，消息气泡左侧不再残留多余头像与发件人标签。",
+            "修复本地辅助卡片出现后，后续消息自增 ID 误落入本地保留 ID 段（`BOT_ASSIST_LOCAL_MSG_ID_BASE`）的边界问题，并防止群聊内点击合成发件人名称错误发起私聊。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "全面对齐 OpenBot 对话内浏览器交互设计：普通网页导航（`needs_takeover = false`）不再在聊天流中插入冗余的「浏览器助手」静态截图大卡片，改为静默同步右侧实时浏览器（开启自动展开时直接打开侧边栏；未打开时在输入框上方展示可隐藏的轻量 `ConversationBrowserTabNotice` 提示条，如“{助手} 在浏览器中打开了 {页面}。”并提供「打开页面 / 隐藏」操作）。",
+            "将需要人工接管（扫码、登录、验证、授权）时的对话流卡片升级为 OpenBot 原生无边框 `BrowserTakeoverCard`（`UiBlockCard` 风格）：移除旧版「浏览器助手」伪发件人身份，展示域名标题（`请在 {host} 上完成该步骤`）、预览标题栏、16:10 可点击实时截屏，并提供「取消 / 打开 / 我已完成」三项直接控制动作，与右侧浏览器接管状态双向同步。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed 1:1 bot and direct chats flipping into group-chat mode whenever a local assist card or service notice (`sender_id = 0`) was inserted, which previously replaced the top floating bot avatar with the `#` channel placeholder and added group avatars and sender headers beside every bubble.",
+            "Prevented local synthetic message IDs from colliding with `BOT_ASSIST_LOCAL_MSG_ID_BASE` during subsequent message allocation and guarded synthetic group sender labels (`sender_id = 0`) against triggering DM opens."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Aligned in-conversation browser UX 1:1 with OpenBot: routine agent page navigation (`needs_takeover = false`) no longer inserts a redundant static-screenshot 'Browser Assistant' card into the chat stream, instead syncing the right-side live browser directly (auto-opening when enabled, or surfacing a compact dismissible `ConversationBrowserTabNotice` above the composer with 'Open page' and 'Hide' actions when closed).",
+            "Upgraded human-takeover prompts (sign-in, QR scan, 2FA, captcha, consent) to OpenBot's frameless `BrowserTakeoverCard` (`UiBlockCard` layout) with host-scoped titles (`Complete the step on {host}`), preview caption bar, clickable 16:10 live viewport preview, and direct `Cancel` / `Open` / `I’m done` actions synchronized bidirectionally with the side-panel browser."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.10",
     "date": "2026-11-30",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.10",

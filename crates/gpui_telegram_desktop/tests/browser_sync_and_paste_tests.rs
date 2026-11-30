@@ -613,12 +613,68 @@ fn body_browser_live_preview_bot_profile_sync_and_clipboard_paste_e2e(cx: &mut A
         s
     });
 
-    // Select active chat 88 so chat stream receives inline BrowserLivePreview card
+    // Select active 1-on-1 bot chat 88 with an existing incoming bot message so chat stream
+    // receives inline BrowserLivePreview card without flipping into group-chat mode.
     shell.update(cx, |s, scx| {
         s.stage.update(scx, |st, _| {
-            st.active_chat_id = Some(88);
+            st.set_chat(88, "Bot 88", "online", "B8", 0xEF4444);
+            st.is_bot_chat = true;
+            st.is_group_chat = false;
+            st.add_incoming_message(8800, "准备打开内置浏览器…");
         });
     });
+
+    // 0. OpenBot alignment: routine page navigation (`needs_takeover: false`) MUST NOT spam a
+    //    `BrowserLivePreview` chat card into the transcript; instead it syncs BrowserWorkspace
+    //    (auto-opening the right side panel if `auto_open_agent_pages` is on, or surfacing as an
+    //    unseen tab for `ConversationBrowserTabNotice` when closed).
+    let routine_png = make_test_png(64, 40, [0x22, 0x66, 0xEE, 0xFF]);
+    let routine_sid = "chat_88_routine_browse".to_string();
+    let routine_backend: Arc<dyn BrowserSessionBackend> = Arc::new(LiveSyncMockBackend::new(
+        "https://www.baidu.com/",
+        "百度一下，你就知道",
+        routine_png.clone(),
+    ));
+    let _routine_sess = shell
+        .read(cx)
+        .bot_browser
+        .browser_registry
+        .register_active_backend(routine_sid.clone(), routine_backend);
+
+    shell.update(cx, |s, scx| {
+        s.preferences.browser.auto_open_agent_pages = false;
+        s.apply_browser_automation_event(
+            BrowserAutomationEvent::FrameUpdated {
+                session_id: routine_sid.clone(),
+                url: "https://www.baidu.com/".to_string(),
+                title: "百度一下，你就知道".to_string(),
+                png_bytes: routine_png.clone(),
+                status_label: "运行中 · 已打开页面".to_string(),
+                needs_takeover: false,
+                takeover_reason: None,
+            },
+            scx,
+        );
+    });
+    {
+        let s = shell.read(cx);
+        let stage = s.stage.read(cx);
+        assert!(
+            !stage.messages.iter().any(|m| matches!(
+                &m.content,
+                MessageContent::LocalBotAssistCard(card)
+                    if matches!(card.payload, AssistCardPayload::BrowserLivePreview { .. })
+            )),
+            "OpenBot alignment: routine browser navigation (needs_takeover=false) must NOT insert a chat-stream BrowserLivePreview card"
+        );
+        assert!(!stage.is_effective_group_chat());
+        assert!(!stage.has_pending_browser_takeover());
+        let bw = s.browser_workspace().unwrap().read(cx);
+        assert!(
+            bw.session.unseen_tabs().iter().any(|t| t.id == routine_sid),
+            "when browser side panel is closed, routine bot tab must be tracked in unseen_tabs() for ConversationBrowserTabNotice"
+        );
+    }
 
     let live_png = make_test_png(64, 40, [0x14, 0xA8, 0x58, 0xFF]);
     let session_id = "chat_88_mp_login".to_string();
@@ -628,7 +684,7 @@ fn body_browser_live_preview_bot_profile_sync_and_clipboard_paste_e2e(cx: &mut A
         live_png.clone(),
     ));
 
-    // 1. Register live bot browser session and emit FrameUpdated + TakeoverRequested
+    // 1. Register live bot browser session and emit takeover FrameUpdated + TakeoverRequested
     let _session = shell
         .read(cx)
         .bot_browser
@@ -636,6 +692,7 @@ fn body_browser_live_preview_bot_profile_sync_and_clipboard_paste_e2e(cx: &mut A
         .register_active_backend(session_id.clone(), mock_backend);
 
     shell.update(cx, |s, scx| {
+        s.preferences.browser.auto_open_agent_pages = true;
         s.apply_browser_automation_event(
             BrowserAutomationEvent::FrameUpdated {
                 session_id: session_id.clone(),
@@ -658,9 +715,26 @@ fn body_browser_live_preview_bot_profile_sync_and_clipboard_paste_e2e(cx: &mut A
         );
     });
 
-    // Verify Chat stream received Image-3 inline BrowserLivePreview card (preserving PNG bytes!)
+    // Verify Chat stream received OpenBot inline BrowserTakeoverCard (preserving PNG bytes!)
+    // and did NOT misclassify the 1-on-1 bot DM as a group chat (which would replace the top
+    // bot avatar with `#` and render group avatars/names next to every bubble).
     {
-        let stage = shell.read(cx).stage.read(cx);
+        let s = shell.read(cx);
+        let stage = s.stage.read(cx);
+        assert!(
+            !stage.is_effective_group_chat(),
+            "BrowserLivePreview card (sender_id=0) must not flip a 1-on-1 bot chat into group mode"
+        );
+        assert!(
+            stage.has_pending_browser_takeover(),
+            "active takeover card must set has_pending_browser_takeover() so tab notice is suppressed"
+        );
+        if let Some(snap) = s.capture_profile_avatar_snapshot(cx) {
+            assert!(
+                !snap.is_group && snap.is_bot,
+                "header/profile avatar snapshot must preserve bot DM identity instead of group `#`"
+            );
+        }
         let has_live_card = stage.messages.iter().any(|m| {
             matches!(
                 &m.content,
@@ -671,6 +745,7 @@ fn body_browser_live_preview_bot_profile_sync_and_clipboard_paste_e2e(cx: &mut A
                             session_id: sid,
                             status_label,
                             png_bytes,
+                            status: AssistCardStatus::AwaitingUser,
                             ..
                         } if sid == &session_id
                             && status_label == "等待中 · 须采取行动"
@@ -680,7 +755,7 @@ fn body_browser_live_preview_bot_profile_sync_and_clipboard_paste_e2e(cx: &mut A
         });
         assert!(
             has_live_card,
-            "chat transcript must contain inline BrowserLivePreview card with preserved live PNG bytes"
+            "chat transcript must contain inline BrowserTakeoverCard with preserved live PNG bytes"
         );
     }
 
@@ -712,11 +787,12 @@ fn body_browser_live_preview_bot_profile_sync_and_clipboard_paste_e2e(cx: &mut A
         assert!(!synced.tabs.is_empty());
     }
 
-    // 2. Clicking chat card `打开预览` opens Right Side Panel in live interactive preview mode
+    // 2. Clicking chat card `打开` (`OpenBrowserPreview`) opens Right Side Panel in live interactive preview mode
+    let takeover_card_id = format!("browser_live_{session_id}");
     shell.update(cx, |s, scx| {
         s.handle_bot_assist_card_action(
             BotAssistCardAction::OpenBrowserPreview {
-                card_id: format!("browser_live_{session_id}"),
+                card_id: takeover_card_id.clone(),
                 session_id: session_id.clone(),
                 target_url: "https://mp.weixin.qq.com/".to_string(),
             },
@@ -738,6 +814,56 @@ fn body_browser_live_preview_bot_profile_sync_and_clipboard_paste_e2e(cx: &mut A
         assert!(
             bw.is_cdp_surface_visible(),
             "interactive CdpViewportSurface must be active while Side Panel preview is open"
+        );
+    }
+
+    // 2b. Clicking OpenBot `我已完成` (`CompleteBrowserTakeover`) resolves the takeover card cleanly
+    shell.update(cx, |s, scx| {
+        s.handle_bot_assist_card_action(
+            BotAssistCardAction::CompleteBrowserTakeover {
+                card_id: takeover_card_id.clone(),
+                session_id: session_id.clone(),
+            },
+            scx,
+        );
+    });
+    {
+        let stage = shell.read(cx).stage.read(cx);
+        assert!(
+            !stage.has_pending_browser_takeover(),
+            "CompleteBrowserTakeover must resolve pending takeover state"
+        );
+        assert_eq!(
+            stage.find_bot_assist_card(&takeover_card_id).map(|c| c.status()),
+            Some(AssistCardStatus::Completed)
+        );
+    }
+
+    // 2c. Clicking OpenBot `取消` (`CancelBrowserTakeover`) on a subsequent takeover resolves it to Cancelled
+    let cancel_sid = "chat_88_cancel_test".to_string();
+    let cancel_card_id = format!("browser_live_{cancel_sid}");
+    shell.update(cx, |s, scx| {
+        s.apply_browser_automation_event(
+            BrowserAutomationEvent::TakeoverRequested {
+                session_id: cancel_sid.clone(),
+                reason: "请完成验证".to_string(),
+                paused_at_step: 2,
+            },
+            scx,
+        );
+        s.handle_bot_assist_card_action(
+            BotAssistCardAction::CancelBrowserTakeover {
+                card_id: cancel_card_id.clone(),
+                session_id: cancel_sid.clone(),
+            },
+            scx,
+        );
+    });
+    {
+        let stage = shell.read(cx).stage.read(cx);
+        assert_eq!(
+            stage.find_bot_assist_card(&cancel_card_id).map(|c| c.status()),
+            Some(AssistCardStatus::Cancelled)
         );
     }
 

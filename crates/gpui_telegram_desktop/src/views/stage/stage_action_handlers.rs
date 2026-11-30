@@ -1222,7 +1222,9 @@ impl ConversationStage {
                     | BotAssistCardAction::ApproveReuse { .. }
                     | BotAssistCardAction::CancelCard { .. }
                     | BotAssistCardAction::SubmitCaptchaClicks { .. }
-                    | BotAssistCardAction::OpenBrowserPreview { .. } => {
+                    | BotAssistCardAction::OpenBrowserPreview { .. }
+                    | BotAssistCardAction::CompleteBrowserTakeover { .. }
+                    | BotAssistCardAction::CancelBrowserTakeover { .. } => {
                         self.pending_bot_assist_action = Some(ba);
                     }
                 },

@@ -536,7 +536,8 @@ pub fn render_stage_top_bar_with_group<V: 'static>(
             avatar_url,
             active_fabushi_bot,
             is_bot_chat,
-            is_group_chat: is_group_chat || is_group_sub,
+            is_group_chat: is_group_chat
+                || (is_group_sub && !is_bot_chat && active_fabushi_bot.is_none()),
             group_member_tiles,
             group_member_briefs: &[],
             bot_activity_state,

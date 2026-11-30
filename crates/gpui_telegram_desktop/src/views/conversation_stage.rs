@@ -259,7 +259,7 @@ impl RowHeightCache {
                         }
                         _ => 112.0,
                     },
-                    AssistCardPayload::BrowserLivePreview { .. } => 316.0,
+                    AssistCardPayload::BrowserLivePreview { .. } => 352.0,
                 };
                 h + margin
             }
@@ -2025,14 +2025,26 @@ impl ConversationStage {
     }
 
     pub fn is_effective_group_chat(&self) -> bool {
-        self.is_group_chat
-            || self.chat_subtitle.contains("member")
+        if self.is_group_chat {
+            return true;
+        }
+        if self.is_bot_chat || self.active_fabushi_bot.is_some() || self.is_saved_messages {
+            return false;
+        }
+        self.chat_subtitle.contains("member")
             || self.chat_subtitle.contains("subscriber")
             || self.chat_subtitle == "group"
             || self
                 .messages
                 .iter()
-                .filter(|m| m.direction == MessageDirection::Incoming)
+                .filter(|m| {
+                    m.direction == MessageDirection::Incoming
+                        && m.sender_id > 0
+                        && !matches!(
+                            m.content,
+                            MessageContent::Service { .. } | MessageContent::LocalBotAssistCard(_)
+                        )
+                })
                 .map(|m| m.sender_id)
                 .collect::<HashSet<_>>()
                 .len()
@@ -2900,6 +2912,14 @@ impl ConversationStage {
                     click_drafts: &self.bot_assist_click_drafts,
                     active_field: self.active_bot_card_field.as_ref(),
                     ime_preedit: self.bot_assist_ime_preedit.as_deref(),
+                    agent_name: self
+                        .active_fabushi_bot
+                        .as_ref()
+                        .map(|b| b.display_name.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            (!self.chat_title.trim().is_empty()).then_some(self.chat_title.as_str())
+                        }),
                 }),
                 OpenBotBubbleExtra {
                     is_group_chat,
@@ -3171,11 +3191,7 @@ impl Render for ConversationStage {
         };
 
         let highlight_paint = self.highlight_manager.paint_state(stage_now_ms());
-        let is_group_chat = self.is_group_chat
-            || self.chat_subtitle.contains("member")
-            || self.chat_subtitle.contains("subscriber")
-            || self.chat_subtitle == "group"
-            || self.messages.iter().filter(|m| m.direction == MessageDirection::Incoming).map(|m| m.sender_id).collect::<HashSet<_>>().len() > 1;
+        let is_group_chat = self.is_effective_group_chat();
         let can_block_peer = !is_group_chat && !self.is_saved_messages;
         let is_apple = self.palette.is_apple_style();
         let stage_w = self.effective_stage_width();
@@ -4386,5 +4402,106 @@ mod tests {
 
         assert_eq!(stage.messages.len(), 1);
         assert_eq!(stage.messages[0].delivery_status, DeliveryStatus::Read);
+    }
+
+    #[std::prelude::v1::test]
+    fn test_browser_assist_card_and_service_notices_do_not_flip_dm_to_group_chat() {
+        // 1. 1-on-1 bot chat: incoming bot messages + BrowserLivePreview (`浏览器助手`, sender_id=0)
+        //    + Service notice (`sender_id=0`) must NEVER flip `is_effective_group_chat()` to true.
+        let mut bot_stage = ConversationStage::new();
+        bot_stage.set_chat(11, "11", "online", "11", 0xEF4444);
+        bot_stage.is_bot_chat = true;
+        bot_stage.is_group_chat = false;
+        bot_stage.add_incoming_message(5001, "如果现在还卡，下一步可以看看哪些应用占用内存最多。");
+        assert!(!bot_stage.is_effective_group_chat());
+
+        bot_stage.upsert_bot_assist_card(
+            11,
+            BOT_ASSIST_LOCAL_MSG_ID_BASE + 1,
+            bot_browser::AssistCardPayload::BrowserLivePreview {
+                card_id: "browser_live_chat_11".to_string(),
+                task_id: "chat_11".to_string(),
+                session_id: "chat_11".to_string(),
+                chat_id: Some(11),
+                origin: "https://www.baidu.com".to_string(),
+                target_url: "https://www.baidu.com/".to_string(),
+                page_title: "百度一下，你就知道".to_string(),
+                status_label: "运行中 · 已打开页面".to_string(),
+                reason: None,
+                png_bytes: vec![],
+                status: bot_browser::AssistCardStatus::ApprovedAndFilling,
+                status_note: None,
+                created_at_ms: 1_700_000_000_000,
+            },
+            "14:09".to_string(),
+        );
+        bot_stage.add_incoming_message(5001, "已打开内置浏览器，当前页面是百度首页。");
+        assert!(
+            !bot_stage.is_effective_group_chat(),
+            "1-on-1 bot chat must stay non-group after BrowserLivePreview card is inserted"
+        );
+
+        // 2. 1-on-1 human DM (is_bot_chat = false, is_group_chat = false):
+        //    synthetic sender_id=0 local assist card or Service notice must not flip to group chat.
+        let mut dm_stage = ConversationStage::new();
+        dm_stage.set_chat(22, "Alice", "online", "AL", 0x2AABEE);
+        dm_stage.is_bot_chat = false;
+        dm_stage.is_group_chat = false;
+        dm_stage.add_incoming_message(7001, "Hi!");
+        dm_stage.add_message(MessageItemModel {
+            id: 0x7FFF_0000_0000_0001,
+            sender_id: 0,
+            sender_name: "Alice".to_string(),
+            avatar_initials: String::new(),
+            avatar_color: 0,
+            direction: MessageDirection::Incoming,
+            timestamp: String::new(),
+            delivery_status: DeliveryStatus::Read,
+            reply_to: None,
+            reactions: Vec::new(),
+            content: MessageContent::Service {
+                text: "Alice pinned a message".to_string(),
+                service_type: ServiceType::PinnedMessage,
+            },
+            bot_keyboard: None,
+            is_pinned: false,
+        });
+        dm_stage.upsert_bot_assist_card(
+            22,
+            BOT_ASSIST_LOCAL_MSG_ID_BASE + 2,
+            bot_browser::AssistCardPayload::BrowserLivePreview {
+                card_id: "browser_live_chat_22".to_string(),
+                task_id: "chat_22".to_string(),
+                session_id: "chat_22".to_string(),
+                chat_id: Some(22),
+                origin: "https://example.com".to_string(),
+                target_url: "https://example.com/".to_string(),
+                page_title: "Example".to_string(),
+                status_label: "运行中 · 已打开页面".to_string(),
+                reason: None,
+                png_bytes: vec![],
+                status: bot_browser::AssistCardStatus::ApprovedAndFilling,
+                status_note: None,
+                created_at_ms: 1_700_000_000_000,
+            },
+            "14:10".to_string(),
+        );
+        assert!(
+            !dm_stage.is_effective_group_chat(),
+            "1-on-1 DM must stay non-group after Service or local assist card with sender_id=0"
+        );
+
+        // 3. Multi-sender legacy/demo group chat with >=2 real incoming senders still detects group.
+        dm_stage.add_incoming_message(7002, "Hello from Bob!");
+        assert!(
+            dm_stage.is_effective_group_chat(),
+            "Multiple real incoming senders (sender_id > 0) should still resolve as group chat"
+        );
+
+        // 4. Explicit group chat flag always takes precedence.
+        let mut group_stage = ConversationStage::new();
+        group_stage.set_chat(33, "Team Room", "3 members", "TR", 0x3B82F6);
+        group_stage.is_group_chat = true;
+        assert!(group_stage.is_effective_group_chat());
     }
 }

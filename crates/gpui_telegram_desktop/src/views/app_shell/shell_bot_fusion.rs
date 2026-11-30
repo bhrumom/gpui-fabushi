@@ -3164,38 +3164,68 @@ impl AppShell {
                 sections.push(stopped_el);
             }
 
-            // 5b. OpenBot ConversationBrowserTabNotice (unseen browser tabs when Browser pane & FullView are closed)
+            // 5b. OpenBot ConversationBrowserTabNotice (unseen browser tabs when Browser pane & FullView are closed,
+            //     and suppressed whenever an active BrowserTakeoverCard is already pending — matching OpenBot `browser-store.ts`).
             let browser_side_pane_visible = self.is_unified_side_panel_open()
                 && (self.bot_fusion.side_panel.active_top_tab == Some(SidePanelPaneKind::Browser)
                     || self.bot_fusion.side_panel.split_bottom_pane
                         == Some(SidePanelPaneKind::Browser));
-            if self.active_panel != ActiveWorkspacePanel::Browser && !browser_side_pane_visible {
+            let has_pending_takeover = self.stage.read(cx).has_pending_browser_takeover();
+            if self.active_panel != ActiveWorkspacePanel::Browser
+                && !browser_side_pane_visible
+                && !has_pending_takeover
+            {
                 if let Some(ref bw) = self.browser_workspace {
+                    let stage_actor = {
+                        let st = self.stage.read(cx);
+                        st.active_fabushi_bot
+                            .as_ref()
+                            .map(|b| b.display_name.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                (st.is_bot_chat && !st.chat_title.trim().is_empty())
+                                    .then(|| st.chat_title.trim().to_string())
+                            })
+                    };
                     let unseen_info = {
                         let r = bw.read(cx);
                         let unseen = r.session.unseen_tabs();
-                        unseen.first().map(|first| {
+                        unseen.last().map(|newest| {
+                            let actor = stage_actor
+                                .clone()
+                                .or_else(|| {
+                                    let n = r.dock.active_agent.name.trim();
+                                    (!n.is_empty()).then(|| n.to_string())
+                                })
+                                .unwrap_or_else(|| {
+                                    if is_zh { "助手" } else { "Assistant" }.to_string()
+                                });
                             (
-                                first.id.clone(),
-                                first.preview_title(is_zh),
+                                newest.id.clone(),
+                                newest.url.clone(),
+                                newest.preview_title(is_zh),
                                 unseen.len(),
-                                r.dock.active_agent.name.clone(),
+                                actor,
                             )
                         })
                     };
-                    if let Some((first_id, first_title, unseen_count, agent_name)) = unseen_info {
+                    if let Some((newest_id, newest_url, newest_title, unseen_count, agent_name)) =
+                        unseen_info
+                    {
+                        // Exact OpenBot i18n copy (`packages/i18n/src/messages/{zh,en}/composer.ts`)
                         let notice_text = if unseen_count == 1 {
                             if is_zh {
-                                format!("{agent_name} 打开了 {first_title}")
+                                format!("{agent_name} 在浏览器中打开了 {newest_title}。")
                             } else {
-                                format!("{agent_name} opened {first_title}")
+                                format!("{agent_name} opened {newest_title} in the browser.")
                             }
                         } else if is_zh {
-                            format!("{agent_name} 打开了 {unseen_count} 个浏览器标签页")
+                            format!("{agent_name} 在浏览器中打开了 {unseen_count} 个页面。")
                         } else {
-                            format!("{agent_name} opened {unseen_count} browser tabs")
+                            format!("{agent_name} opened {unseen_count} pages in the browser.")
                         };
-                        let open_tid = first_id.clone();
+                        let open_tid = newest_id.clone();
+                        let open_url = newest_url.clone();
                         sections.push(
                             div()
                                 .id("composer-stack-browser-unseen-notice")
@@ -3251,13 +3281,22 @@ impl AppShell {
                                                     MouseButton::Left,
                                                     cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
-                                                        this.open_browser_full_view_for_tab(
+                                                        if let Some(ref bw) = this.browser_workspace
+                                                        {
+                                                            bw.update(cx, |w, _| {
+                                                                w.session.mark_all_tabs_noticed();
+                                                            });
+                                                        }
+                                                        let url_opt = (!open_url.trim().is_empty())
+                                                            .then_some(open_url.as_str());
+                                                        this.open_browser_live_preview_in_side_panel(
                                                             Some(&open_tid),
+                                                            url_opt,
                                                             cx,
                                                         );
                                                     }),
                                                 )
-                                                .child(if is_zh { "打开" } else { "Open" }),
+                                                .child(if is_zh { "打开页面" } else { "Open page" }),
                                         )
                                         .child(
                                             div()

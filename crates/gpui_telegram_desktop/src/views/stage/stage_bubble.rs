@@ -645,6 +645,7 @@ pub struct BotAssistRenderContext<'a> {
     pub click_drafts: &'a HashMap<String, BotAssistClickDraft>,
     pub active_field: Option<&'a (String, BotAssistLoginField)>,
     pub ime_preedit: Option<&'a str>,
+    pub agent_name: Option<&'a str>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -974,7 +975,13 @@ pub fn render_message_row_openbot<V: 'static>(
     };
 
     let is_local_bot_card = matches!(msg.content, MessageContent::LocalBotAssistCard(_));
+    let is_browser_takeover_card = matches!(
+        &msg.content,
+        MessageContent::LocalBotAssistCard(c)
+            if matches!(c.payload, bot_browser::AssistCardPayload::BrowserLivePreview { .. })
+    );
     let is_agent_plan_card = matches!(msg.content, MessageContent::AgentPlanCard(_));
+    let is_frameless_ui_card = is_agent_plan_card || is_browser_takeover_card;
     let structured_error = if is_apple && !is_outgoing {
         match &msg.content {
             MessageContent::Text { text, .. } => extract_structured_error_payload(text),
@@ -1095,6 +1102,8 @@ pub fn render_message_row_openbot<V: 'static>(
     };
     let definite_w = if structured_error.is_some() {
         Some(eff_max_w.min(640.0).max(320.0))
+    } else if is_browser_takeover_card {
+        Some(eff_max_w.min(540.0).max(300.0))
     } else if is_agent_plan_card {
         Some(eff_max_w.min(480.0).max(280.0))
     } else {
@@ -1129,14 +1138,14 @@ pub fn render_message_row_openbot<V: 'static>(
             el.min_w(px(eff_min_w)).max_w(px(eff_max_w))
         })
         .when(
-            is_apple_media_no_caption || structured_error.is_some() || is_agent_plan_card,
+            is_apple_media_no_caption || structured_error.is_some() || is_frameless_ui_card,
             |el| el.px(px(0.0)).py(px(0.0)),
         )
         .when(is_apple_fullbleed_media && !is_apple_media_no_caption, |el| {
             el.px(px(0.0)).pt(px(0.0)).pb(px(palette.scaled_px(8.0)))
         })
         .when(
-            !is_apple_fullbleed_media && structured_error.is_none() && !is_agent_plan_card,
+            !is_apple_fullbleed_media && structured_error.is_none() && !is_frameless_ui_card,
             |el| {
                 el.px(px(if is_apple { 12.0 } else { palette.scaled_px(11.0) }))
                     .py(px(if is_apple { 8.0 } else { palette.scaled_px(7.0) }))
@@ -1147,7 +1156,7 @@ pub fn render_message_row_openbot<V: 'static>(
         .rounded_br(px(br))
         .rounded_bl(px(bl));
 
-    bubble = if (is_apple_media_no_caption || structured_error.is_some() || is_agent_plan_card)
+    bubble = if (is_apple_media_no_caption || structured_error.is_some() || is_frameless_ui_card)
         && !is_selected
     {
         bubble
@@ -1162,9 +1171,13 @@ pub fn render_message_row_openbot<V: 'static>(
     };
 
     bubble = bubble
-        .when(is_local_bot_card && !is_selected && highlight_alpha <= 0.01, |el| {
-            el.border_1().border_color(rgb(0x2A3140))
-        })
+        .when(
+            is_local_bot_card
+                && !is_browser_takeover_card
+                && !is_selected
+                && highlight_alpha <= 0.01,
+            |el| el.border_1().border_color(rgb(0x2A3140)),
+        )
         .when(is_selected, |el| el.border_1().border_color(rgb(palette.accent)))
         .when(highlight_alpha > 0.01, |el| {
             el.border_2().border_color(TdesktopThemePalette::rgba_with_alpha(palette.accent, highlight_alpha))
@@ -1614,25 +1627,25 @@ pub fn render_message_row_openbot<V: 'static>(
                 .child(
                     div()
                         .id(SharedString::from(format!("openbot-author-link-{}", msg_id)))
-                        .cursor_pointer()
-                        .hover(|s| s.underline())
                         .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(author_fg_hex))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                act_dm(
-                                    this,
-                                    BubbleUiAction::OpenSenderDm {
-                                        user_id: sender_uid,
-                                        sender_name: click_name.clone(),
-                                    },
-                                    cx,
-                                );
-                            }),
-                        )
+                        .when(sender_uid > 0, |el| {
+                            el.cursor_pointer().hover(|s| s.underline()).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    act_dm(
+                                        this,
+                                        BubbleUiAction::OpenSenderDm {
+                                            user_id: sender_uid,
+                                            sender_name: click_name.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            )
+                        })
                         .child(sender_name),
                 )
                 .when(is_row_hovered && !msg.timestamp.is_empty(), |row| {
@@ -2534,6 +2547,7 @@ fn render_bubble_inner_content_ext<V: 'static>(
                 .as_ref()
                 .filter(|_| active_field.is_some())
                 .and_then(|ba| ba.ime_preedit);
+            let agent_name = bot_assist.as_ref().and_then(|ba| ba.agent_name);
             let a_i = on_action.clone();
             render_bot_assist_card(
                 card,
@@ -2541,7 +2555,9 @@ fn render_bubble_inner_content_ext<V: 'static>(
                 active_field,
                 ime_preedit,
                 click_draft,
+                agent_name,
                 palette,
+                lang_id,
                 cx,
                 move |this, ia, cx| a_i(this, BubbleUiAction::Interactive(ia), cx),
             )

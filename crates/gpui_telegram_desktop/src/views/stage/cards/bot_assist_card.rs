@@ -32,7 +32,6 @@ const CARD_ACCENT: u32 = 0x3B82F6;
 const CARD_SUCCESS: u32 = 0x10B981;
 const CARD_AMBER: u32 = 0xF59E0B;
 const CARD_DANGER: u32 = 0xEF4444;
-const CARD_BROWSER_ORANGE: u32 = 0xEA580C;
 
 type CachedAssistImageEntry = (u64, usize, Arc<gpui::RenderImage>);
 
@@ -548,15 +547,30 @@ pub enum BotAssistCardAction {
         session_id: String,
         target_url: String,
     },
+    /// OpenBot `BrowserTakeoverCard` primary completion ("我已完成" / "I'm done"):
+    /// returns browser control to the AI agent and resolves the takeover card.
+    CompleteBrowserTakeover {
+        card_id: String,
+        session_id: String,
+    },
+    /// OpenBot `BrowserTakeoverCard` cancel ("取消" / "Cancel"):
+    /// cancels the paused browser automation step and resolves the takeover card.
+    CancelBrowserTakeover {
+        card_id: String,
+        session_id: String,
+    },
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_bot_assist_card<V: 'static>(
     card: &BotAssistCardModel,
     login_draft: Option<&BotAssistLoginDraft>,
     active_login_field: Option<BotAssistLoginField>,
     ime_preedit: Option<&str>,
     click_draft: Option<&BotAssistClickDraft>,
+    agent_name: Option<&str>,
     palette: &TdesktopThemePalette,
+    lang_id: &str,
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, InteractiveCardAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
@@ -679,7 +693,9 @@ pub fn render_bot_assist_card<V: 'static>(
             png_bytes,
             *status,
             status_note.as_deref(),
+            agent_name,
             palette,
+            lang_id,
             cx,
             on_action,
         ),
@@ -1686,6 +1702,46 @@ fn render_qr_login_card<V: 'static>(
     .into_any_element()
 }
 
+fn extract_browser_takeover_host(origin: &str, target_url: &str, is_zh: bool) -> String {
+    let raw = if !target_url.trim().is_empty() {
+        target_url.trim()
+    } else {
+        origin.trim()
+    };
+    if !raw.is_empty() {
+        let stripped = raw
+            .strip_prefix("https://")
+            .or_else(|| raw.strip_prefix("http://"))
+            .unwrap_or(raw);
+        let authority = stripped
+            .split(&['/', '?', '#'][..])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let host = authority
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(authority);
+        let host_no_port = if host.starts_with('[') {
+            host
+        } else {
+            host.split(':').next().unwrap_or(host)
+        };
+        if !host_no_port.is_empty() {
+            return host_no_port.to_string();
+        }
+    }
+    if is_zh {
+        "浏览器".to_string()
+    } else {
+        "the browser".to_string()
+    }
+}
+
+/// Renders an OpenBot-aligned `BrowserTakeoverCard` (`ConversationPrompts.tsx` + `browser-takeover.css`).
+///
+/// Only shown in the conversation timeline when human takeover is required (`TakeoverRequested` /
+/// `needs_takeover == true`), never on routine page navigation.
 #[allow(clippy::too_many_arguments)]
 fn render_browser_live_preview_card<V: 'static>(
     card_id: &str,
@@ -1693,69 +1749,108 @@ fn render_browser_live_preview_card<V: 'static>(
     origin: &str,
     target_url: &str,
     page_title: &str,
-    status_label: &str,
+    _status_label: &str,
     reason: Option<&str>,
     png_bytes: &[u8],
     status: AssistCardStatus,
     status_note: Option<&str>,
+    agent_name: Option<&str>,
     palette: &TdesktopThemePalette,
+    lang_id: &str,
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, InteractiveCardAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
+    let ob = palette.openbot_palette();
+    let is_zh = lang_id.starts_with("zh");
     let is_dark = palette.mode.is_dark();
-    let shell_bg = if is_dark { 0x1A1E28 } else { 0xF7F8FA };
-    let shell_border = if is_dark { 0x2C3344 } else { 0xE2E8F0 };
-    let title_fg = if is_dark { 0xF8FAFC } else { 0x0F172A };
-    let sub_fg = match status {
-        AssistCardStatus::AwaitingUser | AssistCardStatus::TimedOutResumable => {
-            if is_dark { 0xFBBF24 } else { 0xB45309 }
-        }
-        AssistCardStatus::Completed | AssistCardStatus::SavedAndLoggedIn => {
-            if is_dark { 0x34D399 } else { 0x059669 }
-        }
-        _ => {
-            if is_dark { 0x94A3B8 } else { 0x64748B }
-        }
-    };
-    let btn_bg = if is_dark { 0x242A38 } else { 0xFFFFFF };
-    let btn_border = if is_dark { 0x374151 } else { 0xCBD5E1 };
-    let btn_fg = if is_dark { 0xF8FAFC } else { 0x0F172A };
-
-    let subtitle = match status {
-        AssistCardStatus::AwaitingUser | AssistCardStatus::TimedOutResumable => {
-            "等待中 · 须采取行动".to_string()
-        }
-        AssistCardStatus::Completed | AssistCardStatus::SavedAndLoggedIn => {
-            if !status_label.trim().is_empty() {
-                status_label.trim().to_string()
-            } else {
-                "已完成 · 可继续查看或操作".to_string()
-            }
-        }
-        AssistCardStatus::Cancelled | AssistCardStatus::Denied | AssistCardStatus::Expired => {
-            status_note
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("已停止")
-                .to_string()
-        }
-        AssistCardStatus::ApprovedAndFilling => {
-            if !status_label.trim().is_empty() {
-                status_label.trim().to_string()
-            } else {
-                "运行中 · 实时同步浏览器".to_string()
-            }
-        }
-    };
-
-    let display_domain = if !origin.trim().is_empty() {
-        origin.trim()
-    } else if !target_url.trim().is_empty() {
-        target_url.trim()
+    let host = extract_browser_takeover_host(origin, target_url, is_zh);
+    let actor = agent_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if is_zh { "助手" } else { "Assistant" });
+    let display_title = if !page_title.trim().is_empty() {
+        page_title.trim().to_string()
+    } else if is_zh {
+        "浏览器页面".to_string()
     } else {
-        "内置浏览器"
+        "Browser page".to_string()
     };
+
+    let is_completed = matches!(
+        status,
+        AssistCardStatus::Completed | AssistCardStatus::SavedAndLoggedIn
+    );
+    let is_cancelled = matches!(
+        status,
+        AssistCardStatus::Cancelled | AssistCardStatus::Denied | AssistCardStatus::Expired
+    );
+    let is_pending = !is_completed && !is_cancelled;
+
+    // Exact OpenBot i18n copy (`packages/i18n/src/messages/{zh,en}/prompt.ts`)
+    let title = if is_completed {
+        if is_zh {
+            format!("已在 {host} 上完成该步骤")
+        } else {
+            format!("Step completed on {host}")
+        }
+    } else if is_cancelled {
+        if is_zh {
+            format!("已在 {host} 上取消该步骤")
+        } else {
+            format!("Step cancelled on {host}")
+        }
+    } else if is_zh {
+        format!("请在 {host} 上完成该步骤")
+    } else {
+        format!("Complete the step on {host}")
+    };
+
+    let subtitle = if is_completed {
+        if is_zh {
+            format!("{actor} 正在继续。")
+        } else {
+            format!("{actor} is continuing.")
+        }
+    } else if is_cancelled {
+        status_note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                if is_zh {
+                    "浏览器步骤已取消。".to_string()
+                } else {
+                    "The browser step was cancelled.".to_string()
+                }
+            })
+    } else if let Some(custom_reason) = reason.map(str::trim).filter(|r| !r.is_empty()) {
+        custom_reason.to_string()
+    } else if is_zh {
+        format!("请打开页面完成登录、验证或授权，然后让 {actor} 继续。")
+    } else {
+        format!(
+            "Open the page to finish the sign-in, verification, or consent. Then let {actor} continue."
+        )
+    };
+
+    let outcome_badge: Option<(String, u32, u32)> = if is_completed {
+        Some((
+            if is_zh { "已完成" } else { "Done" }.to_string(),
+            if is_dark { 0x34D399 } else { 0x059669 },
+            if is_dark { 0x10B981 } else { 0x10B981 },
+        ))
+    } else if is_cancelled {
+        Some((
+            if is_zh { "已取消" } else { "Cancelled" }.to_string(),
+            if is_dark { 0x94A3B8 } else { 0x64748B },
+            if is_dark { 0x64748B } else { 0x94A3B8 },
+        ))
+    } else {
+        None
+    };
+
     let preview_img = cached_png_render_image(png_bytes);
+    let has_preview_img = preview_img.is_some();
     let cid_open = card_id.to_string();
     let sid_open = session_id.to_string();
     let url_open = if !target_url.trim().is_empty() {
@@ -1763,183 +1858,325 @@ fn render_browser_live_preview_card<V: 'static>(
     } else {
         origin.to_string()
     };
-    let act_open = on_action;
+    let cid_done = card_id.to_string();
+    let sid_done = session_id.to_string();
+    let cid_cancel = card_id.to_string();
+    let sid_cancel = session_id.to_string();
+    let act_thumb = on_action.clone();
+    let act_open = on_action.clone();
+    let act_done = on_action.clone();
+    let act_cancel = on_action;
 
-    div()
-        .w(px(336.0))
-        .max_w(px(360.0))
+    let mut card = div()
+        .id(SharedString::from(format!("openbot-browser-takeover-{}", card_id)))
+        .w_full()
+        .max_w(px(540.0))
         .p(px(14.0))
         .rounded(px(16.0))
-        .bg(rgb(shell_bg))
+        .bg(ob.bg_surface_raised())
         .border_1()
-        .border_color(rgb(shell_border))
+        .border_color(ob.border_hairline())
         .flex()
         .flex_col()
-        .gap(px(11.0))
+        .gap(px(10.0))
+        // Header row: title + outcome badge (or waiting pulse dot)
         .child(
             div()
                 .flex()
-                .items_center()
+                .items_start()
+                .justify_between()
                 .gap(px(10.0))
-                .child(
-                    div()
-                        .w(px(34.0))
-                        .h(px(34.0))
-                        .rounded_full()
-                        .bg(rgb(CARD_BROWSER_ORANGE))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(tg_icon(IconName::CommunityGlobe, 17.0, 0xFFFFFF)),
-                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(4.0))
                         .child(
                             div()
-                                .text_size(px(13.5))
+                                .text_size(px(14.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(title_fg))
-                                .child("浏览器"),
+                                .text_color(ob.text_primary())
+                                .child(title),
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(sub_fg))
-                                .truncate()
+                                .text_size(px(12.5))
+                                .text_color(ob.text_secondary())
                                 .child(subtitle),
                         ),
-                ),
-        )
-        .when_some(
-            reason
-                .map(str::trim)
-                .filter(|r| !r.is_empty())
-                .map(ToString::to_string),
-            |el, reason_txt| {
-                el.child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(rgb(if is_dark { 0xCBD5E1 } else { 0x475569 }))
-                        .truncate()
-                        .child(reason_txt),
                 )
-            },
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!("bot-browser-thumb-{}", card_id)))
-                .w_full()
-                .h(px(184.0))
-                .rounded(px(12.0))
-                .overflow_hidden()
-                .bg(rgb(0x111827))
-                .border_1()
-                .border_color(rgb(shell_border))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener({
-                        let cid = cid_open.clone();
-                        let sid = sid_open.clone();
-                        let url = url_open.clone();
-                        let cb = act_open.clone();
-                        move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            cb(
-                                this,
-                                InteractiveCardAction::BotAssist(
-                                    BotAssistCardAction::OpenBrowserPreview {
-                                        card_id: cid.clone(),
-                                        session_id: sid.clone(),
-                                        target_url: url.clone(),
-                                    },
-                                ),
-                                cx,
-                            );
-                        }
-                    }),
-                )
-                .when_some(preview_img.clone(), |el, render_img| {
-                    el.child(img(render_img).size_full().object_fit(ObjectFit::Contain))
-                })
-                .when(preview_img.is_none(), |el| {
+                .when_some(outcome_badge, |el, (label, fg_hex, bg_hex)| {
                     el.child(
                         div()
-                            .px(px(14.0))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(tg_icon(IconName::CommunityGlobe, 24.0, 0x94A3B8))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(0xE2E8F0))
-                                    .truncate()
-                                    .child(if !page_title.trim().is_empty() {
-                                        page_title.trim().to_string()
-                                    } else {
-                                        display_domain.to_string()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(0x94A3B8))
-                                    .truncate()
-                                    .child(display_domain.to_string()),
-                            ),
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .bg(TdesktopThemePalette::rgba_with_alpha(bg_hex, 0.14))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(fg_hex))
+                            .child(label),
+                    )
+                })
+                .when(is_pending, |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .mt(px(4.0))
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .rounded_full()
+                            .bg(ob.warning()),
                     )
                 }),
         )
+        // Preview figure (`browser-takeover-preview`: caption bar + 16:10 viewport)
         .child(
             div()
-                .id(SharedString::from(format!("bot-browser-open-preview-{}", card_id)))
                 .w_full()
-                .h(px(38.0))
-                .rounded_full()
-                .bg(rgb(btn_bg))
+                .rounded(px(12.0))
+                .overflow_hidden()
                 .border_1()
-                .border_color(rgb(btn_border))
-                .hover(|s| s.opacity(0.88))
-                .cursor_pointer()
+                .border_color(ob.border_hairline())
+                .bg(ob.bg_control())
+                .flex()
+                .flex_col()
+                // Caption bar (`browser-takeover-preview-bar`)
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(32.0))
+                        .px(px(10.0))
+                        .bg(ob.bg_surface())
+                        .border_b_1()
+                        .border_color(ob.border_hairline())
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(crate::views::browser::openbot_browser_icon(
+                            crate::views::browser::OpenBotBrowserIcon::Monitor,
+                            13.0,
+                            ob.text_muted(),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_primary())
+                                .truncate()
+                                .child(display_title.clone()),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(160.0))
+                                .text_size(px(11.5))
+                                .text_color(ob.text_muted())
+                                .truncate()
+                                .child(host.clone()),
+                        ),
+                )
+                // Clickable 16:10 screenshot viewport (`browser-takeover-preview-viewport`)
+                .child(
+                    div()
+                        .id(SharedString::from(format!("bot-browser-thumb-{}", card_id)))
+                        .w_full()
+                        .h(px(184.0))
+                        .overflow_hidden()
+                        .bg(ob.bg_control())
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener({
+                                let cid = cid_open.clone();
+                                let sid = sid_open.clone();
+                                let url = url_open.clone();
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    act_thumb(
+                                        this,
+                                        InteractiveCardAction::BotAssist(
+                                            BotAssistCardAction::OpenBrowserPreview {
+                                                card_id: cid.clone(),
+                                                session_id: sid.clone(),
+                                                target_url: url.clone(),
+                                            },
+                                        ),
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                        .when_some(preview_img, |el, render_img| {
+                            el.child(img(render_img).size_full().object_fit(ObjectFit::Cover))
+                        })
+                        .when(!has_preview_img, |el| {
+                            el.child(
+                                div()
+                                    .px(px(16.0))
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(crate::views::browser::openbot_browser_icon(
+                                        crate::views::browser::OpenBotBrowserIcon::Monitor,
+                                        24.0,
+                                        ob.text_muted(),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(ob.text_secondary())
+                                            .truncate()
+                                            .child(display_title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(ob.text_muted())
+                                            .truncate()
+                                            .child(host.clone()),
+                                    ),
+                            )
+                        }),
+                ),
+        );
+
+    // OpenBot action footer (`取消` / `打开` / `我已完成`) shown while pending
+    if is_pending {
+        card = card.child(
+            div()
+                .w_full()
+                .pt(px(2.0))
                 .flex()
                 .items_center()
-                .justify_center()
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(btn_fg))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        act_open(
-                            this,
-                            InteractiveCardAction::BotAssist(
-                                BotAssistCardAction::OpenBrowserPreview {
-                                    card_id: cid_open.clone(),
-                                    session_id: sid_open.clone(),
-                                    target_url: url_open.clone(),
-                                },
-                            ),
-                            cx,
-                        );
-                    }),
+                .justify_end()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("bot-browser-cancel-{}", card_id)))
+                        .h(px(32.0))
+                        .px(px(12.0))
+                        .rounded(px(8.0))
+                        .bg(ob.bg_control())
+                        .border_1()
+                        .border_color(ob.border_hairline())
+                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ob.text_secondary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                act_cancel(
+                                    this,
+                                    InteractiveCardAction::BotAssist(
+                                        BotAssistCardAction::CancelBrowserTakeover {
+                                            card_id: cid_cancel.clone(),
+                                            session_id: sid_cancel.clone(),
+                                        },
+                                    ),
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(if is_zh { "取消" } else { "Cancel" }),
                 )
-                .child("打开预览"),
-        )
-        .into_any_element()
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "bot-browser-open-preview-{}",
+                            card_id
+                        )))
+                        .h(px(32.0))
+                        .px(px(12.0))
+                        .rounded(px(8.0))
+                        .bg(ob.accent())
+                        .hover(|s| s.bg(ob.accent_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xFFFFFF))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                act_open(
+                                    this,
+                                    InteractiveCardAction::BotAssist(
+                                        BotAssistCardAction::OpenBrowserPreview {
+                                            card_id: cid_open.clone(),
+                                            session_id: sid_open.clone(),
+                                            target_url: url_open.clone(),
+                                        },
+                                    ),
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(crate::views::browser::openbot_browser_icon(
+                            crate::views::browser::OpenBotBrowserIcon::Maximize2,
+                            12.0,
+                            rgb(0xFFFFFF).into(),
+                        ))
+                        .child(if is_zh { "打开" } else { "Open" }),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("bot-browser-done-{}", card_id)))
+                        .h(px(32.0))
+                        .px(px(12.0))
+                        .rounded(px(8.0))
+                        .bg(ob.bg_control())
+                        .border_1()
+                        .border_color(ob.border_strong_hairline())
+                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ob.text_primary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                act_done(
+                                    this,
+                                    InteractiveCardAction::BotAssist(
+                                        BotAssistCardAction::CompleteBrowserTakeover {
+                                            card_id: cid_done.clone(),
+                                            session_id: sid_done.clone(),
+                                        },
+                                    ),
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(if is_zh { "我已完成" } else { "I’m done" }),
+                ),
+        );
+    }
+
+    card.into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]

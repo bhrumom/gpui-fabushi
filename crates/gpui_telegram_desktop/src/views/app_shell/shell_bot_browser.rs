@@ -5537,8 +5537,10 @@ impl AppShell {
 
     /// Synchronizes live `BrowserAutomationEvent`s emitted by any bot browser session into:
     /// 1. The built-in `BrowserWorkspace` (tabs + live `CdpViewportSurface` backend/frame)
-    /// 2. The chat's inline `AssistCardPayload::BrowserLivePreview` card (Image 3 UX)
-    /// 3. The Right Side Panel Browser and Bot Profile (`bot资料页`) synchronized preview
+    /// 2. OpenBot-aligned `BrowserTakeoverCard` in chat ONLY when human takeover is requested
+    ///    (`TakeoverRequested` / `needs_takeover == true`), never on routine page navigation
+    /// 3. The Right Side Panel Browser (auto-opened when `auto_open_agent_pages` is enabled,
+    ///    or surfaced via `ConversationBrowserTabNotice` above the composer when closed) and Bot Profile
     pub fn apply_browser_automation_event(
         &mut self,
         event: gpui_telegram_agent::hermes::browser_session::BrowserAutomationEvent,
@@ -5587,6 +5589,12 @@ impl AppShell {
                             Some(mode),
                             wcx,
                         );
+                        if needs_takeover {
+                            // OpenBot `browser-store.ts`: takeover tab is surfaced via
+                            // `BrowserTakeoverCard`, so mark it noticed to avoid duplicating
+                            // `ConversationBrowserTabNotice`.
+                            w.session.noticed_tab_ids.insert(session_id.clone());
+                        }
                     });
                 }
                 let chat_id_opt = Self::extract_chat_id_from_browser_session_id(&session_id)
@@ -5598,37 +5606,48 @@ impl AppShell {
                     });
                 if let Some(chat_id) = chat_id_opt {
                     let card_id = format!("browser_live_{session_id}");
-                    let origin = Self::derive_browser_origin(&url);
-                    let card_status = if needs_takeover {
-                        AssistCardStatus::AwaitingUser
-                    } else {
-                        AssistCardStatus::ApprovedAndFilling
-                    };
-                    let payload = AssistCardPayload::BrowserLivePreview {
-                        card_id: card_id.clone(),
-                        task_id: session_id.clone(),
-                        session_id: session_id.clone(),
-                        chat_id: Some(chat_id as i64),
-                        origin,
-                        target_url: url,
-                        page_title: title,
-                        status_label,
-                        reason: takeover_reason,
-                        png_bytes,
-                        status: card_status,
-                        status_note: None,
-                        created_at_ms: chrono::Utc::now().timestamp_millis(),
-                    };
-                    let local_msg_id = self
-                        .bot_browser
-                        .allocate_local_msg_id(&card_id, chat_id);
-                    let ts = format_authoritative_timestamp(Some(
-                        chrono::Utc::now().timestamp_millis(),
-                    ));
-                    self.stage.update(cx, |st, st_cx| {
-                        st.upsert_bot_assist_card(chat_id, local_msg_id, payload, ts);
-                        st_cx.notify();
-                    });
+                    let existing_takeover_card =
+                        self.stage.read(cx).has_bot_assist_card_in_chat(chat_id, &card_id);
+                    // OpenBot design: NEVER spam a chat card on routine page navigation.
+                    // Only show `BrowserTakeoverCard` when human takeover is requested (or refresh
+                    // an already-displayed takeover card's screenshot/URL while active).
+                    if needs_takeover || existing_takeover_card {
+                        let origin = Self::derive_browser_origin(&url);
+                        let card_status = if needs_takeover {
+                            AssistCardStatus::AwaitingUser
+                        } else {
+                            self.stage
+                                .read(cx)
+                                .find_bot_assist_card(&card_id)
+                                .map(|c| c.status())
+                                .unwrap_or(AssistCardStatus::Completed)
+                        };
+                        let payload = AssistCardPayload::BrowserLivePreview {
+                            card_id: card_id.clone(),
+                            task_id: session_id.clone(),
+                            session_id: session_id.clone(),
+                            chat_id: Some(chat_id as i64),
+                            origin,
+                            target_url: url,
+                            page_title: title,
+                            status_label,
+                            reason: takeover_reason,
+                            png_bytes,
+                            status: card_status,
+                            status_note: None,
+                            created_at_ms: chrono::Utc::now().timestamp_millis(),
+                        };
+                        let local_msg_id = self
+                            .bot_browser
+                            .allocate_local_msg_id(&card_id, chat_id);
+                        let ts = format_authoritative_timestamp(Some(
+                            chrono::Utc::now().timestamp_millis(),
+                        ));
+                        self.stage.update(cx, |st, st_cx| {
+                            st.upsert_bot_assist_card(chat_id, local_msg_id, payload, ts);
+                            st_cx.notify();
+                        });
+                    }
                 }
                 self.sync_side_browser_pane_from_workspace(cx);
                 if self.preferences.browser.auto_open_agent_pages
@@ -5666,6 +5685,7 @@ impl AppShell {
                             }),
                             wcx,
                         );
+                        w.session.noticed_tab_ids.insert(session_id.clone());
                         cur_url = w.current_url.clone();
                         cur_title = w.page_title.clone();
                     });
@@ -5729,33 +5749,54 @@ impl AppShell {
                 }
                 let card_id = format!("browser_live_{session_id}");
                 let cid_u64 = Self::extract_chat_id_from_browser_session_id(&session_id);
-                let (new_status, note) = match mode {
-                    bot_browser::BrowserControlMode::WaitingForTakeover { reason } => {
-                        (AssistCardStatus::AwaitingUser, Some(reason))
+                let existing_status = self
+                    .stage
+                    .read(cx)
+                    .find_bot_assist_card(&card_id)
+                    .map(|c| c.status());
+                if let Some(prev_status) = existing_status {
+                    let is_terminal = matches!(
+                        prev_status,
+                        AssistCardStatus::Completed
+                            | AssistCardStatus::SavedAndLoggedIn
+                            | AssistCardStatus::Cancelled
+                            | AssistCardStatus::Denied
+                            | AssistCardStatus::Expired
+                    );
+                    let next_update: Option<(AssistCardStatus, Option<String>)> = match mode {
+                        bot_browser::BrowserControlMode::WaitingForTakeover { reason } => {
+                            Some((AssistCardStatus::AwaitingUser, Some(reason)))
+                        }
+                        bot_browser::BrowserControlMode::UserTakeover { .. } if !is_terminal => {
+                            Some((
+                                AssistCardStatus::AwaitingUser,
+                                Some("正在手动控制浏览器".to_string()),
+                            ))
+                        }
+                        bot_browser::BrowserControlMode::AiControlling { .. }
+                        | bot_browser::BrowserControlMode::Idle
+                            if !is_terminal =>
+                        {
+                            Some((AssistCardStatus::Completed, None))
+                        }
+                        _ => None,
+                    };
+                    if let Some((new_status, note)) = next_update {
+                        self.stage.update(cx, |st, st_cx| {
+                            if st.update_bot_assist_card_status(
+                                cid_u64,
+                                &card_id,
+                                new_status,
+                                note,
+                                None,
+                                None,
+                                None,
+                            ) {
+                                st_cx.notify();
+                            }
+                        });
                     }
-                    bot_browser::BrowserControlMode::UserTakeover { .. } => (
-                        AssistCardStatus::ApprovedAndFilling,
-                        Some("正在手动控制浏览器".to_string()),
-                    ),
-                    bot_browser::BrowserControlMode::AiControlling { .. } => (
-                        AssistCardStatus::ApprovedAndFilling,
-                        Some("浏览器运行中".to_string()),
-                    ),
-                    bot_browser::BrowserControlMode::Idle => (AssistCardStatus::Completed, None),
-                };
-                self.stage.update(cx, |st, st_cx| {
-                    if st.update_bot_assist_card_status(
-                        cid_u64,
-                        &card_id,
-                        new_status,
-                        note,
-                        None,
-                        None,
-                        None,
-                    ) {
-                        st_cx.notify();
-                    }
-                });
+                }
                 self.sync_side_browser_pane_from_workspace(cx);
                 cx.notify();
             }
@@ -6357,6 +6398,70 @@ impl AppShell {
                 let sid_opt = (!session_id.trim().is_empty()).then_some(session_id.as_str());
                 let url_opt = (!target_url.trim().is_empty()).then_some(target_url.as_str());
                 self.open_browser_live_preview_in_side_panel(sid_opt, url_opt, cx);
+            }
+            BotAssistCardAction::CompleteBrowserTakeover {
+                card_id,
+                session_id,
+            } => {
+                if let Some(live_sess) = self.bot_browser.browser_registry.get_session(&session_id)
+                {
+                    live_sess.user_resume_ai();
+                }
+                if let Some(ref bw) = self.browser_workspace {
+                    let sid = session_id.clone();
+                    bw.update(cx, |w, wcx| {
+                        if w.active_session_id == sid || sid.trim().is_empty() {
+                            w.user_resume_ai(wcx);
+                        }
+                    });
+                }
+                let cid_u64 = self.resolve_bot_card_chat_id(&card_id, None, cx);
+                self.stage.update(cx, |st, st_cx| {
+                    st.update_bot_assist_card_status(
+                        cid_u64,
+                        &card_id,
+                        AssistCardStatus::Completed,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                    st_cx.notify();
+                });
+                self.sync_side_browser_pane_from_workspace(cx);
+                cx.notify();
+            }
+            BotAssistCardAction::CancelBrowserTakeover {
+                card_id,
+                session_id,
+            } => {
+                if let Some(live_sess) = self.bot_browser.browser_registry.get_session(&session_id)
+                {
+                    live_sess.user_cancel_ai();
+                }
+                if let Some(ref bw) = self.browser_workspace {
+                    let sid = session_id.clone();
+                    bw.update(cx, |w, wcx| {
+                        if w.active_session_id == sid || sid.trim().is_empty() {
+                            w.user_cancel_ai(wcx);
+                        }
+                    });
+                }
+                let cid_u64 = self.resolve_bot_card_chat_id(&card_id, None, cx);
+                self.stage.update(cx, |st, st_cx| {
+                    st.update_bot_assist_card_status(
+                        cid_u64,
+                        &card_id,
+                        AssistCardStatus::Cancelled,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                    st_cx.notify();
+                });
+                self.sync_side_browser_pane_from_workspace(cx);
+                cx.notify();
             }
         }
     }

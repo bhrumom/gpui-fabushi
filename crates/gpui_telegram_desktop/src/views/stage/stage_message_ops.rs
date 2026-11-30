@@ -329,7 +329,14 @@ impl ConversationStage {
     }
 
     pub fn add_outgoing_text_message(&mut self, text: &str) {
-        let next_id = self.messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+        let next_id = self
+            .messages
+            .iter()
+            .map(|m| m.id)
+            .filter(|&id| id < BOT_ASSIST_LOCAL_MSG_ID_BASE)
+            .max()
+            .unwrap_or(0)
+            + 1;
         self.add_message(MessageItemModel {
             id: next_id,
             sender_id: 1,
@@ -351,7 +358,14 @@ impl ConversationStage {
     }
 
     pub fn add_incoming_message(&mut self, sender_id: u64, text: &str) {
-        let next_id = self.messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+        let next_id = self
+            .messages
+            .iter()
+            .map(|m| m.id)
+            .filter(|&id| id < BOT_ASSIST_LOCAL_MSG_ID_BASE)
+            .max()
+            .unwrap_or(0)
+            + 1;
         let sender_name = if self.chat_title.is_empty() || self.chat_title == "Select a chat" {
             "Peer".to_string()
         } else {
@@ -1113,6 +1127,14 @@ impl ConversationStage {
                     click_drafts: &self.bot_assist_click_drafts,
                     active_field: self.active_bot_card_field.as_ref(),
                     ime_preedit: self.bot_assist_ime_preedit.as_deref(),
+                    agent_name: self
+                        .active_fabushi_bot
+                        .as_ref()
+                        .map(|b| b.display_name.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            (!self.chat_title.trim().is_empty()).then_some(self.chat_title.as_str())
+                        }),
                 }),
                 OpenBotBubbleExtra {
                     text_selection: text_selection_ctx.as_ref(),
@@ -1398,6 +1420,43 @@ impl ConversationStage {
         res
     }
 
+    /// Returns true if `card_id` already exists in `chat_id` (either active messages or cached history).
+    pub fn has_bot_assist_card_in_chat(&self, chat_id: u64, card_id: &str) -> bool {
+        let contains_card = |list: &[MessageItemModel]| {
+            list.iter().any(|m| {
+                matches!(
+                    &m.content,
+                    MessageContent::LocalBotAssistCard(c) if c.card_id() == card_id
+                )
+            })
+        };
+        if self.active_chat_id == Some(chat_id) && contains_card(&self.messages) {
+            return true;
+        }
+        self.chat_histories
+            .get(&chat_id)
+            .is_some_and(|list| contains_card(list))
+    }
+
+    /// Returns true when the active chat currently displays a pending OpenBot `BrowserTakeoverCard`
+    /// (`AwaitingUser` / `TimedOutResumable`), used to suppress duplicate `ConversationBrowserTabNotice`.
+    pub fn has_pending_browser_takeover(&self) -> bool {
+        self.messages.iter().any(|m| {
+            matches!(
+                &m.content,
+                MessageContent::LocalBotAssistCard(card)
+                    if matches!(
+                        &card.payload,
+                        bot_browser::AssistCardPayload::BrowserLivePreview {
+                            status: bot_browser::AssistCardStatus::AwaitingUser
+                                | bot_browser::AssistCardStatus::TimedOutResumable,
+                            ..
+                        }
+                    )
+            )
+        })
+    }
+
     /// Inserts or updates a strictly local `MessageContent::LocalBotAssistCard` message for `chat_id`.
     pub fn upsert_bot_assist_card(
         &mut self,
@@ -1440,7 +1499,7 @@ impl ConversationStage {
             id: local_msg_id,
             sender_id: 0,
             sender_name: if is_browser_preview {
-                "浏览器助手".to_string()
+                "浏览器".to_string()
             } else {
                 "安全助手".to_string()
             },

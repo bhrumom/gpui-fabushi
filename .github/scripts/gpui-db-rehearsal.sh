@@ -67,6 +67,7 @@ reap_with_deadline() {
     [[ "$state" != Z* && -n "$state" ]] || break
     if (( SECONDS >= deadline )); then
       echo "$label did not exit on TERM" >&2
+      awk '/^(Name|State|SigBlk|SigIgn|SigCgt|SigPnd|ShdPnd):/ { print }' "/proc/$pid/status" >&2 || true
       kill -KILL "$pid" 2>/dev/null || true
       return 1
     fi
@@ -87,10 +88,13 @@ run_pair() {
   cd "$dir"
   local -a identity=(setpriv --no-new-privs --reuid=nobody --regid=nogroup --clear-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all)
   local -a clean=(env -i PATH=/usr/bin:/bin HOME="$dir/home" TMPDIR=/tmp GPUI_OFFLINE_TEST=1 HERMES_ENABLE_PUBLIC_CLOUD_FALLBACK=0)
+  # Normalize signals at the final exec boundary, independently of sudo,
+  # timeout, unshare and the background shell.
+  local -a exec_clean=(/usr/bin/python3 -c 'import os, signal, sys; signal.pthread_sigmask(signal.SIG_SETMASK, []); signal.signal(signal.SIGINT, signal.SIG_DFL); signal.signal(signal.SIGTERM, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])')
   "${identity[@]}" "${clean[@]}" PORT=18080 "DATABASE_URL=sqlite://$dir/data/gpui_telegram.db" \
-    "MEDIA_STORAGE_PATH=$dir/media" "$dir/bin/gpui_telegram_server" >"$dir/backend.log" 2>&1 &
+    "MEDIA_STORAGE_PATH=$dir/media" "${exec_clean[@]}" "$dir/bin/gpui_telegram_server" >"$dir/backend.log" 2>&1 &
   backend=$!
-  "${identity[@]}" "${clean[@]}" IM_SERVER_URL=http://127.0.0.1:18080 FABUSHI_BOT_TOKEN=offline-rehearsal-only "$dir/bin/fabushi_miniapp_server" \
+  "${identity[@]}" "${clean[@]}" IM_SERVER_URL=http://127.0.0.1:18080 FABUSHI_BOT_TOKEN=offline-rehearsal-only "${exec_clean[@]}" "$dir/bin/fabushi_miniapp_server" \
     --listen 127.0.0.1:18090 --db-path "$dir/data/fabushi_miniapp.db" >"$dir/miniapp.log" 2>&1 &
   miniapp=$!
   local ready=false

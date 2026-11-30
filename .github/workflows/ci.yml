@@ -102,9 +102,11 @@ jobs:
             -p gpui_telegram_community --features storage \
             --lib
           cargo nextest run --profile ci \
-            -p fabushi_app --bins \
-            -p fabushi_cli_shim --bins \
-            -p fabushi_remote_daemon --bins \
+            -p fabushi_app \
+            -p fabushi_cli_shim \
+            -p fabushi_remote_daemon \
+            --bins
+          cargo nextest run --profile ci \
             -p fabushi_remote_engine --test engine_tests \
             -p openbot_contracts --test avatar_and_providers --test conversation_queue_and_ui_blocks --test cross_language_golden_vectors --test tags_mentions_and_channels --test voice_island_ipc_and_team_protocol --test workflows_routines_and_crm \
             -p openbot_storage --test storage_integration_smoke \
@@ -163,9 +165,11 @@ jobs:
             -p gpui_telegram_community --features storage \
             --lib
           cargo nextest run --profile ci \
-            -p fabushi_app --bins \
-            -p fabushi_cli_shim --bins \
-            -p fabushi_remote_daemon --bins \
+            -p fabushi_app \
+            -p fabushi_cli_shim \
+            -p fabushi_remote_daemon \
+            --bins
+          cargo nextest run --profile ci \
             -p fabushi_remote_engine --test engine_tests \
             -p openbot_contracts --test avatar_and_providers --test conversation_queue_and_ui_blocks --test cross_language_golden_vectors --test tags_mentions_and_channels --test voice_island_ipc_and_team_protocol --test workflows_routines_and_crm \
             -p openbot_storage --test storage_integration_smoke \

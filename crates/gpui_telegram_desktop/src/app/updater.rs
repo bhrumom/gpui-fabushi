@@ -27,6 +27,8 @@ pub const DEFAULT_MANIFEST_URL: &str =
     "https://github.com/bhrumom/gpui-telegram/releases/latest/download/latest-mac.json";
 pub const DEFAULT_GITHUB_LATEST_API_URL: &str =
     "https://api.github.com/repos/bhrumom/gpui-telegram/releases/latest";
+pub const DEFAULT_GITHUB_RELEASES_LIST_API_URL: &str =
+    "https://api.github.com/repos/bhrumom/gpui-telegram/releases?per_page=10";
 pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Network, proxy, relay, and stall-retry tuning options for [`DesktopUpdater`].
@@ -420,6 +422,77 @@ fn current_platform_keys() -> Vec<&'static str> {
     }
 }
 
+fn asset_filename_from_str(name_or_url: &str) -> &str {
+    let without_fragment = name_or_url.split('#').next().unwrap_or(name_or_url);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    without_query
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(without_query)
+        .trim()
+}
+
+/// Returns `true` for sidecar/non-desktop release assets (such as the ~125 MB CEF browser engine,
+/// standalone CLI, remote daemon, server binary, manifests, or checksums) that must never be
+/// selected or downloaded as a Fabushi Desktop application update.
+fn is_excluded_non_desktop_asset(name_or_url: &str) -> bool {
+    let lower = asset_filename_from_str(name_or_url).to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if lower.ends_with(".blockmap")
+        || lower.ends_with(".sig")
+        || lower.ends_with(".sha256")
+        || lower.ends_with(".zst")
+        || lower.ends_with(".json")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".md")
+    {
+        return true;
+    }
+    const EXCLUDED_SUBSTRINGS: &[&str] = &[
+        "browser-engine",
+        "browser_engine",
+        "browserengine",
+        "opencode",
+        "chromium",
+        "cef-",
+        "-cef",
+        "cef_",
+        "_cef",
+        "fabushi-cli",
+        "fabushi_cli",
+        "cli-shim",
+        "cli_shim",
+        "-cli-",
+        "_cli_",
+        "remote-daemon",
+        "remote_daemon",
+        "-daemon",
+        "_daemon",
+        "telegram_server",
+        "telegram-server",
+        "-server-",
+        "_server_",
+        "sha256sums",
+    ];
+    EXCLUDED_SUBSTRINGS.iter().any(|needle| lower.contains(needle))
+}
+
+/// Returns `true` only for recognized Fabushi Desktop application archive/installer filenames.
+fn is_known_desktop_app_asset_name(name: &str) -> bool {
+    let lower = asset_filename_from_str(name).to_ascii_lowercase();
+    if is_excluded_non_desktop_asset(&lower) {
+        return false;
+    }
+    lower.starts_with("fabushi-")
+        || lower.starts_with("gpui_telegram_desktop-")
+        || lower.starts_with("gpui-telegram-desktop-")
+}
+
 /// Parses a `latest-mac.json` manifest payload into [`AvailableUpdateInfo`] if an asset matches this host.
 pub fn parse_release_manifest(json_str: &str) -> Result<AvailableUpdateInfo, String> {
     let manifest: UpdateReleaseManifest =
@@ -440,13 +513,31 @@ pub fn parse_release_manifest(json_str: &str) -> Result<AvailableUpdateInfo, Str
         chosen = manifest.platforms.values().next();
     }
     let entry = chosen.ok_or_else(|| "Manifest has no platform assets".to_string())?;
-    if entry.zip_url.trim().is_empty() {
+    let asset_url = entry.zip_url.trim();
+    if asset_url.is_empty() {
         return Err("Manifest asset zip_url is empty".to_string());
     }
+    if is_excluded_non_desktop_asset(asset_url) {
+        return Err(format!(
+            "Manifest asset points to a non-desktop package: {}",
+            asset_filename_from_str(asset_url)
+        ));
+    }
+
+    let dmg_url = entry
+        .dmg_url
+        .as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|u| !u.is_empty() && !is_excluded_non_desktop_asset(u));
+    let pkg_url = entry
+        .pkg_url
+        .as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|u| !u.is_empty() && !is_excluded_non_desktop_asset(u));
 
     Ok(AvailableUpdateInfo {
         version,
-        asset_url: entry.zip_url.trim().to_string(),
+        asset_url: asset_url.to_string(),
         sha256: entry
             .zip_sha256
             .as_ref()
@@ -454,8 +545,8 @@ pub fn parse_release_manifest(json_str: &str) -> Result<AvailableUpdateInfo, Str
             .filter(|s| !s.is_empty()),
         size_bytes: entry.zip_size,
         release_notes: manifest.release_notes,
-        dmg_url: entry.dmg_url.clone(),
-        pkg_url: entry.pkg_url.clone(),
+        dmg_url,
+        pkg_url,
     })
 }
 
@@ -467,6 +558,10 @@ struct GitHubReleaseDto {
     name: Option<String>,
     #[serde(default)]
     body: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
     #[serde(default)]
     assets: Vec<GitHubAssetDto>,
 }
@@ -482,10 +577,10 @@ struct GitHubAssetDto {
 }
 
 fn score_github_asset(name: &str) -> Option<i32> {
-    let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".blockmap") || lower.ends_with(".sig") || lower.ends_with(".sha256") {
+    if !is_known_desktop_app_asset_name(name) {
         return None;
     }
+    let lower = asset_filename_from_str(name).to_ascii_lowercase();
     let is_zip = lower.ends_with(".zip");
     let is_tar = lower.ends_with(".tar.gz") || lower.ends_with(".tgz");
     let is_exe = lower.ends_with(".exe");
@@ -503,7 +598,14 @@ fn score_github_asset(name: &str) -> Option<i32> {
         if !is_zip && !is_tar {
             return None;
         }
-        if lower.contains("linux") || lower.contains(".exe") || lower.contains("win32") || lower.contains("windows") {
+        if lower.contains("linux")
+            || lower.contains(".exe")
+            || lower.contains("win32")
+            || lower.contains("windows")
+        {
+            return None;
+        }
+        if !lower.contains("macos") && !lower.contains("darwin") {
             return None;
         }
     }
@@ -530,7 +632,7 @@ fn score_github_asset(name: &str) -> Option<i32> {
     } else {
         10
     };
-    let brand_score = if lower.contains("fabushi") { 20 } else { 5 };
+    let brand_score = if lower.starts_with("fabushi-") { 20 } else { 10 };
     let fmt_score = if is_zip { 15 } else { 8 };
     Some(arch_score + brand_score + fmt_score)
 }
@@ -545,10 +647,7 @@ fn extract_sha256_digest(raw: Option<&str>) -> Option<String> {
     }
 }
 
-/// Parses a GitHub Releases API `/releases/latest` JSON payload into [`AvailableUpdateInfo`].
-pub fn parse_github_release_json(json_str: &str) -> Result<AvailableUpdateInfo, String> {
-    let dto: GitHubReleaseDto =
-        serde_json::from_str(json_str).map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
+fn parse_github_release_dto(dto: &GitHubReleaseDto) -> Result<AvailableUpdateInfo, String> {
     let raw_ver = if !dto.tag_name.trim().is_empty() {
         dto.tag_name.as_str()
     } else {
@@ -565,17 +664,21 @@ pub fn parse_github_release_json(json_str: &str) -> Result<AvailableUpdateInfo, 
         .filter_map(|a| score_github_asset(&a.name).map(|score| (score, a)))
         .max_by_key(|(score, _)| *score)
         .map(|(_, a)| a)
-        .ok_or_else(|| "No matching macOS archive asset found in release".to_string())?;
+        .ok_or_else(|| "No matching Fabushi Desktop archive asset found in release".to_string())?;
 
     let dmg_url = dto
         .assets
         .iter()
-        .find(|a| a.name.to_ascii_lowercase().ends_with(".dmg"))
+        .find(|a| {
+            is_known_desktop_app_asset_name(&a.name) && a.name.to_ascii_lowercase().ends_with(".dmg")
+        })
         .map(|a| a.browser_download_url.clone());
     let pkg_url = dto
         .assets
         .iter()
-        .find(|a| a.name.to_ascii_lowercase().ends_with(".pkg"))
+        .find(|a| {
+            is_known_desktop_app_asset_name(&a.name) && a.name.to_ascii_lowercase().ends_with(".pkg")
+        })
         .map(|a| a.browser_download_url.clone());
 
     Ok(AvailableUpdateInfo {
@@ -583,9 +686,46 @@ pub fn parse_github_release_json(json_str: &str) -> Result<AvailableUpdateInfo, 
         asset_url: best.browser_download_url.clone(),
         sha256: extract_sha256_digest(best.digest.as_deref()),
         size_bytes: best.size,
-        release_notes: dto.body.filter(|b| !b.trim().is_empty()),
+        release_notes: dto
+            .body
+            .as_ref()
+            .filter(|b| !b.trim().is_empty())
+            .cloned(),
         dmg_url,
         pkg_url,
+    })
+}
+
+/// Parses a GitHub Releases API `/releases/latest` JSON payload into [`AvailableUpdateInfo`].
+pub fn parse_github_release_json(json_str: &str) -> Result<AvailableUpdateInfo, String> {
+    let dto: GitHubReleaseDto =
+        serde_json::from_str(json_str).map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
+    parse_github_release_dto(&dto)
+}
+
+/// Parses a GitHub Releases API `/releases` array payload and selects the newest non-draft,
+/// non-prerelease release that contains a matching Fabushi Desktop update archive.
+pub fn parse_github_releases_list_json(json_str: &str) -> Result<AvailableUpdateInfo, String> {
+    let dtos: Vec<GitHubReleaseDto> = serde_json::from_str(json_str)
+        .map_err(|e| format!("Invalid GitHub releases list JSON: {e}"))?;
+    let mut best: Option<AvailableUpdateInfo> = None;
+    for dto in &dtos {
+        if dto.draft || dto.prerelease {
+            continue;
+        }
+        let Ok(candidate) = parse_github_release_dto(dto) else {
+            continue;
+        };
+        let replace = match &best {
+            None => true,
+            Some(current) => compare_semver(&candidate.version, &current.version) == Ordering::Greater,
+        };
+        if replace {
+            best = Some(candidate);
+        }
+    }
+    best.ok_or_else(|| {
+        "No matching Fabushi Desktop archive asset found in recent GitHub releases".to_string()
     })
 }
 
@@ -940,11 +1080,114 @@ fn parse_any_release_payload(body: &str) -> Result<AvailableUpdateInfo, String> 
     if let Ok(info) = parse_release_manifest(body) {
         return Ok(info);
     }
-    parse_github_release_json(body)
+    if let Ok(info) = parse_github_release_json(body) {
+        return Ok(info);
+    }
+    parse_github_releases_list_json(body)
 }
 
 fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn plist_string_value(plist_xml: &str, key: &str) -> Option<String> {
+    let key_tag = format!("<key>{key}</key>");
+    let key_pos = plist_xml.find(&key_tag)?;
+    let after_key = plist_xml[key_pos + key_tag.len()..].trim_start();
+    let after_open = after_key.strip_prefix("<string>")?;
+    let str_close = after_open.find("</string>")?;
+    Some(after_open[..str_close].trim().to_string())
+}
+
+fn is_disallowed_bundle_token(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("browser engine")
+        || lower.contains("browser-engine")
+        || lower.contains("browser_engine")
+        || lower.contains("opencode")
+        || lower.contains("helper")
+        || lower.contains("installer")
+}
+
+fn validate_staged_app_bundle_identity(app_dir: &Path) -> Result<(), String> {
+    let bundle_name = app_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if is_disallowed_bundle_token(bundle_name) {
+        return Err(format!(
+            "Refusing to install non-desktop app bundle: {}",
+            app_dir.display()
+        ));
+    }
+
+    let plist = app_dir.join("Contents").join("Info.plist");
+    if !plist.is_file() {
+        return Err(format!(
+            "Staged bundle missing Info.plist: {}",
+            plist.display()
+        ));
+    }
+    let plist_text = fs::read_to_string(&plist)
+        .map_err(|e| format!("Failed reading staged Info.plist {}: {e}", plist.display()))?;
+
+    let bundle_id = plist_string_value(&plist_text, "CFBundleIdentifier").ok_or_else(|| {
+        format!(
+            "Staged bundle Info.plist missing CFBundleIdentifier: {}",
+            plist.display()
+        )
+    })?;
+    let id_lower = bundle_id.to_ascii_lowercase();
+    if is_disallowed_bundle_token(&id_lower)
+        || (!id_lower.contains("fabushi")
+            && !id_lower.contains("gpui_telegram")
+            && !id_lower.contains("gpui-telegram"))
+    {
+        return Err(format!(
+            "Staged bundle has unexpected CFBundleIdentifier '{bundle_id}' (expected Fabushi Desktop)"
+        ));
+    }
+
+    let expected_exec = plist_string_value(&plist_text, "CFBundleExecutable");
+    if let Some(ref exec_name) = expected_exec {
+        if is_disallowed_bundle_token(exec_name) {
+            return Err(format!(
+                "Staged bundle has disallowed CFBundleExecutable '{exec_name}'"
+            ));
+        }
+    }
+
+    let macos_dir = app_dir.join("Contents").join("MacOS");
+    let entries = fs::read_dir(&macos_dir)
+        .map_err(|e| format!("Staged bundle missing Contents/MacOS: {e}"))?;
+    let mut found_exec = false;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                if is_disallowed_bundle_token(fname) {
+                    return Err(format!(
+                        "Staged bundle contains disallowed executable '{fname}'"
+                    ));
+                }
+            }
+            found_exec = true;
+        }
+    }
+    if let Some(ref exec_name) = expected_exec {
+        if !macos_dir.join(exec_name).is_file() {
+            return Err(format!(
+                "Staged bundle missing declared executable Contents/MacOS/{exec_name}"
+            ));
+        }
+    }
+    if !found_exec {
+        return Err(format!(
+            "Staged bundle contains no executable in {}",
+            macos_dir.display()
+        ));
+    }
+    Ok(())
 }
 
 fn find_app_bundle_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -957,8 +1200,11 @@ fn find_app_bundle_in_dir(dir: &Path) -> Option<PathBuf> {
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("app"));
-            if is_app && p.join("Contents").join("Info.plist").is_file() {
-                return Some(p);
+            if is_app {
+                if validate_staged_app_bundle_identity(&p).is_ok() {
+                    return Some(p);
+                }
+                continue;
             }
             dirs.push(p);
         }
@@ -972,17 +1218,10 @@ fn find_app_bundle_in_dir(dir: &Path) -> Option<PathBuf> {
 }
 
 fn verify_staged_app_bundle(app_dir: &Path) -> Result<(), String> {
-    let plist = app_dir.join("Contents").join("Info.plist");
-    if !plist.is_file() {
-        return Err(format!(
-            "Staged bundle missing Info.plist: {}",
-            plist.display()
-        ));
-    }
+    validate_staged_app_bundle_identity(app_dir)?;
     let macos_dir = app_dir.join("Contents").join("MacOS");
     let entries = fs::read_dir(&macos_dir)
         .map_err(|e| format!("Staged bundle missing Contents/MacOS: {e}"))?;
-    let mut found_exec = false;
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_file() {
@@ -991,14 +1230,7 @@ fn verify_staged_app_bundle(app_dir: &Path) -> Result<(), String> {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o755));
             }
-            found_exec = true;
         }
-    }
-    if !found_exec {
-        return Err(format!(
-            "Staged bundle contains no executable in {}",
-            macos_dir.display()
-        ));
     }
     #[cfg(target_os = "macos")]
     {
@@ -1097,7 +1329,34 @@ impl DesktopUpdater {
                         .text()
                         .await
                         .map_err(|e| format!("Failed reading GitHub release response: {e}"))?;
-                    parse_github_release_json(&body)?
+                    match parse_github_release_json(&body) {
+                        Ok(info) => info,
+                        Err(latest_err) => {
+                            let list_resp = send_metadata_get(
+                                DEFAULT_GITHUB_RELEASES_LIST_API_URL,
+                                Some("application/vnd.github+json"),
+                                opts,
+                                Duration::from_secs(30),
+                            )
+                            .await;
+                            if let Ok(resp) = list_resp {
+                                if resp.status().is_success() {
+                                    if let Ok(list_body) = resp.text().await {
+                                        if let Ok(info) =
+                                            parse_github_releases_list_json(&list_body)
+                                        {
+                                            return Ok(is_newer_version(
+                                                current_version,
+                                                &info.version,
+                                            )
+                                            .then_some(info));
+                                        }
+                                    }
+                                }
+                            }
+                            return Err(latest_err);
+                        }
+                    }
                 }
             }
         };
@@ -1133,6 +1392,13 @@ impl DesktopUpdater {
         opts: &UpdaterNetworkOptions,
         mut on_progress: impl FnMut(u64, Option<u64>, u8),
     ) -> Result<PathBuf, String> {
+        if is_excluded_non_desktop_asset(&info.asset_url) {
+            return Err(format!(
+                "Refusing to download non-desktop update asset: {}",
+                asset_filename_from_str(&info.asset_url)
+            ));
+        }
+
         let stage_dir = prepare_stage_dir(staging_root, &info.version)?;
 
         let lower_url = info.asset_url.to_ascii_lowercase();

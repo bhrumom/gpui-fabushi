@@ -1,5 +1,34 @@
 [
   {
+    "version": "2.1.7",
+    "date": "2026-11-30",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.7",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复应用内自动更新器误将约 125 MB 的内置浏览器引擎安装包（`OpenCode-Browser-Engine-*.zip`）识别为 Fabushi 桌面端更新内容并触发下载的严重问题：严格限定桌面端更新资产匹配白名单（仅匹配 `Fabushi-*` 与 `gpui_telegram_desktop-*` 桌面应用归档），显式排除浏览器引擎、独立 CLI、远程守护进程与服务端资产，并在清单解析、下载前与解压校验三道环节校验 `.app` 包 `CFBundleIdentifier` 与 `CFBundleExecutable`，彻底杜绝非桌面端包误下载或误覆盖。",
+            "修复新版本 CI 构建期间因浏览器引擎先于桌面端打包完成而提前公开不完整 Release 导致的更新竞态：当 `/releases/latest` 尚未包含当前平台的桌面端更新包时，客户端会自动回退扫描最近已发布完整版本；同时将 GitHub Release 发布流程改为先创建草稿（Draft），待 macOS/Windows/Linux 桌面端安装包、`latest-mac.json`、`latest-windows.json` 与 `browser-engine-index.json` 全部上传并通过完整性检查后再原子公开为 Latest。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed a critical auto-updater bug where the ~125 MB built-in browser engine archive (`OpenCode-Browser-Engine-*.zip`) was misidentified and downloaded as a Fabushi Desktop app update: enforced strict desktop-app asset allowlisting (`Fabushi-*` / `gpui_telegram_desktop-*`) with explicit exclusion of browser-engine, standalone CLI, remote daemon, and server artifacts, and added defense-in-depth `Info.plist` (`CFBundleIdentifier` / `CFBundleExecutable`) validation before staging or replacing `Fabushi.app`.",
+            "Eliminated the release-time race window where browser engine jobs published an incomplete GitHub Release before desktop installers finished building: the updater now skips incomplete latest releases by falling back to the newest complete published release for the current platform, and the release workflow stages all artifacts into a draft release before atomically publishing as Latest only after all desktop installers, manifests, and `browser-engine-index.json` are verified."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.6",
     "date": "2026-11-30",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.6",

@@ -26,8 +26,33 @@ env:
   CI: "true"
 
 jobs:
+  prepare-release:
+    name: Prepare Draft GitHub Release
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Create Draft Release if Missing
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
+          if ! gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release create "$TAG_NAME" --draft --title "Fabushi ${TAG_NAME}" --generate-notes
+            for attempt in 1 2 3 4 5 6 7 8 9 10; do
+              if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+                break
+              fi
+              echo "Waiting for draft release ${TAG_NAME} to propagate (attempt ${attempt}/10)..."
+              sleep 2
+            done
+            gh release view "$TAG_NAME" --json tagName,isDraft,url
+          fi
+
   release-macos-arm64:
     name: Build, Sign & Notarize macOS arm64 Installer (16-CGU ThinLTO)
+    needs: [prepare-release]
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -277,7 +302,7 @@ jobs:
           cp target/release/fabushi "dist/fabushi-cli-${TAG_NAME}-macos-arm64"
           cp target/release/fabushi-remote-daemon "dist/fabushi-remote-daemon-${TAG_NAME}-macos-arm64"
           shasum -a 256 "dist/gpui_telegram_server-${TAG_NAME}-macos-arm64" "dist/fabushi-cli-${TAG_NAME}-macos-arm64" "dist/fabushi-remote-daemon-${TAG_NAME}-macos-arm64" >> dist/SHA256SUMS
-          gh release view "$TAG_NAME" >/dev/null 2>&1 || gh release create "$TAG_NAME" --title "Fabushi ${TAG_NAME}" --generate-notes
+          gh release view "$TAG_NAME" >/dev/null 2>&1 || { gh release create "$TAG_NAME" --draft --title "Fabushi ${TAG_NAME}" --generate-notes && sleep 3; }
           assets=(
             dist/Fabushi-*.dmg
             dist/Fabushi-*.pkg
@@ -300,6 +325,7 @@ jobs:
 
   release-linux-x86_64:
     name: Build Linux x86_64 Release Archive (mold + 16-CGU ThinLTO)
+    needs: [prepare-release]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -355,11 +381,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
-          gh release view "$TAG_NAME" >/dev/null 2>&1 || gh release create "$TAG_NAME" --title "Fabushi ${TAG_NAME}" --generate-notes
+          gh release view "$TAG_NAME" >/dev/null 2>&1 || { gh release create "$TAG_NAME" --draft --title "Fabushi ${TAG_NAME}" --generate-notes && sleep 3; }
           gh release upload "$TAG_NAME" "gpui_telegram-${TAG_NAME}-linux-x86_64.tar.gz" --clobber
 
   release-windows-x86_64:
     name: Build Windows x86_64 Installer & Portable Archive (16-CGU ThinLTO)
+    needs: [prepare-release]
     runs-on: windows-latest
     env:
       RUSTC_WRAPPER: ""
@@ -423,7 +450,7 @@ jobs:
           set -euo pipefail
           TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
           VERSION="${TAG_NAME#v}"
-          gh release view "$TAG_NAME" >/dev/null 2>&1 || gh release create "$TAG_NAME" --title "Fabushi ${TAG_NAME}" --generate-notes
+          gh release view "$TAG_NAME" >/dev/null 2>&1 || { gh release create "$TAG_NAME" --draft --title "Fabushi ${TAG_NAME}" --generate-notes && sleep 3; }
           assets=(
             "dist/Fabushi-${VERSION}-windows-x86_64-setup.exe"
             "dist/Fabushi-${VERSION}-windows-x86_64.zip"
@@ -440,6 +467,7 @@ jobs:
 
   release-browser-engine-macos-arm64:
     name: Build, Sign & Notarize OpenCode CEF 156 Browser Engine (macOS arm64)
+    needs: [prepare-release]
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -537,7 +565,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
-          gh release view "$TAG_NAME" >/dev/null 2>&1 || gh release create "$TAG_NAME" --title "Fabushi ${TAG_NAME}" --generate-notes
+          gh release view "$TAG_NAME" >/dev/null 2>&1 || { gh release create "$TAG_NAME" --draft --title "Fabushi ${TAG_NAME}" --generate-notes && sleep 3; }
           zip_path="$(ls "$RUNNER_TEMP/engine-out"/OpenCode-Browser-Engine-*-macos-arm64.zip | head -n 1)"
           gh release upload "$TAG_NAME" "$zip_path" --clobber
       - name: Clean Up Temporary Signing Keychain
@@ -551,6 +579,7 @@ jobs:
 
   release-browser-engine-linux-x86_64:
     name: Build & Package OpenCode CEF 156 Browser Engine (Linux x86_64)
+    needs: [prepare-release]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -599,12 +628,13 @@ jobs:
         run: |
           set -euo pipefail
           TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
-          gh release view "$TAG_NAME" >/dev/null 2>&1 || gh release create "$TAG_NAME" --title "Fabushi ${TAG_NAME}" --generate-notes
+          gh release view "$TAG_NAME" >/dev/null 2>&1 || { gh release create "$TAG_NAME" --draft --title "Fabushi ${TAG_NAME}" --generate-notes && sleep 3; }
           archive_path="$(ls "$RUNNER_TEMP/engine-out"/OpenCode-Browser-Engine-*-linux-x64.tar.zst | head -n 1)"
           gh release upload "$TAG_NAME" "$archive_path" --clobber
 
   release-browser-engine-windows-x86_64:
     name: Build & Package OpenCode CEF 156 Browser Engine (Windows x86_64)
+    needs: [prepare-release]
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -668,7 +698,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
-          gh release view "$TAG_NAME" >/dev/null 2>&1 || gh release create "$TAG_NAME" --title "Fabushi ${TAG_NAME}" --generate-notes
+          gh release view "$TAG_NAME" >/dev/null 2>&1 || { gh release create "$TAG_NAME" --draft --title "Fabushi ${TAG_NAME}" --generate-notes && sleep 3; }
           archive_path="$(ls "$RUNNER_TEMP/engine-out"/OpenCode-Browser-Engine-*-windows-x64.tar.zst | head -n 1)"
           gh release upload "$TAG_NAME" "$archive_path" --clobber
 
@@ -730,6 +760,44 @@ jobs:
         run: |
           set -euo pipefail
           TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
-          gh release view "$TAG_NAME" >/dev/null 2>&1 || gh release create "$TAG_NAME" --title "Fabushi ${TAG_NAME}" --generate-notes
+          gh release view "$TAG_NAME" >/dev/null 2>&1 || { gh release create "$TAG_NAME" --draft --title "Fabushi ${TAG_NAME}" --generate-notes && sleep 3; }
           gh release upload "$TAG_NAME" "$RUNNER_TEMP/browser-engine-index.json" --clobber
+
+  publish-release:
+    name: Verify Assets & Publish GitHub Release
+    needs:
+      - prepare-release
+      - release-macos-arm64
+      - release-linux-x86_64
+      - release-windows-x86_64
+      - publish-browser-engine-index
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify Core Release Assets & Publish Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
+          assets="$(gh release view "$TAG_NAME" --json assets --jq '.assets[].name')"
+          echo "Attached release assets for ${TAG_NAME}:"
+          echo "$assets"
+          for required in "latest-mac.json" "latest-windows.json" "browser-engine-index.json"; do
+            if ! echo "$assets" | grep -Fxq "$required"; then
+              echo "::error::Missing required release asset '${required}' on ${TAG_NAME}; refusing to publish."
+              exit 1
+            fi
+          done
+          if ! echo "$assets" | grep -Eq '^Fabushi-.*-macos-.*\.zip$'; then
+            echo "::error::Missing macOS desktop update archive Fabushi-*-macos-*.zip on ${TAG_NAME}; refusing to publish."
+            exit 1
+          fi
+          if ! echo "$assets" | grep -Eq '^Fabushi-.*-windows-.*\.zip$'; then
+            echo "::error::Missing Windows desktop update archive Fabushi-*-windows-*.zip on ${TAG_NAME}; refusing to publish."
+            exit 1
+          fi
+          gh release edit "$TAG_NAME" --draft=false --latest
+
 

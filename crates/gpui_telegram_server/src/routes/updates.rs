@@ -89,6 +89,13 @@ fn is_valid_release_filename(filename: &str) -> bool {
     {
         return false;
     }
+    let lower = filename.to_ascii_lowercase();
+    if lower.contains("browser-engine")
+        || lower.contains("browser_engine")
+        || lower.contains("opencode")
+    {
+        return false;
+    }
     filename.starts_with("Fabushi-")
         || filename.starts_with("gpui_telegram")
         || filename.starts_with("fabushi")
@@ -412,6 +419,8 @@ mod tests {
         assert!(is_valid_release_filename("gpui_telegram-v1.3.0-linux-x86_64.tar.gz"));
         assert!(is_valid_release_filename("fabushi-v1.4.0-macos-arm64.tar.gz"));
         assert!(!is_valid_release_filename("gpui-tg-cli-v1.3.0-macos-arm64.tar.gz"));
+        assert!(!is_valid_release_filename("OpenCode-Browser-Engine-156.0.26.1-macos-arm64.zip"));
+        assert!(!is_valid_release_filename("Fabushi-Browser-Engine-156.0.26.1-macos-arm64.zip"));
         assert!(is_valid_release_filename("latest-mac.json"));
         assert!(!is_valid_release_filename("../etc/passwd"));
         assert!(!is_valid_release_filename("secret.db"));

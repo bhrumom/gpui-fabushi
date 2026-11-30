@@ -1076,3 +1076,378 @@ fn test_whats_new_live_http_loader_github_releases_and_error_retry_state() {
     assert_eq!(wn.version, "2.0.13");
 }
 
+fn create_mock_browser_engine_bundle(root: &Path) -> std::path::PathBuf {
+    let app = root.join("OpenCode Browser Engine.app");
+    let contents = app.join("Contents");
+    let macos = contents.join("MacOS");
+    fs::create_dir_all(&macos).unwrap();
+    let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>opencode-browser-engine</string>
+  <key>CFBundleDisplayName</key><string>OpenCode Browser Engine</string>
+  <key>CFBundleIdentifier</key><string>co.anomaly.opencode.browser-engine</string>
+  <key>CFBundleExecutable</key><string>opencode-browser-engine</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>156.0.26.1</string>
+</dict></plist>
+"#;
+    fs::write(contents.join("Info.plist"), plist).unwrap();
+    let exe = macos.join("opencode-browser-engine");
+    fs::write(&exe, "#!/bin/sh\necho engine\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    app
+}
+
+#[test]
+fn test_updater_rejects_browser_engine_and_sidecar_assets_in_github_release_fallback() {
+    // 1. Incomplete release (exactly like v2.1.3/v2.1.4/v2.1.5 before macOS/Windows desktop builds upload):
+    //    contains the ~125 MB OpenCode-Browser-Engine-*.zip plus standalone CLI/daemon/server binaries,
+    //    but NO Fabushi desktop archive. Must NEVER pick the browser engine!
+    let engine_only_release = r#"{
+        "tag_name": "v2.1.5",
+        "name": "Fabushi v2.1.5",
+        "assets": [
+            {
+                "name": "OpenCode-Browser-Engine-156.0.26.1-macos-arm64.zip",
+                "browser_download_url": "https://github.com/bhrumom/gpui-telegram/releases/download/v2.1.5/OpenCode-Browser-Engine-156.0.26.1-macos-arm64.zip",
+                "size": 131246176
+            },
+            {
+                "name": "OpenCode-Browser-Engine-156.0.26.1-macos-x64.zip",
+                "browser_download_url": "https://github.com/bhrumom/gpui-telegram/releases/download/v2.1.5/OpenCode-Browser-Engine-156.0.26.1-macos-x64.zip",
+                "size": 131246176
+            },
+            {
+                "name": "Fabushi-Browser-Engine-156.0.26.1-macos-arm64.zip",
+                "browser_download_url": "https://github.com/bhrumom/gpui-telegram/releases/download/v2.1.5/Fabushi-Browser-Engine-156.0.26.1-macos-arm64.zip",
+                "size": 131246176
+            },
+            {
+                "name": "Fabushi-Browser-Engine-156.0.26.1-macos-x86_64.zip",
+                "browser_download_url": "https://github.com/bhrumom/gpui-telegram/releases/download/v2.1.5/Fabushi-Browser-Engine-156.0.26.1-macos-x86_64.zip",
+                "size": 131246176
+            },
+            {
+                "name": "OpenCode-Browser-Engine-156.0.26.1-windows-x64.zip",
+                "browser_download_url": "https://github.com/bhrumom/gpui-telegram/releases/download/v2.1.5/OpenCode-Browser-Engine-156.0.26.1-windows-x64.zip",
+                "size": 139489660
+            },
+            {
+                "name": "OpenCode-Browser-Engine-156.0.26.1-linux-x64.tar.zst",
+                "browser_download_url": "https://github.com/bhrumom/gpui-telegram/releases/download/v2.1.5/OpenCode-Browser-Engine-156.0.26.1-linux-x64.tar.zst",
+                "size": 126786331
+            },
+            {
+                "name": "fabushi-cli-v2.1.5-macos-arm64.zip",
+                "browser_download_url": "https://github.com/bhrumom/gpui-telegram/releases/download/v2.1.5/fabushi-cli-v2.1.5-macos-arm64.zip",
+                "size": 36519440
+            },
+            {
+                "name": "fabushi-cli-v2.1.5-windows-x86_64.exe",
+                "browser_download_url": "https://github.com/bhrumom/gpui-telegram/releases/download/v2.1.5/fabushi-cli-v2.1.5-windows-x86_64.exe",
+                "size": 32977408
+            },
+            {
+                "name": "fabushi-remote-daemon-v2.1.5-windows-x86_64.exe",
+                "browser_download_url": "https://github.com/bhrumom/gpui-telegram/releases/download/v2.1.5/fabushi-remote-daemon-v2.1.5-windows-x86_64.exe",
+                "size": 5191168
+            },
+            {
+                "name": "gpui_telegram_server-v2.1.5-windows-x86_64.exe",
+                "browser_download_url": "https://github.com/bhrumom/gpui-telegram/releases/download/v2.1.5/gpui_telegram_server-v2.1.5-windows-x86_64.exe",
+                "size": 58669568
+            },
+            {
+                "name": "browser-engine-index.json",
+                "browser_download_url": "https://github.com/bhrumom/gpui-telegram/releases/download/v2.1.5/browser-engine-index.json",
+                "size": 764
+            }
+        ]
+    }"#;
+    let err = parse_github_release_json(engine_only_release)
+        .expect_err("browser engine & sidecar-only release must not match as desktop update");
+    assert!(
+        err.contains("No matching Fabushi Desktop archive"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Complete release containing both browser engine zips and Fabushi desktop archives:
+    //    must strictly pick Fabushi desktop zip and ignore OpenCode-Browser-Engine.
+    let mixed_release = r#"{
+        "tag_name": "v2.1.6",
+        "name": "Fabushi v2.1.6",
+        "assets": [
+            {
+                "name": "OpenCode-Browser-Engine-156.0.26.1-macos-arm64.zip",
+                "browser_download_url": "https://example.com/OpenCode-Browser-Engine-156.0.26.1-macos-arm64.zip",
+                "size": 131246176
+            },
+            {
+                "name": "OpenCode-Browser-Engine-156.0.26.1-macos-x64.zip",
+                "browser_download_url": "https://example.com/OpenCode-Browser-Engine-156.0.26.1-macos-x64.zip",
+                "size": 131246176
+            },
+            {
+                "name": "OpenCode-Browser-Engine-156.0.26.1-macos-arm64.dmg",
+                "browser_download_url": "https://example.com/OpenCode-Browser-Engine-156.0.26.1-macos-arm64.dmg",
+                "size": 131246176
+            },
+            {
+                "name": "gpui_telegram_desktop-v2.1.6-macos-arm64.tar.gz",
+                "browser_download_url": "https://example.com/gpui_telegram_desktop-v2.1.6-macos-arm64.tar.gz",
+                "size": 64000000
+            },
+            {
+                "name": "gpui_telegram_desktop-v2.1.6-macos-x86_64.tar.gz",
+                "browser_download_url": "https://example.com/gpui_telegram_desktop-v2.1.6-macos-x86_64.tar.gz",
+                "size": 64000000
+            },
+            {
+                "name": "Fabushi-2.1.6-macos-arm64.zip",
+                "browser_download_url": "https://example.com/Fabushi-2.1.6-macos-arm64.zip",
+                "size": 31000000
+            },
+            {
+                "name": "Fabushi-2.1.6-macos-x86_64.zip",
+                "browser_download_url": "https://example.com/Fabushi-2.1.6-macos-x86_64.zip",
+                "size": 31000000
+            },
+            {
+                "name": "Fabushi-2.1.6-windows-x86_64.zip",
+                "browser_download_url": "https://example.com/Fabushi-2.1.6-windows-x86_64.zip",
+                "size": 32000000
+            },
+            {
+                "name": "Fabushi-2.1.6-macos-arm64.dmg",
+                "browser_download_url": "https://example.com/Fabushi-2.1.6-macos-arm64.dmg",
+                "size": 32000000
+            }
+        ]
+    }"#;
+    let parsed = parse_github_release_json(mixed_release).expect("mixed release should resolve desktop zip");
+    assert_eq!(parsed.version, "2.1.6");
+    assert!(
+        parsed.asset_url.contains("Fabushi-2.1.6-") && parsed.asset_url.ends_with(".zip"),
+        "expected Fabushi desktop zip, got {}",
+        parsed.asset_url
+    );
+    assert!(
+        !parsed.asset_url.to_ascii_lowercase().contains("browser-engine"),
+        "must never select browser engine"
+    );
+    assert!(
+        parsed
+            .dmg_url
+            .as_deref()
+            .is_some_and(|u| u.ends_with("Fabushi-2.1.6-macos-arm64.dmg")),
+        "dmg_url must skip non-desktop engine dmg"
+    );
+}
+
+#[test]
+fn test_updater_releases_list_skips_incomplete_engine_only_latest_release() {
+    use gpui_telegram_desktop::app::parse_github_releases_list_json;
+
+    let releases_json = r#"[
+        {
+            "tag_name": "v2.1.6",
+            "draft": true,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "Fabushi-2.1.6-macos-arm64.zip",
+                    "browser_download_url": "https://example.com/Fabushi-2.1.6-macos-arm64.zip",
+                    "size": 31000000
+                },
+                {
+                    "name": "Fabushi-2.1.6-macos-x86_64.zip",
+                    "browser_download_url": "https://example.com/Fabushi-2.1.6-macos-x86_64.zip",
+                    "size": 31000000
+                },
+                {
+                    "name": "Fabushi-2.1.6-windows-x86_64.zip",
+                    "browser_download_url": "https://example.com/Fabushi-2.1.6-windows-x86_64.zip",
+                    "size": 31000000
+                }
+            ]
+        },
+        {
+            "tag_name": "v2.1.5",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "OpenCode-Browser-Engine-156.0.26.1-macos-arm64.zip",
+                    "browser_download_url": "https://example.com/OpenCode-Browser-Engine-156.0.26.1-macos-arm64.zip",
+                    "size": 131246176
+                },
+                {
+                    "name": "OpenCode-Browser-Engine-156.0.26.1-linux-x64.tar.zst",
+                    "browser_download_url": "https://example.com/OpenCode-Browser-Engine-156.0.26.1-linux-x64.tar.zst",
+                    "size": 126786331
+                }
+            ]
+        },
+        {
+            "tag_name": "v2.1.3",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "OpenCode-Browser-Engine-156.0.26.1-macos-arm64.zip",
+                    "browser_download_url": "https://example.com/OpenCode-Browser-Engine-156.0.26.1-macos-arm64.zip",
+                    "size": 131246176
+                },
+                {
+                    "name": "Fabushi-2.1.3-macos-arm64.zip",
+                    "browser_download_url": "https://example.com/Fabushi-2.1.3-macos-arm64.zip",
+                    "size": 54982755
+                },
+                {
+                    "name": "Fabushi-2.1.3-macos-x86_64.zip",
+                    "browser_download_url": "https://example.com/Fabushi-2.1.3-macos-x86_64.zip",
+                    "size": 54982755
+                },
+                {
+                    "name": "Fabushi-2.1.3-windows-x86_64.zip",
+                    "browser_download_url": "https://example.com/Fabushi-2.1.3-windows-x86_64.zip",
+                    "size": 70676441
+                }
+            ]
+        }
+    ]"#;
+
+    let selected = parse_github_releases_list_json(releases_json)
+        .expect("should skip draft v2.1.6 and engine-only v2.1.5 and pick v2.1.3");
+    assert_eq!(selected.version, "2.1.3");
+    assert!(selected.asset_url.contains("Fabushi-2.1.3-"));
+    assert!(!is_newer_version("2.1.3", &selected.version));
+    assert!(is_newer_version("2.1.2", &selected.version));
+}
+
+#[test]
+fn test_updater_rejects_browser_engine_manifest_url_and_extracted_engine_bundle() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Manifest pointing at a browser-engine zip must be rejected.
+    let bad_manifest = r#"{
+        "version": "2.1.6",
+        "tag_name": "v2.1.6",
+        "platforms": {
+            "darwin-arm64": {
+                "zip_url": "https://github.com/bhrumom/gpui-telegram/releases/download/v2.1.6/OpenCode-Browser-Engine-156.0.26.1-macos-arm64.zip",
+                "zip_size": 131246176
+            },
+            "darwin-universal": {
+                "zip_url": "https://github.com/bhrumom/gpui-telegram/releases/download/v2.1.6/OpenCode-Browser-Engine-156.0.26.1-macos-arm64.zip",
+                "zip_size": 131246176
+            }
+        }
+    }"#;
+    let manifest_err = parse_release_manifest(bad_manifest)
+        .expect_err("manifest pointing to browser engine must fail");
+    assert!(
+        manifest_err.contains("non-desktop package"),
+        "unexpected manifest error: {manifest_err}"
+    );
+
+    // 2. Direct download_and_stage_update call with browser-engine asset_url must fail immediately.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let bad_info = AvailableUpdateInfo {
+            version: "2.1.6".to_string(),
+            asset_url: "https://example.com/OpenCode-Browser-Engine-156.0.26.1-macos-arm64.zip".to_string(),
+            sha256: None,
+            size_bytes: Some(131_246_176),
+            release_notes: None,
+            dmg_url: None,
+            pkg_url: None,
+        };
+        let dl_err = DesktopUpdater::download_and_stage_update(
+            &bad_info,
+            &tmp.path().join("stage_reject_url"),
+            |_, _, _| {},
+        )
+        .await
+        .expect_err("must refuse to download browser engine asset URL");
+        assert!(
+            dl_err.contains("Refusing to download non-desktop update asset"),
+            "unexpected download error: {dl_err}"
+        );
+
+        // 3. Even if an archive is renamed to Fabushi-*.zip, if its contents are
+        //    OpenCode Browser Engine.app, staging & bundle replacement must reject it
+        //    and leave installed Fabushi.app intact.
+        let engine_src = tmp.path().join("engine_src");
+        let engine_app = create_mock_browser_engine_bundle(&engine_src);
+        let disguised_zip = tmp.path().join("Fabushi-2.1.6-macos-arm64.zip");
+        let zip_ok = if Path::new("/usr/bin/ditto").exists() {
+            Command::new("/usr/bin/ditto")
+                .args([
+                    "-c",
+                    "-k",
+                    "--sequesterRsrc",
+                    "--keepParent",
+                    &engine_app.to_string_lossy(),
+                    &disguised_zip.to_string_lossy(),
+                ])
+                .status()
+                .unwrap()
+                .success()
+        } else {
+            Command::new("zip")
+                .current_dir(&engine_src)
+                .args([
+                    "-qr",
+                    &disguised_zip.to_string_lossy(),
+                    "OpenCode Browser Engine.app",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(zip_ok, "disguised browser engine archive creation must succeed");
+
+        let disguised_info = AvailableUpdateInfo {
+            version: "2.1.6".to_string(),
+            asset_url: format!("file://{}", disguised_zip.display()),
+            sha256: Some(sha256_hex(&disguised_zip)),
+            size_bytes: Some(fs::metadata(&disguised_zip).unwrap().len()),
+            release_notes: None,
+            dmg_url: None,
+            pkg_url: None,
+        };
+        let stage_err = DesktopUpdater::download_and_stage_update(
+            &disguised_info,
+            &tmp.path().join("stage_disguised"),
+            |_, _, _| {},
+        )
+        .await
+        .expect_err("disguised browser engine .app bundle must be rejected during staging");
+        assert!(
+            stage_err.contains("did not contain a valid"),
+            "unexpected staging error: {stage_err}"
+        );
+
+        // 4. Direct replace_app_bundle_in_place must refuse browser engine bundle and preserve Fabushi.app.
+        let apps_dir = tmp.path().join("Applications");
+        fs::create_dir_all(&apps_dir).unwrap();
+        let installed = create_mock_app_bundle(&apps_dir, "2.1.5");
+        let replace_err = DesktopUpdater::replace_app_bundle_in_place(&engine_app, &installed)
+            .expect_err("replace_app_bundle_in_place must refuse OpenCode Browser Engine.app");
+        assert!(
+            replace_err.contains("Refusing to install non-desktop app bundle"),
+            "unexpected replace error: {replace_err}"
+        );
+        let plist_after = fs::read_to_string(installed.join("Contents/Info.plist")).unwrap();
+        assert!(plist_after.contains("com.ombhrum.fabushi"));
+        assert!(plist_after.contains("<string>2.1.5</string>"));
+    });
+}
+
+

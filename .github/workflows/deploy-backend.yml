@@ -88,8 +88,59 @@ jobs:
     name: Build & Deploy gpui_telegram_server (Ubuntu 22.04 -> Cloud VM)
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.GPUI_BACKEND_AUTODEPLOY == 'true')
     runs-on: ubuntu-22.04
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Require successful exact main CI before production deployment
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.preflight_only }}
+        timeout-minutes: 25
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api() {
+            curl --silent --show-error --fail --retry 2 --max-time 15 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H 'Accept: application/vnd.github+json' \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/$1"
+          }
+          runs_path="actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=10"
+          for ((i=0; i<70; i++)); do
+            live="$(api "git/ref/heads/main" | jq -er '.object.sha')"
+            if [ "$live" != "$GITHUB_SHA" ]; then
+              echo "::error::This deployment is superseded by a newer main commit."
+              exit 1
+            fi
+            run="$(api "$runs_path" | jq -c --arg sha "$GITHUB_SHA" \
+              '[.workflow_runs[] | select(.head_sha == $sha and .head_branch == "main" and .event == "push")] | max_by(.run_number) // empty')"
+            if [ -n "$run" ] && jq -e '.status == "completed"' <<< "$run" >/dev/null; then
+              if ! jq -e '.conclusion == "success"' <<< "$run" >/dev/null; then
+                echo "::error::CI for this exact main commit did not succeed."
+                exit 1
+              fi
+              run_id="$(jq -er '.id | numbers' <<< "$run")"
+              api "actions/runs/$run_id/jobs?filter=latest&per_page=100" |
+                jq -e '
+                  [.jobs[] | select(.conclusion=="success") | .name] as $ok |
+                  ["Windows x86_64 Turbo Check & Binary Build",
+                   "Linux Turbo Check & Nextest (mold + sccache)",
+                   "macOS Apple Silicon Turbo Check & Nextest (sccache)",
+                   "Ledger Closure & Static Parity Audit (3,441 Upstream Files)"]
+                  | all(. as $required | $ok | index($required) != null)
+                ' >/dev/null || { echo "::error::Required CI jobs missing or not successful."; exit 1; }
+              echo "Required CI passed for $GITHUB_SHA (run $run_id)."
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::Timed out waiting for CI on this exact main commit."
+          exit 1
 
       - name: Install Build Dependencies & mold Linker
         run: |
@@ -128,6 +179,20 @@ jobs:
             target/release/publish_fabushi_miniapp
           retention-days: 7
 
+      - name: Recheck main freshness after build
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.preflight_only }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          live="$(curl --silent --show-error --fail --retry 2 --max-time 15 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/git/ref/heads/main" | jq -er '.object.sha')"
+          if [ "$live" != "$GITHUB_SHA" ]; then
+            echo "::error::This build was superseded before deployment."
+            exit 1
+          fi
+
       - name: Detect Cloud VM Deployment Transport
         id: deploy_mode
         env:
@@ -140,7 +205,7 @@ jobs:
           set -euo pipefail
           if [ -n "${GCP_WIF:-}" ] && [ -n "${GCP_SA:-}" ]; then
             echo "mode=gcp" >> "$GITHUB_OUTPUT"
-          elif [ -n "${SSH_HOST:-}" ] && [ -n "${SSH_KEY:-}" ] && [ "$PREFLIGHT_ONLY" != true ]; then
+          elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ -n "${SSH_HOST:-}" ] && [ -n "${SSH_KEY:-}" ] && [ "$PREFLIGHT_ONLY" != true ]; then
             echo "mode=ssh" >> "$GITHUB_OUTPUT"
           else
             echo "::error::No eligible VM deployment transport is configured"

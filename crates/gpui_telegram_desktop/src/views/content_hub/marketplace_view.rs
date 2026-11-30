@@ -42,6 +42,35 @@ const AGENT_GROUP_LIMIT: usize = 6;
 const SKILL_GROUP_LIMIT: usize = 6;
 const MARKETPLACE_SIDEBAR_WIDTH: f32 = 256.0;
 
+/// Returns the localized `(headline, body_copy, cta_label)` for the disconnected GitHub connector
+/// launch card, switching between one-click browser Web OAuth and 8-character Device Flow fallback.
+pub fn github_disconnected_card_copy(
+    lang: &str,
+    web_oauth_enabled: bool,
+) -> (&'static str, &'static str, &'static str) {
+    if web_oauth_enabled {
+        (
+            tr_str(lang, "在浏览器中一键连接 GitHub", "Connect GitHub in your browser"),
+            tr_str(
+                lang,
+                "点击连接后将直接跳转 GitHub 官方授权页一键完成安全授权（无需输入验证码），之后可精确选择开放给助手的仓库。",
+                "Clicking Connect opens GitHub's official authorization page for one-click sign-in (no verification code needed), then lets you choose repositories for your agents.",
+            ),
+            tr_str(lang, "连接 GitHub", "Connect GitHub"),
+        )
+    } else {
+        (
+            tr_str(lang, "通过 GitHub 设备授权连接", "Connect with GitHub Device Flow"),
+            tr_str(
+                lang,
+                "点击连接后将自动在浏览器打开 github.com/login/device，输入屏幕上的 8 位验证码即可完成安全授权，之后可精确选择开放给助手的仓库。",
+                "Clicking Connect opens github.com/login/device in your browser. Enter the 8-character code to link your account and choose repositories for your agents.",
+            ),
+            tr_str(lang, "连接 GitHub", "Connect GitHub"),
+        )
+    }
+}
+
 fn connector_brand_icon(connector_id: &str) -> Option<IconName> {
     match connector_id {
         "slack" => Some(IconName::BrandSlack),
@@ -2398,15 +2427,7 @@ fn render_native_connector_setup_card(
 
     // Disconnected native connector: Clean OpenBot 1:1 launch card (ZERO raw red banners or manual token forms!)
     let (headline, body_copy, cta_label) = match conn_id.as_str() {
-        "github" => (
-            tr_str(lang, "通过 GitHub 设备授权连接", "Connect with GitHub Device Flow"),
-            tr_str(
-                lang,
-                "点击连接后将自动在浏览器打开 github.com/login/device，输入屏幕上的 8 位验证码即可完成安全授权，之后可精确选择开放给助手的仓库。",
-                "Clicking Connect opens github.com/login/device in your browser. Enter the 8-character code to link your account and choose repositories for your agents.",
-            ),
-            tr_str(lang, "连接 GitHub", "Connect GitHub"),
-        ),
+        "github" => github_disconnected_card_copy(lang, ws.marketplace.github_oauth_enabled()),
         "slack" => (
             tr_str(lang, "在浏览器中连接 Slack 工作区", "Connect your Slack workspace"),
             tr_str(

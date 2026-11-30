@@ -820,7 +820,9 @@ def build_dmgbuild_settings(
         "filesystem": "HFS+",
         "files": [str(app_dir)],
         "symlinks": {"Applications": "/Applications"},
-        "hide_extensions": [app_dir.name],
+        # Never run `SetFile -a E` on a signed .app bundle: it attaches com.apple.FinderInfo xattr,
+        # which breaks `codesign --verify --strict`. macOS Finder hides `.app` extensions natively.
+        "hide_extensions": [],
         "show_status_bar": False,
         "show_tab_view": False,
         "show_toolbar": False,

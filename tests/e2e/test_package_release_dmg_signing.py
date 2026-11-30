@@ -136,7 +136,7 @@ class TestCreateMacosDmgSigning(unittest.TestCase):
         self.assertEqual(len(settings["files"]), 1)
         self.assertTrue(str(settings["files"][0]).endswith("Fabushi.app"))
         self.assertEqual(settings["symlinks"], {"Applications": "/Applications"})
-        self.assertEqual(settings["hide_extensions"], ["Fabushi.app"])
+        self.assertEqual(settings["hide_extensions"], [])
         self.assertFalse(settings["show_toolbar"])
         self.assertFalse(settings["show_sidebar"])
         self.assertFalse(settings["show_status_bar"])

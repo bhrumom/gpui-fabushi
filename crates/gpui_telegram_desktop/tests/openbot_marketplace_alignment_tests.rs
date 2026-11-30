@@ -510,6 +510,7 @@ fn test_openbot_connector_wizard_modal_states_and_github_repo_parsing() {
 
 #[test]
 fn test_github_web_oauth_modal_config_and_fresh_server_repo_precedence() {
+    use gpui_telegram_desktop::views::content_hub::marketplace_view::github_disconnected_card_copy;
     use gpui_telegram_desktop::views::content_hub::{ConnectorOAuthPhase, ConnectorWizardModal};
     use gpui_telegram_proto::marketplace::{
         MarketplaceConnectionDto, MarketplaceOAuthConfigResponse,
@@ -518,6 +519,10 @@ fn test_github_web_oauth_modal_config_and_fresh_server_repo_precedence() {
 
     let mut ui = MarketplaceHubState::new();
     assert!(!ui.github_oauth_enabled());
+    let (zh_dev_h, zh_dev_b, _) = github_disconnected_card_copy("zh-CN", ui.github_oauth_enabled());
+    assert!(zh_dev_h.contains("设备授权") && zh_dev_b.contains("8 位验证码"));
+    let (en_dev_h, en_dev_b, _) = github_disconnected_card_copy("en", ui.github_oauth_enabled());
+    assert!(en_dev_h.contains("Device Flow") && en_dev_b.contains("8-character code"));
 
     ui.oauth_config = Some(MarketplaceOAuthConfigResponse {
         github_client_id: "Iv23liL2h8S0YhSRlDgh".to_string(),
@@ -530,6 +535,10 @@ fn test_github_web_oauth_modal_config_and_fresh_server_repo_precedence() {
         public_base_url: "https://connect.ombhrum.com".to_string(),
     });
     assert!(ui.github_oauth_enabled());
+    let (zh_web_h, zh_web_b, _) = github_disconnected_card_copy("zh-CN", ui.github_oauth_enabled());
+    assert!(zh_web_h.contains("浏览器") && zh_web_b.contains("无需输入验证码"));
+    let (en_web_h, en_web_b, _) = github_disconnected_card_copy("en", ui.github_oauth_enabled());
+    assert!(en_web_h.contains("browser") && en_web_b.contains("no verification code needed"));
 
     // Open one-click GitHubOAuth modal and verify clean close/reset.
     ui.wizard_modal = Some(ConnectorWizardModal::GitHubOAuth {

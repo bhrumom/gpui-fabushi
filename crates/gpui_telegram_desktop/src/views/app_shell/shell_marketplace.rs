@@ -2879,43 +2879,40 @@ impl AppShell {
     /// - When signed in and the server has `FABUSHI_GITHUB_CLIENT_SECRET` configured
     ///   (`github_oauth_enabled == true`), opens one-click browser OAuth 2.0 Web Application Flow
     ///   (no 8-digit verification code needed).
-    /// - If `oauth_config` has not loaded yet, probes `/api/v1/marketplace/oauth/config` first.
+    /// - If `oauth_config` has not loaded yet or previously reported `github_oauth_enabled == false`,
+    ///   re-probes `/api/v1/marketplace/oauth/config` live first so backend enablement takes effect
+    ///   immediately without requiring a desktop restart.
     /// - Otherwise falls back seamlessly to the 8-digit GitHub OAuth 2.0 Device Flow.
     pub fn handle_marketplace_start_github_connect(&mut self, cx: &mut Context<Self>) {
         let Some(fence) = self.capture_client_fence() else {
             self.handle_marketplace_start_github_device_flow(cx);
             return;
         };
-        let cached_cfg = self.content_hub.read(cx).marketplace.oauth_config.clone();
-        if let Some(cfg) = cached_cfg {
-            if cfg.github_oauth_enabled {
-                self.content_hub.update(cx, |h, hcx| {
-                    h.marketplace.wizard_primary.clear();
-                    h.marketplace.wizard_secondary.clear();
-                    h.marketplace.wizard_modal = Some(ConnectorWizardModal::GitHubOAuth {
-                        phase: ConnectorOAuthPhase::WaitingBrowser,
-                        authorize_url: None,
-                        login: None,
-                        repo_count: 0,
-                        error: None,
-                        show_pat_fallback: false,
-                    });
-                    hcx.notify();
+        if self.content_hub.read(cx).marketplace.github_oauth_enabled() {
+            self.content_hub.update(cx, |h, hcx| {
+                h.marketplace.wizard_primary.clear();
+                h.marketplace.wizard_secondary.clear();
+                h.marketplace.wizard_modal = Some(ConnectorWizardModal::GitHubOAuth {
+                    phase: ConnectorOAuthPhase::WaitingBrowser,
+                    authorize_url: None,
+                    login: None,
+                    repo_count: 0,
+                    error: None,
+                    show_pat_fallback: false,
                 });
-                self.handle_marketplace_start_connector_oauth(
-                    "github".to_string(),
-                    None,
-                    None,
-                    None,
-                    cx,
-                );
-            } else {
-                self.handle_marketplace_start_github_device_flow(cx);
-            }
+                hcx.notify();
+            });
+            self.handle_marketplace_start_connector_oauth(
+                "github".to_string(),
+                None,
+                None,
+                None,
+                cx,
+            );
             return;
         }
 
-        // `oauth_config` not loaded yet: fetch live capability before choosing Web OAuth vs Device Flow.
+        // `oauth_config` not loaded yet or previously false: fetch live capability before choosing Web OAuth vs Device Flow.
         let tokio_rt = Arc::clone(self.client.runtime());
         self.content_hub.update(cx, |h, hcx| {
             h.marketplace.connecting_app_id = Some("connector:github".to_string());

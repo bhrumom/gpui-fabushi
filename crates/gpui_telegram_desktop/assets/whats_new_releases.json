@@ -1,5 +1,44 @@
 [
   {
+    "version": "2.1.12",
+    "date": "2026-11-30",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.12",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "市场中的 GitHub 连接器未连接卡片现已根据服务端实时 `githubOauthEnabled` 能力动态展示文案：服务端开启一键浏览器 OAuth 时显示一键授权说明（无需输入验证码），未开启时自动展示设备验证码模式说明。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复市场缓存了旧版 `githubOauthEnabled = false` 状态后，点击连接 GitHub 不会重新实时探测 `/api/v1/marketplace/oauth/config` 而持续停留在 8 位设备验证码模式的问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "Updated the disconnected GitHub connector launch card in Marketplace to dynamically reflect live server `githubOauthEnabled` capability, showing one-click browser OAuth copy (no verification code needed) when enabled and Device Flow copy as fallback."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed Marketplace GitHub connection staying on the 8-character Device Flow fallback when a stale `githubOauthEnabled = false` config was cached; clicking Connect now re-probes `/api/v1/marketplace/oauth/config` live before falling back."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.11",
     "date": "2026-11-30",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.11",

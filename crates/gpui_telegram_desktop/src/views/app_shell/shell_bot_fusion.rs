@@ -4373,10 +4373,28 @@ impl AppShell {
         let now = std::time::Instant::now();
         if open {
             self.blur_side_terminals(cx);
+            if self.bot_fusion.side_panel.is_settings_visible() {
+                self.bot_fusion
+                    .side_panel
+                    .close_tab(SidePanelPaneKind::Settings);
+                if self.bot_fusion.side_panel.open_tabs.is_empty()
+                    && self.bot_fusion.side_panel.custom_tabs.is_empty()
+                    && self.bot_fusion.side_panel.split_bottom_pane.is_none()
+                {
+                    self.bot_fusion.side_panel.state.open = false;
+                    self.bot_fusion.companion_open = false;
+                }
+            }
             self.sync_bot_published_creations_to_inspector(cx);
             self.sync_side_browser_pane_from_workspace(cx);
             let snapshot = self.capture_profile_avatar_snapshot(cx);
             let animate = snapshot.is_some();
+            if let Some(ref snap) = snapshot {
+                crate::components::bloub_avatar::set_live_avatar_group_hover(
+                    &format!("muse-stage-avatar:{}", snap.chat_id),
+                    false,
+                );
+            }
             self.inspector.update(cx, |insp, icx| {
                 insp.floating_card_mode = true;
                 insp.embedded_in_side_panel = false;
@@ -4387,6 +4405,7 @@ impl AppShell {
                 insp.bot_identity_editing = false;
                 insp.avatar_editor_open = false;
                 insp.hero_avatar_hovered = false;
+                insp.hovered_bot_profile_tab = None;
                 insp.floating_hero_avatar_hidden = animate;
                 icx.notify();
             });
@@ -4397,6 +4416,14 @@ impl AppShell {
                 st.model_picker_open = false;
                 st.pinned_popover_open = false;
                 st.more_menu_open = false;
+                st.hovered_message_id = None;
+                st.hovered_gutter_id = None;
+                st.hovered_action_row_id = None;
+                st.hovered_reaction_bar_id = None;
+                st.hovered_reaction_bridge_id = None;
+                st.reaction_picker_msg_id = None;
+                st.active_context_menu = None;
+                st.hover_grace = None;
                 scx.notify();
             });
             self.composer.update(cx, |c, ccx| {
@@ -4513,6 +4540,7 @@ impl AppShell {
                 crate::views::stage::openbot_stage_chrome::activity_str_to_openbot_mood(
                     &snap.bot_activity_state,
                 );
+            let flight_instance_key = format!("profile-flight-avatar:{}", snap.chat_id);
             if let Some(ref fab) = snap.active_fabushi_bot {
                 let (shape, hue, color_hex) =
                     normalize_fabushi_plush_spec(&fab.avatar_shape, &fab.avatar_color);
@@ -4547,6 +4575,7 @@ impl AppShell {
                     props.color = color_hex;
                     props.activity = activity;
                     props.dark_scheme = is_dark;
+                    props.reduced_motion = true;
                     return crate::components::bloub_avatar::render_agent_avatar(&props, None, 0.0)
                         .into_any_element();
                 }
@@ -4555,26 +4584,42 @@ impl AppShell {
                 } else {
                     fab.agent_id.as_str()
                 };
-                return crate::components::avatar::render_plush_bot_avatar(
+                return crate::components::avatar::render_plush_bot_avatar_interactive(
+                    flight_instance_key,
+                    None,
                     seed,
                     shape,
+                    None,
                     hue,
                     color_hex.as_deref(),
                     size_px,
                     mood,
                     activity,
+                    false,
+                    crate::components::bloub_avatar::AvatarMotionMode::Idle,
+                    false,
+                    None,
+                    is_dark,
                 )
                 .into_any_element();
             }
             let fallback_seed = format!("bot_{}_{}", snap.chat_id, snap.title);
-            return crate::components::avatar::render_plush_bot_avatar(
+            return crate::components::avatar::render_plush_bot_avatar_interactive(
+                flight_instance_key,
+                None,
                 &fallback_seed,
+                None,
                 None,
                 None,
                 None,
                 size_px,
                 mood,
                 activity,
+                false,
+                crate::components::bloub_avatar::AvatarMotionMode::Idle,
+                false,
+                None,
+                is_dark,
             )
             .into_any_element();
         }
@@ -8865,18 +8910,20 @@ impl AppShell {
                             this.set_full_view_bot_dock_mode(FullViewBotDockMode::ComposerBar, cx);
                         }),
                     )
+                    // Never wrap `chat_card` (which mounts `self.stage` and `self.composer`) inside
+                    // `deferred(...)`: hovering any message or opening any stage header popover
+                    // calls `deferred(...)`, which panics GPUI 0.2.2 inside an outer deferred draw.
+                    // `#fullview-bot-dock-expanded-backdrop` is already the final child of
+                    // `#app-shell-unified-openbot-sidepanel`, so it paints cleanly on top.
                     .child(
-                        deferred(
-                            div()
-                                .absolute()
-                                .left(px(0.0))
-                                .right(px(0.0))
-                                .bottom(px(18.0))
-                                .flex()
-                                .justify_center()
-                                .child(chat_card),
-                        )
-                        .with_priority(62),
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .right(px(0.0))
+                            .bottom(px(18.0))
+                            .flex()
+                            .justify_center()
+                            .child(chat_card),
                     )
                     .into_any_element()
             }

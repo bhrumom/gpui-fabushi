@@ -1109,6 +1109,7 @@ pub fn render_channel_editor(
     }
 
     div()
+        .relative()
         .w_full()
         .flex()
         .flex_col()
@@ -1166,20 +1167,7 @@ pub fn render_channel_editor(
                                     .child("Reset reverts to member face cluster"),
                             )
                         }),
-                )
-                .when(state.picture_editor.open && !read_only, |el| {
-                    el.child(
-                        deferred(
-                            div()
-                                .absolute()
-                                .top(px(CHANNEL_PICTURE_TRIGGER_SIZE_PX + 8.0))
-                                .left_0()
-                                .occlude()
-                                .child(state.picture_editor.render_popover(360.0, dark)),
-                        )
-                        .with_priority(50),
-                    )
-                }),
+                ),
         )
         .child(render_labeled_field(
             "Name",
@@ -1290,6 +1278,18 @@ pub fn render_channel_editor(
                     .text_size(px(12.5))
                     .text_color(danger)
                     .child(err.clone()),
+            )
+        })
+        .when(state.picture_editor.open && !read_only, |el| {
+            // Mounted last inside the `.relative()` root without `deferred(...)` so it paints
+            // above all form rows and remains safe inside deferred dialogs (e.g. `ChannelCreateDialog`).
+            el.child(
+                div()
+                    .absolute()
+                    .top(px(CHANNEL_PICTURE_TRIGGER_SIZE_PX + 8.0))
+                    .left_0()
+                    .occlude()
+                    .child(state.picture_editor.render_popover(360.0, dark)),
             )
         })
 }

@@ -4926,7 +4926,10 @@ impl Render for AppShell {
             }
         }
         if self.bot_fusion.profile_card_motion.is_animating() {
-            window.request_animation_frame();
+            let entity_id = cx.entity_id();
+            window.on_next_frame(move |_, app| {
+                app.notify(entity_id);
+            });
         }
         let unified_side_panel = (shell_frame.right_drawer.mount_unified_side_panel
             && !full_view_showing_bot)
@@ -5081,19 +5084,16 @@ impl Render for AppShell {
                                         let left_x =
                                             profile_motion_frame.avatar_center_x - sz * 0.5;
                                         let top_y = profile_motion_frame.avatar_top_y;
-                                        deferred(
-                                            div()
-                                                .id("muse-floating-avatar-flight")
-                                                .absolute()
-                                                .left(px(left_x))
-                                                .top(px(top_y))
-                                                .w(px(sz))
-                                                .h(px(sz))
-                                                .child(self.render_flying_profile_avatar(
-                                                    snap, sz, &pal,
-                                                )),
-                                        )
-                                        .with_priority(58)
+                                        div()
+                                            .id("muse-floating-avatar-flight")
+                                            .absolute()
+                                            .left(px(left_x))
+                                            .top(px(top_y))
+                                            .w(px(sz))
+                                            .h(px(sz))
+                                            .child(self.render_flying_profile_avatar(
+                                                snap, sz, &pal,
+                                            ))
                                     })
                             })
                             .flatten();
@@ -5147,6 +5147,10 @@ impl Render for AppShell {
                                     let card_w = profile_motion_frame.card_width_px;
                                     let card_h = profile_motion_frame.card_height_px;
                                     let right_px = edge - profile_motion_frame.card_slide_x;
+                                    // Never wrap `self.inspector` (a full `Entity` subtree) inside
+                                    // `deferred(...)`: GPUI 0.2.2 aborts on any nested `deferred()`
+                                    // inside a deferred draw, and non-deferred root modals (avatar
+                                    // editor, settings, contacts) must paint above this card.
                                     let profile_card = div()
                                         .id("muse-floating-profile-card")
                                         .absolute()
@@ -5188,7 +5192,7 @@ impl Render for AppShell {
                                                     this.set_floating_profile_card_open(false, cx);
                                                 }),
                                             )
-                                            .child(deferred(profile_card).with_priority(52)),
+                                            .child(profile_card),
                                     )
                                 })
                                 .when(show_closing_card_ghost, |el| {
@@ -5197,22 +5201,19 @@ impl Render for AppShell {
                                     let card_h = profile_motion_frame.card_height_px;
                                     let right_px = edge - profile_motion_frame.card_slide_x;
                                     el.child(
-                                        deferred(
-                                            div()
-                                                .id("muse-floating-profile-closing-ghost")
-                                                .absolute()
-                                                .top(px(edge))
-                                                .h(px(card_h))
-                                                .right(px(right_px))
-                                                .w(px(card_w))
-                                                .rounded(px(18.0))
-                                                .bg(card_surface_bg)
-                                                .border_1()
-                                                .border_color(card_border_col)
-                                                .shadow(pal.popover_shadows())
-                                                .opacity(profile_motion_frame.card_opacity),
-                                        )
-                                        .with_priority(52),
+                                        div()
+                                            .id("muse-floating-profile-closing-ghost")
+                                            .absolute()
+                                            .top(px(edge))
+                                            .h(px(card_h))
+                                            .right(px(right_px))
+                                            .w(px(card_w))
+                                            .rounded(px(18.0))
+                                            .bg(card_surface_bg)
+                                            .border_1()
+                                            .border_color(card_border_col)
+                                            .shadow(pal.popover_shadows())
+                                            .opacity(profile_motion_frame.card_opacity),
                                     )
                                 })
                                 .when_some(flying_avatar_el, |el, av| el.child(av))
@@ -5224,7 +5225,9 @@ impl Render for AppShell {
                     })
                     .when(!use_unified_openbot_side_panel, |r| {
                         r.when_some(bot_companion_panel, |r2, panel| r2.child(panel))
-                            .when(!is_apple_compose_mode, |el| el.child(self.inspector.clone()))
+                            .when(!is_apple_compose_mode && !show_floating_profile_card, |el| {
+                                el.child(self.inspector.clone())
+                            })
                     })
             });
 

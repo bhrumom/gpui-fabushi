@@ -5070,6 +5070,11 @@ pub fn render_openbot_bot_settings_root(
                     },
                 ))
                 .when(is_hovered, |btn| {
+                    // Never wrap inspector tooltips in `deferred(...)`: `ContextInspector` may be
+                    // mounted inside floating overlays, and GPUI 0.2.2 unconditionally panics
+                    // ("cannot call defer_draw during deferred drawing") on nested `deferred()`.
+                    // Both normal and compact layouts order `segmented_bar` after its neighbors so
+                    // this absolutely-positioned tooltip always paints on top without `deferred()`.
                     let tip_anchor = div()
                         .absolute()
                         .left_0()
@@ -5094,7 +5099,7 @@ pub fn render_openbot_bot_settings_root(
                                 .text_color(rgb(0xFFFFFF))
                                 .child(label),
                         );
-                    btn.child(deferred(tip_anchor).with_priority(75))
+                    btn.child(tip_anchor)
                 })
         }));
 
@@ -6454,8 +6459,33 @@ pub fn render_openbot_bot_settings_root(
                             .when_some(copied_banner_el, |c, b| c.child(b))
                             .when_some(busy_banner_el, |c, b| c.child(b))
                             .child(quick_actions_row)
-                            .child(segmented_bar)
-                            .child(tab_content),
+                            .child(
+                                // Render `tab_content` before `segmented_bar` inside a `.relative()`
+                                // container so tab hover tooltips (`bottom(36px)` or `top(36px)`)
+                                // paint strictly above both `quick_actions_row` and `tab_content`
+                                // without requiring `deferred(...)`.
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w(px(0.0))
+                                            .pt(px(44.0))
+                                            .child(tab_content),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .right_0()
+                                            .child(segmented_bar),
+                                    ),
+                            ),
                     ),
             )
             .into_any_element()

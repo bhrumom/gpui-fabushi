@@ -1886,5 +1886,504 @@ fn body_v2030_headless_bot_profile_tabs_compact_and_drag_fullscreen_e2e(cx: &mut
     assert!(!stage_ent.read(cx).profile_popover_open);
 }
 
+const MUSE_LIVE_WINDOW_CHILD_ENV: &str = "MUSE_UI_ALIGN_LIVE_WINDOW_CHILD";
+#[cfg(target_os = "macos")]
+const MUSE_LIVE_WINDOW_AFTER_CTORS_ENV: &str = "MUSE_UI_ALIGN_LIVE_WINDOW_AFTER_CTORS";
 
+fn exit_muse_live_window_child(code: i32, use_underscore_exit: bool) -> ! {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    if use_underscore_exit {
+        #[cfg(unix)]
+        unsafe {
+            unsafe extern "C" {
+                fn _exit(status: i32) -> !;
+            }
+            _exit(code);
+        }
+    }
+    std::process::exit(code);
+}
 
+fn dispatch_muse_live_window_child(use_underscore_exit: bool) -> ! {
+    use futures::FutureExt as _;
+    use gpui::{AsyncApp, Bounds, WindowBounds, WindowOptions, point, px, size};
+
+    gpui_telegram_client::ensure_rustls_crypto_provider();
+
+    let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let app = if cfg!(target_os = "macos") {
+            Application::headless()
+        } else {
+            Application::new()
+        };
+
+        app.with_assets(TelegramAssetSource::new())
+            .run(move |cx: &mut App| {
+                cx.activate(true);
+                let mut cfg = ClientConfig::default();
+                cfg.server_url = "http://127.0.0.1:9".to_string();
+                let client = Arc::new(TelegramClient::new(cfg));
+                let _rt = client.runtime().enter();
+
+                let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(820.0)));
+                let client_for_win = Arc::clone(&client);
+                let win_handle = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(win_bounds)),
+                            focus: true,
+                            show: !cfg!(target_os = "macos"),
+                            ..Default::default()
+                        },
+                        move |window, cx| {
+                            window.activate_window();
+                            cx.new(move |cx| {
+                                let mut s = AppShell::new_with_client(client_for_win, cx);
+                                s.is_authenticated = true;
+                                s
+                            })
+                        },
+                    )
+                    .expect("open live window for floating profile card regression test");
+
+                cx.spawn(async move |app: &mut AsyncApp| {
+                    let body = std::panic::AssertUnwindSafe(async move {
+                        let _rt_hold = client.runtime().enter();
+                        let bot_dto = FabushiBotSummaryDto {
+                            bot_user_id: 9128,
+                            owner_user_id: 42,
+                            agent_id: "fabushi-live-repro".to_string(),
+                            username: "live_repro_bot".to_string(),
+                            display_name: "LiveReproBot".to_string(),
+                            title: "Fabushi Assistant".to_string(),
+                            description: "Assistant for live GPUI window draw verification".to_string(),
+                            avatar_shape: "squircle".to_string(),
+                            avatar_color: "#7C3AED".to_string(),
+                            preferred_model: "gpt-5".to_string(),
+                            companion_chat_id: Some(9128),
+                            ..Default::default()
+                        };
+
+                        // Initial frame setup: populate bot chat + messages
+                        app.background_executor()
+                            .timer(Duration::from_millis(40))
+                            .await;
+                        app.update_window(win_handle.into(), |view, window, cx| {
+                            let shell = view.downcast::<AppShell>().expect("AppShell root");
+                            shell.update(cx, |s, scx| {
+                                s.miniapps.fabushi_bots.push(bot_dto.clone());
+                                s.sidebar.update(scx, |sb, sbcx| {
+                                    sb.append_plush_bot_dialog(
+                                        9128,
+                                        "LiveReproBot",
+                                        "fabushi-live-repro",
+                                        "squircle",
+                                        "#7C3AED",
+                                    );
+                                    sb.active_chat_id = Some(9128);
+                                    sbcx.notify();
+                                });
+                                s.stage.update(scx, |st, stcx| {
+                                    st.set_chat(9128, "LiveReproBot", "online", "LR", 0x7C3AED);
+                                    st.is_bot_chat = true;
+                                    st.set_active_fabushi_bot(Some(bot_dto.clone()));
+                                    st.messages.push(sample_text_msg(101, false, "Hello from bot"));
+                                    st.hovered_message_id = Some(101);
+                                    stcx.notify();
+                                });
+                                s.inspector.update(scx, |insp, icx| {
+                                    insp.profile.is_bot = true;
+                                    insp.profile.is_viewer_owner = true;
+                                    insp.profile.bot_id = 9128;
+                                    insp.profile.name = "LiveReproBot".to_string();
+                                    insp.profile.username = "@live_repro_bot".to_string();
+                                    insp.set_active_fabushi_bot(Some(bot_dto.clone()));
+                                    icx.notify();
+                                });
+                            });
+                            window.activate_window();
+                            let _ = window.draw(cx);
+                        })
+                        .expect("initial draw");
+
+                        // 1. Click avatar in stage header -> opens floating profile card with 280ms flight animation
+                        app.update_window(win_handle.into(), |view, window, cx| {
+                            let shell = view.downcast::<AppShell>().expect("AppShell root");
+                            let stage_ent = shell.read(cx).stage.clone();
+                            stage_ent.update(cx, |st, scx| {
+                                st.handle_topbar_action(TopBarUiAction::ToggleProfilePopover, scx);
+                            });
+                            let _ = window.draw(cx);
+                        })
+                        .expect("draw immediately after avatar click");
+
+                        // 2. Drive real frames across the 280ms opening animation & post-settle idle window
+                        for step_ms in [50_u64, 70, 90, 120, 180, 220] {
+                            app.background_executor()
+                                .timer(Duration::from_millis(step_ms))
+                                .await;
+                            app.update_window(win_handle.into(), |_, window, cx| {
+                                let _ = window.draw(cx);
+                            })
+                            .expect("draw during open animation / idle settle");
+                        }
+
+                        // Verify animation settled into Open and hero avatar is visible
+                        app.update_window(win_handle.into(), |view, window, cx| {
+                            let shell = view.downcast::<AppShell>().expect("AppShell root");
+                            assert_eq!(
+                                shell.read(cx).bot_fusion.profile_card_motion.phase,
+                                ProfileCardMotionPhase::Open,
+                                "profile card motion should settle into Open"
+                            );
+                            let insp = shell.read(cx).inspector.clone();
+                            assert!(insp.read(cx).is_open && insp.read(cx).floating_card_mode);
+                            assert!(!insp.read(cx).floating_hero_avatar_hidden);
+
+                            // 3. Hover hero avatar inside floating profile card
+                            insp.update(cx, |i, icx| {
+                                i.hero_avatar_hovered = true;
+                                icx.notify();
+                            });
+                            let _ = window.draw(cx);
+                        })
+                        .expect("draw with hero avatar hovered");
+
+                        // 4. Hover & switch across ALL 3 category tabs (triggers tooltip pill rendering!)
+                        for tab in [0_u8, 1, 2, 0] {
+                            app.update_window(win_handle.into(), |view, window, cx| {
+                                let shell = view.downcast::<AppShell>().expect("AppShell root");
+                                let insp = shell.read(cx).inspector.clone();
+                                insp.update(cx, |i, icx| {
+                                    i.hovered_bot_profile_tab = Some(tab);
+                                    i.bot_profile_card_tab = tab;
+                                    icx.notify();
+                                });
+                                let _ = window.draw(cx);
+                            })
+                            .expect("draw with hovered bot profile category tab");
+                        }
+
+                        // 5. Compact card mode (unscrolled & scrolled with tooltip_below = true) + hover tabs
+                        for scroll_y in [0.0_f32, -48.0_f32] {
+                            for tab in [0_u8, 1, 2] {
+                                app.update_window(win_handle.into(), |view, window, cx| {
+                                    let shell = view.downcast::<AppShell>().expect("AppShell root");
+                                    let insp = shell.read(cx).inspector.clone();
+                                    insp.update(cx, |i, icx| {
+                                        i.floating_card_compact = true;
+                                        i.floating_card_height_px = 420.0;
+                                        i.hovered_bot_profile_tab = Some(tab);
+                                        i.bot_profile_card_tab = tab;
+                                        i.bot_profile_scroll_handle
+                                            .set_offset(point(px(0.0), px(scroll_y)));
+                                        icx.notify();
+                                    });
+                                    let _ = window.draw(cx);
+                                })
+                                .expect("draw compact floating profile card with hovered tab");
+                            }
+                        }
+
+                        // 6. Open & close Bot Avatar/Name edit modal while floating profile card is open
+                        app.update_window(win_handle.into(), |view, window, cx| {
+                            let shell = view.downcast::<AppShell>().expect("AppShell root");
+                            let insp = shell.read(cx).inspector.clone();
+                            insp.update(cx, |i, icx| {
+                                i.open_bot_identity_avatar_editor(icx);
+                            });
+                            let _ = window.draw(cx);
+                            insp.update(cx, |i, icx| {
+                                i.close_bot_identity_avatar_editor();
+                                icx.notify();
+                            });
+                            let _ = window.draw(cx);
+                        })
+                        .expect("draw bot identity edit modal over floating profile card");
+
+                        // 7. Navigate into subpages and back
+                        for sub in [
+                            OpenBotSettingsSubpage::Routines,
+                            OpenBotSettingsSubpage::Workflows,
+                            OpenBotSettingsSubpage::Permissions,
+                            OpenBotSettingsSubpage::Instructions,
+                            OpenBotSettingsSubpage::Memories,
+                            OpenBotSettingsSubpage::Skills,
+                            OpenBotSettingsSubpage::SharedMedia,
+                        ] {
+                            app.update_window(win_handle.into(), |view, window, cx| {
+                                let shell = view.downcast::<AppShell>().expect("AppShell root");
+                                let insp = shell.read(cx).inspector.clone();
+                                insp.update(cx, |i, icx| {
+                                    i.open_bot_subpage(sub);
+                                    icx.notify();
+                                });
+                                let _ = window.draw(cx);
+                                insp.update(cx, |i, icx| {
+                                    i.navigate_back_subpage();
+                                    icx.notify();
+                                });
+                                let _ = window.draw(cx);
+                            })
+                            .expect("draw bot profile subpage");
+                        }
+
+                        // 8. Close floating profile card and draw across the 250ms return flight animation
+                        app.update_window(win_handle.into(), |view, window, cx| {
+                            let shell = view.downcast::<AppShell>().expect("AppShell root");
+                            shell.update(cx, |s, scx| {
+                                s.set_floating_profile_card_open(false, scx);
+                            });
+                            let _ = window.draw(cx);
+                        })
+                        .expect("draw start of close animation");
+                        for step_ms in [80_u64, 120, 140] {
+                            app.background_executor()
+                                .timer(Duration::from_millis(step_ms))
+                                .await;
+                            app.update_window(win_handle.into(), |_, window, cx| {
+                                let _ = window.draw(cx);
+                            })
+                            .expect("draw during close animation");
+                        }
+                        app.update_window(win_handle.into(), |view, _, cx| {
+                            let shell = view.downcast::<AppShell>().expect("AppShell root");
+                            assert_eq!(
+                                shell.read(cx).bot_fusion.profile_card_motion.phase,
+                                ProfileCardMotionPhase::Closed
+                            );
+                        })
+                        .expect("verify closed phase");
+
+                        // 9. Contact & Group floating profile cards draw cleanly
+                        for is_group in [false, true] {
+                            app.update_window(win_handle.into(), |view, window, cx| {
+                                let shell = view.downcast::<AppShell>().expect("AppShell root");
+                                shell.update(cx, |s, scx| {
+                                    s.stage.update(scx, |st, stcx| {
+                                        st.set_chat(
+                                            if is_group { 7001 } else { 7002 },
+                                            if is_group { "Team Room" } else { "Alice" },
+                                            "online",
+                                            if is_group { "TR" } else { "AL" },
+                                            0x2AABEE,
+                                        );
+                                        st.is_bot_chat = false;
+                                        st.is_group_chat = is_group;
+                                        st.set_active_fabushi_bot(None);
+                                        stcx.notify();
+                                    });
+                                    s.inspector.update(scx, |insp, icx| {
+                                        insp.clear_peer_facts();
+                                        insp.profile.is_bot = false;
+                                        insp.profile.name =
+                                            if is_group { "Team Room" } else { "Alice" }.to_string();
+                                        insp.members.is_group_or_channel = is_group;
+                                        icx.notify();
+                                    });
+                                    s.set_floating_profile_card_open(true, scx);
+                                });
+                                let _ = window.draw(cx);
+                                shell.update(cx, |s, scx| {
+                                    s.cancel_floating_profile_card_immediately(scx);
+                                });
+                                let _ = window.draw(cx);
+                            })
+                            .expect("draw contact/group floating profile card");
+                        }
+
+                        // 10. FullView ExpandedChat dock with hovered message & stage popover must not nest deferred()
+                        app.update_window(win_handle.into(), |view, window, cx| {
+                            let shell = view.downcast::<AppShell>().expect("AppShell root");
+                            shell.update(cx, |s, scx| {
+                                s.stage.update(scx, |st, stcx| {
+                                    st.set_chat(9128, "LiveReproBot", "online", "LR", 0x7C3AED);
+                                    st.is_bot_chat = true;
+                                    st.set_active_fabushi_bot(Some(bot_dto.clone()));
+                                    st.messages.push(sample_text_msg(202, false, "Expanded chat msg"));
+                                    st.hovered_message_id = Some(202);
+                                    st.more_menu_open = true;
+                                    stcx.notify();
+                                });
+                                s.bot_fusion.side_panel.open_new_tab_page();
+                                s.bot_fusion.side_panel.enter_full_view();
+                                s.bot_fusion
+                                    .side_panel
+                                    .set_full_view_bot_dock_mode(FullViewBotDockMode::ExpandedChat);
+                                s.sync_unified_side_panel_flags(scx);
+                            });
+                            let _ = window.draw(cx);
+                        })
+                        .expect("draw FullView ExpandedChat dock with hovered message and popover");
+                    })
+                    .catch_unwind()
+                    .await;
+
+                    match body {
+                        Ok(()) => exit_muse_live_window_child(0, use_underscore_exit),
+                        Err(payload) => {
+                            let msg = payload
+                                .downcast_ref::<&str>()
+                                .copied()
+                                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                                .unwrap_or("panic");
+                            eprintln!("[muse live window child panic] {msg}");
+                            exit_muse_live_window_child(101, use_underscore_exit);
+                        }
+                    }
+                })
+                .detach();
+            });
+    }));
+
+    if let Err(payload) = outer {
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("panic");
+        eprintln!("[muse live window outer panic] {msg}");
+        exit_muse_live_window_child(101, use_underscore_exit);
+    }
+    eprintln!("[muse live window error] GPUI Application::run returned before async body finished");
+    exit_muse_live_window_child(102, use_underscore_exit);
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn macos_muse_live_window_atexit_entry() {
+    dispatch_muse_live_window_child(true);
+}
+
+#[cfg(target_os = "macos")]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static MACOS_MUSE_LIVE_WINDOW_ENTRY: extern "C" fn() = macos_muse_live_window_mod_init_entry;
+
+#[cfg(target_os = "macos")]
+extern "C" fn macos_muse_live_window_mod_init_entry() {
+    if std::env::var(MUSE_LIVE_WINDOW_CHILD_ENV).as_deref() == Ok("1") {
+        if std::env::var(MUSE_LIVE_WINDOW_AFTER_CTORS_ENV).as_deref() == Ok("1") {
+            unsafe extern "C" {
+                fn atexit(func: extern "C" fn()) -> i32;
+            }
+            unsafe {
+                atexit(macos_muse_live_window_atexit_entry);
+            }
+            return;
+        }
+        dispatch_muse_live_window_child(false);
+    }
+}
+
+#[test]
+fn live_window_floating_profile_card_open_hover_tabs_and_fullview_dock_no_panic() {
+    if std::env::var(MUSE_LIVE_WINDOW_CHILD_ENV).as_deref() == Ok("1") {
+        dispatch_muse_live_window_child(false);
+    }
+
+    // On Linux without a display server (no X11/Wayland), GPUI 0.2.2's HeadlessClient
+    // cannot open a window. Under xvfb-run / desktop Linux (and macOS / Windows), run the
+    // full live window paint + animation + hover tooltip + FullView dock regression suite.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return;
+    }
+
+    let cfg_dir = TempDir::new().expect("muse live window config tempdir");
+    let exe = std::env::current_exe().expect("current_exe");
+    let mut cmd = std::process::Command::new(exe);
+    cmd.env(MUSE_LIVE_WINDOW_CHILD_ENV, "1")
+        .env("GPUI_TELEGRAM_CONFIG_DIR", cfg_dir.path())
+        .env("GPUI_OFFLINE_TEST", "1");
+    #[cfg(target_os = "macos")]
+    {
+        cmd.env(MUSE_LIVE_WINDOW_AFTER_CTORS_ENV, "1")
+            .arg("--exact")
+            .arg("__muse_live_window_child_noop__");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cmd.arg("--exact")
+            .arg("live_window_floating_profile_card_open_hover_tabs_and_fullview_dock_no_panic");
+    }
+    let output = cmd
+        .arg("--nocapture")
+        .output()
+        .expect("spawn muse live window gpui child");
+    assert!(
+        output.status.success(),
+        "muse live window gpui child failed (status {:?})\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn test_no_nested_deferred_draw_architectural_guard() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    // 1. ContextInspector (`bot_computer_inspector.rs`) must never call `deferred(...)` because it
+    //    is mounted inside floating overlays and side panels; nested `deferred()` panics GPUI 0.2.2.
+    let inspector_src = std::fs::read_to_string(
+        manifest_dir.join("src/views/drawer/bot_computer_inspector.rs"),
+    )
+    .expect("read bot_computer_inspector.rs");
+    for (idx, line) in inspector_src.lines().enumerate() {
+        let code = line.split("//").next().unwrap_or("");
+        assert!(
+            !code.contains("deferred("),
+            "bot_computer_inspector.rs:{} must not call `deferred(...)` (causes GPUI nested defer_draw abort): {}",
+            idx + 1,
+            line.trim()
+        );
+    }
+
+    // 2. ChannelEditor (`channel_editor.rs`) is mounted inside deferred `ChannelCreateDialog`;
+    //    it must never call `deferred(...)`.
+    let channel_editor_src = std::fs::read_to_string(
+        manifest_dir.join("src/views/openbot/channel_editor.rs"),
+    )
+    .expect("read channel_editor.rs");
+    for (idx, line) in channel_editor_src.lines().enumerate() {
+        let code = line.split("//").next().unwrap_or("");
+        assert!(
+            !code.contains("deferred("),
+            "channel_editor.rs:{} must not call `deferred(...)` (mounted inside deferred ChannelCreateDialog): {}",
+            idx + 1,
+            line.trim()
+        );
+    }
+
+    // 3. `shell.rs` must not wrap the floating profile card (`self.inspector`) in `deferred(...)`.
+    let shell_src =
+        std::fs::read_to_string(manifest_dir.join("src/views/shell.rs")).expect("read shell.rs");
+    assert!(
+        !shell_src.contains("deferred(profile_card)"),
+        "shell.rs must not wrap floating profile_card (`self.inspector`) in `deferred(...)`"
+    );
+
+    // 4. `shell_bot_fusion.rs` must not wrap ExpandedChat `chat_card` (`self.stage`) in `deferred(...)`.
+    let fusion_src = std::fs::read_to_string(
+        manifest_dir.join("src/views/app_shell/shell_bot_fusion.rs"),
+    )
+    .expect("read shell_bot_fusion.rs");
+    let expanded_idx = fusion_src
+        .find("FullViewBotDockMode::ExpandedChat =>")
+        .expect("FullViewBotDockMode::ExpandedChat arm");
+    let expanded_end = fusion_src[expanded_idx..]
+        .find("fn render_unified_side_pane_body")
+        .map(|off| expanded_idx + off)
+        .expect("end of FullViewBotDockMode::ExpandedChat arm");
+    let expanded_block = &fusion_src[expanded_idx..expanded_end];
+    for line in expanded_block.lines() {
+        let code = line.split("//").next().unwrap_or("");
+        assert!(
+            !code.contains("deferred("),
+            "FullViewBotDockMode::ExpandedChat must not wrap chat_card (`self.stage`) in `deferred(...)`: {}",
+            line.trim()
+        );
+    }
+}

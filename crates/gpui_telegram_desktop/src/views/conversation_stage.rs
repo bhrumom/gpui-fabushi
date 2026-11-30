@@ -2029,7 +2029,10 @@ impl ConversationStage {
     /// Returns `true` when the message row (bubble, gutter, action bar stack, reaction overlay,
     /// picker, or hover-grace window) should display its hover quick actions.
     pub fn is_message_row_hovered(&self, msg_id: u64) -> bool {
-        if !self.selected_message_ids.is_empty() || self.select_mode_active {
+        if !self.selected_message_ids.is_empty()
+            || self.select_mode_active
+            || self.profile_popover_open
+        {
             return false;
         }
         self.hovered_message_id == Some(msg_id)

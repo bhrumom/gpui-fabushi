@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.1.2",
+    "date": "2026-11-30",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "从根本上修复点击头像弹出浮层资料页后片刻闪退的问题：移除了浮层资料卡外层及内层分类标签悬停提示中的嵌套 GPUI `deferred(...)` 绘制调用（原实现会在鼠标划过分类标签时触发 GPUI `cannot call defer_draw during deferred drawing` 断言中止），并修正浮层层级，确保头像编辑器与全局弹窗始终显示在资料卡之上。",
+            "同步排查并彻底消除全屏 Bot 展开对话浮层（`FullViewBotDockMode::ExpandedChat`）及新建频道头像选择器（`ChannelPictureEditor`）中同类嵌套 `deferred(...)` 闪退隐患。",
+            "加固资料卡展开/收起动画与状态生命周期：改用 `window.on_next_frame` 驱动动效帧，飞行头像复用单一静态实例避免动画期间重复创建纹理与监听，打开浮层资料卡时自动清理底层消息悬停条、旧标签悬停态及重复侧栏设置面板。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed the crash shortly after clicking an avatar to open the floating profile card: eliminated nested GPUI `deferred(...)` draws between the floating profile overlay and its category tab hover tooltips (which triggered GPUI's `cannot call defer_draw during deferred drawing` abort on hover), while also fixing overlay z-order so root modals and the avatar editor always paint above the profile card.",
+            "Eliminated two sibling nested `deferred(...)` crash paths found during a full codebase audit: the full-view expanded Bot chat dock (`FullViewBotDockMode::ExpandedChat`) and the channel picture popover inside the New Channel dialog (`ChannelPictureEditor`).",
+            "Hardened floating profile card animation and state lifecycle: replaced `request_animation_frame()` with `window.on_next_frame`, reused a single static `LiveAvatar` instance key during avatar flight to prevent per-frame runtime/texture leaks, and cleared underlying message hover overlays, stale tab hover state, and duplicate side-panel inspector mounts when opening the floating card."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.1",
     "date": "2026-11-30",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.1",
@@ -56,7 +87,7 @@
           ]
         },
         {
-          "type": "removed",
+          "type": "changed",
           "items": [
             "彻底移除原有内置 Rust 浏览器 Obscura（`obscura`）相关下载器、Sidecar 进程管理、传输桥接、CLI/Agent 工具分支及旧版测试代码，并修复 `attach_live_bot_session` 在会话事件回调时重复重建 CDP 视口的问题。"
           ]
@@ -75,7 +106,7 @@
           ]
         },
         {
-          "type": "removed",
+          "type": "changed",
           "items": [
             "Completely removed the legacy built-in Rust browser Obscura sidecar, downloader, transport, agent tool paths, and obsolete tests, and fixed `attach_live_bot_session` unnecessarily recreating `CdpViewportSurface` on wrapped backend callbacks."
           ]

@@ -565,14 +565,15 @@ impl BrowserWorkspace {
 
         let capsule = div()
             .id("browser-address-bar-input")
-            .flex_1()
-            .min_w(px(120.0))
-            .h(px(28.0))
-            .pl(px(if show_site_btn { 4.0 } else { 8.0 }))
-            .pr(px(8.0))
-            .rounded(px(6.0))
+            .w_full()
+            .max_w(px(640.0))
+            .min_w(px(160.0))
+            .h(px(30.0))
+            .pl(px(if show_site_btn { 8.0 } else { 12.0 }))
+            .pr(px(12.0))
+            .rounded_full()
             .bg(if addr_active {
-                ob.bg_control_active()
+                ob.bg_surface()
             } else {
                 ob.bg_control()
             })
@@ -619,7 +620,7 @@ impl BrowserWorkspace {
             .map(|h| browser_profile_hue_color(h, ob))
             .unwrap_or_else(|| ob.accent());
 
-        // OpenCode right-side controls: Inspect / Select Element + `...` Options trigger (`panel.luau:371-395`).
+        // OpenCode right-side controls: Inspect / Select Element + circular `...` Options trigger (`panel.luau:371-395`).
         let inspect_btn = nav_btn(
             "browser-inspect-btn",
             OpenBotBrowserIcon::SelectElement,
@@ -627,6 +628,7 @@ impl BrowserWorkspace {
             inspecting,
             inspecting,
         )
+        .rounded_full()
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
@@ -635,23 +637,39 @@ impl BrowserWorkspace {
             }),
         );
 
-        let options_btn = nav_btn(
-            "browser-page-menu-btn",
-            OpenBotBrowserIcon::Ellipsis,
-            true,
-            self.page_menu_open,
-            false,
-        )
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                let next = !this.page_menu_open;
-                this.close_all_browser_popovers();
-                this.page_menu_open = next;
-                cx.notify();
-                cx.stop_propagation();
-            }),
-        );
+        let options_btn = div()
+            .id("browser-page-menu-btn")
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded_full()
+            .flex_shrink_0()
+            .bg(if self.page_menu_open {
+                ob.bg_control_active()
+            } else {
+                ob.bg_control()
+            })
+            .border_1()
+            .border_color(ob.border_hairline())
+            .cursor_pointer()
+            .hover(|s| s.bg(ob.bg_control_hover()))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(openbot_browser_icon(
+                OpenBotBrowserIcon::Ellipsis,
+                14.0,
+                ob.text_secondary(),
+            ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    let next = !this.page_menu_open;
+                    this.close_all_browser_popovers();
+                    this.page_menu_open = next;
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            );
 
         div()
             .id("browser-full-address-row")
@@ -669,11 +687,20 @@ impl BrowserWorkspace {
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .child(back_btn)
-                    .child(fwd_btn)
-                    .child(reload_btn),
+                    .flex_shrink_0()
+                    .child(back_btn.rounded_full())
+                    .child(fwd_btn.rounded_full())
+                    .child(reload_btn.rounded_full()),
             )
-            .child(capsule)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(capsule),
+            )
             .when(show_profile_pill, |row| {
                 row.child(
                     div()

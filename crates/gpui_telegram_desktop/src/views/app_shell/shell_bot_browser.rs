@@ -1114,6 +1114,7 @@ async fn finalize_unlocked_vault_runtime(
     user_id: u64,
     user_browser_dir: &Path,
     fabushi_dir: &Path,
+    cef_host: Arc<bot_browser::engine::CefEngineHost>,
     base_url: &str,
     cached_subs: &[ClientSubscriptionSyncItem],
     unlocked_key: Arc<UnlockedUserVaultKey>,
@@ -1154,9 +1155,10 @@ async fn finalize_unlocked_vault_runtime(
             )
             .map_err(|e| format!("failed opening user vault: {e}"))?,
         );
-        let orch = Arc::new(BotBrowserOrchestrator::new(
+        let orch = Arc::new(BotBrowserOrchestrator::with_cef_host(
             OrchestratorConfig::new(&user_browser_dir_owned),
             Arc::clone(&vault),
+            cef_host,
         ));
         let host = build_local_fabushi_host(&fabushi_dir_owned, Arc::clone(&orch)).ok();
         let subs = cached_subs_owned;
@@ -1431,9 +1433,11 @@ impl AppShell {
                 scope_slug.as_deref(),
             )?
         };
-        let orch = Arc::new(BotBrowserOrchestrator::new(
+        let shared_cef_host = self.ensure_cef_host();
+        let orch = Arc::new(BotBrowserOrchestrator::with_cef_host(
             OrchestratorConfig::new(data_dir),
             Arc::new(vault),
+            shared_cef_host,
         ));
         self.attach_bot_browser_orchestrator(Arc::clone(&orch), cx);
         Ok(orch)
@@ -1719,6 +1723,7 @@ impl AppShell {
         };
         let base_url = self.client.http_client.base_url.clone();
         let runtime = self.client.runtime().clone();
+        let shared_cef_host = self.ensure_cef_host();
 
         enum BootstrapOutcome {
             Unlocked(UnlockedVaultRuntimeBundle),
@@ -1805,6 +1810,7 @@ impl AppShell {
                                 user_id,
                                 &user_browser_dir,
                                 &fabushi_dir,
+                                Arc::clone(&shared_cef_host),
                                 &base_url,
                                 &cached_subs,
                                 Arc::new(unlocked_key),
@@ -1890,6 +1896,7 @@ impl AppShell {
                                     user_id,
                                     &user_browser_dir,
                                     &fabushi_dir,
+                                    Arc::clone(&shared_cef_host),
                                     &base_url,
                                     &cached_subs,
                                     unlocked_key,
@@ -1944,6 +1951,7 @@ impl AppShell {
                                     user_id,
                                     &user_browser_dir,
                                     &fabushi_dir,
+                                    Arc::clone(&shared_cef_host),
                                     &base_url,
                                     &cached_subs,
                                     unlocked_key,
@@ -1962,6 +1970,7 @@ impl AppShell {
                                 // Restored session without password bootstrap and no cloud envelope yet:
                                 // keep local orchestrator + Fabushi operational cleanly.
                                 let scope_clone = scope_slug.clone();
+                                let cef_for_orch = Arc::clone(&shared_cef_host);
                                 let (orch, host, local_subs, metas) =
                                     tokio::task::spawn_blocking(move || -> Result<_, String> {
                                         let vault = Arc::new(
@@ -1973,9 +1982,10 @@ impl AppShell {
                                             .map_err(|e| format!("local vault open error: {e}"))?,
                                         );
                                         let metas = collect_credential_metas_from_vault(&vault);
-                                        let orch = Arc::new(BotBrowserOrchestrator::new(
+                                        let orch = Arc::new(BotBrowserOrchestrator::with_cef_host(
                                             OrchestratorConfig::new(&user_browser_dir),
                                             vault,
+                                            cef_for_orch,
                                         ));
                                         let subs = cached_subs;
                                         let host =
@@ -2032,6 +2042,7 @@ impl AppShell {
                                             user_id,
                                             &user_browser_dir,
                                             &fabushi_dir,
+                                            Arc::clone(&shared_cef_host),
                                             &base_url,
                                             &cached_subs,
                                             unlocked_arc,
@@ -2080,6 +2091,7 @@ impl AppShell {
                                 .ensure_pinned_session(fence.client_epoch, &fence.token)
                                 .map_err(|e| format!("Session changed during vault bootstrap: {e}"))?;
                             let scope_clone = scope_slug.clone();
+                            let cef_for_orch = Arc::clone(&shared_cef_host);
                             let (orch, host, local_subs, metas) =
                                 tokio::task::spawn_blocking(move || -> Result<_, String> {
                                     let vault = Arc::new(
@@ -2091,9 +2103,10 @@ impl AppShell {
                                         .map_err(|e| format!("local vault open error: {e}"))?,
                                     );
                                     let metas = collect_credential_metas_from_vault(&vault);
-                                    let orch = Arc::new(BotBrowserOrchestrator::new(
+                                    let orch = Arc::new(BotBrowserOrchestrator::with_cef_host(
                                         OrchestratorConfig::new(&user_browser_dir),
                                         vault,
+                                        cef_for_orch,
                                     ));
                                     let subs = cached_subs;
                                     let host =
@@ -2342,6 +2355,7 @@ impl AppShell {
         let fabushi_dir = user_local_fabushi_dir(&prefs_dir, user_id);
         let base_url = self.client.http_client.base_url.clone();
         let cached_subs = self.magpie_local.discovered_items.clone();
+        let shared_cef_host = self.ensure_cef_host();
         let poll_interval = if use_headless_file_keystore_directly() {
             Duration::from_millis(120)
         } else {
@@ -2428,6 +2442,7 @@ impl AppShell {
                                 let rid = request_id.clone();
                                 let user_browser_dir = user_browser_dir.clone();
                                 let fabushi_dir = fabushi_dir.clone();
+                                let cef_host = Arc::clone(&shared_cef_host);
                                 let base_url = base_url.clone();
                                 let cached_subs = cached_subs.clone();
                                 async move {
@@ -2446,6 +2461,7 @@ impl AppShell {
                                         user_id,
                                         &user_browser_dir,
                                         &fabushi_dir,
+                                        cef_host,
                                         &base_url,
                                         &cached_subs,
                                         Arc::new(unlocked_key),
@@ -3129,6 +3145,7 @@ impl AppShell {
             return;
         };
         let runtime = self.client.runtime().clone();
+        let shared_cef_host = self.ensure_cef_host();
 
         self.emit_local_vault_toast(
             active_chat_opt,
@@ -3178,9 +3195,10 @@ impl AppShell {
                     .map_err(|e| format!("Failed opening E2EE vault DB: {e}"))?,
                 );
                 let metas = collect_credential_metas_from_vault(&vault);
-                let orch = Arc::new(BotBrowserOrchestrator::new(
+                let orch = Arc::new(BotBrowserOrchestrator::with_cef_host(
                     OrchestratorConfig::new(&user_browser_dir),
                     Arc::clone(&vault),
+                    shared_cef_host,
                 ));
                 let host = build_local_fabushi_host(&fabushi_dir, Arc::clone(&orch))?;
                 let subs = cached_subs;
@@ -3378,6 +3396,7 @@ impl AppShell {
             return;
         };
         let runtime = self.client.runtime().clone();
+        let shared_cef_host = self.ensure_cef_host();
 
         self.emit_local_vault_toast(
             active_chat_opt,
@@ -3472,9 +3491,10 @@ impl AppShell {
                     )
                     .map_err(|e| format!("Failed opening unlocked vault DB: {e}"))?,
                 );
-                let orch = Arc::new(BotBrowserOrchestrator::new(
+                let orch = Arc::new(BotBrowserOrchestrator::with_cef_host(
                     OrchestratorConfig::new(&user_browser_dir),
                     Arc::clone(&vault),
+                    shared_cef_host,
                 ));
                 let host = build_local_fabushi_host(&fabushi_dir, Arc::clone(&orch))?;
                 let local_subs = cached_subs;
@@ -5614,6 +5634,7 @@ impl AppShell {
                 if self.preferences.browser.auto_open_agent_pages
                     && self.active_panel == ActiveWorkspacePanel::Chats
                 {
+                    self.bot_fusion.side_panel.browser_page_tabs_shown = true;
                     self.open_unified_side_panel_pane(
                         crate::views::openbot::side_panel::SidePanelPaneKind::Browser,
                         cx,
@@ -5771,8 +5792,8 @@ impl AppShell {
         }
     }
 
-    /// Opens the synchronized Right Side Panel directly in interactive live browser preview mode
-    /// (matching Image 3), attached to `session_id` (or the active bot/browser session).
+    /// Opens the synchronized Right Side Panel directly in native live interactive browser mode,
+    /// attached to `session_id` (or the active bot/browser session).
     pub fn open_browser_live_preview_in_side_panel(
         &mut self,
         session_id: Option<&str>,
@@ -5808,7 +5829,11 @@ impl AppShell {
             } else {
                 bw.update(cx, |w, wcx| {
                     if !w.activate_tab(sid, wcx) {
-                        w.ensure_cdp_backend_ready(wcx);
+                        if !(w.active_engine == crate::views::browser::BrowserEngineKind::CefEngine
+                            && w.cef_host().is_installed())
+                        {
+                            w.ensure_cdp_backend_ready(wcx);
+                        }
                         if let Some(u) = target_url.map(str::trim).filter(|u| !u.is_empty()) {
                             w.navigate(u, wcx);
                         }
@@ -5817,7 +5842,11 @@ impl AppShell {
             }
         } else {
             bw.update(cx, |w, wcx| {
-                w.ensure_cdp_backend_ready(wcx);
+                if !(w.active_engine == crate::views::browser::BrowserEngineKind::CefEngine
+                    && w.cef_host().is_installed())
+                {
+                    w.ensure_cdp_backend_ready(wcx);
+                }
                 if let Some(u) = target_url.map(str::trim).filter(|u| !u.is_empty()) {
                     w.navigate(u, wcx);
                 }
@@ -6476,6 +6505,10 @@ impl AppShell {
             };
             let preview_image = active_tab
                 .and_then(|t| t.preview.image.clone())
+                .or_else(|| {
+                    r.cef_surface()
+                        .and_then(|s| s.read(cx).rendered_image().cloned())
+                })
                 .or_else(|| {
                     r.cdp_surface()
                         .and_then(|s| s.read(cx).rendered_image().cloned())

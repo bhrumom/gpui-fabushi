@@ -52,6 +52,7 @@ pub(crate) enum ShellInputTarget {
     StageModelPickerSearch,
     StageSideChatsSearch,
     SidePanelTerminal,
+    SidePanelBrowserAddress,
     SidePanelNewTabSearch,
     SidePanelCustomTabEditor,
     Composer,
@@ -340,6 +341,11 @@ impl AppShell {
             if self.active_focused_side_terminal_id(cx).is_some() {
                 return ShellInputTarget::SidePanelTerminal;
             }
+            if self.bot_fusion.side_panel.browser_address_focused
+                && self.is_side_panel_browser_visible()
+            {
+                return ShellInputTarget::SidePanelBrowserAddress;
+            }
             if self.bot_fusion.side_panel.is_on_new_tab()
                 && self.bot_fusion.side_panel.new_tab_search_focused
             {
@@ -458,16 +464,33 @@ impl AppShell {
         self.resolve_input_target(cx) == ShellInputTarget::CommunityInput
     }
 
-    /// Returns `true` when `BrowserWorkspace`'s `CdpViewportSurface` holds GPUI focus
-    /// and no shell modal/overlay/search/browser text input is active.
+    /// Returns `true` when an embedded browser surface (`CefEngineSurface` or `CdpViewportSurface`)
+    /// holds GPUI focus—either inside standalone `BrowserWorkspace` or inside the Right Side Panel
+    /// (Split View or Full View)—and no shell modal/overlay/search/text input is active.
     pub fn is_browser_cdp_viewport_focused(&self, window: &Window, cx: &App) -> bool {
-        self.active_panel == ActiveWorkspacePanel::Browser
-            && !self.has_browser_shell_blocker(cx)
-            && !self.is_browser_workspace_input_active(cx)
-            && self.browser_workspace.as_ref().is_some_and(|bw| {
-                let bw_read = bw.read(cx);
-                !bw_read.is_externally_occluded() && bw_read.is_cdp_viewport_focused(window, cx)
-            })
+        if self.has_browser_shell_blocker(cx) {
+            return false;
+        }
+        if self.active_panel == ActiveWorkspacePanel::Browser {
+            return !self.is_browser_workspace_input_active(cx)
+                && self.browser_workspace.as_ref().is_some_and(|bw| {
+                    let bw_read = bw.read(cx);
+                    !bw_read.is_externally_occluded() && bw_read.is_cdp_viewport_focused(window, cx)
+                });
+        }
+        if self.active_panel == ActiveWorkspacePanel::Chats
+            && self.is_side_panel_browser_visible()
+            && !self.bot_fusion.side_panel.browser_address_focused
+            && !self.bot_fusion.side_panel.full_view_showing_bot
+            && self.bot_fusion.side_panel.full_view_bot_dock_mode
+                != crate::views::app_shell::shell_bot_fusion::FullViewBotDockMode::ExpandedChat
+        {
+            return self
+                .browser_workspace
+                .as_ref()
+                .is_some_and(|bw| bw.read(cx).is_side_panel_surface_focused(window, cx));
+        }
+        false
     }
 
     /// Returns `true` when `ActiveWorkspacePanel::OpenBot` is active without an occluding shell modal.
@@ -604,6 +627,7 @@ impl AppShell {
             ShellInputTarget::StageSearch => ImeAnchorKey::StageSearch,
             ShellInputTarget::StageModelPickerSearch => ImeAnchorKey::StageModelPickerSearch,
             ShellInputTarget::StageSideChatsSearch => ImeAnchorKey::StageSideChatsSearch,
+            ShellInputTarget::SidePanelBrowserAddress => ImeAnchorKey::BrowserInput,
             ShellInputTarget::SidePanelNewTabSearch => ImeAnchorKey::SidePanelSearch,
             ShellInputTarget::SidePanelCustomTabEditor => ImeAnchorKey::SidePanelEditor,
             ShellInputTarget::Composer | ShellInputTarget::Absorbed => ImeAnchorKey::Composer,
@@ -894,6 +918,10 @@ impl AppShell {
                     .and_then(|h| h.view.read(cx).ime_preedit.clone());
                 (String::new(), term_pre.or_else(pre))
             }
+            ShellInputTarget::SidePanelBrowserAddress => (
+                self.bot_fusion.side_panel.browser_url_draft.clone(),
+                pre(),
+            ),
             ShellInputTarget::SidePanelNewTabSearch => (
                 self.bot_fusion.side_panel.new_tab_search_query.clone(),
                 pre(),
@@ -1095,6 +1123,9 @@ impl AppShell {
                 });
             }
             ShellInputTarget::SidePanelTerminal => {}
+            ShellInputTarget::SidePanelBrowserAddress => {
+                self.bot_fusion.side_panel.browser_url_draft.clear();
+            }
             ShellInputTarget::SidePanelNewTabSearch => {
                 self.bot_fusion.side_panel.new_tab_search_query.clear();
             }
@@ -1395,6 +1426,11 @@ impl AppShell {
                 if !raw_text.is_empty() {
                     let normalized = raw_text.replace("\r\n", "\r").replace('\n', "\r");
                     let _ = self.handle_side_terminal_text_input(&normalized, cx);
+                }
+            }
+            ShellInputTarget::SidePanelBrowserAddress => {
+                if !clean.is_empty() {
+                    self.bot_fusion.side_panel.browser_url_draft.push_str(&clean);
                 }
             }
             ShellInputTarget::SidePanelNewTabSearch => {
@@ -3160,6 +3196,27 @@ impl AppShell {
                 }
                 handled
             }
+            ShellInputTarget::SidePanelBrowserAddress => match key {
+                "backspace" => {
+                    if self.ime.ime_preedit.take().is_none() {
+                        backspace_string(&mut self.bot_fusion.side_panel.browser_url_draft, is_alt);
+                    }
+                    cx.notify();
+                    true
+                }
+                "enter" => {
+                    if !(self.take_ime_preedit_commit(cx) || self.ime.take_just_committed()) {
+                        self.submit_side_panel_browser_address(cx);
+                    }
+                    cx.notify();
+                    true
+                }
+                "escape" => {
+                    self.blur_side_panel_browser_address(cx);
+                    true
+                }
+                _ => false,
+            },
             ShellInputTarget::SidePanelNewTabSearch => match key {
                 "backspace" => {
                     if self.ime.ime_preedit.take().is_none() {
@@ -3682,6 +3739,7 @@ impl AppShell {
             | ShellInputTarget::StageSearch
             | ShellInputTarget::StageModelPickerSearch
             | ShellInputTarget::StageSideChatsSearch
+            | ShellInputTarget::SidePanelBrowserAddress
             | ShellInputTarget::SidePanelNewTabSearch
             | ShellInputTarget::SidePanelCustomTabEditor => {
                 self.ime.ime_preedit = Some(new_text.to_string());
@@ -3902,6 +3960,7 @@ impl EntityInputHandler for AppShell {
             | ShellInputTarget::StageModelPickerSearch
             | ShellInputTarget::StageSideChatsSearch
             | ShellInputTarget::SidePanelTerminal
+            | ShellInputTarget::SidePanelBrowserAddress
             | ShellInputTarget::SidePanelNewTabSearch
             | ShellInputTarget::SidePanelCustomTabEditor => {
                 let apple_w = self.apple_sidebar.read(cx).effective_width();

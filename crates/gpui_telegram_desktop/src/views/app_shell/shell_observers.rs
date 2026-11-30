@@ -1435,6 +1435,8 @@ impl AppShell {
                 shell.blur_side_terminals(cx);
                 shell.bot_fusion.side_panel.new_tab_search_focused = false;
                 shell.bot_fusion.side_panel.custom_tab_editor_focused = false;
+                shell.bot_fusion.side_panel.browser_address_focused = false;
+                shell.bot_fusion.side_panel.browser_page_menu_open = false;
                 shell.clear_all_ime_preedits(cx);
             } else if composer_falling_edge && comp.read(cx).ime_machine.is_composing() {
                 comp.update(cx, |c, ccx| {

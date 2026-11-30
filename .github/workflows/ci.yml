@@ -85,6 +85,7 @@ jobs:
       - name: Run Parallel Nextest & Workspace Binary Check on Linux
         run: |
           cargo nextest run --profile ci \
+            -p bot-browser \
             -p gpui_telegram_core \
             -p gpui_telegram_proto \
             -p openbot_contracts \
@@ -145,6 +146,7 @@ jobs:
       - name: Run Parallel Nextest & Workspace Binary Check on macOS
         run: |
           cargo nextest run --profile ci \
+            -p bot-browser \
             -p gpui_telegram_core \
             -p gpui_telegram_proto \
             -p openbot_contracts \

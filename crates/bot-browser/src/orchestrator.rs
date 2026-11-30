@@ -141,7 +141,7 @@ impl SessionTransportFactory for PreferredBrowserSessionFactory {
         event_tx: &broadcast::Sender<BotBrowserEvent>,
     ) -> Result<Arc<dyn CdpTransport>, BotBrowserError> {
         // 1. Prefer the installed OpenCode-architecture CEF 156 browser engine sidecar.
-        if CefEngineSessionFactory::is_available(data_dir) {
+        if self.cef.is_available_for(data_dir) {
             match self
                 .cef
                 .create_transport(session_id, data_dir, origin_hint, event_tx)
@@ -373,6 +373,20 @@ impl BotBrowserOrchestrator {
             config,
             vault,
             Arc::new(PreferredBrowserSessionFactory::new()),
+        )
+    }
+
+    /// Creates an orchestrator sharing an existing [`crate::engine::CefEngineHost`] so bot
+    /// browser automation and embedded desktop views render the exact same native CEF tabs.
+    pub fn with_cef_host(
+        config: OrchestratorConfig,
+        vault: Arc<CredentialVault>,
+        cef_host: Arc<crate::engine::CefEngineHost>,
+    ) -> Self {
+        Self::with_transport_factory(
+            config,
+            vault,
+            Arc::new(PreferredBrowserSessionFactory::with_cef_host(cef_host)),
         )
     }
 

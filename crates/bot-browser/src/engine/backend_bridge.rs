@@ -60,6 +60,10 @@ impl CdpTransport for CefEngineCdpTransport {
     async fn current_endpoint(&self) -> Result<String, BotBrowserError> {
         Ok(format!("cef-engine://tab/{}", self.tab_id))
     }
+
+    fn cef_surface_target(&self) -> Option<(Arc<CefEngineHost>, u64)> {
+        Some((Arc::clone(&self.host), self.tab_id))
+    }
 }
 
 /// Full [`BrowserSessionBackend`] backed by a live [`CefEngineHost`] tab:
@@ -416,6 +420,30 @@ impl BrowserSessionBackend for CefEngineBackend {
         self.cdp_delegate.cdp_bridge()
     }
 
+    async fn set_viewport(
+        &self,
+        width: u32,
+        height: u32,
+        device_scale_factor: f64,
+    ) -> Result<bool, BotBrowserError> {
+        let dpr = if device_scale_factor.is_finite() {
+            device_scale_factor.clamp(1.0, 4.0) as f32
+        } else {
+            1.0
+        };
+        self.host.resize(
+            self.tab_id,
+            width.clamp(240, 4096) as f32,
+            height.clamp(200, 4096) as f32,
+            dpr,
+        );
+        Ok(true)
+    }
+
+    fn cef_surface_target(&self) -> Option<(Arc<CefEngineHost>, u64)> {
+        Some((Arc::clone(&self.host), self.tab_id))
+    }
+
     async fn close(&self) -> Result<(), BotBrowserError> {
         self.host.close_tab(self.tab_id);
         Ok(())
@@ -464,6 +492,19 @@ impl CefEngineSessionFactory {
             || std::env::var_os(crate::engine::installer::ENV_ENGINE_SOCKET)
                 .filter(|v| !v.is_empty())
                 .is_some()
+    }
+
+    /// Checks availability using the shared `CefEngineHost` (including global shared engine root)
+    /// when configured, falling back to `data_dir` inspection.
+    pub fn is_available_for(&self, data_dir: &Path) -> bool {
+        if let Ok(guard) = self.host.lock() {
+            if let Some(ref existing) = *guard {
+                if existing.is_installed() {
+                    return true;
+                }
+            }
+        }
+        Self::is_available(data_dir)
     }
 }
 

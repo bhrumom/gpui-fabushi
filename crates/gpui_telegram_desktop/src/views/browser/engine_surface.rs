@@ -203,10 +203,12 @@ pub struct CefEngineSurface {
     tab_id: u64,
     surface_frame: Option<Arc<TabSurfaceFrame>>,
     rendered_frame: Option<Arc<RenderImage>>,
+    fallback_preview: Option<Arc<RenderImage>>,
     frame_pixel_size: Option<(u32, u32)>,
     rendered_generation: u64,
     viewport_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     last_sent_viewport: (u32, u32, u32),
+    last_engine_ready: bool,
     interactive_enabled: bool,
     focus_handle: FocusHandle,
     tokio_handle: Option<tokio::runtime::Handle>,
@@ -227,10 +229,12 @@ impl CefEngineSurface {
         cx: &mut Context<Self>,
     ) -> Self {
         let surface_frame = host.tab_surface(tab_id);
+        let initial_ready = host.status().is_ready();
         cx.on_release(|this: &mut Self, cx: &mut App| {
             if let Some(prev) = this.rendered_frame.take() {
                 cx.drop_image(prev, None);
             }
+            this.fallback_preview = None;
         })
         .detach();
 
@@ -239,10 +243,12 @@ impl CefEngineSurface {
             tab_id,
             surface_frame,
             rendered_frame: None,
+            fallback_preview: None,
             frame_pixel_size: None,
             rendered_generation: 0,
             viewport_bounds: Arc::new(Mutex::new(None)),
             last_sent_viewport: (0, 0, 0),
+            last_engine_ready: initial_ready,
             interactive_enabled: true,
             focus_handle: cx.focus_handle(),
             tokio_handle,
@@ -296,6 +302,7 @@ impl CefEngineSurface {
 
     pub fn set_tab_id(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         if self.tab_id == tab_id {
+            self.sync_latest_frame(cx);
             return;
         }
         self.tab_id = tab_id;
@@ -307,6 +314,17 @@ impl CefEngineSurface {
         }
         self.frame_pixel_size = None;
         self.sync_latest_frame(cx);
+        cx.notify();
+    }
+
+    /// Sets a cached preview image for the active tab so tab switching never flashes an empty
+    /// "Ready" screen while waiting a frame for the CEF compositor to deliver a fresh BGRA buffer.
+    pub fn set_fallback_preview(
+        &mut self,
+        preview: Option<Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.fallback_preview = preview;
         cx.notify();
     }
 
@@ -328,7 +346,7 @@ impl CefEngineSurface {
     }
 
     pub fn rendered_image(&self) -> Option<&Arc<RenderImage>> {
-        self.rendered_frame.as_ref()
+        self.rendered_frame.as_ref().or(self.fallback_preview.as_ref())
     }
 
     pub fn frame_pixel_size(&self) -> Option<(u32, u32)> {
@@ -362,6 +380,7 @@ impl CefEngineSurface {
                 if let Some(prev) = self.rendered_frame.replace(img) {
                     cx.drop_image(prev, None);
                 }
+                self.fallback_preview = None;
                 self.frame_pixel_size = Some(dims);
                 self.rendered_generation = generation;
                 true
@@ -370,10 +389,37 @@ impl CefEngineSurface {
         }
     }
 
+    fn frame_matches_bounds_aspect(&self, bounds: Bounds<Pixels>) -> bool {
+        let Some((fw, fh)) = self.frame_pixel_size else {
+            return true;
+        };
+        let bw = f32::from(bounds.size.width);
+        let bh = f32::from(bounds.size.height);
+        if fw == 0 || fh == 0 || bw < 1.0 || bh < 1.0 {
+            return true;
+        }
+        let frame_aspect = fw as f32 / fh as f32;
+        let bounds_aspect = bw / bh;
+        ((frame_aspect - bounds_aspect).abs() / bounds_aspect.max(0.01)) <= 0.06
+    }
+
     fn sync_bounds_and_resize(&mut self, bounds: Bounds<Pixels>, scale: f32) {
+        let raw_w = f32::from(bounds.size.width);
+        let raw_h = f32::from(bounds.size.height);
+        if !raw_w.is_finite() || !raw_h.is_finite() || raw_w < 120.0 || raw_h < 120.0 {
+            // Skip transient GPUI layout/collapse bounds so CEF never receives a degenerate
+            // tiny viewport that breaks page layout or produces blank frames.
+            return;
+        }
         *self.viewport_bounds.lock() = Some(bounds);
-        let w = f32::from(bounds.size.width).round().max(1.0) as u32;
-        let h = f32::from(bounds.size.height).round().max(1.0) as u32;
+        let is_ready = self.host.status().is_ready();
+        if is_ready && !self.last_engine_ready {
+            self.last_sent_viewport = (0, 0, 0);
+        }
+        self.last_engine_ready = is_ready;
+
+        let w = raw_w.round().max(120.0) as u32;
+        let h = raw_h.round().max(120.0) as u32;
         let scale_q = (scale.clamp(1.0, 4.0) * 100.0).round() as u32;
         if (w, h, scale_q) != self.last_sent_viewport {
             self.last_sent_viewport = (w, h, scale_q);
@@ -882,7 +928,12 @@ impl Render for CefEngineSurface {
         let scale_factor = window.scale_factor();
 
         let rendered_opt = self.rendered_frame.clone();
+        let fallback_opt = self.fallback_preview.clone();
         let last_bounds = *self.viewport_bounds.lock();
+        let fit_mode = match last_bounds {
+            Some(bounds) if !self.frame_matches_bounds_aspect(bounds) => ObjectFit::Contain,
+            _ => ObjectFit::Fill,
+        };
 
         let page_content: AnyElement = if let Some(render_img) = rendered_opt {
             if let Some(ref dev) = device {
@@ -920,9 +971,14 @@ impl Render for CefEngineSurface {
             } else {
                 img(render_img)
                     .size_full()
-                    .object_fit(ObjectFit::Fill)
+                    .object_fit(fit_mode)
                     .into_any_element()
             }
+        } else if let Some(fallback_img) = fallback_opt {
+            img(fallback_img)
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
         } else {
             let connecting_msg = if matches!(status, EngineStatus::Connecting) {
                 if is_zh {

@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use serde_json::Value;
+use base64::Engine as _;
+use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::backend::{
@@ -28,7 +29,10 @@ use crate::types::{
     NormalizedOrigin, SemanticLocator,
 };
 
-/// Implements [`CdpTransport`] by forwarding CDP commands over [`CefEngineHost`]'s Unix socket.
+/// Implements [`CdpTransport`] by forwarding CDP commands over [`CefEngineHost`]'s Unix socket,
+/// translating methods that `apps/browser-engine` handles natively (navigation, history, viewport
+/// resize, cookies, close) and sanitizing policy-guarded parameters so agent tools never fail with
+/// spurious DevTools allow-list rejections.
 pub struct CefEngineCdpTransport {
     host: Arc<CefEngineHost>,
     tab_id: u64,
@@ -46,11 +50,301 @@ impl CefEngineCdpTransport {
     pub fn tab_id(&self) -> u64 {
         self.tab_id
     }
+
+    async fn wait_for_navigation_settle(&self, target_url: &str, timeout: Duration) -> Result<String, BotBrowserError> {
+        if target_url.eq_ignore_ascii_case("about:blank") || !self.host.is_connected() {
+            return Ok(target_url.to_owned());
+        }
+        let deadline = Instant::now() + timeout;
+        // Brief yield so CEF receives `HostMsg::Navigate` and updates `loading` / `url`.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        while Instant::now() < deadline {
+            if let Some(tab) = self.host.tab(self.tab_id) {
+                if let Some(refusal) = tab.prompts.refusal {
+                    return Err(BotBrowserError::Cdp(format!(
+                        "navigation refused: {}",
+                        refusal.code
+                    )));
+                }
+                if let Some(err) = tab.load_error {
+                    return Err(BotBrowserError::Cdp(format!(
+                        "Page.navigate failed: {err}"
+                    )));
+                }
+                if !tab.loading
+                    && !tab.url.is_empty()
+                    && !tab.url.eq_ignore_ascii_case("about:blank")
+                {
+                    return Ok(tab.url);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(45)).await;
+        }
+        Ok(self
+            .host
+            .tab(self.tab_id)
+            .map(|t| t.url)
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| target_url.to_owned()))
+    }
+
+    async fn capture_surface_png_fallback(&self, wait_ms: u64) -> Option<Vec<u8>> {
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            if let Some(surface) = self.host.tab_surface(self.tab_id) {
+                if let Some(frame) = surface.latest() {
+                    if let Ok(png) = frame.to_png_bytes() {
+                        if !png.is_empty() {
+                            return Some(png);
+                        }
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+fn wire_cookie_to_cdp_json(wc: &WireCookie) -> Value {
+    let same_site = match wc.same_site {
+        CookieSameSite::Strict => Some("Strict"),
+        CookieSameSite::Lax => Some("Lax"),
+        CookieSameSite::NoRestriction => Some("None"),
+        CookieSameSite::Unspecified => None,
+    };
+    let mut obj = json!({
+        "name": wc.name,
+        "value": wc.value,
+        "domain": wc.host,
+        "path": if wc.path.is_empty() { "/" } else { wc.path.as_str() },
+        "httpOnly": wc.http_only,
+        "secure": wc.secure,
+        "session": wc.expires.is_none(),
+    });
+    if let Some(exp) = wc.expires {
+        obj["expires"] = json!(exp);
+    }
+    if let Some(ss) = same_site {
+        obj["sameSite"] = json!(ss);
+    }
+    obj
+}
+
+fn cdp_json_to_wire_cookie(v: &Value) -> Option<WireCookie> {
+    let name = v.get("name").and_then(Value::as_str)?.to_owned();
+    let value = v.get("value").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let domain = v
+        .get("domain")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            v.get("url")
+                .and_then(Value::as_str)
+                .and_then(|u| browser_policy::destination_origin(u).map(|_| u))
+        })
+        .unwrap_or_default();
+    let host = if domain.contains("://") {
+        crate::engine::address::host_of(domain)
+    } else {
+        domain.to_owned()
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let path = v
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/")
+        .to_owned();
+    let same_site = match v.get("sameSite").and_then(Value::as_str) {
+        Some("Strict") => CookieSameSite::Strict,
+        Some("Lax") => CookieSameSite::Lax,
+        Some("None") => CookieSameSite::NoRestriction,
+        _ => CookieSameSite::Unspecified,
+    };
+    Some(WireCookie {
+        host,
+        name,
+        value,
+        path,
+        secure: v.get("secure").and_then(Value::as_bool).unwrap_or(false),
+        http_only: v.get("httpOnly").and_then(Value::as_bool).unwrap_or(false),
+        expires: v.get("expires").and_then(Value::as_f64),
+        same_site,
+    })
 }
 
 #[async_trait]
 impl CdpTransport for CefEngineCdpTransport {
-    async fn send_command(&self, method: &str, params: Value) -> Result<Value, BotBrowserError> {
+    async fn send_command(&self, method: &str, mut params: Value) -> Result<Value, BotBrowserError> {
+        match method {
+            // Native CEF navigation: `apps/browser-engine` routes navigation through `HostMsg::Navigate`
+            // (enforcing `browser_policy::refusal`) rather than DevTools `Page.navigate`.
+            "Page.navigate" => {
+                let raw_url = params
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| BotBrowserError::Cdp("Page.navigate requires a 'url' string".into()))?;
+                let target = self
+                    .host
+                    .navigate(self.tab_id, raw_url, false)
+                    .map_err(|code| BotBrowserError::Cdp(format!("navigation refused: {code}")))?;
+                let final_url = self
+                    .wait_for_navigation_settle(&target, Duration::from_secs(15))
+                    .await?;
+                return Ok(json!({ "frameId": "main", "url": final_url }));
+            }
+            "Page.reload" => {
+                let ignore_cache = params
+                    .get("ignoreCache")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.host.reload(self.tab_id, ignore_cache);
+                if self.host.is_connected() {
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    while Instant::now() < deadline {
+                        if self.host.tab(self.tab_id).is_none_or(|t| !t.loading) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+                return Ok(json!({}));
+            }
+            "Page.getNavigationHistory" => {
+                let tab = self.host.tab(self.tab_id);
+                let cur_url = tab.as_ref().map(|t| t.url.clone()).unwrap_or_default();
+                let cur_title = tab.as_ref().map(|t| t.title.clone()).unwrap_or_default();
+                let can_back = tab.as_ref().is_some_and(|t| t.can_go_back);
+                let can_forward = tab.as_ref().is_some_and(|t| t.can_go_forward);
+                let mut entries = Vec::new();
+                if can_back {
+                    entries.push(json!({ "id": 0, "url": "", "title": "" }));
+                }
+                let current_index = entries.len();
+                entries.push(json!({ "id": 1, "url": cur_url, "title": cur_title }));
+                if can_forward {
+                    entries.push(json!({ "id": 2, "url": "", "title": "" }));
+                }
+                return Ok(json!({ "currentIndex": current_index, "entries": entries }));
+            }
+            "Page.navigateToHistoryEntry" => {
+                match params.get("entryId").and_then(Value::as_i64) {
+                    Some(0) => self.host.back(self.tab_id),
+                    Some(2) => self.host.forward(self.tab_id),
+                    _ => {}
+                }
+                return Ok(json!({}));
+            }
+            // CEF engine natively manages viewport, locale, user-agent, and non-headless defaults.
+            "Emulation.setDeviceMetricsOverride" => {
+                let width = params
+                    .get("width")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1280.0)
+                    .clamp(240.0, 4096.0) as f32;
+                let height = params
+                    .get("height")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(800.0)
+                    .clamp(200.0, 4096.0) as f32;
+                let dpr = params
+                    .get("deviceScaleFactor")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0)
+                    .clamp(1.0, 4.0) as f32;
+                self.host.resize(self.tab_id, width, height, dpr);
+                return Ok(json!({}));
+            }
+            "Page.enable"
+            | "Emulation.setLocaleOverride"
+            | "Emulation.setUserAgentOverride"
+            | "Network.setExtraHTTPHeaders"
+            | "Page.addScriptToEvaluateOnNewDocument" => {
+                return Ok(json!({}));
+            }
+            "Network.getCookies" | "Storage.getCookies" => {
+                let wire = self
+                    .host
+                    .list_profile_cookies_async()
+                    .await
+                    .map_err(|e| BotBrowserError::Cdp(format!("CEF cookies read: {e}")))?;
+                let cookies: Vec<Value> = wire.iter().map(wire_cookie_to_cdp_json).collect();
+                return Ok(json!({ "cookies": cookies }));
+            }
+            "Network.setCookies" | "Storage.setCookies" => {
+                let wire: Vec<WireCookie> = params
+                    .get("cookies")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(cdp_json_to_wire_cookie).collect())
+                    .unwrap_or_default();
+                let imported = self
+                    .host
+                    .import_profile_cookies_async(wire)
+                    .await
+                    .map_err(|e| BotBrowserError::Cdp(format!("CEF cookies import: {e}")))?;
+                return Ok(json!({ "success": true, "imported": imported }));
+            }
+            "Network.setCookie" => {
+                let wire: Vec<WireCookie> = cdp_json_to_wire_cookie(&params).into_iter().collect();
+                let imported = self
+                    .host
+                    .import_profile_cookies_async(wire)
+                    .await
+                    .map_err(|e| BotBrowserError::Cdp(format!("CEF cookie import: {e}")))?;
+                return Ok(json!({ "success": imported > 0 }));
+            }
+            "Browser.close" => {
+                self.host.close_tab(self.tab_id);
+                return Ok(json!({}));
+            }
+            "Page.captureScreenshot" => {
+                let cdp_res = self
+                    .host
+                    .send_cdp_async(self.tab_id, method, params)
+                    .await;
+                if let Ok(val) = &cdp_res {
+                    if val
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        return Ok(val.clone());
+                    }
+                }
+                if let Some(png) = self.capture_surface_png_fallback(600).await {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+                    return Ok(json!({ "data": b64 }));
+                }
+                return cdp_res.map_err(|e| BotBrowserError::Cdp(format!("CEF CDP {method}: {e}")));
+            }
+            "DOM.getDocument" | "DOM.describeNode" => {
+                // `browser_policy::check_cdp` forbids `pierce: true` to protect shadow/extension boundaries.
+                if let Some(obj) = params.as_object_mut() {
+                    obj.remove("pierce");
+                }
+            }
+            "Runtime.evaluate" | "Runtime.callFunctionOn" => {
+                if let Some(obj) = params.as_object_mut() {
+                    for key in [
+                        "includeCommandLineAPI",
+                        "userGesture",
+                        "allowUnsafeEvalBlockedByCSP",
+                        "executionContextId",
+                        "uniqueContextId",
+                    ] {
+                        obj.remove(key);
+                    }
+                }
+            }
+            _ => {}
+        }
+
         self.host
             .send_cdp_async(self.tab_id, method, params)
             .await
@@ -520,10 +814,18 @@ impl SessionTransportFactory for CefEngineSessionFactory {
         let host = self.resolve_or_create_host(data_dir);
         host.ensure_connected()
             .map_err(|f| BotBrowserError::SidecarStartFailed(f.describe(false)))?;
-        let tab_id = host.open_tab("about:blank", false, true);
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline && !host.status().is_ready() {
             tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let tab_id = host.open_tab("about:blank", false, true);
+        // Ensure agent-driven tabs stay awake and render live frames under `LifecycleMode::Explicit`
+        // even if the side panel is closed or showing another tab.
+        host.set_tab_unthrottled(tab_id, true);
+        if let Some(tab) = host.tab(tab_id) {
+            if tab.viewport_pt.0 < 440.0 || tab.viewport_pt.1 < 300.0 {
+                host.resize(tab_id, 1280.0, 800.0, tab.scale.max(1.0));
+            }
         }
         self.session_tabs
             .lock()

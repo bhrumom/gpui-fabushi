@@ -792,15 +792,32 @@ async fn emit_session_live_frame(
         .and_then(|r| r.ok())
         .unwrap_or_default();
     let png_bytes = match pre_captured_png {
-        Some(bytes) => bytes,
-        None => tokio::time::timeout(
-            std::time::Duration::from_millis(2500),
-            backend.capture_screenshot(),
-        )
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or_default(),
+        Some(bytes) if !bytes.is_empty() => bytes,
+        _ => {
+            let first = tokio::time::timeout(
+                std::time::Duration::from_millis(2500),
+                backend.capture_screenshot(),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
+            if !first.is_empty() {
+                first
+            } else {
+                // Give the browser compositor a short beat after navigation to finish its first
+                // paint before falling back to an empty preview frame.
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(2500),
+                    backend.capture_screenshot(),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default()
+            }
+        }
     };
     sess.emit_frame_updated(
         url,

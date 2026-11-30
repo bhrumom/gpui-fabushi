@@ -1922,14 +1922,34 @@ fn render_browser_live_preview_card<V: 'static>(
                     )
                 })
                 .when(is_pending, |el| {
+                    let pending_fg = if is_dark { 0xFBBF24 } else { 0xB45309 };
+                    let pending_bg = 0xF59E0B;
                     el.child(
                         div()
                             .flex_shrink_0()
-                            .mt(px(4.0))
-                            .w(px(8.0))
-                            .h(px(8.0))
+                            .px(px(8.0))
+                            .py(px(3.0))
                             .rounded_full()
-                            .bg(ob.warning()),
+                            .bg(TdesktopThemePalette::rgba_with_alpha(pending_bg, 0.14))
+                            .border_1()
+                            .border_color(TdesktopThemePalette::rgba_with_alpha(pending_bg, 0.28))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(rgb(pending_fg)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pending_fg))
+                                    .child(if is_zh { "等待你操作" } else { "Waiting for you" }),
+                            ),
                     )
                 }),
         )

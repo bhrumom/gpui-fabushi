@@ -658,6 +658,7 @@ impl BrowserWorkspace {
 
         let mut tab_cef_ids = BTreeMap::new();
         let initial_cef_tab_id = cef_host.open_tab(&initial_url, false, false);
+        cef_host.focus_tab(initial_cef_tab_id);
         tab_cef_ids.insert(initial_tab_key, initial_cef_tab_id);
 
         let host_for_surface = Arc::clone(&cef_host);
@@ -988,13 +989,22 @@ impl BrowserWorkspace {
     }
 
     pub fn set_side_panel_preview_active(&mut self, active: bool, cx: &mut Context<Self>) {
-        if active
-            && self.active_engine == BrowserEngineKind::CefEngine
-            && !Self::is_headless_or_offline_env()
-            && self.cef_host.is_installed()
-            && !self.cef_host.is_connected()
-        {
-            self.cef_host.connect_async();
+        if active && self.active_engine == BrowserEngineKind::CefEngine {
+            if !Self::is_headless_or_offline_env()
+                && self.cef_host.is_installed()
+                && !self.cef_host.is_connected()
+            {
+                self.cef_host.connect_async();
+            }
+            if let Some(tid) = self.active_cef_tab_id() {
+                self.cef_host.focus_tab(tid);
+                if let Some(ref surface) = self.cef_surface {
+                    surface.update(cx, |s, scx| {
+                        s.set_tab_id(tid, scx);
+                        s.sync_latest_frame(scx);
+                    });
+                }
+            }
         }
         if self.side_panel_preview_active == active {
             if active {
@@ -1055,6 +1065,23 @@ impl BrowserWorkspace {
     pub fn set_workspace_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         let was_workspace_occluded = self.is_workspace_occluded();
         self.workspace_visible = visible;
+        if visible && self.active_engine == BrowserEngineKind::CefEngine {
+            if !Self::is_headless_or_offline_env()
+                && self.cef_host.is_installed()
+                && !self.cef_host.is_connected()
+            {
+                self.cef_host.connect_async();
+            }
+            if let Some(tid) = self.active_cef_tab_id() {
+                self.cef_host.focus_tab(tid);
+                if let Some(ref surface) = self.cef_surface {
+                    surface.update(cx, |s, scx| {
+                        s.set_tab_id(tid, scx);
+                        s.sync_latest_frame(scx);
+                    });
+                }
+            }
+        }
         if !visible {
             self.set_native_webview_hidden(true);
         }
@@ -2114,6 +2141,11 @@ impl BrowserWorkspace {
                         s.apply_external_frame(img_for_surf, (w, h), u_opt, t_opt, scx);
                     });
                 }
+            } else if let Some(ref surface) = self.cef_surface {
+                let img_for_surf = Arc::clone(&render_img);
+                surface.update(cx, |s, scx| {
+                    s.set_fallback_preview(Some(img_for_surf), scx);
+                });
             }
             let now_ms = Utc::now().timestamp_millis().max(0) as u64;
             if let Some(tab) = self.session.tab_by_id_mut(&trimmed_sid) {
@@ -2140,6 +2172,16 @@ impl BrowserWorkspace {
             }
             tab.loading = matches!(self.control_mode, BrowserControlMode::AiControlling { .. });
             tab.user_control = matches!(self.control_mode, BrowserControlMode::UserTakeover { .. });
+            if shared_cef_tab.is_some() {
+                let cached = tab.preview.image.clone();
+                if let Some(ref surface) = self.cef_surface {
+                    surface.update(cx, |s, scx| {
+                        if s.rendered_image().is_none() {
+                            s.set_fallback_preview(cached, scx);
+                        }
+                    });
+                }
+            }
         }
 
         self.sync_cdp_surface_interactivity(cx);
@@ -2172,9 +2214,18 @@ impl BrowserWorkspace {
             self.tab_cef_ids.insert(tab_key.to_string(), created);
             created
         };
+        let cached_preview = self
+            .session
+            .tab_by_id(tab_key)
+            .and_then(|t| t.preview.image.clone());
         self.cef_host.focus_tab(tid);
         if let Some(ref surface) = self.cef_surface {
-            surface.update(cx, |s, scx| s.set_tab_id(tid, scx));
+            surface.update(cx, |s, scx| {
+                s.set_tab_id(tid, scx);
+                if s.rendered_image().is_none() {
+                    s.set_fallback_preview(cached_preview, scx);
+                }
+            });
         }
         tid
     }

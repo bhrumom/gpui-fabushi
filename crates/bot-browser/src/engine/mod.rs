@@ -21,7 +21,7 @@ pub mod site_zoom;
 
 pub use address::{
     HostDisplay, SearchEngine, bare_url, display_host, elide_host_left, host_display, host_of,
-    resolve_address, resolve_address_with_search_engine,
+    is_web_search_query, resolve_address, resolve_address_with_search_engine,
 };
 pub use backend_bridge::{CefEngineBackend, CefEngineCdpTransport, CefEngineSessionFactory};
 pub use device::{
@@ -33,7 +33,10 @@ pub use failure::{LoadFailureInfo, LoadFailureKind, refusal_message};
 pub use find::{FindEvent, FindState};
 pub use frame::{BgraFrame, FrameWaker, SurfaceMap, TabSurfaceFrame};
 pub use history::{HighlightSpan, HistoryStore, HistoryVisit, highlight_matches};
-pub use host::{CefEngineHost, CefHostUiEvent, CefTabState, EngineDiagnosticsSnapshot};
+pub use host::{
+    CefEngineHost, CefHostUiEvent, CefTabState, EngineDiagnosticsSnapshot,
+    RESPONSIVE_NARROW_VIEWPORT_THRESHOLD_PT, compute_responsive_narrow_zoom,
+};
 pub use import_sources::{
     DetectedBrowserProfile, DetectedBrowserSource, ExternalBrowserEngine,
     discover_external_browsers, import_history_from_profile, parse_cookie_file_to_wire,

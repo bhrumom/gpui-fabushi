@@ -5612,14 +5612,66 @@ impl AppShell {
                     // Only show `BrowserTakeoverCard` when human takeover is requested (or refresh
                     // an already-displayed takeover card's screenshot/URL while active).
                     if needs_takeover || existing_takeover_card {
-                        let origin = Self::derive_browser_origin(&url);
+                        let existing_snapshot = self
+                            .stage
+                            .read(cx)
+                            .find_bot_assist_card(&card_id)
+                            .and_then(|c| match &c.payload {
+                                AssistCardPayload::BrowserLivePreview {
+                                    target_url,
+                                    page_title,
+                                    png_bytes,
+                                    status,
+                                    reason,
+                                    ..
+                                } => Some((
+                                    target_url.clone(),
+                                    page_title.clone(),
+                                    png_bytes.clone(),
+                                    *status,
+                                    reason.clone(),
+                                )),
+                                _ => None,
+                            });
+                        let effective_url = if !url.trim().is_empty()
+                            && !url.trim().eq_ignore_ascii_case("about:blank")
+                        {
+                            url
+                        } else if let Some((ref prev_url, _, _, _, _)) = existing_snapshot {
+                            if !prev_url.trim().is_empty() {
+                                prev_url.clone()
+                            } else {
+                                url
+                            }
+                        } else {
+                            url
+                        };
+                        let effective_title = if !title.trim().is_empty() {
+                            title
+                        } else if let Some((_, ref prev_title, _, _, _)) = existing_snapshot {
+                            prev_title.clone()
+                        } else {
+                            title
+                        };
+                        let effective_png = if !png_bytes.is_empty() {
+                            png_bytes
+                        } else if let Some((_, _, ref prev_png, _, _)) = existing_snapshot {
+                            prev_png.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        let effective_reason = takeover_reason.or_else(|| {
+                            existing_snapshot
+                                .as_ref()
+                                .and_then(|(_, _, _, _, r)| r.clone())
+                        });
+                        let origin = Self::derive_browser_origin(&effective_url);
                         let card_status = if needs_takeover {
                             AssistCardStatus::AwaitingUser
                         } else {
-                            self.stage
-                                .read(cx)
-                                .find_bot_assist_card(&card_id)
-                                .map(|c| c.status())
+                            existing_snapshot
+                                .as_ref()
+                                .map(|(_, _, _, s, _)| *s)
                                 .unwrap_or(AssistCardStatus::Completed)
                         };
                         let payload = AssistCardPayload::BrowserLivePreview {
@@ -5628,11 +5680,11 @@ impl AppShell {
                             session_id: session_id.clone(),
                             chat_id: Some(chat_id as i64),
                             origin,
-                            target_url: url,
-                            page_title: title,
+                            target_url: effective_url,
+                            page_title: effective_title,
                             status_label,
-                            reason: takeover_reason,
-                            png_bytes,
+                            reason: effective_reason,
+                            png_bytes: effective_png,
                             status: card_status,
                             status_note: None,
                             created_at_ms: chrono::Utc::now().timestamp_millis(),
@@ -5668,26 +5720,50 @@ impl AppShell {
             } => {
                 let mut cur_url = String::new();
                 let mut cur_title = String::new();
-                if let Some(live_sess) = self.bot_browser.browser_registry.get_session(&session_id)
-                {
+                let mut live_cef_png: Vec<u8> = Vec::new();
+                let live_sess_opt = self.bot_browser.browser_registry.get_session(&session_id);
+                if let Some(ref live_sess) = live_sess_opt {
                     let backend = live_sess.backend();
+                    if let Some((cef_host, cef_tid)) = backend.cef_surface_target() {
+                        if let Some(tab) = cef_host.tab(cef_tid) {
+                            if !tab.url.trim().is_empty() {
+                                cur_url = tab.url;
+                            }
+                            if !tab.title.trim().is_empty() {
+                                cur_title = tab.title;
+                            }
+                        }
+                        if let Some(sf) = cef_host.tab_surface(cef_tid) {
+                            if let Some(frame) = sf.latest() {
+                                if let Ok(png) = frame.to_png_bytes() {
+                                    live_cef_png = png;
+                                }
+                            }
+                        }
+                    }
                     let bw = self.ensure_browser_workspace_background(cx);
                     bw.update(cx, |w, wcx| {
                         w.attach_live_bot_session(
                             session_id.clone(),
                             backend,
-                            live_sess,
-                            None,
-                            None,
-                            None,
+                            Arc::clone(live_sess),
+                            (!cur_url.trim().is_empty()).then(|| cur_url.clone()),
+                            (!cur_title.trim().is_empty()).then(|| cur_title.clone()),
+                            (!live_cef_png.is_empty()).then(|| live_cef_png.clone()),
                             Some(bot_browser::BrowserControlMode::WaitingForTakeover {
                                 reason: reason.clone(),
                             }),
                             wcx,
                         );
                         w.session.noticed_tab_ids.insert(session_id.clone());
-                        cur_url = w.current_url.clone();
-                        cur_title = w.page_title.clone();
+                        if cur_url.trim().is_empty()
+                            || cur_url.trim().eq_ignore_ascii_case("about:blank")
+                        {
+                            cur_url = w.current_url.clone();
+                        }
+                        if cur_title.trim().is_empty() {
+                            cur_title = w.page_title.clone();
+                        }
                     });
                 }
                 let chat_id_opt = Self::extract_chat_id_from_browser_session_id(&session_id)
@@ -5699,6 +5775,36 @@ impl AppShell {
                     });
                 if let Some(chat_id) = chat_id_opt {
                     let card_id = format!("browser_live_{session_id}");
+                    // Preserve any already-captured screenshot, URL, and title from the preceding
+                    // `FrameUpdated` event instead of wiping `png_bytes` to an empty black frame.
+                    let existing_snapshot = self
+                        .stage
+                        .read(cx)
+                        .find_bot_assist_card(&card_id)
+                        .and_then(|c| match &c.payload {
+                            AssistCardPayload::BrowserLivePreview {
+                                target_url,
+                                page_title,
+                                png_bytes,
+                                ..
+                            } => Some((target_url.clone(), page_title.clone(), png_bytes.clone())),
+                            _ => None,
+                        });
+                    if let Some((ref prev_url, ref prev_title, ref prev_png)) = existing_snapshot {
+                        if (cur_url.trim().is_empty()
+                            || cur_url.trim().eq_ignore_ascii_case("about:blank"))
+                            && !prev_url.trim().is_empty()
+                        {
+                            cur_url = prev_url.clone();
+                        }
+                        if cur_title.trim().is_empty() && !prev_title.trim().is_empty() {
+                            cur_title = prev_title.clone();
+                        }
+                        if live_cef_png.is_empty() && !prev_png.is_empty() {
+                            live_cef_png = prev_png.clone();
+                        }
+                    }
+                    let needs_async_capture = live_cef_png.is_empty();
                     let origin = Self::derive_browser_origin(&cur_url);
                     let payload = AssistCardPayload::BrowserLivePreview {
                         card_id: card_id.clone(),
@@ -5706,11 +5812,11 @@ impl AppShell {
                         session_id: session_id.clone(),
                         chat_id: Some(chat_id as i64),
                         origin,
-                        target_url: cur_url,
-                        page_title: cur_title,
+                        target_url: cur_url.clone(),
+                        page_title: cur_title.clone(),
                         status_label: "等待中 · 须采取行动".to_string(),
-                        reason: Some(reason),
-                        png_bytes: Vec::new(),
+                        reason: Some(reason.clone()),
+                        png_bytes: live_cef_png,
                         status: AssistCardStatus::AwaitingUser,
                         status_note: None,
                         created_at_ms: chrono::Utc::now().timestamp_millis(),
@@ -5725,6 +5831,80 @@ impl AppShell {
                         st.upsert_bot_assist_card(chat_id, local_msg_id, payload, ts);
                         st_cx.notify();
                     });
+
+                    // If no frame was available synchronously yet, capture one asynchronously from
+                    // the live backend so the takeover card renders a real page preview.
+                    if needs_async_capture {
+                        if let Some(live_sess) = live_sess_opt {
+                            let runtime = self.client.runtime().handle().clone();
+                            let backend = live_sess.backend();
+                            let sid_bg = session_id.clone();
+                            let reason_bg = reason.clone();
+                            cx.spawn(async move |this: WeakEntity<Self>, app: &mut AsyncApp| {
+                                let captured = runtime
+                                    .spawn(async move {
+                                        let mut png = tokio::time::timeout(
+                                            std::time::Duration::from_millis(2500),
+                                            backend.capture_screenshot(),
+                                        )
+                                        .await
+                                        .ok()
+                                        .and_then(|r| r.ok())
+                                        .unwrap_or_default();
+                                        if png.is_empty() {
+                                            tokio::time::sleep(std::time::Duration::from_millis(300))
+                                                .await;
+                                            png = tokio::time::timeout(
+                                                std::time::Duration::from_millis(2500),
+                                                backend.capture_screenshot(),
+                                            )
+                                            .await
+                                            .ok()
+                                            .and_then(|r| r.ok())
+                                            .unwrap_or_default();
+                                        }
+                                        let url = tokio::time::timeout(
+                                            std::time::Duration::from_millis(800),
+                                            backend.current_url(),
+                                        )
+                                        .await
+                                        .ok()
+                                        .and_then(|r| r.ok())
+                                        .unwrap_or_default();
+                                        let title = tokio::time::timeout(
+                                            std::time::Duration::from_millis(800),
+                                            backend.page_title(),
+                                        )
+                                        .await
+                                        .ok()
+                                        .and_then(|r| r.ok())
+                                        .unwrap_or_default();
+                                        (png, url, title)
+                                    })
+                                    .await
+                                    .ok();
+                                if let Some((png, url, title)) = captured {
+                                    if !png.is_empty() {
+                                        let _ = this.update(app, |shell, cx| {
+                                            shell.apply_browser_automation_event(
+                                                BrowserAutomationEvent::FrameUpdated {
+                                                    session_id: sid_bg,
+                                                    url,
+                                                    title,
+                                                    png_bytes: png,
+                                                    status_label: "等待中 · 须采取行动".to_string(),
+                                                    needs_takeover: true,
+                                                    takeover_reason: Some(reason_bg),
+                                                },
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                }
+                            })
+                            .detach();
+                        }
+                    }
                 }
                 self.sync_side_browser_pane_from_workspace(cx);
                 cx.notify();

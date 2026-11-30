@@ -529,6 +529,9 @@ fn dispatch_headless_target(target: &str) -> ! {
                         "test_v2110_native_browser_side_panel_live_cef_inline_address_and_control_mode_e2e" => {
                             body_v2110_native_browser_side_panel_live_cef_inline_address_and_control_mode_e2e(cx);
                         }
+                        "test_codex_smart_search_browser_fit_and_takeover_preview_e2e" => {
+                            body_codex_smart_search_browser_fit_and_takeover_preview_e2e(cx);
+                        }
                         other => panic!("unknown headless sync/paste test target: {other}"),
                     }
                 }));
@@ -1132,5 +1135,196 @@ fn body_v2110_native_browser_side_panel_live_cef_inline_address_and_control_mode
         BrowserControlMode::Idle,
         "BrowserWorkspace::control_mode must not stay stuck in AiControlling after automation finishes"
     );
+}
+
+#[test]
+fn test_codex_smart_search_browser_fit_and_takeover_preview_e2e() {
+    run_headless_subprocess("test_codex_smart_search_browser_fit_and_takeover_preview_e2e");
+}
+
+fn body_codex_smart_search_browser_fit_and_takeover_preview_e2e(cx: &mut App) {
+    use bot_browser::engine::CefEngineBackend;
+    use gpui_telegram_desktop::views::openbot::side_panel::BROWSER_SIDE_PANEL_DEFAULT;
+
+    let mut cfg = ClientConfig::default();
+    cfg.server_url = "http://127.0.0.1:9".to_string();
+    let client = Arc::new(TelegramClient::new(cfg));
+    let _rt = client.runtime().enter();
+
+    let shell: Entity<AppShell> = cx.new(|cx| {
+        let mut s = AppShell::new_with_client(client.clone(), cx);
+        s.is_authenticated = true;
+        s
+    });
+
+    // 1. Smart-routing search: typing "微信" in New Tab omnibox routes directly to Google web search
+    //    in the Browser pane (NOT empty Files pane) and opens Browser at Codex-aligned width (440px).
+    shell.update(cx, |s, scx| {
+        s.bot_fusion.side_panel.open_new_tab_page();
+        s.bot_fusion.side_panel.new_tab_search_query = "微信".to_string();
+        s.bot_fusion.side_panel.new_tab_search_focused = true;
+        s.submit_side_panel_new_tab_search(scx);
+    });
+    {
+        let s = shell.read(cx);
+        assert_eq!(
+            s.bot_fusion.side_panel.active_top_tab,
+            Some(SidePanelPaneKind::Browser),
+            "natural-language search query '微信' must route to Browser pane, not Files"
+        );
+        assert!(
+            s.bot_fusion.side_panel.state.width_px >= BROWSER_SIDE_PANEL_DEFAULT,
+            "Browser side panel must default to comfortable Codex-aligned width (>= {BROWSER_SIDE_PANEL_DEFAULT}px)"
+        );
+        let bw = s.browser_workspace().expect("BrowserWorkspace created").read(cx);
+        assert!(
+            bw.current_url.starts_with("https://www.google.com/search?q="),
+            "expected Google search URL, got '{}'",
+            bw.current_url
+        );
+    }
+
+    // 2. Direct domain / localhost routing in New Tab omnibox opens URL directly in Browser.
+    shell.update(cx, |s, scx| {
+        s.bot_fusion.side_panel.open_new_tab_page();
+        s.bot_fusion.side_panel.new_tab_search_query = "mp.weixin.qq.com".to_string();
+        s.submit_side_panel_new_tab_search(scx);
+    });
+    {
+        let s = shell.read(cx);
+        assert_eq!(s.bot_fusion.side_panel.active_top_tab, Some(SidePanelPaneKind::Browser));
+        let bw = s.browser_workspace().unwrap().read(cx);
+        assert_eq!(bw.current_url, "https://mp.weixin.qq.com");
+    }
+
+    // 3. Explicit file prefix ("file:季度报告") routes to Files pane with filter populated.
+    shell.update(cx, |s, scx| {
+        s.bot_fusion.side_panel.open_new_tab_page();
+        s.bot_fusion.side_panel.new_tab_search_query = "file:季度报告".to_string();
+        s.submit_side_panel_new_tab_search(scx);
+    });
+    {
+        let s = shell.read(cx);
+        assert_eq!(s.bot_fusion.side_panel.active_top_tab, Some(SidePanelPaneKind::Files));
+        assert_eq!(s.bot_fusion.side_panel.files_filter_draft, "季度报告");
+    }
+
+    // 4. TakeoverRequested MUST preserve screenshot PNG bytes from FrameUpdated (never wipe to black)
+    //    AND when arriving alone with a live CEF BGRA frame, must populate the takeover card preview!
+    let chat_id: u64 = 778899;
+    let sid = format!("bot_browser_chat_{chat_id}_wechat");
+    let png = make_test_png(64, 40, [0x22, 0xAA, 0x55, 0xFF]);
+
+    let (shared_host, bot_tid) = shell.update(cx, |s, scx| {
+        s.stage.update(scx, |st, _| {
+            st.active_chat_id = Some(chat_id);
+        });
+        let host = s.ensure_cef_host();
+        let tid = host.open_tab("https://mp.weixin.qq.com/", false, true);
+        let backend: Arc<dyn BrowserSessionBackend> =
+            Arc::new(CefEngineBackend::new(Arc::clone(&host), tid));
+        let _sess = s
+            .bot_browser
+            .browser_registry
+            .register_active_backend(sid.clone(), backend);
+        (host, tid)
+    });
+
+    shell.update(cx, |s, scx| {
+        s.apply_browser_automation_event(
+            BrowserAutomationEvent::FrameUpdated {
+                session_id: sid.clone(),
+                url: "https://mp.weixin.qq.com/".to_string(),
+                title: "微信公众平台".to_string(),
+                png_bytes: png.clone(),
+                status_label: "等待中 · 须采取行动".to_string(),
+                needs_takeover: true,
+                takeover_reason: Some("请扫码登录微信公众号".to_string()),
+            },
+            scx,
+        );
+        // Subsequent TakeoverRequested MUST NOT overwrite png_bytes with Vec::new()!
+        s.apply_browser_automation_event(
+            BrowserAutomationEvent::TakeoverRequested {
+                session_id: sid.clone(),
+                reason: "请扫码登录微信公众号".to_string(),
+                paused_at_step: 2,
+            },
+            scx,
+        );
+    });
+
+    let card_id = format!("browser_live_{sid}");
+    {
+        let st = shell.read(cx).stage.read(cx);
+        let card = st
+            .find_bot_assist_card(&card_id)
+            .expect("BrowserTakeoverCard must exist in chat stage");
+        match &card.payload {
+            AssistCardPayload::BrowserLivePreview {
+                target_url,
+                page_title,
+                png_bytes,
+                status,
+                ..
+            } => {
+                assert_eq!(target_url, "https://mp.weixin.qq.com/");
+                assert_eq!(page_title, "微信公众平台");
+                assert_eq!(
+                    png_bytes, &png,
+                    "TakeoverRequested must preserve FrameUpdated PNG preview bytes instead of wiping to black"
+                );
+                assert_eq!(*status, AssistCardStatus::AwaitingUser);
+            }
+            other => panic!("expected BrowserLivePreview card, got {other:?}"),
+        }
+    }
+
+    // 5. Even without a prior FrameUpdated, TakeoverRequested must grab a live CEF BGRA frame
+    //    synchronously so the preview box is never black/blank.
+    let sid2 = format!("bot_browser_chat_{chat_id}_wechat_direct");
+    let tid2 = shared_host.open_tab("https://mp.weixin.qq.com/cgi-bin/loginpage", false, true);
+    shared_host
+        .tab_surface(tid2)
+        .expect("cef surface")
+        .push_bgra(1, 8, 8, vec![0xEE; 8 * 8 * 4]);
+    shell.update(cx, |s, scx| {
+        let backend: Arc<dyn BrowserSessionBackend> =
+            Arc::new(CefEngineBackend::new(Arc::clone(&shared_host), tid2));
+        let _ = s
+            .bot_browser
+            .browser_registry
+            .register_active_backend(sid2.clone(), backend);
+        s.apply_browser_automation_event(
+            BrowserAutomationEvent::TakeoverRequested {
+                session_id: sid2.clone(),
+                reason: "请完成登录".to_string(),
+                paused_at_step: 1,
+            },
+            scx,
+        );
+    });
+    let card_id2 = format!("browser_live_{sid2}");
+    {
+        let st = shell.read(cx).stage.read(cx);
+        let card = st
+            .find_bot_assist_card(&card_id2)
+            .expect("direct TakeoverRequested card must exist");
+        match &card.payload {
+            AssistCardPayload::BrowserLivePreview {
+                png_bytes,
+                target_url,
+                ..
+            } => {
+                assert!(
+                    !png_bytes.is_empty() && png_bytes.starts_with(&[0x89, b'P', b'N', b'G']),
+                    "TakeoverRequested must synchronously capture live CEF BGRA frame into PNG preview"
+                );
+                assert_eq!(target_url, "https://mp.weixin.qq.com/cgi-bin/loginpage");
+            }
+            other => panic!("expected BrowserLivePreview card, got {other:?}"),
+        }
+    }
+    let _ = bot_tid;
 }
 

@@ -47,8 +47,8 @@ use crate::views::openbot::channel_view::{
     AwaitingReplyEntry, AwaitingReplyState, ChannelStoppedTasksState,
 };
 use crate::views::openbot::side_panel::{
-    CONVERSATION_PANEL_MIN, DRAG_START_PX, LAUNCHER_PRIMARY_PANES, MAX_SIDE_SPLITS,
-    OPENBOT_SIDE_PANEL_HEADER_HEIGHT, SETTINGS_PANEL_DEFAULT, SETTINGS_PANEL_MAX,
+    BROWSER_SIDE_PANEL_DEFAULT, CONVERSATION_PANEL_MIN, DRAG_START_PX, LAUNCHER_PRIMARY_PANES,
+    MAX_SIDE_SPLITS, OPENBOT_SIDE_PANEL_HEADER_HEIGHT, SETTINGS_PANEL_DEFAULT, SETTINGS_PANEL_MAX,
     SIDE_MAIN_GROUP_MIN, SIDE_SPLIT_MIN, SidePanelPaneKind, SidePanelSettingsTarget,
     SidePanelState,
 };
@@ -103,6 +103,220 @@ pub enum WorkspaceCustomTabKind {
     Page,
     Terminal,
     Presentation,
+}
+
+/// Smart-routing destination resolved for the side panel New Tab (`+ 新标签页`) omnibox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SidePanelNewTabRoute {
+    OpenUrl(String),
+    WebSearch { query: String, url: String },
+    OpenFiles { filter: String },
+    OpenCustomTab(WorkspaceCustomTabKind),
+    OpenPane(SidePanelPaneKind),
+}
+
+/// Visual icon category for Codex-style omnibox suggestion rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidePanelOmniboxItemKind {
+    WebSearch,
+    DirectUrl,
+    OpenTab,
+    History,
+    SharedFile,
+    WorkspaceTool(WorkspaceCustomTabKind),
+    FilesPane,
+    BrowserPane,
+}
+
+/// Action executed when selecting a suggestion row in the New Tab omnibox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SidePanelOmniboxAction {
+    OpenUrl(String),
+    WebSearch { query: String, url: String },
+    SwitchBrowserTab(String),
+    OpenFiles { filter: String },
+    OpenSharedFile(String),
+    OpenCustomTab(WorkspaceCustomTabKind),
+    OpenPane(SidePanelPaneKind),
+}
+
+/// Single rendered row in the Codex-aligned New Tab omnibox suggestion list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidePanelOmniboxItem {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub badge: String,
+    pub kind: SidePanelOmniboxItemKind,
+    pub forget_history_url: Option<String>,
+    pub action: SidePanelOmniboxAction,
+}
+
+fn looks_like_local_file_path(q: &str) -> bool {
+    if q.starts_with('/') || q.starts_with("~/") || q.starts_with("./") || q.starts_with("../") {
+        return true;
+    }
+    let bytes = q.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn looks_like_local_document_filename(q: &str) -> bool {
+    if q.contains("://") || q.contains('/') || q.contains(' ') || q.starts_with(':') {
+        return false;
+    }
+    let Some((stem, ext)) = q.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() || ext.is_empty() {
+        return false;
+    }
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "pdf"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "txt"
+            | "md"
+            | "markdown"
+            | "csv"
+            | "tsv"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "xml"
+            | "log"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "svg"
+            | "bmp"
+            | "heic"
+            | "mp4"
+            | "mov"
+            | "mkv"
+            | "mp3"
+            | "wav"
+            | "m4a"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "7z"
+            | "rar"
+            | "dmg"
+            | "rs"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "py"
+            | "go"
+            | "java"
+            | "kt"
+            | "swift"
+            | "cpp"
+            | "hpp"
+            | "sql"
+            | "sh"
+    )
+}
+
+/// Codex-aligned smart router for the New Tab omnibox (`搜索网页、文件或输入 URL`):
+/// 1. Explicit file prefixes (`file:`, `文件:`) or local filesystem paths → `OpenFiles`
+/// 2. Explicit `http(s)://` URLs → `OpenUrl`
+/// 3. Exact match to a shared file in the active chat or document filename (`report.pdf`) → `OpenFiles`
+/// 4. Domains, loopback (`localhost:3000`), IPs, and `:port` shorthands → `OpenUrl`
+/// 5. Exact workspace launcher commands (`终端`, `terminal`, `新建页面`, `文件`, `浏览器`) → workspace pane/tab
+/// 6. General natural-language queries (e.g. `微信`, `微信公众号`, `Rust GPUI`) → direct web search (`WebSearch`)!
+pub fn classify_side_panel_new_tab_query(
+    raw_query: &str,
+    search_engine: bot_browser::engine::SearchEngine,
+    shared_file_names: &[String],
+) -> Option<SidePanelNewTabRoute> {
+    let q = raw_query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let lower = q.to_ascii_lowercase();
+
+    for prefix in ["file:", "files:", "文件:", "文件："] {
+        if let Some(rest) = q.strip_prefix(prefix).or_else(|| {
+            lower
+                .starts_with(prefix)
+                .then(|| &q[prefix.len()..])
+        }) {
+            return Some(SidePanelNewTabRoute::OpenFiles {
+                filter: rest.trim().to_string(),
+            });
+        }
+    }
+
+    if looks_like_local_file_path(q) {
+        return Some(SidePanelNewTabRoute::OpenFiles {
+            filter: q.to_string(),
+        });
+    }
+
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(SidePanelNewTabRoute::OpenUrl(q.to_string()));
+    }
+
+    if shared_file_names
+        .iter()
+        .any(|name| name.trim().eq_ignore_ascii_case(q))
+        || looks_like_local_document_filename(q)
+    {
+        return Some(SidePanelNewTabRoute::OpenFiles {
+            filter: q.to_string(),
+        });
+    }
+
+    if !bot_browser::engine::is_web_search_query(q) {
+        let resolved = bot_browser::engine::resolve_address_with_search_engine(q, search_engine);
+        return Some(SidePanelNewTabRoute::OpenUrl(resolved));
+    }
+
+    match lower.as_str() {
+        "终端" | "terminal" | "shell" | "新建终端" => {
+            return Some(SidePanelNewTabRoute::OpenCustomTab(
+                WorkspaceCustomTabKind::Terminal,
+            ));
+        }
+        "新建页面" | "new page" | "新建笔记" | "new note" => {
+            return Some(SidePanelNewTabRoute::OpenCustomTab(
+                WorkspaceCustomTabKind::Page,
+            ));
+        }
+        "新建演示文稿" | "演示文稿" | "new deck" | "new presentation" | "presentation"
+        | "slides" => {
+            return Some(SidePanelNewTabRoute::OpenCustomTab(
+                WorkspaceCustomTabKind::Presentation,
+            ));
+        }
+        "文件" | "files" | "共享文件" | "shared files" => {
+            return Some(SidePanelNewTabRoute::OpenFiles {
+                filter: String::new(),
+            });
+        }
+        "浏览器" | "browser" | "打开浏览器" => {
+            return Some(SidePanelNewTabRoute::OpenPane(SidePanelPaneKind::Browser));
+        }
+        _ => {}
+    }
+
+    Some(SidePanelNewTabRoute::WebSearch {
+        query: q.to_string(),
+        url: search_engine.search_url(q),
+    })
 }
 
 impl WorkspaceCustomTabKind {
@@ -215,6 +429,8 @@ pub struct OpenBotRightSidePanelState {
     pub active_custom_tab_id: Option<String>,
     pub new_tab_search_query: String,
     pub new_tab_search_focused: bool,
+    pub new_tab_selected_suggestion_idx: usize,
+    pub user_resized_width: bool,
     pub custom_tab_editor_focused: bool,
     pub custom_tab_seq: u64,
     pub full_view_bot_dock_mode: FullViewBotDockMode,
@@ -259,6 +475,8 @@ impl Default for OpenBotRightSidePanelState {
             active_custom_tab_id: None,
             new_tab_search_query: String::new(),
             new_tab_search_focused: false,
+            new_tab_selected_suggestion_idx: 0,
+            user_resized_width: false,
             custom_tab_editor_focused: false,
             custom_tab_seq: 0,
             full_view_bot_dock_mode: FullViewBotDockMode::ComposerBar,
@@ -300,6 +518,8 @@ impl OpenBotRightSidePanelState {
         self.active_custom_tab_id = None;
         self.new_tab_search_query.clear();
         self.new_tab_search_focused = false;
+        self.new_tab_selected_suggestion_idx = 0;
+        self.user_resized_width = false;
         self.custom_tab_editor_focused = false;
         self.full_view_bot_dock_mode = FullViewBotDockMode::ComposerBar;
         self.full_view_btn_hovered = false;
@@ -322,6 +542,7 @@ impl OpenBotRightSidePanelState {
         self.more_menu_open = false;
         self.browser_address_focused = false;
         self.browser_page_menu_open = false;
+        self.new_tab_selected_suggestion_idx = 0;
         self.custom_tab_editor_focused = false;
         self.sync_active_splits();
     }
@@ -697,6 +918,7 @@ impl OpenBotRightSidePanelState {
                 return Some(SidePanelWidthDragOutcome::EnteredFullView);
             }
             self.state.width_px = split_max;
+            self.user_resized_width = true;
             self.resize_pull_overshoot_px = overshoot;
             return Some(SidePanelWidthDragOutcome::Resized {
                 width_px: split_max,
@@ -704,6 +926,7 @@ impl OpenBotRightSidePanelState {
             });
         }
         self.resize_pull_overshoot_px = 0.0;
+        self.user_resized_width = true;
         let clamped = self.clamp_width_for_workspace(requested_w, workspace_avail_px);
         Some(SidePanelWidthDragOutcome::Resized {
             width_px: clamped,
@@ -5328,48 +5551,449 @@ impl AppShell {
         handled
     }
 
-    pub fn submit_side_panel_new_tab_search(&mut self, cx: &mut Context<Self>) {
-        let q = self.bot_fusion.side_panel.new_tab_search_query.trim().to_string();
+    pub fn active_browser_search_engine(&self) -> bot_browser::engine::SearchEngine {
+        bot_browser::engine::SearchEngine::from_id(&self.preferences.browser.default_search_engine)
+    }
+
+    fn current_shared_file_names(&self, cx: &App) -> Vec<String> {
+        self.inspector
+            .read(cx)
+            .shared_media
+            .files
+            .iter()
+            .map(|f| f.name.clone())
+            .collect()
+    }
+
+    /// Builds Codex-style live suggestions for the side panel New Tab (`+ 新标签页`) omnibox:
+    /// - Empty query: recent browser history entries (with forget action)
+    /// - Non-empty query: primary smart-routed row (Direct URL or Web Search), matching open tabs,
+    ///   matching browser history entries, matching shared files, and optional secondary web search.
+    pub fn build_side_panel_new_tab_suggestions(
+        &self,
+        lang: &str,
+        cx: &App,
+    ) -> Vec<SidePanelOmniboxItem> {
+        let is_zh = lang.starts_with("zh");
+        let q = self.bot_fusion.side_panel.new_tab_search_query.trim();
+        let q_lower = q.to_ascii_lowercase();
+        let search_engine = self.active_browser_search_engine();
+        let engine_name = search_engine.display_name(is_zh);
+        let shared_files = self.inspector.read(cx).shared_media.files.clone();
+        let shared_file_names: Vec<String> = shared_files.iter().map(|f| f.name.clone()).collect();
+
+        let cef_host = self.bot_browser.cef_host.clone().or_else(|| {
+            self.browser_workspace
+                .as_ref()
+                .map(|bw| bw.read(cx).cef_host().clone())
+        });
+
+        let mut items: Vec<SidePanelOmniboxItem> = Vec::new();
+        let mut seen_urls: BTreeSet<String> = BTreeSet::new();
+
         if q.is_empty() {
-            return;
+            if let Some(ref host) = cef_host {
+                for (idx, visit) in host.recent_history(6).into_iter().enumerate() {
+                    if visit.url.trim().is_empty()
+                        || visit.url.eq_ignore_ascii_case("about:blank")
+                        || !seen_urls.insert(visit.url.clone())
+                    {
+                        continue;
+                    }
+                    let host_lbl = browser_compact_host_label(&visit.url);
+                    let title = if visit.title.trim().is_empty() {
+                        if host_lbl.is_empty() {
+                            visit.url.clone()
+                        } else {
+                            host_lbl.clone()
+                        }
+                    } else {
+                        visit.title.clone()
+                    };
+                    items.push(SidePanelOmniboxItem {
+                        id: format!("nt-hist-{idx}"),
+                        title,
+                        subtitle: host_lbl,
+                        badge: String::new(),
+                        kind: SidePanelOmniboxItemKind::History,
+                        forget_history_url: Some(visit.url.clone()),
+                        action: SidePanelOmniboxAction::OpenUrl(visit.url),
+                    });
+                    if items.len() >= 5 {
+                        break;
+                    }
+                }
+            }
+            if items.len() < 5 {
+                if let Some(ref bw) = self.browser_workspace {
+                    let ws = bw.read(cx);
+                    for (idx, entry) in ws.session.history.iter().rev().enumerate() {
+                        if entry.url.trim().is_empty()
+                            || entry.url.eq_ignore_ascii_case("about:blank")
+                            || !seen_urls.insert(entry.url.clone())
+                        {
+                            continue;
+                        }
+                        let host_lbl = browser_compact_host_label(&entry.url);
+                        let title = if entry.title.trim().is_empty() {
+                            if host_lbl.is_empty() {
+                                entry.url.clone()
+                            } else {
+                                host_lbl.clone()
+                            }
+                        } else {
+                            entry.title.clone()
+                        };
+                        items.push(SidePanelOmniboxItem {
+                            id: format!("nt-shist-{idx}"),
+                            title,
+                            subtitle: host_lbl,
+                            badge: String::new(),
+                            kind: SidePanelOmniboxItemKind::History,
+                            forget_history_url: Some(entry.url.clone()),
+                            action: SidePanelOmniboxAction::OpenUrl(entry.url.clone()),
+                        });
+                        if items.len() >= 5 {
+                            break;
+                        }
+                    }
+                }
+            }
+            return items;
         }
-        let lower = q.to_ascii_lowercase();
-        let looks_like_url = lower.starts_with("http://")
-            || lower.starts_with("https://")
-            || (lower.contains('.') && !lower.contains(' '));
-        if looks_like_url {
-            let target_url = if lower.starts_with("http://") || lower.starts_with("https://") {
-                q.clone()
-            } else {
-                format!("https://{q}")
-            };
-            self.bot_fusion.side_panel.new_tab_search_query.clear();
-            self.bot_fusion.side_panel.new_tab_search_focused = false;
-            let bw = self.ensure_browser_workspace_background(cx);
-            bw.update(cx, |w, wcx| {
-                let _ = w.open_new_tab(Some(target_url.as_str()), None, false, None, wcx);
+
+        // Primary smart-routed row (index 0)
+        let primary_route = classify_side_panel_new_tab_query(q, search_engine, &shared_file_names);
+        let mut has_web_search_row = false;
+        if let Some(route) = primary_route {
+            match route {
+                SidePanelNewTabRoute::OpenUrl(url) => {
+                    seen_urls.insert(url.clone());
+                    items.push(SidePanelOmniboxItem {
+                        id: "nt-primary-url".to_string(),
+                        title: browser_compact_host_label(&url),
+                        subtitle: url.clone(),
+                        badge: tr_str(lang, "访问", "Open URL").to_string(),
+                        kind: SidePanelOmniboxItemKind::DirectUrl,
+                        forget_history_url: None,
+                        action: SidePanelOmniboxAction::OpenUrl(url),
+                    });
+                }
+                SidePanelNewTabRoute::WebSearch { query, url } => {
+                    has_web_search_row = true;
+                    items.push(SidePanelOmniboxItem {
+                        id: "nt-primary-websearch".to_string(),
+                        title: query.clone(),
+                        subtitle: if is_zh {
+                            format!("在 {engine_name} 搜索")
+                        } else {
+                            format!("Search {engine_name}")
+                        },
+                        badge: tr_str(lang, "网页搜索", "Web").to_string(),
+                        kind: SidePanelOmniboxItemKind::WebSearch,
+                        forget_history_url: None,
+                        action: SidePanelOmniboxAction::WebSearch { query, url },
+                    });
+                }
+                SidePanelNewTabRoute::OpenFiles { filter } => {
+                    items.push(SidePanelOmniboxItem {
+                        id: "nt-primary-files".to_string(),
+                        title: if filter.is_empty() {
+                            tr_str(lang, "打开文件", "Open Files").to_string()
+                        } else {
+                            filter.clone()
+                        },
+                        subtitle: tr_str(lang, "在共享文件中查找", "Search shared files").to_string(),
+                        badge: tr_str(lang, "文件", "Files").to_string(),
+                        kind: SidePanelOmniboxItemKind::FilesPane,
+                        forget_history_url: None,
+                        action: SidePanelOmniboxAction::OpenFiles { filter },
+                    });
+                }
+                SidePanelNewTabRoute::OpenCustomTab(kind) => {
+                    let lbl = match kind {
+                        WorkspaceCustomTabKind::Page => tr_str(lang, "新建页面", "New Page"),
+                        WorkspaceCustomTabKind::Terminal => tr_str(lang, "终端", "Terminal"),
+                        WorkspaceCustomTabKind::Presentation => {
+                            tr_str(lang, "新建演示文稿", "New Deck")
+                        }
+                    };
+                    items.push(SidePanelOmniboxItem {
+                        id: "nt-primary-tool".to_string(),
+                        title: lbl.to_string(),
+                        subtitle: tr_str(lang, "工作区工具", "Workspace tool").to_string(),
+                        badge: tr_str(lang, "打开", "Open").to_string(),
+                        kind: SidePanelOmniboxItemKind::WorkspaceTool(kind),
+                        forget_history_url: None,
+                        action: SidePanelOmniboxAction::OpenCustomTab(kind),
+                    });
+                }
+                SidePanelNewTabRoute::OpenPane(pane) => {
+                    items.push(SidePanelOmniboxItem {
+                        id: "nt-primary-pane".to_string(),
+                        title: tr_str(lang, "浏览器", "Browser").to_string(),
+                        subtitle: tr_str(lang, "打开内置浏览器", "Open built-in browser").to_string(),
+                        badge: tr_str(lang, "打开", "Open").to_string(),
+                        kind: SidePanelOmniboxItemKind::BrowserPane,
+                        forget_history_url: None,
+                        action: SidePanelOmniboxAction::OpenPane(pane),
+                    });
+                }
+            }
+        }
+
+        // Matching open browser tabs (up to 2)
+        if let Some(ref bw) = self.browser_workspace {
+            let ws = bw.read(cx);
+            let mut tab_hits = 0usize;
+            for (idx, tab) in ws.session.tabs.iter().enumerate() {
+                if tab.url.trim().is_empty() || tab.url.eq_ignore_ascii_case("about:blank") {
+                    continue;
+                }
+                let title_l = tab.title.to_ascii_lowercase();
+                let url_l = tab.url.to_ascii_lowercase();
+                if title_l.contains(&q_lower) || url_l.contains(&q_lower) {
+                    seen_urls.insert(tab.url.clone());
+                    items.push(SidePanelOmniboxItem {
+                        id: format!("nt-tab-{idx}"),
+                        title: tab.preview_title(is_zh),
+                        subtitle: browser_compact_host_label(&tab.url),
+                        badge: tr_str(lang, "切换标签页", "Switch tab").to_string(),
+                        kind: SidePanelOmniboxItemKind::OpenTab,
+                        forget_history_url: None,
+                        action: SidePanelOmniboxAction::SwitchBrowserTab(tab.id.clone()),
+                    });
+                    tab_hits += 1;
+                    if tab_hits >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Matching browser history (up to 3)
+        let mut hist_hits = 0usize;
+        if let Some(ref host) = cef_host {
+            for (idx, visit) in host.search_history(q, 5).into_iter().enumerate() {
+                if visit.url.trim().is_empty()
+                    || visit.url.eq_ignore_ascii_case("about:blank")
+                    || !seen_urls.insert(visit.url.clone())
+                {
+                    continue;
+                }
+                let host_lbl = browser_compact_host_label(&visit.url);
+                let title = if visit.title.trim().is_empty() {
+                    host_lbl.clone()
+                } else {
+                    visit.title.clone()
+                };
+                items.push(SidePanelOmniboxItem {
+                    id: format!("nt-qhist-{idx}"),
+                    title,
+                    subtitle: host_lbl,
+                    badge: tr_str(lang, "历史", "History").to_string(),
+                    kind: SidePanelOmniboxItemKind::History,
+                    forget_history_url: Some(visit.url.clone()),
+                    action: SidePanelOmniboxAction::OpenUrl(visit.url),
+                });
+                hist_hits += 1;
+                if hist_hits >= 3 {
+                    break;
+                }
+            }
+        }
+        if hist_hits < 3 {
+            if let Some(ref bw) = self.browser_workspace {
+                let ws = bw.read(cx);
+                for (idx, entry) in ws.session.history.iter().rev().enumerate() {
+                    if entry.url.trim().is_empty()
+                        || entry.url.eq_ignore_ascii_case("about:blank")
+                        || !seen_urls.insert(entry.url.clone())
+                    {
+                        continue;
+                    }
+                    let title_l = entry.title.to_ascii_lowercase();
+                    let url_l = entry.url.to_ascii_lowercase();
+                    if !title_l.contains(&q_lower) && !url_l.contains(&q_lower) {
+                        continue;
+                    }
+                    let host_lbl = browser_compact_host_label(&entry.url);
+                    items.push(SidePanelOmniboxItem {
+                        id: format!("nt-qshist-{idx}"),
+                        title: if entry.title.trim().is_empty() {
+                            host_lbl.clone()
+                        } else {
+                            entry.title.clone()
+                        },
+                        subtitle: host_lbl,
+                        badge: tr_str(lang, "历史", "History").to_string(),
+                        kind: SidePanelOmniboxItemKind::History,
+                        forget_history_url: Some(entry.url.clone()),
+                        action: SidePanelOmniboxAction::OpenUrl(entry.url.clone()),
+                    });
+                    hist_hits += 1;
+                    if hist_hits >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Matching shared files in the active conversation (up to 3)
+        let mut file_hits = 0usize;
+        for (idx, f) in shared_files.iter().enumerate() {
+            if f.name.to_ascii_lowercase().contains(&q_lower) {
+                items.push(SidePanelOmniboxItem {
+                    id: format!("nt-file-{idx}"),
+                    title: f.name.clone(),
+                    subtitle: f.size_text.clone(),
+                    badge: tr_str(lang, "文件", "File").to_string(),
+                    kind: SidePanelOmniboxItemKind::SharedFile,
+                    forget_history_url: None,
+                    action: SidePanelOmniboxAction::OpenSharedFile(f.name.clone()),
+                });
+                file_hits += 1;
+                if file_hits >= 3 {
+                    break;
+                }
+            }
+        }
+
+        // Always offer a direct web search option when primary route was a file or workspace command.
+        if !has_web_search_row {
+            items.push(SidePanelOmniboxItem {
+                id: "nt-fallback-websearch".to_string(),
+                title: q.to_string(),
+                subtitle: if is_zh {
+                    format!("在 {engine_name} 搜索")
+                } else {
+                    format!("Search {engine_name}")
+                },
+                badge: tr_str(lang, "网页搜索", "Web").to_string(),
+                kind: SidePanelOmniboxItemKind::WebSearch,
+                forget_history_url: None,
+                action: SidePanelOmniboxAction::WebSearch {
+                    query: q.to_string(),
+                    url: search_engine.search_url(q),
+                },
             });
-            self.sync_side_browser_pane_from_workspace(cx);
-            self.open_unified_side_panel_pane(SidePanelPaneKind::Browser, cx);
+        }
+
+        items
+    }
+
+    pub fn move_side_panel_new_tab_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let lang = self.active_lang_id();
+        let len = self.build_side_panel_new_tab_suggestions(&lang, cx).len();
+        if len == 0 {
+            self.bot_fusion.side_panel.new_tab_selected_suggestion_idx = 0;
             return;
         }
+        let cur = self
+            .bot_fusion
+            .side_panel
+            .new_tab_selected_suggestion_idx
+            .min(len.saturating_sub(1)) as isize;
+        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        self.bot_fusion.side_panel.new_tab_selected_suggestion_idx = next;
+        cx.notify();
+    }
+
+    pub fn execute_side_panel_omnibox_action(
+        &mut self,
+        action: SidePanelOmniboxAction,
+        cx: &mut Context<Self>,
+    ) {
         self.bot_fusion.side_panel.new_tab_search_query.clear();
         self.bot_fusion.side_panel.new_tab_search_focused = false;
-        if lower.contains("term") || q.contains("终端") {
-            self.open_side_panel_custom_tab(WorkspaceCustomTabKind::Terminal, cx);
-        } else if lower.contains("slide") || lower.contains("deck") || lower.contains("pres") || q.contains("演示") {
-            self.open_side_panel_custom_tab(WorkspaceCustomTabKind::Presentation, cx);
-        } else if lower.contains("page") || lower.contains("note") || q.contains("页面") || q.contains("笔记") {
-            self.open_side_panel_custom_tab(WorkspaceCustomTabKind::Page, cx);
-        } else if lower.contains("file") || q.contains("文件") {
-            self.open_unified_side_panel_pane(SidePanelPaneKind::Files, cx);
-        } else if lower.contains("browser") || lower.contains("web") || q.contains("浏览") {
-            self.open_unified_side_panel_pane(SidePanelPaneKind::Browser, cx);
-        } else {
-            self.open_unified_side_panel_pane(SidePanelPaneKind::Files, cx);
-            self.bot_fusion.side_panel.files_filter_draft = q;
+        self.bot_fusion.side_panel.new_tab_selected_suggestion_idx = 0;
+        self.clear_all_ime_preedits(cx);
+
+        match action {
+            SidePanelOmniboxAction::OpenUrl(url) | SidePanelOmniboxAction::WebSearch { url, .. } => {
+                let bw = self.ensure_browser_workspace_background(cx);
+                let tab_count = bw.update(cx, |w, wcx| {
+                    let _ = w.open_new_tab(Some(url.as_str()), None, false, None, wcx);
+                    let count = w.session.tabs.len();
+                    if count > 1 {
+                        w.session.page_tabs_shown = true;
+                    }
+                    count
+                });
+                if tab_count > 1 {
+                    self.bot_fusion.side_panel.browser_page_tabs_shown = true;
+                }
+                self.sync_side_browser_pane_from_workspace(cx);
+                self.open_unified_side_panel_pane(SidePanelPaneKind::Browser, cx);
+            }
+            SidePanelOmniboxAction::SwitchBrowserTab(tab_id) => {
+                let bw = self.ensure_browser_workspace_background(cx);
+                bw.update(cx, |w, wcx| {
+                    let _ = w.activate_tab(&tab_id, wcx);
+                });
+                self.sync_side_browser_pane_from_workspace(cx);
+                self.open_unified_side_panel_pane(SidePanelPaneKind::Browser, cx);
+            }
+            SidePanelOmniboxAction::OpenFiles { filter } => {
+                self.bot_fusion.side_panel.files_filter_draft = filter;
+                self.open_unified_side_panel_pane(SidePanelPaneKind::Files, cx);
+            }
+            SidePanelOmniboxAction::OpenSharedFile(file_name) => {
+                self.bot_fusion.side_panel.files_filter_draft = file_name.clone();
+                self.open_unified_side_panel_pane(SidePanelPaneKind::Files, cx);
+                self.show_media_viewer(file_name, false, cx);
+            }
+            SidePanelOmniboxAction::OpenCustomTab(kind) => {
+                self.open_side_panel_custom_tab(kind, cx);
+            }
+            SidePanelOmniboxAction::OpenPane(pane) => {
+                self.open_unified_side_panel_pane(pane, cx);
+            }
         }
         cx.notify();
+    }
+
+    pub fn submit_side_panel_new_tab_search(&mut self, cx: &mut Context<Self>) {
+        let q = self.bot_fusion.side_panel.new_tab_search_query.trim().to_string();
+        let lang = self.active_lang_id();
+        let suggestions = self.build_side_panel_new_tab_suggestions(&lang, cx);
+        let selected_idx = self.bot_fusion.side_panel.new_tab_selected_suggestion_idx;
+
+        if q.is_empty() {
+            if let Some(item) = suggestions.get(selected_idx) {
+                self.execute_side_panel_omnibox_action(item.action.clone(), cx);
+            }
+            return;
+        }
+
+        // If the user explicitly moved keyboard selection to a specific suggestion row, execute it.
+        if selected_idx > 0 {
+            if let Some(item) = suggestions.get(selected_idx) {
+                self.execute_side_panel_omnibox_action(item.action.clone(), cx);
+                return;
+            }
+        }
+
+        let shared_names = self.current_shared_file_names(cx);
+        let search_engine = self.active_browser_search_engine();
+        let Some(route) = classify_side_panel_new_tab_query(&q, search_engine, &shared_names)
+        else {
+            return;
+        };
+        let action = match route {
+            SidePanelNewTabRoute::OpenUrl(url) => SidePanelOmniboxAction::OpenUrl(url),
+            SidePanelNewTabRoute::WebSearch { query, url } => {
+                SidePanelOmniboxAction::WebSearch { query, url }
+            }
+            SidePanelNewTabRoute::OpenFiles { filter } => {
+                SidePanelOmniboxAction::OpenFiles { filter }
+            }
+            SidePanelNewTabRoute::OpenCustomTab(kind) => {
+                SidePanelOmniboxAction::OpenCustomTab(kind)
+            }
+            SidePanelNewTabRoute::OpenPane(pane) => SidePanelOmniboxAction::OpenPane(pane),
+        };
+        self.execute_side_panel_omnibox_action(action, cx);
     }
 
     pub fn send_active_custom_tab_to_chat(&mut self, cx: &mut Context<Self>) {
@@ -5489,6 +6113,14 @@ impl AppShell {
         self.bot_fusion.side_panel.open_pane(pane);
         self.cancel_floating_profile_card_immediately(cx);
         if pane == SidePanelPaneKind::Browser {
+            // Give the embedded browser a Codex-aligned comfortable default split width (`440px`)
+            // when the user hasn't manually resized it so desktop pages (`min-width: 400px`) fit
+            // edge-to-edge without right-edge clipping (still clamped safely on narrow windows).
+            if !self.bot_fusion.side_panel.user_resized_width
+                && self.bot_fusion.side_panel.state.width_px < BROWSER_SIDE_PANEL_DEFAULT
+            {
+                self.bot_fusion.side_panel.state.width_px = BROWSER_SIDE_PANEL_DEFAULT;
+            }
             let bw = self.ensure_browser_workspace_background(cx);
             bw.update(cx, |w, wcx| {
                 w.session.mark_all_tabs_noticed();
@@ -7639,7 +8271,15 @@ impl AppShell {
                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
                         if ev.click_count >= 2 {
-                            this.bot_fusion.side_panel.state.width_px = SETTINGS_PANEL_DEFAULT;
+                            let default_w = if this.bot_fusion.side_panel.active_top_tab
+                                == Some(SidePanelPaneKind::Browser)
+                            {
+                                BROWSER_SIDE_PANEL_DEFAULT
+                            } else {
+                                SETTINGS_PANEL_DEFAULT
+                            };
+                            this.bot_fusion.side_panel.state.width_px = default_w;
+                            this.bot_fusion.side_panel.user_resized_width = false;
                             this.bot_fusion.side_panel.is_resizing_width = false;
                             this.bot_fusion.side_panel.resize_drag_start_x = None;
                             this.bot_fusion.side_panel.resize_pull_overshoot_px = 0.0;
@@ -7902,8 +8542,9 @@ impl AppShell {
             .into_any_element()
     }
 
-    /// Renders the Muse-style New Tab (`+ 新标签页`) workspace (`image_6.png`, `image_8.png`)
-    /// with live search/URL input and adaptive `打开` quick-launch card grid.
+    /// Renders the Codex-aligned New Tab (`+ 新标签页`) workspace with a smart-routing omnibox
+    /// (web search, direct URL, open browser tabs, recent history with forget button, shared files)
+    /// and adaptive `打开` quick-launch card grid.
     fn render_side_panel_new_tab_page(
         &mut self,
         maximized: bool,
@@ -7915,12 +8556,209 @@ impl AppShell {
         let ob = pal.openbot_palette();
         let query = self.bot_fusion.side_panel.new_tab_search_query.clone();
         let focused = self.bot_fusion.side_panel.new_tab_search_focused;
-        let q_lower = query.trim().to_ascii_lowercase();
-        let looks_like_url = q_lower.starts_with("http://")
-            || q_lower.starts_with("https://")
-            || (q_lower.contains('.') && !q_lower.contains(' '));
+        let q_trimmed = query.trim();
+        let q_lower = q_trimmed.to_ascii_lowercase();
+        let is_zh = lang.starts_with("zh");
 
-        let search_placeholder = tr_str(lang, "搜索文件或输入 URL", "Search files or enter URL");
+        let shared_names = self.current_shared_file_names(cx);
+        let search_engine = self.active_browser_search_engine();
+        let primary_route = classify_side_panel_new_tab_query(q_trimmed, search_engine, &shared_names);
+        let cta_label = match primary_route {
+            Some(SidePanelNewTabRoute::OpenUrl(_)) => tr_str(lang, "访问", "Open"),
+            Some(SidePanelNewTabRoute::WebSearch { .. }) => tr_str(lang, "搜索", "Search"),
+            Some(SidePanelNewTabRoute::OpenFiles { .. })
+            | Some(SidePanelNewTabRoute::OpenCustomTab(_))
+            | Some(SidePanelNewTabRoute::OpenPane(_)) => tr_str(lang, "打开", "Open"),
+            None => tr_str(lang, "搜索", "Search"),
+        };
+
+        let search_placeholder = tr_str(
+            lang,
+            "搜索网页、文件或输入 URL",
+            "Search web, files, or enter URL",
+        );
+
+        let suggestions = self.build_side_panel_new_tab_suggestions(lang, cx);
+        let selected_idx = if suggestions.is_empty() {
+            0
+        } else {
+            self.bot_fusion
+                .side_panel
+                .new_tab_selected_suggestion_idx
+                .min(suggestions.len().saturating_sub(1))
+        };
+
+        let suggestions_card = (!suggestions.is_empty()).then(|| {
+            let mut list = div()
+                .id("sidepanel-new-tab-suggestions")
+                .w_full()
+                .py(px(4.0))
+                .rounded(px(12.0))
+                .bg(ob.bg_surface())
+                .border_1()
+                .border_color(ob.border_hairline())
+                .flex()
+                .flex_col();
+
+            for (idx, item) in suggestions.into_iter().enumerate() {
+                let is_selected = !q_trimmed.is_empty() && idx == selected_idx;
+                let row_icon = match item.kind {
+                    SidePanelOmniboxItemKind::WebSearch => OpenBotStageIcon::Search,
+                    SidePanelOmniboxItemKind::DirectUrl
+                    | SidePanelOmniboxItemKind::OpenTab
+                    | SidePanelOmniboxItemKind::History
+                    | SidePanelOmniboxItemKind::BrowserPane => OpenBotStageIcon::Globe,
+                    SidePanelOmniboxItemKind::SharedFile
+                    | SidePanelOmniboxItemKind::FilesPane => OpenBotStageIcon::FileText,
+                    SidePanelOmniboxItemKind::WorkspaceTool(WorkspaceCustomTabKind::Page) => {
+                        OpenBotStageIcon::FileText
+                    }
+                    SidePanelOmniboxItemKind::WorkspaceTool(WorkspaceCustomTabKind::Terminal) => {
+                        OpenBotStageIcon::Terminal
+                    }
+                    SidePanelOmniboxItemKind::WorkspaceTool(
+                        WorkspaceCustomTabKind::Presentation,
+                    ) => OpenBotStageIcon::Presentation,
+                };
+                let icon_color = if is_selected
+                    || matches!(
+                        item.kind,
+                        SidePanelOmniboxItemKind::WebSearch | SidePanelOmniboxItemKind::DirectUrl
+                    )
+                {
+                    ob.accent()
+                } else {
+                    ob.text_muted()
+                };
+                let action_for_click = item.action.clone();
+                let forget_url = item.forget_history_url.clone();
+                let row_id = SharedString::from(item.id.clone());
+
+                list = list.child(
+                    div()
+                        .id(row_id)
+                        .mx(px(4.0))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(if is_selected {
+                            ob.bg_control_hover()
+                        } else {
+                            Rgba::default()
+                        })
+                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(9.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.execute_side_panel_omnibox_action(action_for_click.clone(), cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(6.0))
+                                .bg(ob.bg_control())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .child(openbot_stage_icon(row_icon, 13.0, icon_color)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_baseline()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(13.0))
+                                        .font_weight(if is_selected {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(ob.text_primary())
+                                        .child(item.title),
+                                )
+                                .when(!item.subtitle.is_empty(), |r| {
+                                    r.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .text_color(ob.text_muted())
+                                            .child(item.subtitle),
+                                    )
+                                }),
+                        )
+                        .when(!item.badge.is_empty(), |r| {
+                            r.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(ob.bg_control())
+                                    .text_size(px(10.5))
+                                    .text_color(ob.text_secondary())
+                                    .child(item.badge),
+                            )
+                        })
+                        .when_some(forget_url, |r, url_to_forget| {
+                            let forget_id = SharedString::from(format!("nt-forget-{idx}"));
+                            r.child(
+                                div()
+                                    .id(forget_id)
+                                    .flex_shrink_0()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(5.0))
+                                    .hover(|s| s.bg(ob.bg_control()))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(ref host) = this.bot_browser.cef_host {
+                                                let _ = host.forget_history(&url_to_forget);
+                                            }
+                                            if let Some(ref bw) = this.browser_workspace {
+                                                bw.update(cx, |w, wcx| {
+                                                    let _ = w.cef_host().forget_history(&url_to_forget);
+                                                    w.session
+                                                        .history
+                                                        .retain(|h| h.url != url_to_forget);
+                                                    wcx.notify();
+                                                });
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(openbot_stage_icon(
+                                        OpenBotStageIcon::Close,
+                                        11.0,
+                                        ob.text_muted(),
+                                    )),
+                            )
+                        }),
+                );
+            }
+            list
+        });
 
         #[derive(Clone, Copy)]
         enum NewTabAction {
@@ -7938,7 +8776,6 @@ impl AppShell {
             ("newtab-open-browser", OpenBotStageIcon::Globe, "浏览器", "Browser", NewTabAction::Browser),
             ("newtab-open-files", OpenBotStageIcon::FileText, "文件", "Files", NewTabAction::Files),
         ];
-        let is_zh = lang.starts_with("zh");
         let filtered: Vec<_> = all_cards
             .iter()
             .copied()
@@ -8042,8 +8879,8 @@ impl AppShell {
             .pb(px(if maximized { 110.0 } else { 28.0 }))
             .flex()
             .flex_col()
-            .gap(px(18.0))
-            // Pill Search / URL input box
+            .gap(px(14.0))
+            // Pill Smart-Routing Search / URL omnibox
             .child(
                 div()
                     .id("sidepanel-new-tab-search")
@@ -8096,13 +8933,13 @@ impl AppShell {
                         crate::components::ui::ImeAnchorKey::SidePanelSearch,
                         pal,
                     ))
-                    .when(!query.is_empty(), |box_el| {
+                    .when(!q_trimmed.is_empty(), |box_el| {
                         box_el.child(
                             div()
                                 .id("sidepanel-new-tab-search-go")
                                 .cursor_pointer()
-                                .px(px(9.0))
-                                .py(px(3.0))
+                                .px(px(10.0))
+                                .py(px(3.5))
                                 .rounded_full()
                                 .bg(rgb(0x0A84FF))
                                 .text_size(px(11.5))
@@ -8115,70 +8952,31 @@ impl AppShell {
                                         this.submit_side_panel_new_tab_search(cx);
                                     }),
                                 )
-                                .child(if looks_like_url {
-                                    tr_str(lang, "访问", "Open")
-                                } else {
-                                    tr_str(lang, "搜索", "Go")
-                                }),
+                                .child(cta_label),
                         )
                     }),
             )
-            .when(looks_like_url, |col| {
-                let url_preview = query.trim().to_string();
+            // Codex-style live suggestions (web search, URL, tabs, history, shared files)
+            .when_some(suggestions_card, |col, card| col.child(card))
+            .when(!filtered.is_empty(), |col| {
                 col.child(
                     div()
-                        .id("sidepanel-new-tab-open-url")
-                        .cursor_pointer()
                         .w_full()
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .rounded(px(11.0))
-                        .bg(ob.bg_surface())
-                        .border_1()
-                        .border_color(ob.accent())
-                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .pt(px(4.0))
                         .flex()
-                        .items_center()
-                        .gap(px(9.0))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.submit_side_panel_new_tab_search(cx);
-                            }),
-                        )
-                        .child(openbot_stage_icon(OpenBotStageIcon::Globe, 14.5, ob.accent()))
+                        .flex_col()
+                        .gap(px(10.0))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_size(px(13.0))
-                                .text_color(ob.text_primary())
-                                .child(format!(
-                                    "{}: {}",
-                                    tr_str(lang, "在浏览器中打开", "Open in Browser"),
-                                    url_preview
-                                )),
-                        ),
+                                .px(px(2.0))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_muted())
+                                .child(tr_str(lang, "打开", "Open")),
+                        )
+                        .child(grid),
                 )
             })
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .px(px(2.0))
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ob.text_muted())
-                            .child(tr_str(lang, "打开", "Open")),
-                    )
-                    .child(grid),
-            )
             .when(!maximized, |col| {
                 col.child(
                     div()
@@ -10246,12 +11044,22 @@ impl AppShell {
                     .into_any_element()
             }
             SidePanelPaneKind::Files => {
-                let (files, media_items) = {
+                let (all_files, media_items) = {
                     let insp = self.inspector.read(cx);
                     (
                         insp.shared_media.files.clone(),
                         insp.shared_media.media_items.clone(),
                     )
+                };
+                let filter_raw = self.bot_fusion.side_panel.files_filter_draft.trim().to_string();
+                let filter_lower = filter_raw.to_ascii_lowercase();
+                let files: Vec<_> = if filter_lower.is_empty() {
+                    all_files
+                } else {
+                    all_files
+                        .into_iter()
+                        .filter(|f| f.name.to_ascii_lowercase().contains(&filter_lower))
+                        .collect()
                 };
                 let mut col = div()
                     .id("openbot-sp-pane-files")
@@ -10263,6 +11071,57 @@ impl AppShell {
                     .flex_col()
                     .gap(px(12.0));
 
+                if !filter_raw.is_empty() {
+                    col = col.child(
+                        div()
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(ob.bg_surface())
+                            .border_1()
+                            .border_color(ob.border_hairline())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(ob.text_secondary())
+                                    .child(format!(
+                                        "{}: {}",
+                                        tr_str(lang, "筛选", "Filter"),
+                                        filter_raw
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("openbot-sp-files-clear-filter")
+                                    .cursor_pointer()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(ob.bg_control())
+                                    .hover(|s| s.bg(ob.bg_control_hover()))
+                                    .text_size(px(11.0))
+                                    .text_color(ob.text_secondary())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.bot_fusion.side_panel.files_filter_draft.clear();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "清除", "Clear")),
+                            ),
+                    );
+                }
+
                 // Shared Files & Media
                 let mut files_card = div()
                     .w_full()
@@ -10273,14 +11132,18 @@ impl AppShell {
                     .overflow_hidden()
                     .flex()
                     .flex_col();
-                if files.is_empty() && media_items.is_empty() {
+                if files.is_empty() && (media_items.is_empty() || !filter_lower.is_empty()) {
                     files_card = files_card.child(
                         div()
                             .px(px(12.0))
                             .py(px(12.0))
                             .text_size(px(12.5))
                             .text_color(ob.text_muted())
-                            .child(tr_str(lang, "当前会话暂无共享文件或媒体。", "No shared files or media yet.")),
+                            .child(if filter_lower.is_empty() {
+                                tr_str(lang, "当前会话暂无共享文件或媒体。", "No shared files or media yet.")
+                            } else {
+                                tr_str(lang, "没有匹配的共享文件。", "No matching shared files.")
+                            }),
                     );
                 } else {
                     for (idx, f) in files.iter().enumerate() {
@@ -11233,5 +12096,96 @@ mod tests {
         assert!(snap.lower_split_height_px.is_finite());
         let hdr = sp.compute_header_layout(SidePanelSettingsTarget::Assistant, f32::INFINITY, false);
         assert!(hdr.visible_tabs_count <= sp.open_tabs.len());
+    }
+
+    #[std::prelude::v1::test]
+    fn smart_routing_new_tab_search_routes_queries_to_web_urls_files_and_tools() {
+        use bot_browser::engine::SearchEngine;
+
+        let shared = vec![
+            "2026_Q1_roadmap.pdf".to_string(),
+            "design_spec".to_string(),
+        ];
+
+        // 1. Natural language queries (Chinese & English) route directly to web search (Codex-aligned)
+        let wx = classify_side_panel_new_tab_query("微信", SearchEngine::Google, &shared);
+        assert!(matches!(
+            wx,
+            Some(SidePanelNewTabRoute::WebSearch { ref query, ref url })
+                if query == "微信" && url.starts_with("https://www.google.com/search?q=")
+        ));
+        let wx_baidu = classify_side_panel_new_tab_query("微信公众号", SearchEngine::Baidu, &shared);
+        assert!(matches!(
+            wx_baidu,
+            Some(SidePanelNewTabRoute::WebSearch { ref url, .. })
+                if url.starts_with("https://www.baidu.com/s?wd=")
+        ));
+        // Natural queries containing words like "page" or "terminal" MUST go to web search, not hijack tools
+        assert!(matches!(
+            classify_side_panel_new_tab_query("web page design tutorial", SearchEngine::Google, &shared),
+            Some(SidePanelNewTabRoute::WebSearch { .. })
+        ));
+        assert!(matches!(
+            classify_side_panel_new_tab_query("terminal velocity formula", SearchEngine::Google, &shared),
+            Some(SidePanelNewTabRoute::WebSearch { .. })
+        ));
+
+        // 2. Direct URLs, domains, localhost, and :port shorthand route to OpenUrl
+        assert_eq!(
+            classify_side_panel_new_tab_query("https://mp.weixin.qq.com/", SearchEngine::Google, &shared),
+            Some(SidePanelNewTabRoute::OpenUrl("https://mp.weixin.qq.com/".to_string()))
+        );
+        assert_eq!(
+            classify_side_panel_new_tab_query("github.com/nightly-labs/openbot", SearchEngine::Google, &shared),
+            Some(SidePanelNewTabRoute::OpenUrl("https://github.com/nightly-labs/openbot".to_string()))
+        );
+        assert_eq!(
+            classify_side_panel_new_tab_query("localhost:3000", SearchEngine::Google, &shared),
+            Some(SidePanelNewTabRoute::OpenUrl("http://localhost:3000".to_string()))
+        );
+        assert_eq!(
+            classify_side_panel_new_tab_query(":8080", SearchEngine::Google, &shared),
+            Some(SidePanelNewTabRoute::OpenUrl("http://localhost:8080".to_string()))
+        );
+
+        // 3. Explicit file prefixes, local paths, document filenames, and exact shared files route to OpenFiles
+        assert_eq!(
+            classify_side_panel_new_tab_query("file:合同", SearchEngine::Google, &shared),
+            Some(SidePanelNewTabRoute::OpenFiles { filter: "合同".to_string() })
+        );
+        assert_eq!(
+            classify_side_panel_new_tab_query("文件:季度报告", SearchEngine::Google, &shared),
+            Some(SidePanelNewTabRoute::OpenFiles { filter: "季度报告".to_string() })
+        );
+        assert_eq!(
+            classify_side_panel_new_tab_query("~/Downloads/notes.md", SearchEngine::Google, &shared),
+            Some(SidePanelNewTabRoute::OpenFiles { filter: "~/Downloads/notes.md".to_string() })
+        );
+        assert_eq!(
+            classify_side_panel_new_tab_query("report.pdf", SearchEngine::Google, &shared),
+            Some(SidePanelNewTabRoute::OpenFiles { filter: "report.pdf".to_string() })
+        );
+        assert_eq!(
+            classify_side_panel_new_tab_query("design_spec", SearchEngine::Google, &shared),
+            Some(SidePanelNewTabRoute::OpenFiles { filter: "design_spec".to_string() })
+        );
+
+        // 4. Exact workspace commands route to their respective panes/custom tabs
+        assert_eq!(
+            classify_side_panel_new_tab_query("终端", SearchEngine::Google, &shared),
+            Some(SidePanelNewTabRoute::OpenCustomTab(WorkspaceCustomTabKind::Terminal))
+        );
+        assert_eq!(
+            classify_side_panel_new_tab_query("新建页面", SearchEngine::Google, &shared),
+            Some(SidePanelNewTabRoute::OpenCustomTab(WorkspaceCustomTabKind::Page))
+        );
+        assert_eq!(
+            classify_side_panel_new_tab_query("浏览器", SearchEngine::Google, &shared),
+            Some(SidePanelNewTabRoute::OpenPane(SidePanelPaneKind::Browser))
+        );
+        assert_eq!(
+            classify_side_panel_new_tab_query("   ", SearchEngine::Google, &shared),
+            None
+        );
     }
 }

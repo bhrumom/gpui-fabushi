@@ -1128,6 +1128,7 @@ impl AppShell {
             }
             ShellInputTarget::SidePanelNewTabSearch => {
                 self.bot_fusion.side_panel.new_tab_search_query.clear();
+                self.bot_fusion.side_panel.new_tab_selected_suggestion_idx = 0;
             }
             ShellInputTarget::SidePanelCustomTabEditor => {
                 if let Some(tab) = self.bot_fusion.side_panel.active_custom_tab_mut() {
@@ -1436,6 +1437,7 @@ impl AppShell {
             ShellInputTarget::SidePanelNewTabSearch => {
                 if !clean.is_empty() {
                     self.bot_fusion.side_panel.new_tab_search_query.push_str(&clean);
+                    self.bot_fusion.side_panel.new_tab_selected_suggestion_idx = 0;
                 }
             }
             ShellInputTarget::SidePanelCustomTabEditor => {
@@ -3221,7 +3223,23 @@ impl AppShell {
                 "backspace" => {
                     if self.ime.ime_preedit.take().is_none() {
                         backspace_string(&mut self.bot_fusion.side_panel.new_tab_search_query, is_alt);
+                        self.bot_fusion.side_panel.new_tab_selected_suggestion_idx = 0;
                     }
+                    cx.notify();
+                    true
+                }
+                "up" => {
+                    self.move_side_panel_new_tab_selection(-1, cx);
+                    true
+                }
+                "down" => {
+                    self.move_side_panel_new_tab_selection(1, cx);
+                    true
+                }
+                "escape" => {
+                    self.bot_fusion.side_panel.new_tab_search_focused = false;
+                    self.bot_fusion.side_panel.new_tab_selected_suggestion_idx = 0;
+                    self.clear_all_ime_preedits(cx);
                     cx.notify();
                     true
                 }

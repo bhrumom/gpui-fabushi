@@ -159,6 +159,7 @@ fn apply_render_effect(
             if visible && focused {
                 t.host.set_focus(1);
             }
+            t.host.was_resized();
             t.host.invalidate(PaintElementType::default());
             unfreeze.then_some(false)
         }
@@ -166,6 +167,7 @@ fn apply_render_effect(
             if focused {
                 t.host.set_focus(1);
             }
+            t.host.was_resized();
             t.host.invalidate(PaintElementType::default());
             None
         }
@@ -406,6 +408,7 @@ impl EngineManager {
             && let Some(t) = self.tabs.get(&tab_id)
             && t.render_mode == TabRenderMode::Visible
         {
+            t.host.was_resized();
             t.host.invalidate(PaintElementType::default());
         }
         self.on_tab_focus_extensions(tab_id);

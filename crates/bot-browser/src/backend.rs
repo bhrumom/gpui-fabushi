@@ -1995,5 +1995,285 @@ mod native_viewport_tests {
         let factory = CefEngineSessionFactory::with_shared_host(Arc::clone(&host));
         assert_eq!(factory.is_available_for(tmp.path()), host.is_installed());
     }
+
+    #[test]
+    fn responsive_narrow_viewport_zoom_adapts_below_440_and_restores_above() {
+        use crate::engine::{
+            RESPONSIVE_NARROW_VIEWPORT_THRESHOLD_PT, compute_responsive_narrow_zoom,
+        };
+
+        assert_eq!(
+            compute_responsive_narrow_zoom(RESPONSIVE_NARROW_VIEWPORT_THRESHOLD_PT),
+            1.0
+        );
+        assert_eq!(compute_responsive_narrow_zoom(1280.0), 1.0);
+        // 360pt split panel scales to ~0.82 so desktop pages with `min-width: 400px` fit cleanly.
+        let z360 = compute_responsive_narrow_zoom(360.0);
+        assert!((z360 - 0.82).abs() <= 0.01, "expected ~0.82 at 360pt, got {z360}");
+        // Very narrow clamp floor prevents unreadable tiny text.
+        assert_eq!(compute_responsive_narrow_zoom(200.0), 0.68);
+        // Degenerate transient layout bounds (< 120pt) are ignored.
+        assert_eq!(compute_responsive_narrow_zoom(1.0), 1.0);
+        assert_eq!(compute_responsive_narrow_zoom(f32::NAN), 1.0);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let host = CefEngineHost::new(tmp.path());
+        let tid = host.open_tab("https://www.google.com/", false, false);
+        host.resize(tid, 360.0, 720.0, 2.0);
+        let tab_narrow = host.tab(tid).expect("tab exists");
+        assert_eq!(tab_narrow.zoom, 1.0, "logical user zoom must stay 1.0");
+        assert!((tab_narrow.effective_zoom() - 0.82).abs() <= 0.01);
+
+        // Explicit user zoom overrides responsive zoom.
+        host.set_zoom(tid, 1.25);
+        assert!((host.tab(tid).unwrap().effective_zoom() - 1.25).abs() <= 0.01);
+
+        // Resetting zoom restores responsive fit on narrow pane and 1.0 when widened.
+        host.zoom_reset(tid);
+        assert!((host.tab(tid).unwrap().effective_zoom() - 0.82).abs() <= 0.01);
+        host.resize(tid, 460.0, 720.0, 2.0);
+        assert_eq!(host.tab(tid).unwrap().effective_zoom(), 1.0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cef_engine_socket_routes_agent_cdp_natively_and_wakes_explicit_lifecycle_tabs() {
+        use crate::cdp::CdpBridge;
+        use crate::engine::protocol::{
+            ContextKind, CursorKind, EngineMsg, HostMsg, TabSnapshot,
+        };
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sock_path = tmp.path().join("mock-cef.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock unix socket");
+
+        let received_msgs: Arc<Mutex<Vec<HostMsg>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_for_server = Arc::clone(&received_msgs);
+
+        let server_thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            let reader_stream = stream.try_clone().expect("clone stream");
+            let mut reader = BufReader::new(reader_stream);
+            let mut send_engine = |msg: EngineMsg| {
+                let mut line = serde_json::to_string(&msg).expect("serialize EngineMsg");
+                line.push('\n');
+                let _ = stream.write_all(line.as_bytes());
+                let _ = stream.flush();
+            };
+
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    line.clear();
+                    continue;
+                }
+                if let Ok(msg) = serde_json::from_str::<HostMsg>(trimmed) {
+                    recorded_for_server.lock().unwrap().push(msg.clone());
+                    match msg {
+                        HostMsg::Hello { .. } => {
+                            send_engine(EngineMsg::Ready {
+                                chromium_major: 156,
+                                pid: 99999,
+                                downloads: true,
+                                policy: true,
+                                prompts: true,
+                                popups: true,
+                                find: true,
+                                context_menu: true,
+                                partitions: true,
+                                remote_proxy: false,
+                                agent_tools: true,
+                                preview: false,
+                                permission_sync: true,
+                                preview_credit: false,
+                                frame_authority: true,
+                                extensions: false,
+                                cookies: true,
+                                agent_files: true,
+                                passkeys: true,
+                                trace_isolation: true,
+                                menu_extras: true,
+                                tab_lifecycle: true,
+                                tab_hibernation: true,
+                                host_clipboard: true,
+                                x11_clipboard: false,
+                            });
+                        }
+                        HostMsg::Navigate { tab_id, url } => {
+                            send_engine(EngineMsg::TabUpdate {
+                                tab: TabSnapshot {
+                                    tab_id,
+                                    url,
+                                    title: "微信公众平台".to_string(),
+                                    loading: false,
+                                    audible: false,
+                                    can_go_back: true,
+                                    can_go_forward: false,
+                                    zoom: 1.0,
+                                    cursor: CursorKind::Default,
+                                    load_error: None,
+                                    favicon: None,
+                                    context: ContextKind::Default,
+                                    preview: None,
+                                    agent_driven: true,
+                                    document: 2,
+                                },
+                            });
+                        }
+                        HostMsg::CdpCall {
+                            tab_id,
+                            request_id,
+                            method,
+                            params,
+                            ..
+                        } => {
+                            // Verify policy compliance just like `apps/browser-engine/src/engine/extensions.rs`.
+                            let policy_res = browser_policy::check_cdp(&method, &params, true);
+                            match policy_res {
+                                Err(err) => {
+                                    send_engine(EngineMsg::CdpResponse {
+                                        tab_id,
+                                        request_id,
+                                        ok: false,
+                                        result: json!({ "message": err }),
+                                    });
+                                }
+                                Ok(()) if method == "Runtime.evaluate" => {
+                                    send_engine(EngineMsg::CdpResponse {
+                                        tab_id,
+                                        request_id,
+                                        ok: true,
+                                        result: json!({
+                                            "result": {
+                                                "type": "string",
+                                                "value": "{\"rs\":\"complete\",\"pending\":0}"
+                                            }
+                                        }),
+                                    });
+                                }
+                                Ok(()) if method == "Page.captureScreenshot" => {
+                                    // Simulate transient CDP screenshot error to test BGRA fallback
+                                    send_engine(EngineMsg::CdpResponse {
+                                        tab_id,
+                                        request_id,
+                                        ok: false,
+                                        result: json!({ "message": "compositor frame pending" }),
+                                    });
+                                }
+                                Ok(()) => {
+                                    send_engine(EngineMsg::CdpResponse {
+                                        tab_id,
+                                        request_id,
+                                        ok: true,
+                                        result: json!({ "root": { "nodeId": 1 } }),
+                                    });
+                                }
+                            }
+                        }
+                        HostMsg::TypedCdpCall {
+                            tab_id,
+                            request_id,
+                            method,
+                            ..
+                        } => {
+                            // Real `apps/browser-engine` rejects `Runtime.evaluate` without `contextId` here!
+                            send_engine(EngineMsg::CdpResponse {
+                                tab_id,
+                                request_id,
+                                ok: false,
+                                result: json!({
+                                    "message": format!("TypedCdpCall {method} unexpectedly invoked without verified contextId")
+                                }),
+                            });
+                        }
+                        HostMsg::Shutdown => break,
+                        _ => {}
+                    }
+                }
+                line.clear();
+            }
+        });
+
+        let host = CefEngineHost::new(tmp.path());
+        host.connect_to_existing_socket(&sock_path)
+            .expect("connect to mock CEF socket");
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !host.status().is_ready() && std::time::Instant::now() < ready_deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(host.status().is_ready(), "mock engine must reach Ready");
+
+        // Open an agent-driven tab — must send OpenTab + SetAgentDriven + SetTabUnthrottled + SetVisibleTabs!
+        let tab_id = host.open_tab("about:blank", false, true);
+        let transport: Arc<dyn CdpTransport> =
+            Arc::new(CefEngineCdpTransport::new(Arc::clone(&host), tab_id));
+        let bridge = CdpBridge::new(transport);
+
+        // 1. Page.navigate routes via native HostMsg::Navigate (never rejected by check_typed_cdp!)
+        let nav = bridge
+            .navigate("https://mp.weixin.qq.com/")
+            .await
+            .expect("Page.navigate must succeed over native HostMsg::Navigate");
+        assert_eq!(nav["url"], "https://mp.weixin.qq.com/");
+
+        // 2. Runtime.evaluate routes via HostMsg::CdpCall (never fails TypedCdpCall contextId check!)
+        let eval = bridge
+            .evaluate_script("document.title")
+            .await
+            .expect("Runtime.evaluate must succeed via HostMsg::CdpCall");
+        assert!(eval.get("result").is_some());
+
+        // 3. DOM.getDocument with pierce: true has `pierce` stripped so browser_policy::check_cdp passes!
+        let dom = bridge
+            .send_guarded_command("DOM.getDocument", json!({ "depth": 1, "pierce": true }))
+            .await
+            .expect("DOM.getDocument must strip pierce: true and pass browser_policy");
+        assert_eq!(dom["root"]["nodeId"], 1);
+
+        // 4. Page.captureScreenshot falls back to live BGRA surface when CDP returns transient error!
+        let surface = host.tab_surface(tab_id).expect("surface exists");
+        surface.push_bgra(1, 4, 4, vec![0xFF; 4 * 4 * 4]);
+        let png = bridge
+            .capture_screenshot_png(false)
+            .await
+            .expect("capture_screenshot_png must fall back to live BGRA frame");
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']), "must return valid PNG");
+
+        // 5. Verify narrow split-panel resize triggers responsive zoom on wire!
+        host.resize(tab_id, 360.0, 720.0, 2.0);
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        host.shutdown();
+        let _ = server_thread.join();
+
+        let msgs = received_msgs.lock().unwrap();
+        assert!(
+            msgs.iter().any(|m| matches!(m, HostMsg::SetVisibleTabs { tab_ids } if tab_ids.contains(&tab_id))),
+            "opening tab in Explicit lifecycle mode MUST send SetVisibleTabs so tab wakes and paints"
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(m, HostMsg::SetTabUnthrottled { tab_id: tid, active: true } if *tid == tab_id)),
+            "opening agent-driven tab MUST send SetTabUnthrottled(true) so background frames render"
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(m, HostMsg::Navigate { tab_id: tid, url } if *tid == tab_id && url == "https://mp.weixin.qq.com/")),
+            "Page.navigate MUST translate to native HostMsg::Navigate"
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(m, HostMsg::CdpCall { method, .. } if method == "Runtime.evaluate")),
+            "Runtime.evaluate without contextId MUST use HostMsg::CdpCall"
+        );
+        assert!(
+            !msgs.iter().any(|m| matches!(m, HostMsg::TypedCdpCall { .. })),
+            "plain agent CDP calls must NOT hit TypedCdpCall without verified contextId"
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(m, HostMsg::SetZoom { tab_id: tid, factor } if *tid == tab_id && (*factor - 0.82).abs() <= 0.02)),
+            "resizing tab to 360pt MUST emit responsive SetZoom (~0.82)"
+        );
+    }
 }
 

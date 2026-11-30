@@ -70,6 +70,12 @@ impl SearchEngine {
     }
 }
 
+/// Returns `true` when user-typed omnibox/address text should route to a web search
+/// rather than navigating directly to a URL/domain/loopback/port shorthand.
+pub fn is_web_search_query(raw: &str) -> bool {
+    browser_policy::searches(raw)
+}
+
 /// Turns user-typed address bar input into a destination URL or Google search (`browser_policy::resolve_address`).
 pub fn resolve_address(raw: &str) -> String {
     browser_policy::resolve_address(raw)

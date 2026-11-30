@@ -23,6 +23,9 @@ use crate::theme::{IconName, tg_icon_rgba};
 
 /// Default and minimum right side panel width in logical pixels (`360px`).
 pub const SETTINGS_PANEL_DEFAULT: f32 = 360.0;
+/// Comfortable default width when the embedded Browser pane opens (`440px`), matching Codex so
+/// standard desktop pages with `min-width: 400px` (like `google.com`) fit edge-to-edge without clipping.
+pub const BROWSER_SIDE_PANEL_DEFAULT: f32 = 440.0;
 /// Maximum right side panel width in logical pixels (`1600px`).
 pub const SETTINGS_PANEL_MAX: f32 = 1600.0;
 /// Minimum width reserved for the conversation pane when expanding the side panel (`96px`).

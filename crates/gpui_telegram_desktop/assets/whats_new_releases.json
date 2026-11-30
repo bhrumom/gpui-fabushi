@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.1.13",
+    "date": "2026-11-30",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.13",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "右侧「+ 新标签页」搜索框升级为 Codex 风格智能路由 Omnibox：输入自然语言（如“微信”“微信公众号”）直接进入网页搜索（跟随默认搜索引擎，默认 Google）；输入域名 / URL / `localhost` / `:port` 直达网页；输入 `file:` / `文件:` 前缀、本地路径或匹配文件名则打开共享文件并支持实时筛选；同时在输入框下方提供实时建议列表（网页搜索、直达 URL、切换已打开标签页、最近历史与单条删除、共享文件）与 `↑`/`↓`/`Enter`/`Esc` 键盘导航。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复内置 CEF 浏览器拒绝智能体自动操作的问题：将 `Page.navigate`、`Page.reload`、历史导航、视口调整、Cookie 读写等转译为原生 CEF 指令，将常规根页面 `Runtime.evaluate` / `DOM.*` 通过合规 `CdpCall` 通道派发并自动清洗 `DOM.getDocument` 的 `pierce` 参数，使机器人可直接打开微信公众号等站点并正常执行快照、点击、输入与截屏。",
+            "修复内置浏览器全屏页持续停留在“准备就绪”以及对话接管卡片与右侧预览黑屏的问题：在 `LifecycleMode::Explicit` 下打开/切页/重连/进入全屏时显式发送 `SetVisibleTabs` 与 `SetTabUnthrottled` 唤醒渲染进程，修复 `TakeoverRequested` 覆盖清空 `FrameUpdated` 截图 `png_bytes` 的缺陷并增加实时 BGRA 帧同步抓取与异步补帧、切页缓存帧回退，同时对齐 OpenBot 接管卡片的「等待你操作」琥珀色状态徽章。",
+            "修复分栏浏览 Google 等宽布局网页右侧被裁切的问题：为嵌入式浏览器分栏提供 440px 舒适默认宽度，并在用户拖窄至 `< 440pt` 时自动平滑应用响应式适配缩放（不污染站点缩放设置，拉宽或进入全屏后自动恢复 100%），同时增加 `>= 120px` 瞬态视口防护与切屏防拉伸过渡。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Upgraded the side-panel New Tab omnibox with Codex-aligned smart routing: natural-language queries route directly to web search (using the configured search engine, Google by default); domains, URLs, `localhost`, and `:port` shorthands open directly in the browser; `file:` / local paths / matching filenames open the filtered Files pane; and a live suggestions dropdown surfaces web search, open tabs, recent history (with per-item forget), and shared files with full keyboard navigation."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed built-in CEF browser refusing agent automation commands by translating `Page.navigate`, reload, history, viewport resize, cookies, and close to native `CefEngineHost` commands, routing root-page `Runtime.evaluate` / `DOM.*` through policy-checked `HostMsg::CdpCall` instead of uncontextualized `TypedCdpCall`, and stripping disallowed `pierce` parameters.",
+            "Eliminated blank 'Ready' screens and black takeover previews by explicitly sending `SetVisibleTabs` and `SetTabUnthrottled` under `LifecycleMode::Explicit` on tab open, reconnect, focus, side-panel activate, and full-view transitions; preserving screenshot `png_bytes` across `FrameUpdated` and `TakeoverRequested` with live CEF BGRA frame capture and async backfill; adding cached fallback previews during tab switches; and aligning the pending takeover pill badge with OpenBot.",
+            "Fixed right-edge page clipping in narrow split-panel views (such as `google.com`) by giving the Browser side panel a comfortable 440px default width, smoothly applying responsive auto-fit zoom below 440pt without mutating saved site zoom, and guarding transient tiny layout bounds and aspect transitions."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.12",
     "date": "2026-11-30",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.12",

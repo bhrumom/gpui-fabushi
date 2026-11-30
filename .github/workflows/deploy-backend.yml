@@ -54,7 +54,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: gpui-telegram-deploy-backend-${{ github.ref }}
@@ -70,7 +69,6 @@ env:
 
 jobs:
   validate-deploy-workflow:
-    if: github.event_name == 'pull_request'
     permissions:
       contents: read
     runs-on: ubuntu-22.04
@@ -151,6 +149,7 @@ jobs:
         run: bash .github/scripts/test-gpui-db-rehearsal.sh
 
   build-and-deploy-backend:
+    needs: validate-deploy-workflow
     name: Build & Deploy gpui_telegram_server (Ubuntu 22.04 -> Cloud VM)
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.GPUI_BACKEND_AUTODEPLOY == 'true')
     runs-on: ubuntu-22.04
@@ -164,7 +163,7 @@ jobs:
           persist-credentials: false
 
       - name: Require successful exact main CI before production deployment
-        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.preflight_only }}
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.preflight_only || inputs.rehearsal_backup != '' }}
         timeout-minutes: 180
         env:
           GH_TOKEN: ${{ github.token }}
@@ -246,7 +245,7 @@ jobs:
           retention-days: 7
 
       - name: Recheck main freshness after build
-        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.preflight_only }}
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.preflight_only || inputs.rehearsal_backup != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -263,8 +262,8 @@ jobs:
         id: gcp_auth
         uses: google-github-actions/auth@v2
         with:
-          workload_identity_provider: ${{ vars.GPUI_BACKEND_WIF_PROVIDER || secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.GPUI_BACKEND_DEPLOY_SERVICE_ACCOUNT || secrets.GCP_SERVICE_ACCOUNT }}
+          workload_identity_provider: ${{ vars.GPUI_BACKEND_WIF_PROVIDER }}
+          service_account: gpui-backend-deployer@project-07a836a9-9c7f-46b5-82b.iam.gserviceaccount.com
 
       - name: Set up Google Cloud SDK
         uses: google-github-actions/setup-gcloud@v2
@@ -314,7 +313,7 @@ jobs:
               }
               trap cleanup_rehearsal EXIT
               gcloud compute scp "${gce_flags[@]}" target/release/gpui_telegram_server \
-                target/release/fabushi_miniapp_server .github/scripts/{gpui-db-rehearsal.sh,gpui-deploy.py} "$dest:$stage/"
+                target/release/{fabushi_miniapp_server,publish_fabushi_miniapp} .github/scripts/{gpui-db-rehearsal.sh,gpui-deploy.py} "$dest:$stage/"
               [[ "$expected_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
               units="gpui-telegram-server.service fabushi-miniapp-server.service"
               stamp="systemctl show --property=Id,MainPID,InvocationID,ActiveEnterTimestampMonotonic,ActiveState $units"

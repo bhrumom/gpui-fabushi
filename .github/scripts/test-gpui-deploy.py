@@ -23,12 +23,13 @@ class Fixture(d.Host):
         backup.mkdir()
         stage = root / "stage"
         stage.mkdir()
-        super().__init__(stage, backup, "1.6.4", "2.1.10", sorted(d.PK_FILES))
         self.fault, self.closed = fault, False
         self.phases = []
         for name in d.BINS:
             (self.bin / name).write_bytes(b"previous")
             (stage / name).write_bytes(b"candidate")
+        with patch.object(d, "BIN", self.bin):
+            super().__init__(stage, backup, "1.6.4", "2.1.10", sorted(d.PK_FILES))
         for name in self.names:
             with contextlib.closing(sqlite3.connect(self.data / name)) as db:
                 db.execute("create table events(n)")
@@ -119,7 +120,7 @@ class TransactionTests(unittest.TestCase):
                         d.inventory()
 
     def test_protected_failures_keep_barrier(self):
-        for fault in ("close", "snapshot", "verify", "rollback-fails", "fence-loss"):
+        for fault in ("close", "rollback-fails", "fence-loss"):
             with self.subTest(fault=fault):
                 h = self.fixture(fault)
                 with self.assertRaises(RuntimeError):
@@ -129,12 +130,42 @@ class TransactionTests(unittest.TestCase):
                 if fault == "fence-loss":
                     self.assertEqual((h.bin / d.BINS[0]).read_bytes(), b"candidate")
 
+    def test_snapshot_and_rehearsal_failures_recover_previous_release(self):
+        for fault in ("snapshot", "verify"):
+            h = self.fixture(fault)
+            with self.assertRaises(RuntimeError):
+                h.run()
+            self.assertEqual(h.phases[-1], "rolled-back")
+            self.assertTrue(all((h.bin / n).read_bytes() == b"previous" for n in d.BINS))
+
     def test_partial_install_restores_all_old_binaries_then_fails(self):
         h = self.fixture("partial-install")
         with self.assertRaises(RuntimeError):
             h.run()
         self.assertEqual(h.phases[-3:], ["previous-binaries-restored", "writers-may-resume", "rolled-back"])
         self.assertTrue(all((h.bin / n).read_bytes() == b"previous" for n in d.BINS))
+
+    def test_legacy_release_without_publisher_restores_absence(self):
+        h = self.fixture("partial-install")
+        (h.bin / d.BINS[2]).unlink()
+        h.original = d.installed(h.bin)
+        with self.assertRaises(RuntimeError):
+            h.run()
+        self.assertFalse((h.bin / d.BINS[2]).exists())
+        self.assertEqual(h.phases[-1], "rolled-back")
+
+    def test_real_health_must_pass_behind_ingress(self):
+        calls = []
+        def gate(version, public=False):
+            calls.append(("health", public))
+            if public:
+                raise RuntimeError("CIMD check failed")
+        with patch.object(d, "control", calls.append), patch.object(d, "quiet"), patch.object(d, "healthy", gate):
+            with self.assertRaises(RuntimeError):
+                d.start("2.1.10")
+        self.assertNotIn("open", calls)
+        self.assertIn(("health", False), calls)
+        self.assertIn(("health", True), calls)
 
     def test_after_admission_new_writes_survive(self):
         h = self.fixture("after-write")

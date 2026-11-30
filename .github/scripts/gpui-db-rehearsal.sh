@@ -34,6 +34,10 @@ mount -t tmpfs -o nosuid,nodev,size=512M,mode=0711 tmpfs /dev/shm
 work=/dev/shm/gpui-rollback-check
 mkdir -m 0711 "$work"
 echo "Preparing disposable rehearsal state"
+[[ -z "$(find "$backup/sqlite" -type l -print -quit)" ]]
+baseline_pk="$(sqlite3 -readonly "$backup/sqlite/gpui_telegram.db" "select group_concat(name, ',') from (select name from pragma_table_info('mcp_servers_db') where pk > 0 order by pk);")"
+[[ "$baseline_pk" == server_id || "$baseline_pk" == owner_user_id,server_id ]]
+if [[ "$old_version" == 1.6.4 ]]; then [[ "$baseline_pk" == server_id ]]; fi
 for side in candidate restored; do
   dst="$work/$side"
   mkdir -m 0700 "$dst"
@@ -130,9 +134,5 @@ run_pair() {
 
 # The restored binaries must use a separate baseline copy, never the migrated DB.
 run_pair candidate "$new_version" owner_user_id,server_id
-if [[ "$old_version" == 1.6.4 ]]; then
-  run_pair restored "$old_version" server_id
-else
-  run_pair restored "$old_version" owner_user_id,server_id
-fi
+run_pair restored "$old_version" "$baseline_pk"
 echo 'Isolated forward migration and old-version restore rehearsal passed; live services were not touched'

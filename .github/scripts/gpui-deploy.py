@@ -22,6 +22,7 @@ DATA = Path("/opt/fabushi/data")
 BIN = Path("/opt/fabushi/gpui-server/target/release")
 UNITS = ("gpui-telegram-server.service", "fabushi-miniapp-server.service")
 BINS = ("gpui_telegram_server", "fabushi_miniapp_server", "publish_fabushi_miniapp")
+CANDIDATE = (*BINS, "gpui-db-rehearsal.sh")
 PK_FILES = {"gpui_telegram.db", "fabushi_miniapp.db"}
 PUBLIC = "https://connect.ombhrum.com"
 VERSION = r"[0-9]+\.[0-9]+\.[0-9]+"
@@ -176,12 +177,19 @@ def copy_binary(src, dst):
 def hashes(directory, names):
     return {name: digest(directory / name) for name in names}
 
+def installed(directory):
+    result = hashes(directory, BINS[:2])
+    publisher = directory / BINS[2]
+    require(not publisher.is_symlink())
+    result[BINS[2]] = digest(publisher) if publisher.exists() else None
+    return result
+
 def rehearsal(backup, stage, old, version):
     quiet("/bin/bash", str(stage / "gpui-db-rehearsal.sh"), str(backup), str(stage), old, version)
 
 def evidence(stage, old, version, sha):
     return {"commit": sha, "old_version": old, "version": version, "active": hashes(BIN, BINS[:2]),
-            "candidate": hashes(stage, (*BINS[:2], "gpui-db-rehearsal.sh"))}
+            "candidate": hashes(stage, CANDIDATE)}
 
 def exclusive_files(names, allowed_pids):
     # Reject unexpected holders, including processes from another service.
@@ -217,8 +225,14 @@ def start(version):
     quiet("systemctl", "start", *UNITS)
     control("ingress-closed")
     healthy(version)
-    control("open")
+    # Only the read-only health and CIMD routes may pass the closed ingress.
     healthy(version, public=True)
+    control("open")
+    try:
+        healthy(version, public=True)
+    except Exception:
+        control("close-ingress")
+        raise
 
 def cutover(host, record):
     # Mark the irreversible boundary durably before releasing any write protection.
@@ -227,14 +241,18 @@ def cutover(host, record):
     rolled_back = False
     with host.locks():
         record("protected")
-        host.snapshot()
-        host.verify()
+        replacing = False
         try:
+            host.snapshot()
+            host.verify()
+            replacing = True
             host.install()
             host.sealed()
         except Exception:
             host.sealed()
-            host.rollback_binaries()
+            if replacing:
+                host.rollback_binaries()
+            host.previous_intact()
             record("previous-binaries-restored")
             rolled_back = True
         record("writers-may-resume")
@@ -248,6 +266,7 @@ class Host:
     def __init__(self, stage, backup, old, version, names):
         self.stage, self.backup = stage, backup
         self.old, self.version, self.names = old, version, names
+        self.original = installed(BIN)
 
     def close(self):
         control("close")
@@ -268,8 +287,9 @@ class Host:
         dest = self.backup / "binaries"
         dest.mkdir(mode=0o700)
         for name in BINS:
-            copy_binary(BIN / name, dest / name)
-        require(hashes(dest, BINS) == hashes(BIN, BINS))
+            if self.original[name] is not None:
+                copy_binary(BIN / name, dest / name)
+        require(installed(dest) == self.original == installed(BIN))
         self.sealed()
 
     def verify(self):
@@ -281,11 +301,18 @@ class Host:
             copy_binary(self.stage / name, BIN / name)
         require(hashes(self.stage, BINS) == hashes(BIN, BINS))
 
+    def previous_intact(self):
+        require(installed(BIN) == self.original)
+
     def rollback_binaries(self):
         prior = self.backup / "binaries"
         for name in BINS:
-            copy_binary(prior / name, BIN / name)
-        require(hashes(prior, BINS) == hashes(BIN, BINS))
+            if self.original[name] is None:
+                (BIN / name).unlink(missing_ok=True)
+                directory_sync(BIN)
+            else:
+                copy_binary(prior / name, BIN / name)
+        self.previous_intact()
 
     def start(self, rolled_back):
         start(self.old if rolled_back else self.version)
@@ -304,7 +331,7 @@ def main(args):
     STATE.mkdir(mode=0o700, exist_ok=True)
     checked_config(STATE)
     require(stat.S_IMODE(STATE.stat().st_mode) == 0o700)
-    with deployment_lock(STATE):
+    with deployment_lock(STATE), contextlib.ExitStack() as clean:
         state = STATE / "transaction.json"
         previous = json.loads(state.read_text()) if state.exists() else {}
         require(not previous or previous["phase"] in ("complete", "rolled-back"))
@@ -312,8 +339,19 @@ def main(args):
         status = metadata("http://127.0.0.1:8080/api/v1/status")
         old = status.get("version", "")
         require(status.get("status") == "healthy" and re.fullmatch(VERSION, old))
-        proof = evidence(stage, old, version, sha)
         receipt = STATE / ("rehearsed-" + sha + ".json")
+        prior_proof = json.loads(receipt.read_text()) if receipt.exists() else None
+        archive = STATE / "artifacts"
+        archive.mkdir(mode=0o700, exist_ok=True)
+        source = stage
+        if len(args) == 3 and prior_proof:
+            # Choose exactly the Actions bytes exercised by the real rehearsal.
+            source = archive / hashlib.sha256(json.dumps(prior_proof["candidate"], sort_keys=True).encode()).hexdigest()
+        stage = Path(quiet("mktemp", "-d", "/tmp/gpui-release.XXXXXXXX"))
+        clean.callback(shutil.rmtree, stage)
+        for name in CANDIDATE:
+            copy_binary(source / name, stage / name)
+        proof = evidence(stage, old, version, sha)
         if len(args) == 4:
             backup = Path(args[3])
             require(re.fullmatch(r"/opt/fabushi/gpui-rehearsal-backup\.[A-Za-z0-9]{8}", str(backup)))
@@ -322,6 +360,15 @@ def main(args):
             rehearsal(backup, stage, old, version)
             require(live_binaries() == before and evidence(stage, old, version, sha) == proof)
             proof["inventory"] = sorted(str(p.relative_to(backup / "sqlite")) for p in (backup / "sqlite").rglob("*") if p.is_file() and p.suffix in (".db", ".sqlite", ".sqlite3"))
+            key = hashlib.sha256(json.dumps(proof["candidate"], sort_keys=True).encode()).hexdigest()
+            saved = archive / key
+            if not saved.exists():
+                tmp = Path(tempfile.mkdtemp(dir=archive))
+                for name in CANDIDATE:
+                    copy_binary(stage / name, tmp / name)
+                os.rename(tmp, saved)
+                directory_sync(archive)
+            require(hashes(saved, CANDIDATE) == proof["candidate"])
             journal(receipt, proof)
             return
         names = inventory()

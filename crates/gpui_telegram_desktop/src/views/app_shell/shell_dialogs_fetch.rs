@@ -551,13 +551,16 @@ impl AppShell {
                 call_fence.client.http_client.get_chats(&call_fence.token),
                 call_fence.client.hermes.list_chats_rich(&call_fence.token),
             );
-            let rich_chats = rich_res.ok();
+            let mut rich_chats = rich_res.ok();
             let _ = weak_shell.update(app, |shell, cx| {
                 if !call_fence.is_valid(shell) {
                     return;
                 }
                 if shell.session_sync.chat_list_request_generation == fence.request_generation {
                     shell.session_sync.chat_list_in_flight_since = None;
+                }
+                if let Some(ref mut rich_list) = rich_chats {
+                    shell.apply_bot_avatar_overrides_to_rich_chats(rich_list);
                 }
                 match res {
                     Ok(chats) => {

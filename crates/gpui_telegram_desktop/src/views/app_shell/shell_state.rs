@@ -272,6 +272,36 @@ pub struct FloatingPipStatus {
     pub active_tool: Option<String>,
 }
 
+/// SQLite `cache_meta` key storing per-bot local OpenBot avatar overrides when an older
+/// backend strips `plush:*`/`bloub:*` shapes or ignores explicit Auto (`""`) color resets.
+pub const BOT_AVATAR_OVERRIDES_META_KEY: &str = "bot_avatar_overrides_v1";
+
+/// Persisted per-bot local avatar appearance override for compatibility with older backends
+/// that do not yet recognize `plush:*` / `bloub:*` specs or explicit Auto color resets.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+pub struct BotAvatarLocalOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_shape: Option<String>,
+    /// `Some("")` means explicit Auto color; `Some("#rrggbb")` means explicit hex color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_color: Option<String>,
+    /// The `avatar_shape` returned by the server at save time so newer remote edits can still win.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_shape_at_save: Option<String>,
+    /// The `avatar_color` returned by the server at save time so newer remote edits can still win.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_color_at_save: Option<String>,
+}
+
+/// Monotonically fenced in-flight avatar patch preventing concurrent catalog refreshes or
+/// out-of-order HTTP responses from reverting an in-progress save.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InFlightBotAvatarPatch {
+    pub generation: u64,
+    pub avatar_shape: Option<String>,
+    pub avatar_color: Option<String>,
+}
+
 /// Active Mini App WebView sheets, NL bot creator modal, and catalog/bot registry caches.
 #[derive(Default)]
 pub struct ShellMiniAppState {
@@ -295,6 +325,8 @@ pub struct ShellMiniAppState {
     pub miniapp_tos_modal_open: bool,
     pub accepted_app_tos_bots: HashSet<u64>,
     pub pending_prestart_bot: Option<PrestartBotTarget>,
+    pub bot_avatar_patch_gen: u64,
+    pub in_flight_bot_avatar_patches: HashMap<u64, InFlightBotAvatarPatch>,
 }
 
 impl ShellMiniAppState {

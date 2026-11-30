@@ -28,7 +28,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_proto::miniapp_contracts::CLASSIC_INITIALS_AVATAR_SHAPE;
 use gpui_telegram_proto::{BotComputerProfileDto, ComputerNodeDto, ComputerRunPolicy};
-use openbot_contracts::avatar::BloubExpression;
+use openbot_contracts::avatar::{BloubExpression, BloubShape};
 
 pub const DRAWER_WIDTH: f32 = 320.0;
 pub const CONTEXT_INSPECTOR_WIDTH: f32 = DRAWER_WIDTH;
@@ -160,6 +160,22 @@ pub fn filter_add_member_candidates<'a>(
         .collect()
 }
 
+/// Draft state for the Bot Identity & Avatar edit modal; mutations stay strictly local to the
+/// modal until the user clicks Save (`commit_bot_identity_draft`) and are discarded on Cancel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotAvatarEditorDraft {
+    pub bot_id: u64,
+    pub shape: BloubShape,
+    pub style_flat: bool,
+    pub expression: BloubExpression,
+    /// Empty string means Auto color; otherwise `#rrggbb` or named hue.
+    pub color: String,
+    /// Custom uploaded image path previewed inside the modal.
+    pub custom_photo: Option<String>,
+    /// True when the user removed the custom photo or selected a procedural shape/reset/shuffle.
+    pub remove_custom_photo: bool,
+}
+
 pub struct ContextInspector {
     pub is_open: bool,
     pub active_tab: InspectorTab,
@@ -230,6 +246,7 @@ pub struct ContextInspector {
     pub bot_avatar_style_flat: bool,
     pub bot_avatar_expression: BloubExpression,
     pub bot_avatar_custom_photo: Option<String>,
+    pub bot_avatar_editor_draft: Option<BotAvatarEditorDraft>,
     pub bot_chat_bubble_color: Option<String>,
     pub bot_backup_models_auto: bool,
     pub bot_backup_models: Vec<String>,
@@ -351,6 +368,7 @@ impl ContextInspector {
             bot_avatar_style_flat: false,
             bot_avatar_expression: BloubExpression::Neutre,
             bot_avatar_custom_photo: None,
+            bot_avatar_editor_draft: None,
             bot_chat_bubble_color: None,
             bot_backup_models_auto: true,
             bot_backup_models: Vec::new(),
@@ -530,6 +548,7 @@ impl ContextInspector {
         self.bot_avatar_style_flat = false;
         self.bot_avatar_expression = BloubExpression::Neutre;
         self.bot_avatar_custom_photo = None;
+        self.bot_avatar_editor_draft = None;
         self.bot_chat_bubble_color = None;
         self.bot_backup_models_auto = true;
         self.bot_backup_models.clear();
@@ -638,7 +657,7 @@ impl ContextInspector {
     pub fn close_openbot_popovers(&mut self) -> bool {
         let mut closed = false;
         if self.avatar_editor_open {
-            self.avatar_editor_open = false;
+            self.close_bot_identity_avatar_editor();
             closed = true;
         }
         if self.channel_picture_editor_open {
@@ -694,46 +713,160 @@ impl ContextInspector {
             .and_then(|c| c.read(cx).ime_preedit.clone())
     }
 
+    /// Builds a fresh `BotAvatarEditorDraft` seeded from the currently saved `active_fabushi_bot`.
+    pub fn resolve_saved_bot_avatar_draft(&self) -> Option<BotAvatarEditorDraft> {
+        let fab = self.active_fabushi_bot.as_ref()?;
+        let bot_id = fab.bot_user_id.max(0) as u64;
+        let parsed = crate::components::avatar::parse_fabushi_avatar_spec(
+            &fab.avatar_shape,
+            &fab.avatar_color,
+        );
+        let seed_base = if fab.agent_id.trim().is_empty() {
+            format!("bot-{bot_id}")
+        } else {
+            fab.agent_id.clone()
+        };
+        let shape = parsed.shape.unwrap_or_else(|| {
+            openbot_contracts::avatar::bloub_avatar_profile(
+                &seed_base,
+                parsed.hue,
+                parsed.color_hex.as_deref(),
+            )
+            .shape
+        });
+        let expression = parsed.expression.unwrap_or(BloubExpression::Neutre);
+        let color = parsed
+            .color_hex
+            .unwrap_or_else(|| fab.avatar_color.trim().to_string());
+        let custom_photo = self
+            .bot_avatar_custom_photo
+            .clone()
+            .or_else(|| self.profile.avatar_path.clone());
+        Some(BotAvatarEditorDraft {
+            bot_id,
+            shape,
+            style_flat: parsed.style_flat,
+            expression,
+            color,
+            custom_photo,
+            remove_custom_photo: false,
+        })
+    }
+
+    fn ensure_bot_avatar_editor_draft_mut(&mut self) -> Option<&mut BotAvatarEditorDraft> {
+        if self.bot_avatar_editor_draft.is_none() {
+            self.bot_avatar_editor_draft = self.resolve_saved_bot_avatar_draft();
+        }
+        self.bot_avatar_editor_draft.as_mut()
+    }
+
+    /// Updates only the modal draft's Plush vs Flat style (does not persist until Save).
+    pub fn set_bot_avatar_draft_style_flat(&mut self, style_flat: bool) {
+        if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
+            draft.style_flat = style_flat;
+        }
+    }
+
+    /// Updates only the modal draft's shape (does not persist until Save).
+    pub fn set_bot_avatar_draft_shape(&mut self, shape: BloubShape) {
+        if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
+            draft.shape = shape;
+            draft.custom_photo = None;
+            draft.remove_custom_photo = true;
+        }
+    }
+
+    /// Updates only the modal draft's resting expression (does not persist until Save).
+    pub fn set_bot_avatar_draft_expression(&mut self, expression: BloubExpression) {
+        if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
+            draft.expression = expression;
+        }
+    }
+
+    /// Updates only the modal draft's color (`""` for Auto, or `#rrggbb` / named hue; does not persist until Save).
+    pub fn set_bot_avatar_draft_color(&mut self, color: impl Into<String>) {
+        if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
+            draft.color = color.into();
+        }
+    }
+
+    /// Removes the custom photo only inside the modal draft (does not persist until Save).
+    pub fn remove_bot_avatar_draft_custom_photo(&mut self) {
+        if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
+            draft.custom_photo = None;
+            draft.remove_custom_photo = true;
+        }
+    }
+
+    /// Resets the modal draft to default Plush Cercle / Neutre / Auto color (does not persist until Save).
+    pub fn reset_bot_avatar_draft(&mut self) {
+        if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
+            draft.style_flat = false;
+            draft.shape = BloubShape::Cercle;
+            draft.expression = BloubExpression::Neutre;
+            draft.color.clear();
+            draft.custom_photo = None;
+            draft.remove_custom_photo = true;
+        }
+    }
+
+    /// Shuffles the modal draft's shape, expression, and color (does not persist until Save).
+    pub fn shuffle_bot_avatar_draft(
+        &mut self,
+        shape: BloubShape,
+        expression: BloubExpression,
+        color: impl Into<String>,
+    ) {
+        if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
+            draft.shape = shape;
+            draft.expression = expression;
+            draft.color = color.into();
+            draft.custom_photo = None;
+            draft.remove_custom_photo = true;
+        }
+    }
+
+    fn seed_bot_text_drafts_from_saved(&mut self) {
+        if let Some(ref fab) = self.active_fabushi_bot {
+            self.bot_draft_name = if !fab.display_name.trim().is_empty() {
+                fab.display_name.clone()
+            } else {
+                self.profile.name.clone()
+            };
+            self.bot_draft_title = fab.title.clone();
+            self.bot_draft_description = if !fab.description.trim().is_empty() {
+                fab.description.clone()
+            } else {
+                self.profile.bio.clone()
+            };
+        } else {
+            self.bot_draft_name = self.profile.name.clone();
+            self.bot_draft_title.clear();
+            self.bot_draft_description = self.profile.bio.clone();
+        }
+    }
+
     /// Opens the Dot-style centered Bot Avatar & Name edit modal and focuses the Name pill input.
     pub fn open_bot_identity_avatar_editor(&mut self, cx: &mut Context<Self>) {
-        if self.bot_draft_name.trim().is_empty() {
-            if let Some(ref fab) = self.active_fabushi_bot {
-                if !fab.display_name.trim().is_empty() {
-                    self.bot_draft_name = fab.display_name.clone();
-                } else {
-                    self.bot_draft_name = self.profile.name.clone();
-                }
-            } else {
-                self.bot_draft_name = self.profile.name.clone();
-            }
-        }
-        if self.bot_draft_title.trim().is_empty() {
-            if let Some(ref fab) = self.active_fabushi_bot {
-                self.bot_draft_title = fab.title.clone();
-            }
-        }
-        if self.bot_draft_description.trim().is_empty() {
-            if let Some(ref fab) = self.active_fabushi_bot {
-                if !fab.description.trim().is_empty() {
-                    self.bot_draft_description = fab.description.clone();
-                } else {
-                    self.bot_draft_description = self.profile.bio.clone();
-                }
-            } else {
-                self.bot_draft_description = self.profile.bio.clone();
-            }
-        }
+        self.seed_bot_text_drafts_from_saved();
+        self.bot_avatar_editor_draft = self.resolve_saved_bot_avatar_draft();
         self.bot_autosave.save_error = None;
+        self.bot_autosave.dirty = false;
         self.avatar_editor_open = true;
         self.bot_identity_editing = true;
         self.hero_avatar_hovered = false;
         self.focus_openbot_text_field(OpenBotInspectorTextField::BotName, cx);
     }
 
-    /// Closes the Dot-style Bot Avatar & Name edit modal without dismissing the profile panel.
+    /// Closes the Dot-style Bot Avatar & Name edit modal without dismissing the profile panel,
+    /// discarding any unsaved avatar or text draft changes.
     pub fn close_bot_identity_avatar_editor(&mut self) {
         self.avatar_editor_open = false;
         self.bot_identity_editing = false;
+        self.bot_avatar_editor_draft = None;
+        self.seed_bot_text_drafts_from_saved();
+        self.bot_autosave.save_error = None;
+        self.bot_autosave.dirty = false;
         if matches!(
             self.openbot_text_focus,
             Some(
@@ -746,33 +879,66 @@ impl ContextInspector {
         }
     }
 
-    /// Commits edited Bot identity fields (`name`, `title`, `description`) via `PatchFabushiBot`.
+    /// Commits edited Bot identity & avatar draft fields (`name`, `title`, `description`,
+    /// `avatar_shape`, `avatar_color`) atomically via `PatchFabushiBot`.
     pub fn commit_bot_identity_draft(&mut self) -> bool {
         let name = self.bot_draft_name.trim().to_string();
         let title = self.bot_draft_title.trim().to_string();
         let desc = self.bot_draft_description.trim().to_string();
         let editing_name = self.openbot_text_focus == Some(OpenBotInspectorTextField::BotName);
-        self.openbot_text_focus = None;
         if editing_name || !name.is_empty() {
             if let Err(err) = validate_bot_profile_name(&name) {
                 self.bot_autosave.save_error = Some(err.to_string());
                 return false;
             }
         }
+        self.openbot_text_focus = None;
         self.bot_autosave.save_error = None;
-        if let Some(ref fab) = self.active_fabushi_bot {
+        self.bot_autosave.dirty = false;
+
+        let avatar_draft = self.bot_avatar_editor_draft.take();
+        let (avatar_shape, avatar_color) = if let Some(ref draft) = avatar_draft {
+            let shape_spec = crate::components::avatar::format_fabushi_avatar_shape_spec(
+                draft.style_flat,
+                draft.shape,
+                draft.expression,
+            );
+            let color_spec = draft.color.trim().to_string();
+            self.bot_avatar_style_flat = draft.style_flat;
+            self.bot_avatar_expression = draft.expression;
+            if draft.remove_custom_photo {
+                self.bot_avatar_custom_photo = None;
+                self.profile.avatar_path = None;
+            }
+            (Some(shape_spec), Some(color_spec))
+        } else {
+            (None, None)
+        };
+
+        if let Some(ref mut fab) = self.active_fabushi_bot {
             let bot_id = fab.bot_user_id.max(0) as u64;
             if bot_id > 0 {
                 if !name.is_empty() {
                     self.profile.name = name.clone();
+                    fab.display_name = name.clone();
                 }
+                fab.title = title.clone();
+                fab.description = desc.clone();
                 self.profile.bio = desc.clone();
+                if let Some(ref shape) = avatar_shape {
+                    fab.avatar_shape = shape.clone();
+                }
+                if let Some(ref color) = avatar_color {
+                    fab.avatar_color = color.clone();
+                }
                 self.pending_action = Some(InspectorAction::PatchFabushiBot {
                     bot_id,
                     req: gpui_telegram_proto::miniapp_contracts::PatchFabushiBotRequest {
                         display_name: (!name.is_empty()).then_some(name),
                         title: Some(title),
                         description: Some(desc),
+                        avatar_shape,
+                        avatar_color,
                         ..Default::default()
                     },
                 });
@@ -1135,15 +1301,35 @@ impl ContextInspector {
                 next_name.clone(),
                 next_bio.clone(),
             );
+            let same_modal_bot = self.avatar_editor_open
+                && self
+                    .bot_avatar_editor_draft
+                    .as_ref()
+                    .is_some_and(|d| d.bot_id == b.bot_user_id.max(0) as u64);
+            let parsed_avatar = crate::components::avatar::parse_fabushi_avatar_spec(
+                &b.avatar_shape,
+                &b.avatar_color,
+            );
             self.active_fabushi_bot = bot.clone();
-            if self.openbot_text_focus != Some(OpenBotInspectorTextField::BotName) {
-                self.bot_draft_name = next_name;
-            }
-            if self.openbot_text_focus != Some(OpenBotInspectorTextField::BotTitle) {
-                self.bot_draft_title = b.title.clone();
-            }
-            if self.openbot_text_focus != Some(OpenBotInspectorTextField::BotDescription) {
-                self.bot_draft_description = next_bio;
+            self.bot_avatar_style_flat = parsed_avatar.style_flat;
+            self.bot_avatar_expression = parsed_avatar
+                .expression
+                .unwrap_or(BloubExpression::Neutre);
+            if !same_modal_bot {
+                if self.openbot_text_focus != Some(OpenBotInspectorTextField::BotName) {
+                    self.bot_draft_name = next_name;
+                }
+                if self.openbot_text_focus != Some(OpenBotInspectorTextField::BotTitle) {
+                    self.bot_draft_title = b.title.clone();
+                }
+                if self.openbot_text_focus != Some(OpenBotInspectorTextField::BotDescription) {
+                    self.bot_draft_description = next_bio;
+                }
+                if self.avatar_editor_open {
+                    self.bot_avatar_editor_draft = self.resolve_saved_bot_avatar_draft();
+                } else {
+                    self.bot_avatar_editor_draft = None;
+                }
             }
             self.bot_access_level = match b.approval_mode.trim().to_ascii_lowercase().as_str() {
                 "autonomous" | "full" => "full".to_string(),
@@ -1169,6 +1355,7 @@ impl ContextInspector {
                 let _ = self.flush_dirty_bot_identity_before_peer_switch("", next_name, next_bio);
             }
             self.active_fabushi_bot = None;
+            self.bot_avatar_editor_draft = None;
         }
         self.coding_draft_bot_id = 0;
     }
@@ -1218,8 +1405,7 @@ impl ContextInspector {
     pub fn close(&mut self) {
         self.is_open = false;
         self.floating_card_mode = false;
-        self.bot_identity_editing = false;
-        self.avatar_editor_open = false;
+        self.close_bot_identity_avatar_editor();
         self.hero_avatar_hovered = false;
         self.hovered_bot_profile_tab = None;
         self.bot_profile_scroll_handle.set_offset(point(px(0.0), px(0.0)));
@@ -1618,6 +1804,11 @@ impl ContextInspector {
     }
 
     fn sync_bot_autosave_from_active_field(&mut self) {
+        if self.avatar_editor_open {
+            // The centered Avatar & Name modal uses an explicit Save button; edits must not
+            // mark bot_autosave dirty or flush on cancel/close.
+            return;
+        }
         let now = Self::now_epoch_ms();
         match self.openbot_text_focus {
             Some(OpenBotInspectorTextField::BotName) => {
@@ -1729,8 +1920,7 @@ impl ContextInspector {
                         OpenBotInspectorTextField::BotName
                         | OpenBotInspectorTextField::BotTitle => {
                             if self.commit_bot_identity_draft() && self.avatar_editor_open {
-                                self.avatar_editor_open = false;
-                                self.bot_identity_editing = false;
+                                self.close_bot_identity_avatar_editor();
                             }
                         }
                         OpenBotInspectorTextField::BotBackupModelDraft => {
@@ -2683,7 +2873,11 @@ impl Render for ContextInspector {
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             if is_owner_fabushi {
-                                this.avatar_editor_open = !this.avatar_editor_open;
+                                if this.avatar_editor_open {
+                                    this.close_bot_identity_avatar_editor();
+                                } else {
+                                    this.open_bot_identity_avatar_editor(cx);
+                                }
                             } else {
                                 this.pending_action = Some(InspectorAction::OpenEditPeer);
                             }

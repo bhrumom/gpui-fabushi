@@ -1575,13 +1575,10 @@ impl ServerDatabase {
                 .unwrap_or_else(|| {
                     normalize_fabushi_avatar_shape(&current.avatar_shape, &next_agent_id)
                 });
-            let next_color = avatar_color
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| normalize_fabushi_avatar_color(s, &next_agent_id))
-                .unwrap_or_else(|| {
-                    normalize_fabushi_avatar_color(&current.avatar_color, &next_agent_id)
-                });
+            let next_color = match avatar_color {
+                Some(raw) => normalize_fabushi_avatar_color(raw, &next_agent_id),
+                None => normalize_fabushi_avatar_color(&current.avatar_color, &next_agent_id),
+            };
             let next_model = preferred_model
                 .map(str::trim)
                 .map(ToString::to_string)

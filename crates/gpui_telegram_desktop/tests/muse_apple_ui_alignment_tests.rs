@@ -727,6 +727,12 @@ fn dispatch_muse_headless_target(target: &str) -> ! {
                         "test_v2030_headless_bot_profile_tabs_compact_and_drag_fullscreen_e2e" => {
                             body_v2030_headless_bot_profile_tabs_compact_and_drag_fullscreen_e2e(cx);
                         }
+                        "test_v218_bot_avatar_modal_draft_only_cancel_and_atomic_save_e2e" => {
+                            body_v218_bot_avatar_modal_draft_only_cancel_and_atomic_save_e2e(cx);
+                        }
+                        "test_v218_bot_avatar_legacy_server_shape_override_persistence_e2e" => {
+                            body_v218_bot_avatar_legacy_server_shape_override_persistence_e2e(cx);
+                        }
                         other => panic!("unknown muse headless target: {other}"),
                     }
                 }));
@@ -2387,3 +2393,425 @@ fn test_no_nested_deferred_draw_architectural_guard() {
         );
     }
 }
+
+#[test]
+fn test_v218_avatar_spec_parse_format_roundtrip_all_shapes_styles_expressions() {
+    use gpui_telegram_desktop::components::avatar::{
+        format_fabushi_avatar_shape_spec, parse_fabushi_avatar_spec,
+    };
+    use gpui_telegram_proto::miniapp_contracts::is_valid_openbot_avatar_shape;
+    use openbot_contracts::avatar::{AvatarHue, BloubShape};
+
+    for shape in BloubShape::ALL {
+        for style_flat in [false, true] {
+            for expr in BloubExpression::ALL {
+                let spec = format_fabushi_avatar_shape_spec(style_flat, shape, expr);
+                assert!(
+                    is_valid_openbot_avatar_shape(&spec),
+                    "formatted OpenBot avatar spec `{spec}` must be accepted by protocol validator"
+                );
+                let parsed = parse_fabushi_avatar_spec(&spec, "#F59E0B");
+                assert_eq!(parsed.style_flat, style_flat, "style_flat mismatch for {spec}");
+                assert_eq!(parsed.shape, Some(shape), "shape mismatch for {spec}");
+                let expected_expr = (expr != BloubExpression::Neutre).then_some(expr);
+                assert_eq!(parsed.expression, expected_expr, "expr mismatch for {spec}");
+                assert_eq!(parsed.color_hex.as_deref(), Some("#f59e0b"));
+                assert_eq!(parsed.hue, None);
+            }
+        }
+    }
+
+    // Empty color resolves to Auto (neither hex nor named hue forced)
+    let auto_parsed = parse_fabushi_avatar_spec("bloub:poulpe.curieux", "");
+    assert!(auto_parsed.style_flat);
+    assert_eq!(auto_parsed.shape, Some(BloubShape::Poulpe));
+    assert_eq!(auto_parsed.expression, Some(BloubExpression::Curieux));
+    assert_eq!(auto_parsed.color_hex, None);
+    assert_eq!(auto_parsed.hue, None);
+
+    // Named hue resolves to AvatarHue without bogus hex
+    let named_parsed = parse_fabushi_avatar_spec("plush:meduse", "violet");
+    assert!(!named_parsed.style_flat);
+    assert_eq!(named_parsed.shape, Some(BloubShape::Meduse));
+    assert_eq!(named_parsed.expression, None);
+    assert_eq!(named_parsed.hue, Some(AvatarHue::Violet));
+    assert_eq!(named_parsed.color_hex, None);
+
+    // Legacy hash fallback alias maps deterministically
+    let legacy_parsed = parse_fabushi_avatar_spec("squircle", "#4F8EF7");
+    assert!(!legacy_parsed.style_flat);
+    assert_eq!(legacy_parsed.shape, Some(BloubShape::Squircle));
+    assert_eq!(legacy_parsed.color_hex.as_deref(), Some("#4f8ef7"));
+}
+
+#[test]
+fn test_v218_bot_avatar_modal_draft_only_cancel_and_atomic_save_e2e() {
+    run_muse_headless_subprocess("test_v218_bot_avatar_modal_draft_only_cancel_and_atomic_save_e2e");
+}
+
+fn body_v218_bot_avatar_modal_draft_only_cancel_and_atomic_save_e2e(cx: &mut App) {
+    use gpui_telegram_desktop::views::drawer::inspector_tabs::InspectorAction;
+    use openbot_contracts::avatar::BloubShape;
+
+    let mut cfg = ClientConfig::default();
+    cfg.server_url = "http://127.0.0.1:9".to_string();
+    let client = Arc::new(TelegramClient::new(cfg));
+    let _rt = client.runtime().enter();
+
+    let shell: Entity<AppShell> = cx.new(|cx| {
+        let mut s = AppShell::new_with_client(client.clone(), cx);
+        s.is_authenticated = true;
+        s
+    });
+
+    let insp_ent = shell.read(cx).inspector.clone();
+    let sidebar_ent = shell.read(cx).sidebar.clone();
+    let stage_ent = shell.read(cx).stage.clone();
+
+    let bot_dto = FabushiBotSummaryDto {
+        bot_user_id: 11,
+        owner_user_id: 42,
+        agent_id: "bot-11-bot".to_string(),
+        username: "bot_11_bot".to_string(),
+        display_name: "11".to_string(),
+        title: "Helper".to_string(),
+        description: "Original description".to_string(),
+        avatar_shape: "squircle".to_string(),
+        avatar_color: "#4F8EF7".to_string(),
+        companion_chat_id: Some(811),
+        ..Default::default()
+    };
+
+    shell.update(cx, |s, scx| {
+        s.miniapps.fabushi_bots.push(bot_dto.clone());
+        s.sidebar.update(scx, |sb, sbcx| {
+            sb.append_plush_bot_dialog(811, "11", "bot-11-bot", "squircle", "#4F8EF7");
+            sb.active_chat_id = Some(811);
+            sbcx.notify();
+        });
+        s.stage.update(scx, |st, stcx| {
+            st.set_chat(811, "11", "online", "11", 0x4F8EF7);
+            st.is_bot_chat = true;
+            st.set_active_fabushi_bot(Some(bot_dto.clone()));
+            stcx.notify();
+        });
+        s.inspector.update(scx, |insp, icx| {
+            insp.is_open = true;
+            insp.floating_card_mode = true;
+            insp.profile.is_bot = true;
+            insp.profile.is_viewer_owner = true;
+            insp.profile.bot_id = 11;
+            insp.profile.name = "11".to_string();
+            insp.set_active_fabushi_bot(Some(bot_dto.clone()));
+            icx.notify();
+        });
+    });
+
+    // 1. Open modal -> seeds fresh draft from saved state
+    insp_ent.update(cx, |insp, icx| {
+        insp.open_bot_identity_avatar_editor(icx);
+    });
+    {
+        let insp = insp_ent.read(cx);
+        assert!(insp.avatar_editor_open);
+        let draft = insp
+            .bot_avatar_editor_draft
+            .as_ref()
+            .expect("opening modal must seed bot_avatar_editor_draft");
+        assert_eq!(draft.bot_id, 11);
+        assert_eq!(draft.shape, BloubShape::Squircle);
+        assert!(!draft.style_flat);
+        assert_eq!(draft.expression, BloubExpression::Neutre);
+        assert_eq!(draft.color, "#4f8ef7");
+    }
+
+    // 2. Mutate EVERY control inside the modal WITHOUT clicking Save:
+    //    color, shape, style (Flat), expression, shuffle, reset, Auto color, and text drafts.
+    insp_ent.update(cx, |insp, icx| {
+        insp.set_bot_avatar_draft_color("#E8483F".to_string());
+        insp.set_bot_avatar_draft_shape(BloubShape::Poulpe);
+        insp.set_bot_avatar_draft_style_flat(true);
+        insp.set_bot_avatar_draft_expression(BloubExpression::Curieux);
+        insp.shuffle_bot_avatar_draft(
+            BloubShape::Meduse,
+            BloubExpression::Hilare,
+            "#22C55E".to_string(),
+        );
+        insp.reset_bot_avatar_draft();
+        insp.set_bot_avatar_draft_color(String::new());
+        insp.set_bot_avatar_draft_shape(BloubShape::Triangle);
+        insp.set_bot_avatar_draft_style_flat(true);
+        insp.set_bot_avatar_draft_expression(BloubExpression::Heureux);
+        insp.bot_draft_name = "Unsaved Rename".to_string();
+        insp.bot_draft_title = "Unsaved Title".to_string();
+        insp.bot_draft_description = "Unsaved Desc".to_string();
+        icx.notify();
+    });
+
+    // Must NOT have mutated saved bot, emitted PatchFabushiBot, or marked autosave dirty!
+    {
+        let insp = insp_ent.read(cx);
+        let saved = insp.active_fabushi_bot.as_ref().expect("saved bot");
+        assert_eq!(saved.display_name, "11");
+        assert_eq!(saved.avatar_shape, "squircle");
+        assert_eq!(saved.avatar_color, "#4F8EF7");
+        assert!(!insp.bot_avatar_style_flat);
+        assert_eq!(insp.bot_avatar_expression, BloubExpression::Neutre);
+        assert!(insp.pending_action.is_none(), "draft edits must NOT emit PatchFabushiBot");
+        assert!(!insp.bot_autosave.dirty, "modal edits must NOT mark bot_autosave dirty");
+    }
+    assert_eq!(stage_ent.read(cx).chat_title, "11");
+    assert_eq!(
+        sidebar_ent.read(cx).dialogs.iter().find(|d| d.id == 811).map(|d| d.peer_name.as_str()),
+        Some("11")
+    );
+
+    // 3. Background catalog refresh for same bot while modal is open must NOT clobber draft
+    insp_ent.update(cx, |insp, icx| {
+        insp.set_active_fabushi_bot(Some(bot_dto.clone()));
+        icx.notify();
+    });
+    {
+        let insp = insp_ent.read(cx);
+        let draft = insp.bot_avatar_editor_draft.as_ref().expect("draft preserved");
+        assert_eq!(draft.shape, BloubShape::Triangle);
+        assert!(draft.style_flat);
+        assert_eq!(draft.expression, BloubExpression::Heureux);
+        assert_eq!(draft.color, "");
+        assert_eq!(insp.bot_draft_name, "Unsaved Rename");
+    }
+
+    // 4. Close WITHOUT clicking Save -> discards ALL avatar & text edits cleanly
+    insp_ent.update(cx, |insp, icx| {
+        insp.close_bot_identity_avatar_editor();
+        icx.notify();
+    });
+    {
+        let insp = insp_ent.read(cx);
+        assert!(!insp.avatar_editor_open);
+        assert!(insp.bot_avatar_editor_draft.is_none());
+        assert!(insp.pending_action.is_none());
+        assert!(!insp.bot_autosave.dirty);
+        assert_eq!(insp.bot_draft_name, "11");
+        assert_eq!(insp.bot_draft_title, "Helper");
+        assert_eq!(insp.bot_draft_description, "Original description");
+        let saved = insp.active_fabushi_bot.as_ref().expect("saved bot");
+        assert_eq!(saved.avatar_shape, "squircle");
+        assert_eq!(saved.avatar_color, "#4F8EF7");
+    }
+
+    // 5. Reopen modal -> confirms original saved values, then edit & click Save -> single atomic PatchFabushiBot
+    insp_ent.update(cx, |insp, icx| {
+        insp.open_bot_identity_avatar_editor(icx);
+    });
+    {
+        let draft = insp_ent
+            .read(cx)
+            .bot_avatar_editor_draft
+            .clone()
+            .expect("reopened fresh draft");
+        assert_eq!(draft.shape, BloubShape::Squircle);
+        assert!(!draft.style_flat);
+        assert_eq!(draft.expression, BloubExpression::Neutre);
+        assert_eq!(draft.color, "#4f8ef7");
+    }
+
+    let emitted = insp_ent.update(cx, |insp, icx| {
+        insp.set_bot_avatar_draft_shape(BloubShape::Poulpe);
+        insp.set_bot_avatar_draft_style_flat(true);
+        insp.set_bot_avatar_draft_expression(BloubExpression::Heureux);
+        insp.set_bot_avatar_draft_color("#E8483F".to_string());
+        insp.bot_draft_name = "Nova 11".to_string();
+        insp.bot_draft_title = "Design Partner".to_string();
+        insp.bot_draft_description = "Updated bio".to_string();
+        let ok = insp.commit_bot_identity_draft();
+        assert!(ok, "valid draft must commit");
+        let act = insp.take_action();
+        insp.close_bot_identity_avatar_editor();
+        icx.notify();
+        act
+    });
+
+    match emitted {
+        Some(InspectorAction::PatchFabushiBot { bot_id, req }) => {
+            assert_eq!(bot_id, 11);
+            assert_eq!(req.display_name.as_deref(), Some("Nova 11"));
+            assert_eq!(req.title.as_deref(), Some("Design Partner"));
+            assert_eq!(req.description.as_deref(), Some("Updated bio"));
+            assert_eq!(req.avatar_shape.as_deref(), Some("bloub:poulpe.heureux"));
+            assert_eq!(req.avatar_color.as_deref(), Some("#E8483F"));
+        }
+        other => panic!("expected atomic PatchFabushiBot on Save, got {other:?}"),
+    }
+
+    let insp = insp_ent.read(cx);
+    assert!(!insp.avatar_editor_open);
+    let saved = insp.active_fabushi_bot.as_ref().expect("saved bot updated on save");
+    assert_eq!(saved.display_name, "Nova 11");
+    assert_eq!(saved.avatar_shape, "bloub:poulpe.heureux");
+    assert_eq!(saved.avatar_color, "#E8483F");
+    assert!(insp.bot_avatar_style_flat);
+    assert_eq!(insp.bot_avatar_expression, BloubExpression::Heureux);
+}
+
+#[test]
+fn test_v218_bot_avatar_legacy_server_shape_override_persistence_e2e() {
+    run_muse_headless_subprocess(
+        "test_v218_bot_avatar_legacy_server_shape_override_persistence_e2e",
+    );
+}
+
+fn body_v218_bot_avatar_legacy_server_shape_override_persistence_e2e(cx: &mut App) {
+    use gpui_telegram_client::net::hermes_client::HermesRichChatDto;
+
+    let db_dir = TempDir::new().expect("avatar override sqlite tempdir");
+    let mut cfg = ClientConfig::default();
+    cfg.server_url = "http://127.0.0.1:9".to_string();
+
+    let client1 = Arc::new(
+        TelegramClient::open_with_dir(cfg.clone(), db_dir.path()).expect("open sqlite store 1"),
+    );
+    let _rt1 = client1.runtime().enter();
+
+    let shell1: Entity<AppShell> = cx.new(|cx| {
+        let mut s = AppShell::new_with_client(client1.clone(), cx);
+        s.is_authenticated = true;
+        s
+    });
+
+    // 1. Legacy pre-v1.9.0 server accepts "#F59E0B" color, but strips "plush:poulpe" back to
+    //    hash fallback "squircle". Reconcile must keep "plush:poulpe" and persist shape override only.
+    shell1.update(cx, |s, _scx| {
+        let mut legacy_resp = FabushiBotSummaryDto {
+            bot_user_id: 11,
+            owner_user_id: 42,
+            agent_id: "bot-11-bot".to_string(),
+            username: "bot_11_bot".to_string(),
+            display_name: "11".to_string(),
+            avatar_shape: "squircle".to_string(),
+            avatar_color: "#F59E0B".to_string(),
+            companion_chat_id: Some(811),
+            ..Default::default()
+        };
+        s.reconcile_bot_avatar_after_save(
+            &mut legacy_resp,
+            Some("plush:poulpe"),
+            Some("#F59E0B"),
+        );
+        assert_eq!(legacy_resp.avatar_shape, "plush:poulpe");
+        assert_eq!(legacy_resp.avatar_color, "#F59E0B");
+
+        let ovs = s.load_bot_avatar_overrides();
+        let ov = ovs.get(&11).expect("override persisted for bot 11");
+        assert_eq!(ov.avatar_shape.as_deref(), Some("plush:poulpe"));
+        assert_eq!(ov.server_shape_at_save.as_deref(), Some("squircle"));
+        assert_eq!(ov.avatar_color, None, "accepted color must not create redundant override");
+
+        // 2. Subsequent catalog refresh returning legacy "squircle" keeps "plush:poulpe"
+        let mut catalog_bots = vec![FabushiBotSummaryDto {
+            bot_user_id: 11,
+            avatar_shape: "squircle".to_string(),
+            avatar_color: "#F59E0B".to_string(),
+            ..Default::default()
+        }];
+        s.apply_bot_avatar_overrides_to_fabushi_bots(&mut catalog_bots);
+        assert_eq!(catalog_bots[0].avatar_shape, "plush:poulpe");
+        assert_eq!(catalog_bots[0].avatar_color, "#F59E0B");
+
+        // 3. Subsequent fetch_dialogs returning legacy "squircle" keeps "plush:poulpe"
+        let mut rich_chats = vec![HermesRichChatDto {
+            chat_id: 811,
+            title: "11".to_string(),
+            is_bot: true,
+            peer_user_id: Some(11),
+            peer_avatar_shape: Some("squircle".to_string()),
+            peer_avatar_color: Some("#F59E0B".to_string()),
+            ..Default::default()
+        }];
+        s.apply_bot_avatar_overrides_to_rich_chats(&mut rich_chats);
+        assert_eq!(rich_chats[0].peer_avatar_shape.as_deref(), Some("plush:poulpe"));
+
+        // 4. Unrelated PATCH (e.g. preferred_model, requested_shape=None) keeps "plush:poulpe"
+        let mut non_avatar_resp = FabushiBotSummaryDto {
+            bot_user_id: 11,
+            avatar_shape: "squircle".to_string(),
+            avatar_color: "#F59E0B".to_string(),
+            preferred_model: "gpt-4o".to_string(),
+            ..Default::default()
+        };
+        s.reconcile_bot_avatar_after_save(&mut non_avatar_resp, None, None);
+        assert_eq!(non_avatar_resp.avatar_shape, "plush:poulpe");
+
+        // 5. Explicit Auto ("") color reset ignored by legacy server -> override preserves ""
+        let mut auto_resp = FabushiBotSummaryDto {
+            bot_user_id: 11,
+            avatar_shape: "squircle".to_string(),
+            avatar_color: "#F59E0B".to_string(),
+            ..Default::default()
+        };
+        s.reconcile_bot_avatar_after_save(&mut auto_resp, Some("plush:poulpe"), Some(""));
+        assert_eq!(auto_resp.avatar_shape, "plush:poulpe");
+        assert_eq!(auto_resp.avatar_color, "");
+    });
+
+    // 6. Simulate full desktop app restart reopening the exact same SQLite directory
+    drop(_rt1);
+    let client2 = Arc::new(
+        TelegramClient::open_with_dir(cfg, db_dir.path()).expect("reopen sqlite store 2"),
+    );
+    let _rt2 = client2.runtime().enter();
+    let shell2: Entity<AppShell> = cx.new(|cx| {
+        let mut s = AppShell::new_with_client(client2.clone(), cx);
+        s.is_authenticated = true;
+        s
+    });
+
+    shell2.update(cx, |s, _scx| {
+        let mut catalog_after_restart = vec![FabushiBotSummaryDto {
+            bot_user_id: 11,
+            avatar_shape: "squircle".to_string(),
+            avatar_color: "#F59E0B".to_string(),
+            ..Default::default()
+        }];
+        s.apply_bot_avatar_overrides_to_fabushi_bots(&mut catalog_after_restart);
+        assert_eq!(
+            catalog_after_restart[0].avatar_shape, "plush:poulpe",
+            "shape override must survive full app restart via SQLite"
+        );
+        assert_eq!(
+            catalog_after_restart[0].avatar_color, "",
+            "Auto color override must survive full app restart via SQLite"
+        );
+
+        // 7. Remote edit from another device on an upgraded backend wins over stale local override
+        let mut remote_modern = vec![FabushiBotSummaryDto {
+            bot_user_id: 11,
+            avatar_shape: "bloub:meduse".to_string(),
+            avatar_color: "#3B82F6".to_string(),
+            ..Default::default()
+        }];
+        s.apply_bot_avatar_overrides_to_fabushi_bots(&mut remote_modern);
+        assert_eq!(remote_modern[0].avatar_shape, "bloub:meduse");
+        assert_eq!(remote_modern[0].avatar_color, "#3B82F6");
+
+        // 8. Upgraded backend accepting exact requested shape & color clears SQLite override cleanly
+        let mut modern_resp = FabushiBotSummaryDto {
+            bot_user_id: 11,
+            avatar_shape: "bloub:triangle.curieux".to_string(),
+            avatar_color: String::new(),
+            ..Default::default()
+        };
+        s.reconcile_bot_avatar_after_save(
+            &mut modern_resp,
+            Some("bloub:triangle.curieux"),
+            Some(""),
+        );
+        assert_eq!(modern_resp.avatar_shape, "bloub:triangle.curieux");
+        assert_eq!(modern_resp.avatar_color, "");
+        assert!(
+            s.load_bot_avatar_overrides().is_empty(),
+            "overrides must be removed once backend persists exact requested shape & color"
+        );
+    });
+}
+

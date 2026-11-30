@@ -9,8 +9,11 @@ use gpui::*;
 use gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto;
 use openbot_contracts::avatar::{AgentStepActivity, AvatarHue, AvatarMood, BloubShape};
 
+pub use crate::components::avatar::{
+    format_fabushi_avatar_shape_spec, parse_fabushi_avatar_spec, ParsedFabushiAvatarSpec,
+};
 use crate::components::avatar::{
-    legacy_shape_to_bloub_shape, parse_fabushi_hex_color, render_plush_bot_avatar,
+    parse_fabushi_hex_color, render_plush_bot_avatar,
 };
 use crate::theme::openbot_palette::file_reference_tone;
 use crate::theme::TdesktopThemePalette;
@@ -637,42 +640,8 @@ pub fn normalize_fabushi_plush_spec(
     raw_shape: &str,
     raw_color: &str,
 ) -> (Option<BloubShape>, Option<AvatarHue>, Option<String>) {
-    let lower_shape = raw_shape.trim().to_ascii_lowercase();
-    let stripped = lower_shape
-        .strip_prefix("plush:")
-        .or_else(|| lower_shape.strip_prefix("bloub:"))
-        .unwrap_or(lower_shape.as_str());
-    let shape = BloubShape::parse(stripped)
-        .or_else(|| legacy_shape_to_bloub_shape(stripped));
-
-    let trimmed_color = raw_color.trim();
-    let mut hue = None;
-    let mut color_hex = None;
-    if !trimmed_color.is_empty() {
-        if let Some(rgb_u32) = parse_fabushi_hex_color(trimmed_color) {
-            let formatted = format!("#{:06x}", rgb_u32 & 0xFF_FFFF);
-            if openbot_contracts::avatar::is_avatar_color(&formatted) {
-                color_hex = Some(formatted);
-            }
-        }
-        if color_hex.is_none() {
-            let lower = trimmed_color.to_ascii_lowercase();
-            hue = match lower.as_str() {
-                "red" | "coral" | "crimson" => Some(AvatarHue::Red),
-                "orange" | "amber" | "peach" => Some(AvatarHue::Orange),
-                "yellow" | "gold" => Some(AvatarHue::Yellow),
-                "lime" => Some(AvatarHue::Lime),
-                "green" | "emerald" | "mint" => Some(AvatarHue::Green),
-                "cyan" | "teal" | "aqua" => Some(AvatarHue::Cyan),
-                "blue" | "sky" | "azure" => Some(AvatarHue::Blue),
-                "indigo" => Some(AvatarHue::Indigo),
-                "violet" | "purple" | "lavender" => Some(AvatarHue::Violet),
-                "magenta" | "pink" | "rose" => Some(AvatarHue::Magenta),
-                _ => None,
-            };
-        }
-    }
-    (shape, hue, color_hex)
+    let parsed = parse_fabushi_avatar_spec(raw_shape, raw_color);
+    (parsed.shape, parsed.hue, parsed.color_hex)
 }
 
 /// Renders a live interactive Fabushi/OpenBot assistant avatar (`PlushBot`, named plush character,
@@ -693,7 +662,7 @@ pub fn render_fabushi_plush_avatar_interactive(
     dark_scheme: bool,
 ) -> Div {
     use crate::components::avatar::{
-        render_openbot_bot_plush_or_flat_interactive, render_plush_bot_avatar_interactive,
+        render_plush_bot_avatar_interactive, render_plush_bot_avatar_interactive_with_expression,
     };
     use crate::components::bloub_avatar::PlushCharacterId;
 
@@ -705,14 +674,30 @@ pub fn render_fabushi_plush_avatar_interactive(
         };
         let raw_shape = f.avatar_shape.trim();
         let lower_shape = raw_shape.to_ascii_lowercase();
-        if lower_shape == "bloub" || lower_shape.starts_with("bloub:") {
-            let (_, _, hex) = normalize_fabushi_plush_spec(&f.avatar_shape, &f.avatar_color);
-            return render_openbot_bot_plush_or_flat_interactive(
+        let parsed = parse_fabushi_avatar_spec(&f.avatar_shape, &f.avatar_color);
+        if parsed.style_flat {
+            let flat_seed = if openbot_contracts::avatar::avatar_style_for_seed(seed)
+                == openbot_contracts::avatar::AvatarStyle::Flat
+            {
+                seed.to_string()
+            } else {
+                format!("{seed}:flat:0")
+            };
+            let auto_hex = if parsed.color_hex.is_none() && parsed.hue.is_none() {
+                Some(openbot_contracts::avatar::bloub_avatar_profile(seed, None, None).color)
+            } else {
+                None
+            };
+            return render_plush_bot_avatar_interactive_with_expression(
                 instance_key,
                 hover_group_key,
-                raw_shape,
-                hex,
-                seed,
+                &flat_seed,
+                parsed.shape,
+                None,
+                parsed.expression,
+                parsed.hue,
+                parsed.color_hex.as_deref().or(auto_hex.as_deref()),
+                size_px,
                 mood,
                 activity,
                 working_faces,
@@ -720,7 +705,6 @@ pub fn render_fabushi_plush_avatar_interactive(
                 follow_pointer,
                 None,
                 dark_scheme,
-                size_px,
             );
         }
         let stripped = lower_shape
@@ -745,15 +729,15 @@ pub fn render_fabushi_plush_avatar_interactive(
                 dark_scheme,
             );
         }
-        let (shape, hue, color) = normalize_fabushi_plush_spec(&f.avatar_shape, &f.avatar_color);
-        render_plush_bot_avatar_interactive(
+        render_plush_bot_avatar_interactive_with_expression(
             instance_key,
             hover_group_key,
             seed,
-            shape,
+            parsed.shape,
             None,
-            hue,
-            color.as_deref(),
+            parsed.expression,
+            parsed.hue,
+            parsed.color_hex.as_deref(),
             size_px,
             mood,
             activity,

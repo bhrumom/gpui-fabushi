@@ -557,6 +557,84 @@ async fn patch_fabushi_bot_and_provider_sync_propagation() {
 }
 
 #[tokio::test]
+async fn patch_fabushi_bot_openbot_shapes_and_auto_color_reset() {
+    let (_dir, _state, router) = boot_temp_server("fabushi_e2e_openbot_avatar_patch");
+    let (_uid, token) = register_user(&router, "fabushi_avatar_owner").await;
+
+    let (st_c, val_c) = http_json(
+        &router,
+        "POST",
+        "/api/v1/fabushi-bots",
+        Some(&token),
+        Some(json!({
+            "display_name": "Avatar Agent",
+            "username": "avatar_test_bot",
+            "avatar_shape": "squircle",
+            "avatar_color": "#E8483F"
+        })),
+    )
+    .await;
+    assert_eq!(st_c, StatusCode::CREATED);
+    let bot_id = val_c["bot"]["bot_user_id"].as_i64().expect("bot_user_id");
+
+    // 1. Patch to plush shape + custom hex color -> persists verbatim
+    let patch_plush = PatchFabushiBotRequest {
+        avatar_shape: Some("plush:poulpe".to_string()),
+        avatar_color: Some("#8B5CF6".to_string()),
+        ..Default::default()
+    };
+    let (st_p1, val_p1) = http_json(
+        &router,
+        "PATCH",
+        &format!("/api/v1/fabushi-bots/{bot_id}"),
+        Some(&token),
+        Some(serde_json::to_value(&patch_plush).unwrap()),
+    )
+    .await;
+    assert_eq!(st_p1, StatusCode::OK, "PATCH plush failed: {val_p1}");
+    let p1: FabushiBotSummaryDto = serde_json::from_value(val_p1).expect("patched plush");
+    assert_eq!(p1.avatar_shape, "plush:poulpe");
+    assert_eq!(p1.avatar_color, "#8B5CF6");
+
+    // 2. Patch to flat bloub shape with expression + explicit empty color ("") to reset to Auto
+    let patch_flat_auto = PatchFabushiBotRequest {
+        avatar_shape: Some("bloub:triangle.heureux".to_string()),
+        avatar_color: Some(String::new()),
+        ..Default::default()
+    };
+    let (st_p2, val_p2) = http_json(
+        &router,
+        "PATCH",
+        &format!("/api/v1/fabushi-bots/{bot_id}"),
+        Some(&token),
+        Some(serde_json::to_value(&patch_flat_auto).unwrap()),
+    )
+    .await;
+    assert_eq!(st_p2, StatusCode::OK, "PATCH flat+auto failed: {val_p2}");
+    let p2: FabushiBotSummaryDto = serde_json::from_value(val_p2).expect("patched flat+auto");
+    assert_eq!(p2.avatar_shape, "bloub:triangle.heureux");
+    assert_ne!(
+        p2.avatar_color.to_ascii_uppercase(),
+        "#8B5CF6",
+        "explicit empty avatar_color must reset away from previous custom color"
+    );
+
+    // 3. Re-fetch via GET confirms durable SQLite persistence
+    let (st_g, val_g) = http_json(
+        &router,
+        "GET",
+        &format!("/api/v1/fabushi-bots/{bot_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st_g, StatusCode::OK);
+    let fetched: FabushiBotSummaryDto = serde_json::from_value(val_g).expect("get summary");
+    assert_eq!(fetched.avatar_shape, "bloub:triangle.heureux");
+    assert_eq!(fetched.avatar_color, p2.avatar_color);
+}
+
+#[tokio::test]
 async fn multi_bot_shared_room_mention_and_all_routing() {
     let (_dir, _state, router) = boot_temp_server("fabushi_e2e_multi_bot_room");
     let (_uid, token) = register_user(&router, "fabushi_room_owner").await;

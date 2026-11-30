@@ -4147,16 +4147,16 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use crate::components::bloub_avatar::{render_agent_avatar, AgentAvatarProps};
+        use crate::components::avatar::parse_fabushi_avatar_spec;
         use crate::theme::openbot_palette::parse_css_color_to_rgba;
         use crate::views::computer_workbench::render_ime_text_preview;
         use crate::views::drawer::inspector_tabs::{InspectorAction, OpenBotInspectorTextField};
         use crate::views::stage::openbot_stage_chrome::{
-            normalize_fabushi_plush_spec, openbot_stage_icon, OpenBotStageIcon,
+            openbot_stage_icon, OpenBotStageIcon,
         };
-        use gpui_telegram_proto::miniapp_contracts::PatchFabushiBotRequest;
         use openbot_contracts::avatar::{
-            avatar_seed_for_face, is_avatar_color_choice, AvatarColorChoice, AvatarMood,
-            AvatarStyle, BloubExpression, BloubShape, AVATAR_COLOR_CHOICES,
+            avatar_seed_for_face, bloub_avatar_profile, is_avatar_color_choice, AvatarColorChoice,
+            AvatarMood, AvatarStyle, BloubExpression, BloubShape, AVATAR_COLOR_CHOICES,
         };
 
         let pal = self.theme_state.palette;
@@ -4166,18 +4166,20 @@ impl AppShell {
 
         let (
             fab_opt,
+            draft_opt,
             name_val,
             title_val,
             desc_val,
             preedit,
             text_focus,
-            is_flat,
-            cur_expr,
-            custom_photo,
             save_error,
         ) = {
             let insp = self.inspector.read(cx);
             let fab = insp.active_fabushi_bot.clone();
+            let draft = insp
+                .bot_avatar_editor_draft
+                .clone()
+                .or_else(|| insp.resolve_saved_bot_avatar_draft());
             let name = if insp.bot_draft_name.is_empty()
                 && insp.openbot_text_focus != Some(OpenBotInspectorTextField::BotName)
             {
@@ -4195,16 +4197,12 @@ impl AppShell {
             };
             (
                 fab,
+                draft,
                 name,
                 title,
                 desc,
                 insp.openbot_input_preedit(cx),
                 insp.openbot_text_focus,
-                insp.bot_avatar_style_flat,
-                insp.bot_avatar_expression,
-                insp.bot_avatar_custom_photo
-                    .clone()
-                    .or_else(|| insp.profile.avatar_path.clone()),
                 insp.bot_autosave.save_error.clone(),
             )
         };
@@ -4212,11 +4210,18 @@ impl AppShell {
         let Some(fab) = fab_opt else {
             return div().into_any_element();
         };
+        let Some(draft) = draft_opt else {
+            return div().into_any_element();
+        };
 
         let target_bot_id = fab.bot_user_id.max(0) as u64;
-        let (cur_shape_opt, cur_hue, cur_color_hex) =
-            normalize_fabushi_plush_spec(&fab.avatar_shape, &fab.avatar_color);
-        let cur_shape = cur_shape_opt.unwrap_or(BloubShape::Cercle);
+        let parsed_color = parse_fabushi_avatar_spec("", &draft.color);
+        let cur_hue = parsed_color.hue;
+        let cur_color_hex = parsed_color.color_hex;
+        let cur_shape = draft.shape;
+        let is_flat = draft.style_flat;
+        let cur_expr = draft.expression;
+        let custom_photo = draft.custom_photo.clone();
         let cur_style = if is_flat {
             AvatarStyle::Flat
         } else {
@@ -4227,6 +4232,7 @@ impl AppShell {
         } else {
             fab.agent_id.clone()
         };
+        let auto_preview_color = bloub_avatar_profile(&seed_base, None, None).color;
 
         let modal_bg: Rgba = if is_dark { rgb(0x19191B).into() } else { rgb(0xFFFFFF).into() };
         let tile_bg: Rgba = if is_dark { rgb(0x232326).into() } else { rgb(0xF3F3F6).into() };
@@ -4250,7 +4256,9 @@ impl AppShell {
             props.shape_override = Some(shape);
             props.expression_override = Some(expr);
             props.hue = cur_hue;
-            props.color = cur_color_hex.clone();
+            props.color = cur_color_hex
+                .clone()
+                .or_else(|| cur_hue.is_none().then(|| auto_preview_color.clone()));
             props.dark_scheme = is_dark;
             render_agent_avatar(&props, None, 0.0)
         };
@@ -4434,7 +4442,7 @@ impl AppShell {
                     )),
             );
 
-        // Style tabs + Reset + Shuffle toolbar
+        // Style tabs + Reset + Shuffle toolbar (strictly draft-only until Save)
         let agent_reset = seed_base.clone();
         let agent_shuffle = seed_base.clone();
         let has_custom_photo = custom_photo.is_some();
@@ -4478,7 +4486,7 @@ impl AppShell {
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.inspector.update(cx, |insp, icx| {
-                                        insp.bot_avatar_style_flat = false;
+                                        insp.set_bot_avatar_draft_style_flat(false);
                                         icx.notify();
                                     });
                                     cx.notify();
@@ -4510,7 +4518,7 @@ impl AppShell {
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.inspector.update(cx, |insp, icx| {
-                                        insp.bot_avatar_style_flat = true;
+                                        insp.set_bot_avatar_draft_style_flat(true);
                                         icx.notify();
                                     });
                                     cx.notify();
@@ -4541,8 +4549,7 @@ impl AppShell {
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.inspector.update(cx, |insp, icx| {
-                                            insp.bot_avatar_custom_photo = None;
-                                            insp.profile.avatar_path = None;
+                                            insp.remove_bot_avatar_draft_custom_photo();
                                             icx.notify();
                                         });
                                         cx.notify();
@@ -4572,28 +4579,10 @@ impl AppShell {
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     trigger_grok_avatar_bounce(&agent_reset);
-                                    let req = PatchFabushiBotRequest {
-                                        avatar_shape: Some("plush:cercle".to_string()),
-                                        avatar_color: Some(String::new()),
-                                        ..Default::default()
-                                    };
                                     this.inspector.update(cx, |insp, icx| {
-                                        insp.bot_avatar_style_flat = false;
-                                        insp.bot_avatar_expression = BloubExpression::Neutre;
-                                        insp.bot_avatar_custom_photo = None;
-                                        if let Some(ref mut f) = insp.active_fabushi_bot {
-                                            f.avatar_shape = "plush:cercle".to_string();
-                                            f.avatar_color.clear();
-                                        }
+                                        insp.reset_bot_avatar_draft();
                                         icx.notify();
                                     });
-                                    this.handle_inspector_action(
-                                        InspectorAction::PatchFabushiBot {
-                                            bot_id: target_bot_id,
-                                            req,
-                                        },
-                                        cx,
-                                    );
                                     cx.notify();
                                 }),
                             )
@@ -4642,31 +4631,14 @@ impl AppShell {
                                             color.to_string()
                                         }
                                     };
-                                    let shape_spec = format!(
-                                        "{}:{}",
-                                        if is_flat { "bloub" } else { "plush" },
-                                        next_shape.as_str()
-                                    );
                                     this.inspector.update(cx, |insp, icx| {
-                                        insp.bot_avatar_expression = next_expr;
-                                        insp.bot_avatar_custom_photo = None;
-                                        if let Some(ref mut f) = insp.active_fabushi_bot {
-                                            f.avatar_shape = shape_spec.clone();
-                                            f.avatar_color = color_val.clone();
-                                        }
+                                        insp.shuffle_bot_avatar_draft(
+                                            next_shape,
+                                            next_expr,
+                                            color_val,
+                                        );
                                         icx.notify();
                                     });
-                                    this.handle_inspector_action(
-                                        InspectorAction::PatchFabushiBot {
-                                            bot_id: target_bot_id,
-                                            req: PatchFabushiBotRequest {
-                                                avatar_shape: Some(shape_spec),
-                                                avatar_color: Some(color_val),
-                                                ..Default::default()
-                                            },
-                                        },
-                                        cx,
-                                    );
                                     cx.notify();
                                 }),
                             )
@@ -4743,26 +4715,10 @@ impl AppShell {
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             trigger_grok_avatar_bounce(&agent_bounce);
-                            let flat = this.inspector.read(cx).bot_avatar_style_flat;
-                            let prefix = if flat { "bloub" } else { "plush" };
-                            let shape_spec = format!("{prefix}:{}", shape.as_str());
                             this.inspector.update(cx, |insp, icx| {
-                                insp.bot_avatar_custom_photo = None;
-                                if let Some(ref mut f) = insp.active_fabushi_bot {
-                                    f.avatar_shape = shape_spec.clone();
-                                }
+                                insp.set_bot_avatar_draft_shape(shape);
                                 icx.notify();
                             });
-                            this.handle_inspector_action(
-                                InspectorAction::PatchFabushiBot {
-                                    bot_id: target_bot_id,
-                                    req: PatchFabushiBotRequest {
-                                        avatar_shape: Some(shape_spec),
-                                        ..Default::default()
-                                    },
-                                },
-                                cx,
-                            );
                             cx.notify();
                         }),
                     )
@@ -4811,7 +4767,7 @@ impl AppShell {
             shape_grid = shape_grid.child(row);
         }
 
-        // Compact Eyes / Expressions grid (2 rows x 8 columns)
+        // Compact Eyes / Expressions grid (2 rows x 8 columns; draft-only until Save)
         let mut eyes_grid = div().w_full().flex().flex_col().gap(px(4.0));
         for (row_idx, chunk) in BloubExpression::ALL.chunks(8).enumerate() {
             let mut row = div().w_full().flex().items_center().gap(px(4.0));
@@ -4837,7 +4793,7 @@ impl AppShell {
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.inspector.update(cx, |insp, icx| {
-                                    insp.bot_avatar_expression = expr;
+                                    insp.set_bot_avatar_draft_expression(expr);
                                     icx.notify();
                                 });
                                 cx.notify();
@@ -4849,7 +4805,7 @@ impl AppShell {
             eyes_grid = eyes_grid.child(row);
         }
 
-        // 9x2 Color Swatch Grid (Auto 'A' + 17 OpenBot palette colors)
+        // 9x2 Color Swatch Grid (Auto 'A' + 17 OpenBot palette colors; draft-only until Save)
         let auto_selected = cur_hue.is_none() && cur_color_hex.is_none();
         let mut color_cells: Vec<AnyElement> = Vec::with_capacity(18);
         color_cells.push(
@@ -4868,21 +4824,9 @@ impl AppShell {
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.inspector.update(cx, |insp, icx| {
-                            if let Some(ref mut f) = insp.active_fabushi_bot {
-                                f.avatar_color.clear();
-                            }
+                            insp.set_bot_avatar_draft_color(String::new());
                             icx.notify();
                         });
-                        this.handle_inspector_action(
-                            InspectorAction::PatchFabushiBot {
-                                bot_id: target_bot_id,
-                                req: PatchFabushiBotRequest {
-                                    avatar_color: Some(String::new()),
-                                    ..Default::default()
-                                },
-                            },
-                            cx,
-                        );
                         cx.notify();
                     }),
                 )
@@ -4932,21 +4876,9 @@ impl AppShell {
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.inspector.update(cx, |insp, icx| {
-                                if let Some(ref mut f) = insp.active_fabushi_bot {
-                                    f.avatar_color = patch_val.clone();
-                                }
+                                insp.set_bot_avatar_draft_color(patch_val.clone());
                                 icx.notify();
                             });
-                            this.handle_inspector_action(
-                                InspectorAction::PatchFabushiBot {
-                                    bot_id: target_bot_id,
-                                    req: PatchFabushiBotRequest {
-                                        avatar_color: Some(patch_val.clone()),
-                                        ..Default::default()
-                                    },
-                                },
-                                cx,
-                            );
                             cx.notify();
                         }),
                     )

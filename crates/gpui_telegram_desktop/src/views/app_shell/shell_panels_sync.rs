@@ -804,6 +804,254 @@ impl AppShell {
         cx.notify();
     }
 
+    /// Compares two avatar color strings semantically (case-insensitive hex / empty Auto / named hue).
+    pub(crate) fn avatar_colors_equivalent(a: &str, b: &str) -> bool {
+        let ta = a.trim();
+        let tb = b.trim();
+        if ta.is_empty() && tb.is_empty() {
+            return true;
+        }
+        if ta.is_empty() || tb.is_empty() {
+            return false;
+        }
+        if ta.eq_ignore_ascii_case(tb) {
+            return true;
+        }
+        match (
+            crate::components::avatar::parse_fabushi_hex_color(ta),
+            crate::components::avatar::parse_fabushi_hex_color(tb),
+        ) {
+            (Some(ra), Some(rb)) => (ra & 0x00FF_FFFF) == (rb & 0x00FF_FFFF),
+            _ => false,
+        }
+    }
+
+    /// Compares two avatar shape specs case-insensitively after trimming.
+    pub(crate) fn avatar_shapes_equivalent(a: &str, b: &str) -> bool {
+        a.trim().eq_ignore_ascii_case(b.trim())
+    }
+
+    /// Loads persisted per-bot local OpenBot avatar overrides from SQLite `local_store`.
+    pub fn load_bot_avatar_overrides(
+        &self,
+    ) -> std::collections::HashMap<u64, crate::views::app_shell::shell_state::BotAvatarLocalOverride> {
+        let Some(raw) = self
+            .client
+            .local_store
+            .get_cache_meta(crate::views::app_shell::shell_state::BOT_AVATAR_OVERRIDES_META_KEY)
+        else {
+            return std::collections::HashMap::new();
+        };
+        let Ok(by_str) = serde_json::from_str::<
+            std::collections::HashMap<
+                String,
+                crate::views::app_shell::shell_state::BotAvatarLocalOverride,
+            >,
+        >(&raw) else {
+            return std::collections::HashMap::new();
+        };
+        by_str
+            .into_iter()
+            .filter_map(|(k, v)| k.parse::<u64>().ok().filter(|&id| id > 0).map(|id| (id, v)))
+            .collect()
+    }
+
+    /// Persists per-bot local OpenBot avatar overrides into SQLite `local_store`.
+    pub fn save_bot_avatar_overrides(
+        &self,
+        map: &std::collections::HashMap<
+            u64,
+            crate::views::app_shell::shell_state::BotAvatarLocalOverride,
+        >,
+    ) {
+        let mut by_str: std::collections::BTreeMap<
+            String,
+            &crate::views::app_shell::shell_state::BotAvatarLocalOverride,
+        > = std::collections::BTreeMap::new();
+        for (&bot_id, ov) in map {
+            if bot_id > 0 && (ov.avatar_shape.is_some() || ov.avatar_color.is_some()) {
+                by_str.insert(bot_id.to_string(), ov);
+            }
+        }
+        if by_str.is_empty() {
+            self.client.local_store.delete_cache_meta(
+                crate::views::app_shell::shell_state::BOT_AVATAR_OVERRIDES_META_KEY,
+            );
+            return;
+        }
+        if let Ok(json) = serde_json::to_string(&by_str) {
+            self.client.local_store.set_cache_meta(
+                crate::views::app_shell::shell_state::BOT_AVATAR_OVERRIDES_META_KEY,
+                &json,
+            );
+        }
+    }
+
+    fn apply_override_fields_to_pair(
+        shape: &mut String,
+        color: &mut String,
+        ov: &crate::views::app_shell::shell_state::BotAvatarLocalOverride,
+    ) {
+        if let Some(ref ov_shape) = ov.avatar_shape {
+            let srv = shape.trim();
+            let srv_lower = srv.to_ascii_lowercase();
+            let matches_saved_server = ov
+                .server_shape_at_save
+                .as_deref()
+                .is_some_and(|saved| saved.trim().eq_ignore_ascii_case(srv));
+            let is_newer_openbot_shape =
+                gpui_telegram_proto::miniapp_contracts::is_valid_openbot_avatar_shape(&srv_lower)
+                    && !matches_saved_server;
+            if srv.is_empty() || matches_saved_server || !is_newer_openbot_shape {
+                *shape = ov_shape.clone();
+            }
+        }
+        if let Some(ref ov_color) = ov.avatar_color {
+            let srv = color.trim();
+            let matches_saved_server = ov
+                .server_color_at_save
+                .as_deref()
+                .is_some_and(|saved| Self::avatar_colors_equivalent(saved, srv));
+            if srv.is_empty() || matches_saved_server {
+                *color = ov_color.clone();
+            }
+        }
+    }
+
+    /// Reconciles a saved/created `FabushiBotSummaryDto` returned by the server against the
+    /// requested OpenBot avatar shape and color. When an older backend strips `plush:*`/`bloub:*`
+    /// back to a legacy hash shape or ignores explicit Auto (`""`) color resets, persists a
+    /// local compatibility override so the user's saved appearance never jumps back across
+    /// responses, refreshes, or app restarts.
+    pub fn reconcile_bot_avatar_after_save(
+        &self,
+        bot: &mut gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto,
+        requested_shape: Option<&str>,
+        requested_color: Option<&str>,
+    ) {
+        let bot_id = bot.bot_user_id.max(0) as u64;
+        if bot_id == 0 {
+            return;
+        }
+        let mut overrides = self.load_bot_avatar_overrides();
+        let mut entry = overrides.get(&bot_id).cloned().unwrap_or_default();
+
+        if let Some(req_shape) = requested_shape.map(str::trim).filter(|s| !s.is_empty()) {
+            if Self::avatar_shapes_equivalent(req_shape, &bot.avatar_shape) {
+                entry.avatar_shape = None;
+                entry.server_shape_at_save = None;
+            } else {
+                entry.avatar_shape = Some(req_shape.to_string());
+                entry.server_shape_at_save = Some(bot.avatar_shape.trim().to_string());
+                bot.avatar_shape = req_shape.to_string();
+            }
+        } else if entry.avatar_shape.is_some() {
+            let mut dummy_col = String::new();
+            let shape_only = crate::views::app_shell::shell_state::BotAvatarLocalOverride {
+                avatar_shape: entry.avatar_shape.clone(),
+                avatar_color: None,
+                server_shape_at_save: entry.server_shape_at_save.clone(),
+                server_color_at_save: None,
+            };
+            Self::apply_override_fields_to_pair(&mut bot.avatar_shape, &mut dummy_col, &shape_only);
+        }
+
+        if let Some(req_color_raw) = requested_color {
+            let req_color = req_color_raw.trim();
+            if Self::avatar_colors_equivalent(req_color, &bot.avatar_color) {
+                entry.avatar_color = None;
+                entry.server_color_at_save = None;
+            } else {
+                entry.avatar_color = Some(req_color.to_string());
+                entry.server_color_at_save = Some(bot.avatar_color.trim().to_string());
+                bot.avatar_color = req_color.to_string();
+            }
+        } else if entry.avatar_color.is_some() {
+            let mut dummy_shape = String::new();
+            let color_only = crate::views::app_shell::shell_state::BotAvatarLocalOverride {
+                avatar_shape: None,
+                avatar_color: entry.avatar_color.clone(),
+                server_shape_at_save: None,
+                server_color_at_save: entry.server_color_at_save.clone(),
+            };
+            Self::apply_override_fields_to_pair(&mut dummy_shape, &mut bot.avatar_color, &color_only);
+        }
+
+        if entry.avatar_shape.is_none() && entry.avatar_color.is_none() {
+            overrides.remove(&bot_id);
+        } else {
+            overrides.insert(bot_id, entry);
+        }
+        self.save_bot_avatar_overrides(&overrides);
+    }
+
+    /// Applies persisted and in-flight bot avatar overrides onto incoming `FabushiBotSummaryDto` rows.
+    pub fn apply_bot_avatar_overrides_to_fabushi_bots(
+        &self,
+        bots: &mut [gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto],
+    ) {
+        let overrides = self.load_bot_avatar_overrides();
+        if overrides.is_empty() && self.miniapps.in_flight_bot_avatar_patches.is_empty() {
+            return;
+        }
+        for bot in bots {
+            let bid = bot.bot_user_id.max(0) as u64;
+            if bid == 0 {
+                continue;
+            }
+            if let Some(ov) = overrides.get(&bid) {
+                Self::apply_override_fields_to_pair(&mut bot.avatar_shape, &mut bot.avatar_color, ov);
+            }
+            if let Some(inflight) = self.miniapps.in_flight_bot_avatar_patches.get(&bid) {
+                if let Some(ref sh) = inflight.avatar_shape {
+                    bot.avatar_shape = sh.clone();
+                }
+                if let Some(ref col) = inflight.avatar_color {
+                    bot.avatar_color = col.clone();
+                }
+            }
+        }
+    }
+
+    /// Applies persisted and in-flight bot avatar overrides onto incoming `HermesRichChatDto` rows.
+    pub fn apply_bot_avatar_overrides_to_rich_chats(
+        &self,
+        rich_chats: &mut [gpui_telegram_client::net::hermes_client::HermesRichChatDto],
+    ) {
+        let overrides = self.load_bot_avatar_overrides();
+        if overrides.is_empty() && self.miniapps.in_flight_bot_avatar_patches.is_empty() {
+            return;
+        }
+        for rc in rich_chats {
+            if !rc.is_bot {
+                continue;
+            }
+            let Some(bid) = rc.peer_user_id.filter(|&p| p > 0) else {
+                continue;
+            };
+            let ov_opt = overrides.get(&bid);
+            let inflight_opt = self.miniapps.in_flight_bot_avatar_patches.get(&bid);
+            if ov_opt.is_none() && inflight_opt.is_none() {
+                continue;
+            }
+            let mut sh = rc.peer_avatar_shape.clone().unwrap_or_default();
+            let mut col = rc.peer_avatar_color.clone().unwrap_or_default();
+            if let Some(ov) = ov_opt {
+                Self::apply_override_fields_to_pair(&mut sh, &mut col, ov);
+            }
+            if let Some(inflight) = inflight_opt {
+                if let Some(ref ish) = inflight.avatar_shape {
+                    sh = ish.clone();
+                }
+                if let Some(ref icol) = inflight.avatar_color {
+                    col = icol.clone();
+                }
+            }
+            rc.peer_avatar_shape = Some(sh);
+            rc.peer_avatar_color = Some(col);
+        }
+    }
+
     /// Propagates a bot's updated display name, title, description, and avatar visuals
     /// immediately to cached `rich_chats_by_id`, `ChatSidebar` dialog rows, active `ConversationStage`,
     /// and `ContextInspector` so closing the profile card animates with the newly saved avatar/name.
@@ -838,12 +1086,18 @@ impl AppShell {
                 }
             }
         }
-        if !display_name.is_empty() {
-            for &cid in &affected_cids {
-                if let Some(rc) = self.session_sync.rich_chats_by_id.get_mut(&cid) {
+        for &cid in &affected_cids {
+            if let Some(rc) = self.session_sync.rich_chats_by_id.get_mut(&cid) {
+                if !display_name.is_empty() {
                     rc.title = display_name.to_string();
                 }
+                rc.peer_avatar_shape = Some(bot.avatar_shape.clone());
+                rc.peer_avatar_color = Some(bot.avatar_color.clone());
+                self.client.local_store.upsert_cached_rich_chat(rc.clone());
             }
+        }
+        let avatar_rgb = crate::components::avatar::parse_fabushi_hex_color(&bot.avatar_color);
+        if !display_name.is_empty() {
             let init: String = display_name
                 .split_whitespace()
                 .filter_map(|w| w.chars().next())
@@ -860,7 +1114,6 @@ impl AppShell {
             } else {
                 avatar_initials
             };
-            let avatar_rgb = crate::components::avatar::parse_fabushi_hex_color(&bot.avatar_color);
             self.sidebar.update(cx, |sb, sbcx| {
                 let mut changed = false;
                 for dlg in &mut sb.dialogs {
@@ -894,6 +1147,19 @@ impl AppShell {
                     stcx.notify();
                 });
             }
+        } else if let Some(rgb) = avatar_rgb {
+            self.sidebar.update(cx, |sb, sbcx| {
+                let mut changed = false;
+                for dlg in &mut sb.dialogs {
+                    if affected_cids.contains(&dlg.id) {
+                        dlg.avatar_color = rgb;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    sbcx.notify();
+                }
+            });
         }
         self.sync_fabushi_bots_to_views(cx);
     }
@@ -907,13 +1173,43 @@ impl AppShell {
         target_cid: Option<u64>,
         cx: &mut Context<Self>,
     ) {
+        let prev_bot_snapshot = self
+            .miniapps
+            .fabushi_bots
+            .iter()
+            .find(|b| b.bot_user_id.max(0) as u64 == bot_id)
+            .cloned()
+            .or_else(|| {
+                self.inspector
+                    .read(cx)
+                    .active_fabushi_bot
+                    .clone()
+                    .filter(|b| b.bot_user_id.max(0) as u64 == bot_id)
+            });
+        let has_avatar_change = req.avatar_shape.is_some() || req.avatar_color.is_some();
+        let patch_gen = if has_avatar_change && bot_id > 0 {
+            self.miniapps.bot_avatar_patch_gen =
+                self.miniapps.bot_avatar_patch_gen.wrapping_add(1).max(1);
+            let gen_id = self.miniapps.bot_avatar_patch_gen;
+            self.miniapps.in_flight_bot_avatar_patches.insert(
+                bot_id,
+                crate::views::app_shell::shell_state::InFlightBotAvatarPatch {
+                    generation: gen_id,
+                    avatar_shape: req.avatar_shape.clone(),
+                    avatar_color: req.avatar_color.clone(),
+                },
+            );
+            Some(gen_id)
+        } else {
+            None
+        };
+
         let mut optimistic_bot: Option<gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto> =
             None;
         let has_identity_change = req.display_name.is_some()
             || req.title.is_some()
             || req.description.is_some()
-            || req.avatar_shape.is_some()
-            || req.avatar_color.is_some();
+            || has_avatar_change;
         if has_identity_change {
             if let Some(slot) = self
                 .miniapps
@@ -968,10 +1264,22 @@ impl AppShell {
         }
 
         let Some(fence) = self.capture_client_fence() else {
+            if let Some(gen_id) = patch_gen {
+                if self
+                    .miniapps
+                    .in_flight_bot_avatar_patches
+                    .get(&bot_id)
+                    .is_some_and(|p| p.generation == gen_id)
+                {
+                    self.miniapps.in_flight_bot_avatar_patches.remove(&bot_id);
+                }
+            }
             return;
         };
         let lang_owned = self.active_lang_id().to_string();
         let captured_panel = self.active_panel;
+        let requested_shape = req.avatar_shape.clone();
+        let requested_color = req.avatar_color.clone();
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             if !fence.preflight_ui(&weak, app).await {
                 return;
@@ -1001,7 +1309,54 @@ impl AppShell {
                         }
                     };
                 match res {
-                    Ok(updated) => {
+                    Ok(mut updated) => {
+                        let superseded = patch_gen.is_some_and(|gen_id| {
+                            shell
+                                .miniapps
+                                .in_flight_bot_avatar_patches
+                                .get(&bot_id)
+                                .is_some_and(|p| p.generation != gen_id)
+                        });
+                        if superseded {
+                            if let Some(newer) =
+                                shell.miniapps.in_flight_bot_avatar_patches.get(&bot_id)
+                            {
+                                if let Some(ref sh) = newer.avatar_shape {
+                                    updated.avatar_shape = sh.clone();
+                                }
+                                if let Some(ref col) = newer.avatar_color {
+                                    updated.avatar_color = col.clone();
+                                }
+                            }
+                        } else {
+                            if let Some(gen_id) = patch_gen {
+                                if shell
+                                    .miniapps
+                                    .in_flight_bot_avatar_patches
+                                    .get(&bot_id)
+                                    .is_some_and(|p| p.generation == gen_id)
+                                {
+                                    shell.miniapps.in_flight_bot_avatar_patches.remove(&bot_id);
+                                }
+                            }
+                            shell.reconcile_bot_avatar_after_save(
+                                &mut updated,
+                                requested_shape.as_deref(),
+                                requested_color.as_deref(),
+                            );
+                            if patch_gen.is_none() {
+                                if let Some(inflight) =
+                                    shell.miniapps.in_flight_bot_avatar_patches.get(&bot_id)
+                                {
+                                    if let Some(ref sh) = inflight.avatar_shape {
+                                        updated.avatar_shape = sh.clone();
+                                    }
+                                    if let Some(ref col) = inflight.avatar_color {
+                                        updated.avatar_color = col.clone();
+                                    }
+                                }
+                            }
+                        }
                         if let Some(slot) = shell
                             .miniapps
                             .fabushi_bots
@@ -1014,6 +1369,11 @@ impl AppShell {
                         }
                         for prof in shell.miniapps.bot_profiles_cache.values_mut() {
                             if prof.bot.bot_user_id == updated.bot_user_id {
+                                prof.bot.display_name = updated.display_name.clone();
+                                prof.bot.description = updated.description.clone();
+                                prof.bot.about = updated.title.clone();
+                                prof.bot.avatar_shape = updated.avatar_shape.clone();
+                                prof.bot.avatar_color = updated.avatar_color.clone();
                                 prof.bot.coding_agent = updated.coding_agent.clone();
                                 prof.bot.preferred_model = updated.preferred_model.clone();
                             }
@@ -1044,6 +1404,29 @@ impl AppShell {
                         show_patch_toast(shell, msg.to_string(), 1800, cx);
                     }
                     Err(e) => {
+                        let is_latest = patch_gen.is_none_or(|gen_id| {
+                            shell
+                                .miniapps
+                                .in_flight_bot_avatar_patches
+                                .get(&bot_id)
+                                .is_some_and(|p| p.generation == gen_id)
+                        });
+                        if is_latest {
+                            if patch_gen.is_some() {
+                                shell.miniapps.in_flight_bot_avatar_patches.remove(&bot_id);
+                            }
+                            if let Some(prev) = prev_bot_snapshot.clone() {
+                                if let Some(slot) = shell
+                                    .miniapps
+                                    .fabushi_bots
+                                    .iter_mut()
+                                    .find(|b| b.bot_user_id == prev.bot_user_id)
+                                {
+                                    *slot = prev.clone();
+                                }
+                                shell.apply_fabushi_bot_identity_to_views(&prev, cx);
+                            }
+                        }
                         shell.sync_model_picker_to_stage(cx);
                         let msg = format!(
                             "{}: {}",

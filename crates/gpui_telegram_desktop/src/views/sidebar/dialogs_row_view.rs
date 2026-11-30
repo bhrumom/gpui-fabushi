@@ -856,20 +856,39 @@ fn render_openbot_bot_avatar(
         );
     }
     let (mood, activity) = map_persona_state_to_openbot(state, exec_state);
-    let lower = trimmed.to_ascii_lowercase();
-    if lower == "bloub" || lower.starts_with("bloub:") {
-        let hex_color = parse_fabushi_hex_color(color)
-            .map(|rgb_u32| format!("#{:06x}", rgb_u32 & 0xFF_FFFF));
-        return render_openbot_bot_plush_or_flat_interactive(
+    let parsed = crate::components::avatar::parse_fabushi_avatar_spec(trimmed, color);
+    if parsed.style_flat {
+        let base_seed = if source_id.trim().is_empty() {
+            if peer_name.trim().is_empty() {
+                "agent"
+            } else {
+                peer_name.trim()
+            }
+        } else {
+            source_id.trim()
+        };
+        let flat_seed = if openbot_contracts::avatar::avatar_style_for_seed(base_seed)
+            == openbot_contracts::avatar::AvatarStyle::Flat
+        {
+            base_seed.to_string()
+        } else {
+            format!("{base_seed}:flat:0")
+        };
+        let auto_hex = if parsed.color_hex.is_none() && parsed.hue.is_none() {
+            Some(openbot_contracts::avatar::bloub_avatar_profile(base_seed, None, None).color)
+        } else {
+            None
+        };
+        return crate::components::avatar::render_plush_bot_avatar_interactive_with_expression(
             instance_key,
             hover_group_key,
-            trimmed,
-            hex_color,
-            if peer_name.trim().is_empty() {
-                source_id
-            } else {
-                peer_name
-            },
+            &flat_seed,
+            parsed.shape,
+            None,
+            parsed.expression,
+            parsed.hue,
+            parsed.color_hex.as_deref().or(auto_hex.as_deref()),
+            avatar_size_px,
             mood,
             activity,
             working_faces,
@@ -877,7 +896,6 @@ fn render_openbot_bot_avatar(
             false,
             cutout_ring,
             dark_scheme,
-            avatar_size_px,
         );
     }
     let stripped = trimmed
@@ -903,19 +921,15 @@ fn render_openbot_bot_avatar(
             dark_scheme,
         );
     }
-    let bloub_shape = BloubShape::parse(stripped)
-        .or_else(|| legacy_shape_to_bloub_shape(stripped))
-        .or_else(|| legacy_shape_to_bloub_shape(trimmed));
-    let hex_color = parse_fabushi_hex_color(color)
-        .map(|rgb_u32| format!("#{:06x}", rgb_u32 & 0xFF_FFFF));
-    render_plush_bot_avatar_interactive(
+    crate::components::avatar::render_plush_bot_avatar_interactive_with_expression(
         instance_key,
         hover_group_key,
         source_id,
-        bloub_shape,
+        parsed.shape,
         None,
-        None,
-        hex_color.as_deref(),
+        parsed.expression,
+        parsed.hue,
+        parsed.color_hex.as_deref(),
         avatar_size_px,
         mood,
         activity,

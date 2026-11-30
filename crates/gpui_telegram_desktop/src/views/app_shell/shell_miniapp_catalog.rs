@@ -327,7 +327,8 @@ impl AppShell {
                 if let Ok(mine) = my_bots_res {
                     shell.miniapps.my_bots = mine;
                 }
-                if let Ok(fb) = fabushi_res {
+                if let Ok(mut fb) = fabushi_res {
+                    shell.apply_bot_avatar_overrides_to_fabushi_bots(&mut fb);
                     shell.miniapps.fabushi_bots = fb;
                 }
                 let mapped = build_sidebar_catalog_items(&shell.miniapps);

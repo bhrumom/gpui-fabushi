@@ -497,7 +497,12 @@ impl AppShell {
                         .as_ref()
                         .is_some_and(|b| b.entity_id() == origin_box_id && b.read(cx).is_visible);
                     match res {
-                        Ok(created) => {
+                        Ok(mut created) => {
+                            shell.reconcile_bot_avatar_after_save(
+                                &mut created.bot,
+                                req.avatar_shape.as_deref(),
+                                req.avatar_color.as_deref(),
+                            );
                             let is_coding_bot = created.bot.coding_agent.is_some();
                             upsert_fabushi_bot_summary(shell, created.bot.clone());
                             shell.provision_openbot_agent_for_fabushi(

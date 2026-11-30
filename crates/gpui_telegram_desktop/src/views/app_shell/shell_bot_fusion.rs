@@ -4402,8 +4402,7 @@ impl AppShell {
                 insp.active_tab = InspectorTab::Profile;
                 insp.subpage = InspectorSubpage::Main;
                 insp.openbot_subpage = None;
-                insp.bot_identity_editing = false;
-                insp.avatar_editor_open = false;
+                insp.close_bot_identity_avatar_editor();
                 insp.hero_avatar_hovered = false;
                 insp.hovered_bot_profile_tab = None;
                 insp.floating_hero_avatar_hidden = animate;
@@ -4542,56 +4541,50 @@ impl AppShell {
                 );
             let flight_instance_key = format!("profile-flight-avatar:{}", snap.chat_id);
             if let Some(ref fab) = snap.active_fabushi_bot {
-                let (shape, hue, color_hex) =
-                    normalize_fabushi_plush_spec(&fab.avatar_shape, &fab.avatar_color);
-                if snap.style_flat
-                    || snap.expression != openbot_contracts::avatar::BloubExpression::Neutre
-                {
-                    let seed_base = if fab.agent_id.trim().is_empty() {
+                let parsed = crate::components::avatar::parse_fabushi_avatar_spec(
+                    &fab.avatar_shape,
+                    &fab.avatar_color,
+                );
+                let seed_base = if fab.agent_id.trim().is_empty() {
+                    if snap.title.trim().is_empty() {
                         format!("bot-{}", fab.bot_user_id)
                     } else {
-                        fab.agent_id.clone()
-                    };
-                    let style = if snap.style_flat {
-                        openbot_contracts::avatar::AvatarStyle::Flat
-                    } else {
-                        openbot_contracts::avatar::AvatarStyle::Plush
-                    };
-                    let sh = shape.unwrap_or(openbot_contracts::avatar::BloubShape::Cercle);
-                    let seed = openbot_contracts::avatar::avatar_seed_for_face(
-                        &seed_base,
-                        sh,
-                        snap.expression,
-                        style,
-                    )
-                    .unwrap_or(seed_base);
-                    let mut props =
-                        crate::components::bloub_avatar::AgentAvatarProps::new(seed)
-                            .with_size(size_px)
-                            .with_mood(mood);
-                    props.shape_override = Some(sh);
-                    props.expression_override = Some(snap.expression);
-                    props.hue = hue;
-                    props.color = color_hex;
-                    props.activity = activity;
-                    props.dark_scheme = is_dark;
-                    props.reduced_motion = true;
-                    return crate::components::bloub_avatar::render_agent_avatar(&props, None, 0.0)
-                        .into_any_element();
-                }
-                let seed = if fab.agent_id.trim().is_empty() {
-                    snap.title.as_str()
+                        snap.title.clone()
+                    }
                 } else {
-                    fab.agent_id.as_str()
+                    fab.agent_id.clone()
                 };
-                return crate::components::avatar::render_plush_bot_avatar_interactive(
+                let effective_seed = if parsed.style_flat {
+                    if openbot_contracts::avatar::avatar_style_for_seed(&seed_base)
+                        == openbot_contracts::avatar::AvatarStyle::Flat
+                    {
+                        seed_base.clone()
+                    } else {
+                        format!("{seed_base}:flat:0")
+                    }
+                } else {
+                    seed_base.clone()
+                };
+                let auto_hex = if parsed.style_flat
+                    && parsed.color_hex.is_none()
+                    && parsed.hue.is_none()
+                {
+                    Some(
+                        openbot_contracts::avatar::bloub_avatar_profile(&seed_base, None, None)
+                            .color,
+                    )
+                } else {
+                    None
+                };
+                return crate::components::avatar::render_plush_bot_avatar_interactive_with_expression(
                     flight_instance_key,
                     None,
-                    seed,
-                    shape,
+                    &effective_seed,
+                    parsed.shape,
                     None,
-                    hue,
-                    color_hex.as_deref(),
+                    parsed.expression,
+                    parsed.hue,
+                    parsed.color_hex.as_deref().or(auto_hex.as_deref()),
                     size_px,
                     mood,
                     activity,

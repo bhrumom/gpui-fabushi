@@ -2011,16 +2011,45 @@ pub fn render_message_row_openbot<V: 'static>(
                                     extra.sender_hue_name.unwrap_or(""),
                                 )
                             };
-                        let (shape_override, hue, color_hex) =
-                            normalize_fabushi_plush_spec(raw_shape, raw_color);
-                        crate::components::avatar::render_plush_bot_avatar_interactive(
+                        let parsed = crate::components::avatar::parse_fabushi_avatar_spec(
+                            raw_shape,
+                            raw_color,
+                        );
+                        let effective_seed = if parsed.style_flat {
+                            if openbot_contracts::avatar::avatar_style_for_seed(&seed_owned)
+                                == openbot_contracts::avatar::AvatarStyle::Flat
+                            {
+                                seed_owned.clone()
+                            } else {
+                                format!("{seed_owned}:flat:0")
+                            }
+                        } else {
+                            seed_owned.clone()
+                        };
+                        let auto_hex = if parsed.style_flat
+                            && parsed.color_hex.is_none()
+                            && parsed.hue.is_none()
+                        {
+                            Some(
+                                openbot_contracts::avatar::bloub_avatar_profile(
+                                    &seed_owned,
+                                    None,
+                                    None,
+                                )
+                                .color,
+                            )
+                        } else {
+                            None
+                        };
+                        crate::components::avatar::render_plush_bot_avatar_interactive_with_expression(
                             format!("bubble-sender:{msg_id}"),
                             Some(&sender_hover_key),
-                            &seed_owned,
-                            shape_override,
+                            &effective_seed,
+                            parsed.shape,
                             None,
-                            hue,
-                            color_hex.as_deref(),
+                            parsed.expression,
+                            parsed.hue,
+                            parsed.color_hex.as_deref().or(auto_hex.as_deref()),
                             av_size,
                             openbot_contracts::avatar::AvatarMood::Idle,
                             None,

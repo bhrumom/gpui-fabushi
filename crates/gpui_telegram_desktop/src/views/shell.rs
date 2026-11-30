@@ -683,7 +683,17 @@ impl AppShell {
         if cached_dialogs.is_empty() {
             return (false, None);
         }
-        let cached_rich_map = self.client.local_store.get_cached_rich_chats();
+        let mut cached_rich_list: Vec<_> = self
+            .client
+            .local_store
+            .get_cached_rich_chats()
+            .into_values()
+            .collect();
+        self.apply_bot_avatar_overrides_to_rich_chats(&mut cached_rich_list);
+        let cached_rich_map: std::collections::HashMap<u64, _> = cached_rich_list
+            .into_iter()
+            .filter_map(|rc| (rc.chat_id > 0).then(|| (rc.chat_id as u64, rc)))
+            .collect();
         let cached_histories = self.client.local_store.list_cached_chat_histories();
         let last_active_chat_id = if restore_last_chat {
             self.client.local_store.get_last_active_chat_id()
@@ -712,6 +722,39 @@ impl AppShell {
                     for (&cid, rc) in &cached_rich_map {
                         if rc.is_bot {
                             sb.bot_ids.insert(cid);
+                            let has_avatar = rc
+                                .peer_avatar_shape
+                                .as_deref()
+                                .is_some_and(|s| !s.trim().is_empty())
+                                || rc
+                                    .peer_avatar_color
+                                    .as_deref()
+                                    .is_some_and(|c| !c.trim().is_empty());
+                            if has_avatar {
+                                let agent_id = rc
+                                    .peer_agent_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| format!("bot-{cid}"));
+                                let shape = rc.peer_avatar_shape.clone().unwrap_or_default();
+                                let color = rc.peer_avatar_color.clone().unwrap_or_default();
+                                let color_rgb =
+                                    crate::components::avatar::parse_fabushi_hex_color(&color)
+                                        .unwrap_or(0x3B93F0);
+                                sb.bot_fabushi_visuals
+                                    .insert(cid, (shape.clone(), color_rgb));
+                                sb.bot_grok_avatars.insert(
+                                    cid,
+                                    crate::views::chat_sidebar::BotGrokAvatarVisual {
+                                        agent_id,
+                                        shape,
+                                        color,
+                                        execution_state: "idle".to_string(),
+                                    },
+                                );
+                            }
                         }
                         if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == cid) {
                             d.is_pinned = rc.is_pinned;

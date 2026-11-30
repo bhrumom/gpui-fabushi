@@ -63,7 +63,7 @@ run_pair() {
   "${identity[@]}" "${clean[@]}" PORT=18080 "DATABASE_URL=sqlite://$dir/data/gpui_telegram.db" \
     "MEDIA_STORAGE_PATH=$dir/media" "$dir/bin/gpui_telegram_server" >"$dir/backend.log" 2>&1 &
   backend=$!
-  "${identity[@]}" "${clean[@]}" "$dir/bin/fabushi_miniapp_server" \
+  "${identity[@]}" "${clean[@]}" IM_SERVER_URL=http://127.0.0.1:18080 FABUSHI_BOT_TOKEN=offline-rehearsal-only "$dir/bin/fabushi_miniapp_server" \
     --listen 127.0.0.1:18090 --db-path "$dir/data/fabushi_miniapp.db" >"$dir/miniapp.log" 2>&1 &
   miniapp=$!
   ready=false

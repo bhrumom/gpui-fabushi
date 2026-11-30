@@ -139,6 +139,10 @@ jobs:
           end
           RUBY
 
+      - name: Exercise offline SQLite migration and restore fixture
+        timeout-minutes: 5
+        run: bash .github/scripts/test-gpui-db-rehearsal.sh
+
   build-and-deploy-backend:
     name: Build & Deploy gpui_telegram_server (Ubuntu 22.04 -> Cloud VM)
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.GPUI_BACKEND_AUTODEPLOY == 'true')

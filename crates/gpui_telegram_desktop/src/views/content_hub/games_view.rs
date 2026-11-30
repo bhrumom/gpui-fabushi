@@ -1195,6 +1195,8 @@ fn render_games_inner(
             .mx_auto()
             .px(px(24.0))
             .py(px(20.0))
+            .grid()
+            .grid_cols(1)
             .child(content_col),
     );
 

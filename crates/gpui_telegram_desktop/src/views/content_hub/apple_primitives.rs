@@ -309,6 +309,7 @@ pub(crate) fn openbot_primary_cta_btn(
     div()
         .id(id)
         .cursor_pointer()
+        .flex_shrink_0()
         .px(px(14.0))
         .py(px(7.0))
         .rounded(px(8.0))
@@ -336,6 +337,7 @@ pub(crate) fn openbot_secondary_btn(
     div()
         .id(id)
         .cursor_pointer()
+        .flex_shrink_0()
         .px(px(12.0))
         .py(px(6.0))
         .rounded(px(8.0))
@@ -485,7 +487,14 @@ pub(crate) fn openbot_marketplace_shell(
                 .overflow_y_scroll()
                 .child(left_nav),
         )
-        .child(body_scroll.flex_1().min_w(px(0.0)).h_full().overflow_y_scroll())
+        .child(
+            body_scroll
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .overflow_y_scroll()
+                .overflow_x_hidden(),
+        )
 }
 
 /// Standard OpenBot grouped card surface (`14px` radius, `#212121`/`#ffffff`, crisp 1px border).
@@ -494,6 +503,7 @@ pub fn apple_grouped_card(pal: TdesktopThemePalette) -> Div {
     let layout = compute_content_hub_shell_layout(&pal, 1280.0, "marketplace");
     div()
         .w_full()
+        .min_w(px(0.0))
         .rounded(px(14.0))
         .bg(rgb(parse_hex_color(&layout.card_surface_hex, 0x212121)))
         .border_1()

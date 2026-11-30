@@ -880,7 +880,10 @@ fn render_apps_browse(
                         .gap(px(4.0))
                         .child(
                             div()
+                                .w_full()
+                                .min_w(px(0.0))
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(px(10.0))
                                 .child(
@@ -892,6 +895,7 @@ fn render_apps_browse(
                                 )
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .px(px(8.0))
                                         .py(px(2.5))
                                         .rounded(px(999.0))
@@ -1203,6 +1207,8 @@ fn render_app_detail_page(
     };
 
     let status_pill = div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px(px(8.5))
         .py(px(2.5))
         .rounded(px(999.0))
@@ -1216,7 +1222,7 @@ fn render_app_detail_page(
         .font_weight(FontWeight::MEDIUM)
         .text_color(pill_color)
         .when(show_green_dot, |el| {
-            el.child(div().w(px(6.5)).h(px(6.5)).rounded_full().bg(ob.success()))
+            el.child(div().w(px(6.5)).h(px(6.5)).flex_shrink_0().rounded_full().bg(ob.success()))
         })
         .child(pill_text);
 
@@ -1232,7 +1238,13 @@ fn render_app_detail_page(
     };
 
     // Hero header
-    let mut header_actions = div().flex().items_center().gap(px(8.0)).child(
+    let mut header_actions = div()
+        .flex_shrink_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .child(
         openbot_secondary_btn(
             "mkt-app-copy-link-btn",
             tr_str(lang, "复制链接", "Copy link"),
@@ -1287,20 +1299,24 @@ fn render_app_detail_page(
 
     let mut page = div()
         .w_full()
+        .min_w(px(0.0))
         .flex()
         .flex_col()
         .gap(px(18.0))
         .child(
             div()
                 .w_full()
+                .min_w(px(0.0))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(14.0))
+                .gap_x(px(14.0))
+                .gap_y(px(10.0))
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(0.0))
+                        .min_w(px(180.0))
                         .flex()
                         .items_center()
                         .gap(px(14.0))
@@ -1314,11 +1330,15 @@ fn render_app_detail_page(
                                 .gap(px(3.0))
                                 .child(
                                     div()
+                                        .w_full()
+                                        .min_w(px(0.0))
                                         .flex()
+                                        .flex_wrap()
                                         .items_center()
                                         .gap(px(8.0))
                                         .child(
                                             div()
+                                                .min_w(px(0.0))
                                                 .text_size(px(20.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(ob.text_primary())
@@ -1328,6 +1348,8 @@ fn render_app_detail_page(
                                 )
                                 .child(
                                     div()
+                                        .w_full()
+                                        .min_w(px(0.0))
                                         .text_size(px(13.0))
                                         .text_color(ob.text_muted())
                                         .child(tagline),
@@ -1382,6 +1404,8 @@ fn render_app_detail_page(
                         div()
                             .id(SharedString::from(format!("mkt-plugin-prompt-{idx}")))
                             .cursor_pointer()
+                            .w_full()
+                            .min_w(px(0.0))
                             .px(px(12.0))
                             .py(px(9.0))
                             .rounded(px(9.0))
@@ -1488,6 +1512,8 @@ fn render_app_detail_page(
                     div()
                         .id(SharedString::from(format!("mkt-access-bot-{idx}")))
                         .cursor_pointer()
+                        .w_full()
+                        .min_w(px(0.0))
                         .px(px(10.0))
                         .py(px(8.0))
                         .rounded(px(8.0))
@@ -1495,6 +1521,7 @@ fn render_app_detail_page(
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(10.0))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |_this, _, _, cx| {
@@ -1507,12 +1534,17 @@ fn render_app_detail_page(
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
                                 .text_size(px(13.0))
                                 .text_color(ob.text_primary())
                                 .child(bot.name.clone()),
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px(px(9.0))
                                 .py(px(3.0))
                                 .rounded(px(999.0))
@@ -1599,6 +1631,8 @@ fn render_app_detail_page(
         )
         .child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .text_size(px(13.0))
                 .line_height(px(20.0))
                 .text_color(ob.text_secondary())
@@ -1606,6 +1640,8 @@ fn render_app_detail_page(
         )
         .child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .pt(px(10.0))
                 .border_t_1()
                 .border_color(ob.border_hairline())
@@ -1635,12 +1671,16 @@ fn render_app_detail_page(
                 .children(links.into_iter().enumerate().map(|(i, (lbl, url))| {
                     let url_open = url.clone();
                     div()
+                        .w_full()
+                        .min_w(px(0.0))
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(px(12.0))
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .text_size(px(12.0))
                                 .text_color(ob.text_muted())
                                 .child(lbl),
@@ -1648,6 +1688,8 @@ fn render_app_detail_page(
                         .child(
                             div()
                                 .id(SharedString::from(format!("mkt-info-link-{i}")))
+                                .min_w(px(0.0))
+                                .truncate()
                                 .cursor_pointer()
                                 .text_size(px(12.5))
                                 .text_color(ob.accent_text())
@@ -1677,13 +1719,14 @@ fn render_app_detail_page(
             apple_grouped_card(pal)
                 .p(px(16.0))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(0.0))
+                        .min_w(px(200.0))
                         .flex()
                         .flex_col()
                         .gap(px(3.0))
@@ -1702,6 +1745,8 @@ fn render_app_detail_page(
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w(px(0.0))
                                 .text_size(px(12.0))
                                 .text_color(ob.text_muted())
                                 .child(if is_custom {
@@ -1724,6 +1769,7 @@ fn render_app_detail_page(
                         .id("mkt-app-disconnect-btn")
                         .cursor_pointer()
                         .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px(px(12.0))
                         .py(px(7.0))
                         .rounded(px(8.0))
@@ -1785,7 +1831,10 @@ fn render_discovered_tools_card(
         .gap(px(10.0))
         .child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
@@ -1820,6 +1869,8 @@ fn render_discovered_tools_card(
     if tools.is_empty() {
         card = card.child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .text_size(px(12.0))
                 .text_color(ob.text_muted())
                 .child(tr_str(
@@ -1832,6 +1883,8 @@ fn render_discovered_tools_card(
         for tool in tools.iter().take(24) {
             card = card.child(
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .px(px(10.0))
                     .py(px(7.0))
                     .rounded(px(8.0))
@@ -1843,6 +1896,9 @@ fn render_discovered_tools_card(
                     .gap(px(2.0))
                     .child(
                         div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .truncate()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ob.text_primary())
@@ -1851,6 +1907,8 @@ fn render_discovered_tools_card(
                     .when(!tool.description.trim().is_empty(), |el| {
                         el.child(
                             div()
+                                .w_full()
+                                .min_w(px(0.0))
                                 .text_size(px(11.5))
                                 .text_color(ob.text_muted())
                                 .child(tool.description.clone()),
@@ -1903,12 +1961,17 @@ fn render_published_app_setup_card(
         .gap(px(12.0))
         .child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(160.0))
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
@@ -1921,6 +1984,8 @@ fn render_published_app_setup_card(
                         )
                         .child(
                             div()
+                                .min_w(px(0.0))
+                                .truncate()
                                 .text_size(px(11.5))
                                 .text_color(ob.text_muted())
                                 .child(format!(
@@ -1933,6 +1998,7 @@ fn render_published_app_setup_card(
                 .when_some(current_label, |el, lbl| {
                     el.child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(11.5))
                             .text_color(ob.success())
                             .child(format!("✓ {lbl}")),
@@ -1982,12 +2048,17 @@ fn render_published_app_setup_card(
     let is_local = auth_kind == "local";
     card.child(
         div()
+            .w_full()
+            .min_w(px(0.0))
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(10.0))
             .child(
                 div()
+                    .flex_1()
+                    .min_w(px(200.0))
                     .text_size(px(11.5))
                     .text_color(ob.text_muted())
                     .child(tr_str(
@@ -2095,12 +2166,17 @@ fn render_native_connector_setup_card(
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(140.0))
                             .flex()
                             .items_center()
                             .gap(px(10.0))
@@ -2108,6 +2184,7 @@ fn render_native_connector_setup_card(
                                 div()
                                     .w(px(30.0))
                                     .h(px(30.0))
+                                    .flex_shrink_0()
                                     .rounded_full()
                                     .bg(rgb(0x24292F))
                                     .flex()
@@ -2117,6 +2194,8 @@ fn render_native_connector_setup_card(
                             )
                             .child(
                                 div()
+                                    .min_w(px(0.0))
+                                    .truncate()
                                     .text_size(px(14.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(ob.text_primary())
@@ -2125,7 +2204,9 @@ fn render_native_connector_setup_card(
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
                             .child(
@@ -2166,14 +2247,17 @@ fn render_native_connector_setup_card(
             .gap(px(12.0))
             .child(
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(0.0))
+                            .min_w(px(200.0))
                             .flex()
                             .flex_col()
                             .gap(px(3.0))
@@ -2192,6 +2276,8 @@ fn render_native_connector_setup_card(
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w(px(0.0))
                                     .text_size(px(12.5))
                                     .text_color(ob.text_muted())
                                     .child(tr_str(
@@ -2203,7 +2289,9 @@ fn render_native_connector_setup_card(
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
                             .child(
@@ -2247,6 +2335,7 @@ fn render_native_connector_setup_card(
             repos_card = repos_card.child(
                 div()
                     .w_full()
+                    .min_w(px(0.0))
                     .px(px(14.0))
                     .py(px(18.0))
                     .rounded(px(10.0))
@@ -2281,7 +2370,7 @@ fn render_native_connector_setup_card(
                 );
             }
             const MAX_VISIBLE_REPOS: usize = 100;
-            let mut list_col = div().flex().flex_col().gap(px(6.0));
+            let mut list_col = div().w_full().min_w(px(0.0)).flex().flex_col().gap(px(6.0));
             for repo in filtered_repos.iter().take(MAX_VISIBLE_REPOS) {
                 let repo_url = format!("https://github.com/{}", repo.full_name);
                 let hover_bg = ob.bg_control_hover();
@@ -2289,6 +2378,8 @@ fn render_native_connector_setup_card(
                     div()
                         .id(SharedString::from(format!("mkt-gh-repo-{}", repo.full_name)))
                         .cursor_pointer()
+                        .w_full()
+                        .min_w(px(0.0))
                         .px(px(12.0))
                         .py(px(8.0))
                         .rounded(px(8.0))
@@ -2310,12 +2401,17 @@ fn render_native_connector_setup_card(
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
                                 .text_size(px(13.0))
                                 .text_color(ob.text_primary())
                                 .child(repo.full_name.clone()),
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px(px(7.0))
                                 .py(px(2.0))
                                 .rounded(px(999.0))
@@ -2354,6 +2450,7 @@ fn render_native_connector_setup_card(
 
         return div()
             .w_full()
+            .min_w(px(0.0))
             .flex()
             .flex_col()
             .gap(px(14.0))
@@ -2391,18 +2488,25 @@ fn render_native_connector_setup_card(
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(140.0))
                             .flex()
                             .items_center()
                             .gap(px(10.0))
-                            .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(ob.success()))
+                            .child(div().w(px(8.0)).h(px(8.0)).flex_shrink_0().rounded_full().bg(ob.success()))
                             .child(
                                 div()
+                                    .min_w(px(0.0))
+                                    .truncate()
                                     .text_size(px(14.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(ob.text_primary())
@@ -2493,18 +2597,22 @@ fn render_native_connector_setup_card(
     apple_grouped_card(pal)
         .p(px(18.0))
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(16.0))
+        .gap_x(px(16.0))
+        .gap_y(px(12.0))
         .child(
             div()
                 .flex_1()
-                .min_w(px(0.0))
+                .min_w(px(220.0))
                 .flex()
                 .flex_col()
                 .gap(px(5.0))
                 .child(
                     div()
+                        .w_full()
+                        .min_w(px(0.0))
                         .text_size(px(14.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ob.text_primary())
@@ -2512,6 +2620,8 @@ fn render_native_connector_setup_card(
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w(px(0.0))
                         .text_size(px(12.5))
                         .line_height(px(18.5))
                         .text_color(ob.text_muted())
@@ -2634,14 +2744,17 @@ fn render_plugin_setup_card(
         .gap(px(12.0))
         .child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(0.0))
+                        .min_w(px(160.0))
                         .flex()
                         .flex_col()
                         .gap(px(3.0))
@@ -2658,6 +2771,7 @@ fn render_plugin_setup_card(
                         )
                         .child(
                             div()
+                                .min_w(px(0.0))
                                 .text_size(px(11.5))
                                 .text_color(ob.text_muted())
                                 .truncate()
@@ -2671,31 +2785,37 @@ fn render_plugin_setup_card(
                 .when_some(current_label.filter(|_| connected), |el, lbl| {
                     el.child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap(px(5.0))
                             .text_size(px(11.5))
                             .text_color(ob.success())
-                            .child(div().w(px(6.5)).h(px(6.5)).rounded_full().bg(ob.success()))
+                            .child(div().w(px(6.5)).h(px(6.5)).flex_shrink_0().rounded_full().bg(ob.success()))
                             .child(lbl.to_string()),
                     )
                 }),
         )
         .child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(0.0))
+                        .min_w(px(200.0))
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
                         .child(
                             div()
+                                .w_full()
+                                .min_w(px(0.0))
                                 .text_size(px(12.5))
                                 .text_color(ob.text_secondary())
                                 .child(subtitle),
@@ -3868,7 +3988,9 @@ fn render_agents_browse(
                 .child(
                     div()
                         .w_full()
+                        .min_w(px(0.0))
                         .flex()
+                        .flex_wrap()
                         .gap(px(12.0))
                         .children(featured.into_iter().map(|ag| {
                             let added = ws.marketplace.is_agent_added(ag);
@@ -4889,18 +5011,23 @@ fn info_fact_row(label: &str, value: String, pal: TdesktopThemePalette) -> Div {
     let ob = pal.openbot_palette();
     div()
         .w_full()
+        .min_w(px(0.0))
         .flex()
         .items_center()
         .justify_between()
         .gap(px(12.0))
         .child(
             div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .text_size(px(12.0))
                 .text_color(ob.text_muted())
                 .child(label.to_string()),
         )
         .child(
             div()
+                .min_w(px(0.0))
+                .truncate()
                 .text_size(px(12.5))
                 .text_color(ob.text_primary())
                 .child(value),
@@ -5185,10 +5312,12 @@ pub fn render_marketplace_hub_view(
             .h(px(44.0))
             .flex_shrink_0()
             .w_full()
+            .min_w(px(0.0))
             .px(px(24.0))
             .border_b_1()
             .border_color(ob.border_hairline())
             .bg(ob.bg_canvas())
+            .overflow_hidden()
             .flex()
             .items_center()
             .gap(px(6.0));
@@ -5197,6 +5326,7 @@ pub fn render_marketplace_hub_view(
             if idx > 0 {
                 bar = bar.child(
                     div()
+                        .flex_shrink_0()
                         .text_size(px(13.0))
                         .text_color(ob.text_muted())
                         .child("›"),
@@ -5207,6 +5337,8 @@ pub fn render_marketplace_hub_view(
                     div()
                         .id(SharedString::from(format!("mkt-crumb-{idx}")))
                         .cursor_pointer()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px(px(6.0))
                         .py(px(3.0))
                         .rounded(px(6.0))
@@ -5225,6 +5357,8 @@ pub fn render_marketplace_hub_view(
             } else {
                 bar = bar.child(
                     div()
+                        .min_w(px(0.0))
+                        .truncate()
                         .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ob.text_primary())
@@ -5304,22 +5438,30 @@ pub fn render_marketplace_hub_view(
                 .id("openbot-marketplace-body-scroll")
                 .flex_1()
                 .min_h(px(0.0))
+                .min_w(px(0.0))
                 .w_full()
                 .overflow_y_scroll()
+                .overflow_x_hidden()
                 .child(
+                    // Use a 1-column CSS Grid (`repeat(1, minmax(0, 1fr))`) for the centered
+                    // `max_w(880px)` canvas so Taffy 0.9.0 always resolves a definite track width
+                    // and never poisons `final_layout_entry` during preliminary MinContent passes
+                    // (which previously shrunk `.w_full()` notice banners and caused wide text cards
+                    // like GitHub Connector setup/info cards to overflow past the viewport edge).
                     div()
                         .w_full()
                         .max_w(px(OPENBOT_MARKETPLACE_CONTENT_MAX_WIDTH))
                         .mx_auto()
                         .px(px(28.0))
                         .py(px(28.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(16.0))
+                        .grid()
+                        .grid_cols(1)
+                        .gap_y(px(16.0))
                         .when_some(error, |el, err| {
                             el.child(
                                 div()
                                     .w_full()
+                                    .min_w(px(0.0))
                                     .px(px(14.0))
                                     .py(px(10.0))
                                     .rounded(px(10.0))
@@ -5329,8 +5471,11 @@ pub fn render_marketplace_hub_view(
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(10.0))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
                                             .text_size(px(12.5))
                                             .text_color(ob.danger())
                                             .child(err),
@@ -5338,6 +5483,7 @@ pub fn render_marketplace_hub_view(
                                     .child(
                                         div()
                                             .id("mkt-dismiss-err")
+                                            .flex_shrink_0()
                                             .cursor_pointer()
                                             .text_size(px(12.0))
                                             .text_color(ob.text_muted())
@@ -5356,6 +5502,7 @@ pub fn render_marketplace_hub_view(
                             el.child(
                                 div()
                                     .w_full()
+                                    .min_w(px(0.0))
                                     .px(px(14.0))
                                     .py(px(10.0))
                                     .rounded(px(10.0))
@@ -5365,8 +5512,11 @@ pub fn render_marketplace_hub_view(
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(10.0))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
                                             .text_size(px(12.5))
                                             .text_color(ob.success())
                                             .child(msg),
@@ -5374,6 +5524,7 @@ pub fn render_marketplace_hub_view(
                                     .child(
                                         div()
                                             .id("mkt-dismiss-notice")
+                                            .flex_shrink_0()
                                             .cursor_pointer()
                                             .text_size(px(12.0))
                                             .text_color(ob.text_muted())

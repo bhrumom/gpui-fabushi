@@ -962,9 +962,9 @@ pub fn render_music_hub_view(
             .mx_auto()
             .px(px(24.0))
             .py(px(20.0))
-            .flex()
-            .flex_col()
-            .gap(px(20.0))
+            .grid()
+            .grid_cols(1)
+            .gap_y(px(20.0))
             .when_some(selected_detail.clone(), |el, detail| {
                 el.child(render_music_album_detail(ws, detail, cx))
             })

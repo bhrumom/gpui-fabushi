@@ -608,4 +608,133 @@ fn test_github_web_oauth_modal_config_and_fresh_server_repo_precedence() {
     assert_eq!(repos[1].full_name, "bhrumom/gpui-telegram");
 }
 
+#[test]
+fn test_github_connector_and_marketplace_scroll_canvas_responsive_layout_contract() {
+    use openbot_runtime::platform::marketplace::ConnectedAppRecord;
+
+    // 1. Every centered `max_w(OPENBOT_MARKETPLACE_CONTENT_MAX_WIDTH)` scroll canvas across
+    //    Marketplace & Content Hub must use a 1-column CSS Grid (`.grid().grid_cols(1)`)
+    //    rather than `.flex().flex_col()` directly inside a `Display::Block` scroll viewport.
+    //    In GPUI 0.2.2 + Taffy 0.9.0, a `flex_col` child of a Block scroll container poisons
+    //    `final_layout_entry` during `determine_content_based_container_width`'s MinContent pass,
+    //    collapsing `.w_full()` notice banners and overflowing cards past the 880px / window edge.
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let content_hub_dir = manifest_dir.join("src/views/content_hub");
+    for rel in [
+        "marketplace_view.rs",
+        "creations_view.rs",
+        "music_view.rs",
+        "app_store_view.rs",
+        "books_view.rs",
+        "games_view.rs",
+    ] {
+        let src = std::fs::read_to_string(content_hub_dir.join(rel))
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        let needle = ".max_w(px(OPENBOT_MARKETPLACE_CONTENT_MAX_WIDTH))";
+        let pos = src
+            .find(needle)
+            .unwrap_or_else(|| panic!("{rel} missing {needle}"));
+        let window = &src[pos..src.len().min(pos + 240)];
+        assert!(
+            window.contains(".grid()") && window.contains(".grid_cols(1)"),
+            "{rel} centered 880px scroll canvas must use `.grid().grid_cols(1)` to prevent Taffy 0.9.0 cache-poisoning overflow; saw:\n{window}"
+        );
+        assert!(
+            !window.contains(".flex_col()"),
+            "{rel} centered 880px scroll canvas must not use `.flex_col()` directly inside the Block scroll viewport; saw:\n{window}"
+        );
+    }
+
+    let marketplace_src = std::fs::read_to_string(content_hub_dir.join("marketplace_view.rs"))
+        .expect("read marketplace_view.rs");
+    let scroll_pos = marketplace_src
+        .find(".id(\"openbot-marketplace-body-scroll\")")
+        .expect("marketplace body scroll id");
+    let scroll_snippet = &marketplace_src[scroll_pos..marketplace_src.len().min(scroll_pos + 260)];
+    assert!(
+        scroll_snippet.contains(".min_w(px(0.0))")
+            && scroll_snippet.contains(".overflow_x_hidden()"),
+        "openbot-marketplace-body-scroll must clamp min_w(0) and hide horizontal overflow"
+    );
+
+    let detail_pos = marketplace_src
+        .find("fn render_app_detail_page(")
+        .expect("render_app_detail_page");
+    let native_pos = marketplace_src
+        .find("fn render_native_connector_setup_card(")
+        .expect("render_native_connector_setup_card");
+    let detail_section = &marketplace_src[detail_pos..native_pos];
+    let native_section = &marketplace_src[native_pos..marketplace_src.len().min(native_pos + 18_000)];
+    assert!(
+        detail_section.contains(".flex_wrap()"),
+        "render_app_detail_page hero/actions rows must flex_wrap on narrow viewports"
+    );
+    assert!(
+        native_section.contains(".flex_wrap()"),
+        "render_native_connector_setup_card rows must flex_wrap on narrow viewports"
+    );
+
+    let primitives_src = std::fs::read_to_string(content_hub_dir.join("apple_primitives.rs"))
+        .expect("read apple_primitives.rs");
+    assert!(
+        primitives_src.contains(".overflow_x_hidden()"),
+        "openbot_marketplace_shell body scroll must hide horizontal overflow"
+    );
+    let primary_cta_pos = primitives_src
+        .find("pub(crate) fn openbot_primary_cta_btn(")
+        .expect("openbot_primary_cta_btn");
+    let secondary_btn_pos = primitives_src
+        .find("pub(crate) fn openbot_secondary_btn(")
+        .expect("openbot_secondary_btn");
+    assert!(
+        primitives_src[primary_cta_pos..secondary_btn_pos].contains(".flex_shrink_0()"),
+        "openbot_primary_cta_btn must prevent button text squishing with flex_shrink_0"
+    );
+    assert!(
+        primitives_src[secondary_btn_pos..primitives_src.len().min(secondary_btn_pos + 900)]
+            .contains(".flex_shrink_0()"),
+        "openbot_secondary_btn must prevent button text squishing with flex_shrink_0"
+    );
+
+    // 2. Verify GitHub connector detail route & banner/repository states on ContentHubWorkspace.
+    let mut ws = ContentHubWorkspace::new(TdesktopThemePalette::default(), "zh-CN");
+    ws.set_section(ContentHubSection::Marketplace);
+    ws.marketplace.push_route(MarketplaceRoute::AppDetail {
+        app_id: "connector:github".to_string(),
+    });
+    ws.marketplace.notice_banner = Some("已断开连接：GitHub".to_string());
+    assert_eq!(
+        ws.marketplace.current_route(),
+        &MarketplaceRoute::AppDetail {
+            app_id: "connector:github".to_string()
+        }
+    );
+    assert!(ws.marketplace.find_app("connector:github").is_some());
+    assert!(!ws.marketplace.is_app_connected("connector:github"));
+
+    let mut meta = BTreeMap::new();
+    meta.insert("github_login".to_string(), "bhrum".to_string());
+    meta.insert(
+        "github_repos_json".to_string(),
+        r#"[{"fullName":"bhrumom/gpui-telegram","private":true},{"fullName":"nightly-labs/very-long-repository-name-for-responsive-truncation-check","private":false}]"#.to_string(),
+    );
+    ws.marketplace.connected_apps.push(ConnectedAppRecord {
+        app_id: "connector:github".to_string(),
+        kind: "connector".to_string(),
+        name: "GitHub".to_string(),
+        status: "connected".to_string(),
+        account_label: Some("@bhrum".to_string()),
+        endpoint: Some("https://api.githubcopilot.com/mcp/".to_string()),
+        mcp_server_id: Some("openbot-github".to_string()),
+        metadata: meta,
+        discovered_tools: Vec::new(),
+        last_error: None,
+        verified_at: Some("2026-11-30T00:00:00Z".to_string()),
+        connected_at: "2026-11-30T00:00:00Z".to_string(),
+    });
+    assert!(ws.marketplace.is_app_connected("connector:github"));
+    assert_eq!(ws.marketplace.github_repos_for_connected().len(), 2);
+}
+
+
 

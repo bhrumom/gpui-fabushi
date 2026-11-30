@@ -542,17 +542,19 @@ pub fn render_my_creations_view(
             div()
                 .id("my-creations-scroll-body")
                 .flex_1()
+                .min_w(px(0.0))
                 .w_full()
                 .overflow_y_scroll()
+                .overflow_x_hidden()
                 .child(
                     div()
                         .w_full()
                         .max_w(px(OPENBOT_MARKETPLACE_CONTENT_MAX_WIDTH))
                         .mx_auto()
                         .p(px(24.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.0))
+                        .grid()
+                        .grid_cols(1)
+                        .gap_y(px(12.0))
                         .when(filtered.is_empty(), |el| {
                             let cta = openbot_primary_cta_btn(
                                 "my-creations-empty-cta",

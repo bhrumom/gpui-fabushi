@@ -1,5 +1,34 @@
 [
   {
+    "version": "2.1.14",
+    "date": "2026-11-30",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.14",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复市场（Marketplace）中 GitHub 连接器详情页无法随窗口宽度自适应的问题：将所有居中 `max_w(880px)` 滚动内容画布从 `FlexCol` 切换为单列 CSS Grid（`grid_cols(1)`）并限制横向溢出，彻底解决 GPUI 0.2.2 / Taffy 0.9.0 在滚动容器内触发 `MinContent` 缓存污染所导致的绿色提示条宽度坍缩、说明文案不换行以及「复制链接 / 连接 / 连接 GitHub」按钮与信息卡片向右裁切溢出的缺陷。",
+            "全面加固连接器详情页、已连接仓库列表、提示条与头部操作栏在窄屏与宽屏下的自适应排布（为操作行补充 `flex_wrap()`、为长文本与 URL 补充 `min_w(0)` 换行/截断保护、为按钮补充 `flex_shrink_0()`），并同步加固音乐、图书、游戏、小程序应用与我的创作等全部内容中心滚动视图。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed the GitHub connector detail page in Marketplace failing to adapt to viewport widths: switched all centered `max_w(880px)` scroll canvases from `FlexCol` to a single-column CSS Grid (`grid_cols(1)`) with horizontal overflow clipping, eliminating a GPUI 0.2.2 / Taffy 0.9.0 `MinContent` layout cache-poisoning bug that collapsed `.w_full()` notice banners and caused unwrapped setup copy, action buttons, and Info cards to overflow off the right window edge.",
+            "Hardened responsive layout behavior across connector detail headers, setup banners, connected repository rows, info facts, and action bars (`flex_wrap()`, `min_w(0)` wrapping/truncation, and `flex_shrink_0()` on CTA buttons), and applied the same single-column grid scroll-canvas fix across Music, Books, Games, Mini Apps, and My Creations."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.13",
     "date": "2026-11-30",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.13",

@@ -1064,6 +1064,102 @@ fn body_headless_appshell_and_openbot_fusion(cx: &mut App) {
         .expect("draw headless OpenBotWorkspaceShell frame");
     }
 
+    // 1b. Mount real ContentHubWorkspace GPUI entity on GitHub connector detail page
+    //     (both disconnected + green notice banner and connected + repositories) and
+    //     draw across narrow (800px), reported screenshot (1244px), and wide (1600px) frames on macOS.
+    {
+        use gpui_telegram_desktop::theme::TdesktopThemePalette;
+        use gpui_telegram_desktop::views::content_hub::{
+            ContentHubSection, ContentHubWorkspace, MarketplaceRoute,
+        };
+        use openbot_runtime::platform::marketplace::ConnectedAppRecord;
+
+        let hub_entity: Entity<ContentHubWorkspace> = cx.new(|_| {
+            let mut hub = ContentHubWorkspace::new(TdesktopThemePalette::default(), "zh-CN");
+            hub.set_section(ContentHubSection::Marketplace);
+            hub.marketplace.push_route(MarketplaceRoute::AppDetail {
+                app_id: "connector:github".to_string(),
+            });
+            hub.marketplace.notice_banner = Some("已断开连接：GitHub".to_string());
+            hub
+        });
+        hub_entity.update(cx, |hub, cx| {
+            assert_eq!(
+                hub.marketplace.current_route(),
+                &MarketplaceRoute::AppDetail {
+                    app_id: "connector:github".to_string()
+                }
+            );
+            assert!(hub.marketplace.find_app("connector:github").is_some());
+            cx.notify();
+        });
+
+        if cfg!(target_os = "macos") {
+            for (win_w, win_h, connected) in [
+                (800.0_f32, 640.0_f32, false),
+                (1244.0_f32, 760.0_f32, false),
+                (1600.0_f32, 900.0_f32, true),
+            ] {
+                let hub_win = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(bounds(
+                                point(px(0.0), px(0.0)),
+                                size(px(win_w), px(win_h)),
+                            ))),
+                            show: false,
+                            ..Default::default()
+                        },
+                        |_window, cx| {
+                            cx.new(|_| {
+                                let mut hub = ContentHubWorkspace::new(
+                                    TdesktopThemePalette::default(),
+                                    "zh-CN",
+                                );
+                                hub.set_section(ContentHubSection::Marketplace);
+                                hub.marketplace.push_route(MarketplaceRoute::AppDetail {
+                                    app_id: "connector:github".to_string(),
+                                });
+                                hub.marketplace.notice_banner =
+                                    Some("已断开连接：GitHub".to_string());
+                                if connected {
+                                    let mut meta = BTreeMap::new();
+                                    meta.insert("github_login".to_string(), "bhrum".to_string());
+                                    meta.insert(
+                                        "github_repos_json".to_string(),
+                                        r#"[{"fullName":"bhrumom/gpui-telegram","private":true},{"fullName":"nightly-labs/very-long-repository-name-for-responsive-check","private":false}]"#
+                                            .to_string(),
+                                    );
+                                    hub.marketplace.connected_apps.push(ConnectedAppRecord {
+                                        app_id: "connector:github".to_string(),
+                                        kind: "connector".to_string(),
+                                        name: "GitHub".to_string(),
+                                        status: "connected".to_string(),
+                                        account_label: Some("@bhrum".to_string()),
+                                        endpoint: Some(
+                                            "https://api.githubcopilot.com/mcp/".to_string(),
+                                        ),
+                                        mcp_server_id: Some("openbot-github".to_string()),
+                                        metadata: meta,
+                                        discovered_tools: Vec::new(),
+                                        last_error: None,
+                                        verified_at: Some("2026-11-30T00:00:00Z".to_string()),
+                                        connected_at: "2026-11-30T00:00:00Z".to_string(),
+                                    });
+                                }
+                                hub
+                            })
+                        },
+                    )
+                    .expect("open headless ContentHubWorkspace GitHub connector window");
+                cx.update_window(hub_win.into(), |_, window, cx| {
+                    let _ = window.draw(cx);
+                })
+                .expect("draw headless ContentHubWorkspace GitHub connector frame");
+            }
+        }
+    }
+
     // 2. Mount full AppShell and verify dual-surface routing, shortcuts, IME, theme sync, and fusion
     let mut cfg = ClientConfig::default();
     cfg.server_url = "http://127.0.0.1:9".to_string();

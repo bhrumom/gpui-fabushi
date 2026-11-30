@@ -19,6 +19,7 @@ pub use design_mode::{
 };
 pub use engine_surface::{
     bgra_frame_to_render_image, compute_surface_draw_rect, map_point_cef_surface, CefEngineSurface,
+    CefEngineSurfaceEvent,
 };
 pub use openbot_browser_chrome::{
     browser_profile_hue_color, openbot_browser_icon, render_browser_owner_avatar,

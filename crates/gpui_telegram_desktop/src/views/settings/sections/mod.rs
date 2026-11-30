@@ -5,6 +5,7 @@ pub mod settings_active_sessions;
 pub mod settings_advanced;
 pub mod settings_ai_providers;
 pub mod settings_blocked_peers;
+pub mod settings_browser;
 pub mod settings_business;
 pub mod settings_calls;
 pub mod settings_chat;
@@ -32,6 +33,9 @@ pub use settings_ai_providers::{
     SettingsAiProvidersSections,
 };
 pub use settings_blocked_peers::SettingsBlockedPeersSections;
+pub use settings_browser::{
+    BrowserSettingsSnapshot, SettingsBrowserEvent, SettingsBrowserSections,
+};
 pub use settings_business::SettingsBusinessSections;
 pub use settings_calls::SettingsCallsSections;
 pub use settings_chat::SettingsChatSections;

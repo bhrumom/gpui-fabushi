@@ -633,6 +633,13 @@ impl AppShell {
                 self.sync_side_browser_pane_from_workspace(cx);
                 cx.notify();
             }
+            BrowserWorkspaceEvent::OpenBrowserSettings => {
+                self.navigate_settings_to(
+                    crate::views::settings::settings_type::SettingsSectionType::Browser,
+                    cx,
+                );
+                self.refresh_browser_settings_async(cx);
+            }
         }
     }
 }

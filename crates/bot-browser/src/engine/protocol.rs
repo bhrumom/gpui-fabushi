@@ -529,6 +529,7 @@ pub enum HostMsg {
         #[serde(default)]
         sites: Vec<String>,
     },
+    SetShareSignIns { enabled: bool },
     FrameRead { tab_id: u64, pool: u64, frame_id: u64 },
     DmabufFailed { reason: String },
     AnswerDialog { tab_id: u64, id: u64, accept: bool, text: String },

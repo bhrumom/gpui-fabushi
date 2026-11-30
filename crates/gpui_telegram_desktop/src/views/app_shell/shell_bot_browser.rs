@@ -127,6 +127,11 @@ pub struct ShellBotBrowserState {
     pub active_vault_user_id: Option<u64>,
     pub ime_preedit_input_gen: Option<u64>,
     pub last_rendered_cdp_surface_focused: bool,
+    pub browser_detected_sources: Vec<bot_browser::engine::DetectedBrowserSource>,
+    pub browser_cookie_count: Option<usize>,
+    pub browser_settings_notice: Option<(bool, String)>,
+    pub browser_settings_busy: Option<String>,
+    pub browser_poll_generation: u64,
     pub group_orchestrator: super::shell_group_orchestrator::ShellGroupOrchestratorState,
 }
 
@@ -167,6 +172,11 @@ impl ShellBotBrowserState {
             active_vault_user_id: None,
             ime_preedit_input_gen: None,
             last_rendered_cdp_surface_focused: false,
+            browser_detected_sources: Vec::new(),
+            browser_cookie_count: None,
+            browser_settings_notice: None,
+            browser_settings_busy: None,
+            browser_poll_generation: 0,
             group_orchestrator:
                 super::shell_group_orchestrator::ShellGroupOrchestratorState::default(),
         }
@@ -206,6 +216,10 @@ impl ShellBotBrowserState {
         self.active_vault_user_id = None;
         self.ime_preedit_input_gen = None;
         self.last_rendered_cdp_surface_focused = false;
+        self.browser_cookie_count = None;
+        self.browser_settings_notice = None;
+        self.browser_settings_busy = None;
+        self.browser_poll_generation = self.browser_poll_generation.wrapping_add(1);
         self.group_orchestrator.reset_on_logout();
     }
 
@@ -4769,6 +4783,14 @@ impl AppShell {
                     });
                 }
                 self.sync_side_browser_pane_from_workspace(cx);
+                if self.preferences.browser.auto_open_agent_pages
+                    && self.active_panel == ActiveWorkspacePanel::Chats
+                {
+                    self.open_unified_side_panel_pane(
+                        crate::views::openbot::side_panel::SidePanelPaneKind::Browser,
+                        cx,
+                    );
+                }
                 cx.notify();
             }
             BrowserAutomationEvent::TakeoverRequested {
@@ -5699,13 +5721,7 @@ impl AppShell {
         let pal = self.theme_state.palette;
         let lang = self.active_lang_id().to_string();
         let shared_fabushi = Arc::clone(&self.bot_browser.shared_local_fabushi);
-        let cef_host = self
-            .bot_browser
-            .cef_host
-            .get_or_insert_with(|| {
-                bot_browser::engine::CefEngineHost::new(data_dir.join("cef_engine"))
-            })
-            .clone();
+        let cef_host = self.ensure_cef_host();
         let cfg = BrowserWorkspaceConfig {
             data_dir,
             account_scope_slug: self.active_account_scope_slug(),
@@ -6034,5 +6050,569 @@ impl AppShell {
         bw.update(cx, |w, wcx| {
             w.install_store_app(app_id, wcx);
         });
+    }
+
+    /// Returns (or initializes) the shared-binary, per-account-profile `CefEngineHost`.
+    /// The ~150-300 MB CEF 156 engine binary lives once under `<app_root_dir>/global/browser-engine`
+    /// while cookies, history, zoom, and site permissions remain strictly isolated per account.
+    pub fn ensure_cef_host(&mut self) -> Arc<bot_browser::engine::CefEngineHost> {
+        let data_dir = match self.session_sync.user_id {
+            Some(uid) => user_bot_browser_dir(&self.preferences_dir, uid),
+            None => self.preferences_dir.join("bot_browser"),
+        };
+        let shared_engine_root = self.app_root_dir.join("global").join("browser-engine");
+        let host = self
+            .bot_browser
+            .cef_host
+            .get_or_insert_with(|| {
+                bot_browser::engine::CefEngineHost::new_with_engine_root(
+                    data_dir.join("cef_engine"),
+                    shared_engine_root,
+                )
+            })
+            .clone();
+        host.set_locale(self.active_lang_id());
+        host.set_search_engine(bot_browser::engine::SearchEngine::from_id(
+            &self.preferences.browser.default_search_engine,
+        ));
+        host.set_share_sign_ins(self.preferences.browser.share_signins_with_remote);
+        host.set_color_scheme(self.theme_state.palette.openbot_palette().scheme.is_dark());
+
+        if self.preferences.browser.background_prefetch_engine
+            && !BrowserWorkspace::is_headless_or_offline_env()
+        {
+            let handle = self.client.runtime().handle().clone();
+            host.prefetch_in_background(&handle);
+        }
+        host
+    }
+
+    /// Opens an HTTP/HTTPS URL inside Fabushi's built-in browser workspace.
+    pub fn open_url_in_builtin_browser(&mut self, url: &str, cx: &mut Context<Self>) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let bw = self.open_browser_workspace(cx);
+        bw.update(cx, |w, wcx| {
+            if w.open_new_tab(Some(trimmed), None, false, None, wcx).is_err() {
+                w.navigate(trimmed, wcx);
+            }
+            w.session.mark_all_tabs_noticed();
+        });
+        self.sync_browser_dock_context(cx);
+        self.sync_side_browser_pane_from_workspace(cx);
+        cx.notify();
+    }
+
+    /// Projects current CEF diagnostics, detected browsers, site permissions, and notices into `SettingsRouter`.
+    pub fn sync_browser_settings_view(&mut self, cx: &mut Context<Self>) {
+        let host = self.ensure_cef_host();
+        let diagnostics = host.engine_diagnostics();
+        let site_permissions = host.list_all_site_permissions();
+        if !host.is_connected() {
+            self.bot_browser.browser_cookie_count = None;
+        }
+        let snap = crate::views::settings::sections::BrowserSettingsSnapshot {
+            diagnostics: Some(diagnostics),
+            detected_browsers: self.bot_browser.browser_detected_sources.clone(),
+            site_permissions,
+            cookie_count: self.bot_browser.browser_cookie_count,
+            status_notice: self.bot_browser.browser_settings_notice.clone(),
+            busy_label: self.bot_browser.browser_settings_busy.clone(),
+        };
+        self.settings_router.update(cx, |router, rcx| {
+            router.sync_browser_snapshot(snap, rcx);
+        });
+    }
+
+    /// Refreshes disk install status, local external browser discovery, and live cookie counts off-thread.
+    pub fn refresh_browser_settings_async(&mut self, cx: &mut Context<Self>) {
+        let host = self.ensure_cef_host();
+        let status = host.refresh_installed_status();
+        self.sync_browser_settings_view(cx);
+        if matches!(
+            status,
+            bot_browser::engine::EngineStatus::Downloading { .. }
+                | bot_browser::engine::EngineStatus::Verifying
+                | bot_browser::engine::EngineStatus::Connecting
+        ) {
+            self.start_browser_status_poller(cx);
+        }
+
+        let tokio_handle = self.client.runtime().handle().clone();
+        let host_bg = Arc::clone(&host);
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            tokio_handle.spawn(async move {
+                let detected = tokio::task::spawn_blocking(
+                    bot_browser::engine::discover_external_browsers,
+                )
+                .await
+                .unwrap_or_default();
+                let cookie_count = if host_bg.is_connected() {
+                    host_bg.cookie_count_async().await.ok()
+                } else {
+                    None
+                };
+                let _ = tx.send((detected, cookie_count));
+            });
+            if let Ok((detected, cookie_count)) = rx.await {
+                let _ = weak.update(app, |shell, cx| {
+                    shell.bot_browser.browser_detected_sources = detected;
+                    shell.bot_browser.browser_cookie_count = cookie_count;
+                    shell.sync_browser_settings_view(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn start_browser_status_poller(&mut self, cx: &mut Context<Self>) {
+        self.bot_browser.browser_poll_generation =
+            self.bot_browser.browser_poll_generation.wrapping_add(1);
+        let poll_gen = self.bot_browser.browser_poll_generation;
+        let tokio_handle = self.client.runtime().handle().clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let mut idle_ticks = 0u8;
+            loop {
+                let (tx, rx) = futures::channel::oneshot::channel::<()>();
+                tokio_handle.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let _ = tx.send(());
+                });
+                let _ = rx.await;
+                let keep_going = weak
+                    .update(app, |shell, cx| {
+                        if shell.bot_browser.browser_poll_generation != poll_gen {
+                            return false;
+                        }
+                        shell.sync_browser_settings_view(cx);
+                        let st = shell
+                            .bot_browser
+                            .cef_host
+                            .as_ref()
+                            .map(|h| h.status())
+                            .unwrap_or(bot_browser::engine::EngineStatus::NotInstalled);
+                        let active = matches!(
+                            st,
+                            bot_browser::engine::EngineStatus::Downloading { .. }
+                                | bot_browser::engine::EngineStatus::Verifying
+                                | bot_browser::engine::EngineStatus::Connecting
+                        );
+                        if active {
+                            idle_ticks = 0;
+                            true
+                        } else {
+                            idle_ticks = idle_ticks.saturating_add(1);
+                            if idle_ticks == 1 && matches!(st, bot_browser::engine::EngineStatus::Ready) {
+                                shell.refresh_browser_settings_async(cx);
+                            }
+                            idle_ticks < 2
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Handles all typed events from `Settings > Browser`.
+    pub fn handle_browser_settings_event(
+        &mut self,
+        ev: &crate::views::settings::sections::SettingsBrowserEvent,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::views::settings::sections::SettingsBrowserEvent;
+
+        let is_zh = self.active_lang_id().starts_with("zh");
+        match ev {
+            SettingsBrowserEvent::UpdatePrefs(prefs) => {
+                let next = prefs.clone();
+                self.update_preferences(cx, |p| {
+                    p.browser = next.clone();
+                });
+                let host = self.ensure_cef_host();
+                host.set_search_engine(bot_browser::engine::SearchEngine::from_id(
+                    &next.default_search_engine,
+                ));
+                host.set_share_sign_ins(next.share_signins_with_remote);
+                self.sync_browser_settings_view(cx);
+            }
+            SettingsBrowserEvent::DownloadOrStartEngine => {
+                let host = self.ensure_cef_host();
+                let handle = self.client.runtime().handle().clone();
+                self.bot_browser.browser_settings_notice = None;
+                host.start_install(&handle);
+                self.sync_browser_settings_view(cx);
+                self.start_browser_status_poller(cx);
+            }
+            SettingsBrowserEvent::RestartEngine => {
+                let host = self.ensure_cef_host();
+                self.bot_browser.browser_settings_notice = None;
+                host.restart_engine();
+                self.sync_browser_settings_view(cx);
+                self.start_browser_status_poller(cx);
+            }
+            SettingsBrowserEvent::ReinstallEngine => {
+                let host = self.ensure_cef_host();
+                let handle = self.client.runtime().handle().clone();
+                self.bot_browser.browser_settings_notice = Some((
+                    false,
+                    if is_zh {
+                        "正在清理旧引擎并重新下载校验安装…".to_string()
+                    } else {
+                        "Cleaning existing engine and downloading a fresh verified copy…".to_string()
+                    },
+                ));
+                host.reinstall_engine(&handle);
+                self.sync_browser_settings_view(cx);
+                self.start_browser_status_poller(cx);
+            }
+            SettingsBrowserEvent::UninstallEngine => {
+                let host = self.ensure_cef_host();
+                match host.uninstall_engine() {
+                    Ok(()) => {
+                        self.bot_browser.browser_cookie_count = None;
+                        self.bot_browser.browser_settings_notice = Some((
+                            false,
+                            if is_zh {
+                                "已卸载内置浏览器引擎，你的书签/历史/Cookie 配置已保留。".to_string()
+                            } else {
+                                "Browser engine uninstalled. Your history, cookies, and site permissions were kept.".to_string()
+                            },
+                        ));
+                    }
+                    Err(err) => {
+                        self.bot_browser.browser_settings_notice = Some((
+                            true,
+                            if is_zh {
+                                format!("卸载引擎失败：{err}")
+                            } else {
+                                format!("Failed to uninstall engine: {err}")
+                            },
+                        ));
+                    }
+                }
+                self.sync_browser_settings_view(cx);
+            }
+            SettingsBrowserEvent::OpenBrowserWorkspace => {
+                self.cleanup_settings_panel_if_active(cx);
+                let _ = self.open_browser_full_view_for_tab(None, cx);
+            }
+            SettingsBrowserEvent::RefreshState => {
+                self.bot_browser.browser_settings_notice = None;
+                self.refresh_browser_settings_async(cx);
+            }
+            SettingsBrowserEvent::ImportBrowserProfile {
+                browser_id,
+                browser_name,
+                profile_id,
+                profile_name,
+            } => {
+                let host = self.ensure_cef_host();
+                let bid = browser_id.clone();
+                let bname = browser_name.clone();
+                let pid = profile_id.clone();
+                let pname = profile_name.clone();
+                let tokio_handle = self.client.runtime().handle().clone();
+                self.bot_browser.browser_settings_busy = Some(if is_zh {
+                    format!("正在从 {bname} 导入…")
+                } else {
+                    format!("Importing from {bname}…")
+                });
+                self.sync_browser_settings_view(cx);
+
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    let (tx, rx) = futures::channel::oneshot::channel();
+                    tokio_handle.spawn(async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            let sources = bot_browser::engine::discover_external_browsers();
+                            let source = sources
+                                .into_iter()
+                                .find(|s| s.id == bid)
+                                .ok_or_else(|| format!("Browser '{bname}' not found"))?;
+                            let profile = source
+                                .profiles
+                                .into_iter()
+                                .find(|p| p.id == pid)
+                                .ok_or_else(|| format!("Profile '{pname}' not found"))?;
+                            let hist_count = host.import_history_from_browser_profile(
+                                &profile,
+                                source.engine,
+                                2000,
+                            )?;
+                            Ok::<(usize, String), String>((hist_count, bname))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("import task failed: {e}")));
+                        let _ = tx.send(res);
+                    });
+                    if let Ok(result) = rx.await {
+                        let _ = weak.update(app, |shell, cx| {
+                            shell.bot_browser.browser_settings_busy = None;
+                            let is_zh = shell.active_lang_id().starts_with("zh");
+                            shell.bot_browser.browser_settings_notice = Some(match result {
+                                Ok((count, bname)) => (
+                                    false,
+                                    if is_zh {
+                                        format!("已从 {bname} 安全只读导入 {count} 条浏览历史。")
+                                    } else {
+                                        format!("Imported {count} history entries from {bname}.")
+                                    },
+                                ),
+                                Err(err) => (
+                                    true,
+                                    if is_zh {
+                                        format!("导入失败：{err}")
+                                    } else {
+                                        format!("Import failed: {err}")
+                                    },
+                                ),
+                            });
+                            shell.sync_browser_settings_view(cx);
+                        });
+                    }
+                })
+                .detach();
+            }
+            SettingsBrowserEvent::ImportCookieFile => {
+                let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: None,
+                });
+                let host = self.ensure_cef_host();
+                let tokio_handle = self.client.runtime().handle().clone();
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    let Ok(Ok(Some(paths))) = rx.await else {
+                        return;
+                    };
+                    let Some(path) = paths.into_iter().next() else {
+                        return;
+                    };
+                    let _ = weak.update(app, |shell, cx| {
+                        let is_zh = shell.active_lang_id().starts_with("zh");
+                        shell.bot_browser.browser_settings_busy = Some(if is_zh {
+                            "正在导入 Cookie 文件…".to_string()
+                        } else {
+                            "Importing cookie file…".to_string()
+                        });
+                        shell.sync_browser_settings_view(cx);
+                    });
+                    let (tx, done_rx) = futures::channel::oneshot::channel();
+                    tokio_handle.spawn(async move {
+                        let parsed = tokio::task::spawn_blocking(move || {
+                            bot_browser::engine::parse_cookie_file_to_wire(&path)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("parse task failed: {e}")));
+                        let out = match parsed {
+                            Ok(cookies) if cookies.is_empty() => {
+                                Err("no valid cookies found in file".to_string())
+                            }
+                            Ok(cookies) => {
+                                if !host.is_connected() && host.is_installed() {
+                                    let host_conn = Arc::clone(&host);
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        host_conn.ensure_connected()
+                                    })
+                                    .await;
+                                }
+                                if host.is_connected() {
+                                    host.import_profile_cookies_async(cookies).await
+                                } else {
+                                    Err("browser engine is not installed or running yet".to_string())
+                                }
+                            }
+                            Err(err) => Err(err),
+                        };
+                        let _ = tx.send(out);
+                    });
+                    if let Ok(res) = done_rx.await {
+                        let _ = weak.update(app, |shell, cx| {
+                            shell.bot_browser.browser_settings_busy = None;
+                            let is_zh = shell.active_lang_id().starts_with("zh");
+                            shell.bot_browser.browser_settings_notice = Some(match res {
+                                Ok(n) => (
+                                    false,
+                                    if is_zh {
+                                        format!("已成功导入 {n} 个 Cookie。")
+                                    } else {
+                                        format!("Imported {n} cookies.")
+                                    },
+                                ),
+                                Err(err) => (
+                                    true,
+                                    if is_zh {
+                                        format!("导入 Cookie 失败：{err}")
+                                    } else {
+                                        format!("Cookie import failed: {err}")
+                                    },
+                                ),
+                            });
+                            shell.refresh_browser_settings_async(cx);
+                        });
+                    }
+                })
+                .detach();
+            }
+            SettingsBrowserEvent::SetSitePermission {
+                origin,
+                permission,
+                setting,
+            } => {
+                let host = self.ensure_cef_host();
+                host.set_site_permission(origin, *permission, *setting);
+                self.sync_browser_settings_view(cx);
+            }
+            SettingsBrowserEvent::RemoveSitePermission { origin, permission } => {
+                let host = self.ensure_cef_host();
+                host.remove_site_permission(origin, *permission);
+                self.sync_browser_settings_view(cx);
+            }
+            SettingsBrowserEvent::ClearHistoryOnly => {
+                let host = self.ensure_cef_host();
+                let _ = host.clear_history();
+                if let Some(ref bw) = self.browser_workspace {
+                    bw.update(cx, |w, wcx| {
+                        w.session.history.clear();
+                        wcx.notify();
+                    });
+                }
+                self.bot_browser.browser_settings_notice = Some((
+                    false,
+                    if is_zh {
+                        "已清除内置浏览器历史记录。".to_string()
+                    } else {
+                        "Cleared built-in browser history.".to_string()
+                    },
+                ));
+                self.sync_browser_settings_view(cx);
+            }
+            SettingsBrowserEvent::ClearAllBrowsingData => {
+                let host = self.ensure_cef_host();
+                let tokio_handle = self.client.runtime().handle().clone();
+                self.bot_browser.browser_settings_busy = Some(if is_zh {
+                    "正在清除所有浏览数据…".to_string()
+                } else {
+                    "Clearing browsing data…".to_string()
+                });
+                self.sync_browser_settings_view(cx);
+
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    let (tx, rx) = futures::channel::oneshot::channel();
+                    tokio_handle.spawn(async move {
+                        let res = host.clear_browsing_data_async().await;
+                        let _ = tx.send(res);
+                    });
+                    if let Ok(res) = rx.await {
+                        let _ = weak.update(app, |shell, cx| {
+                            shell.bot_browser.browser_settings_busy = None;
+                            if let Some(ref bw) = shell.browser_workspace {
+                                bw.update(cx, |w, wcx| {
+                                    w.session.history.clear();
+                                    wcx.notify();
+                                });
+                            }
+                            let is_zh = shell.active_lang_id().starts_with("zh");
+                            shell.bot_browser.browser_settings_notice = Some(match res {
+                                Ok(_) => (
+                                    false,
+                                    if is_zh {
+                                        "已清除 Cookie、缓存与浏览历史（已保存的站点权限已保留）。"
+                                            .to_string()
+                                    } else {
+                                        "Cleared cookies, cache, and history (saved site permissions kept)."
+                                            .to_string()
+                                    },
+                                ),
+                                Err(err) => (
+                                    true,
+                                    if is_zh {
+                                        format!("清除浏览数据失败：{err}")
+                                    } else {
+                                        format!("Failed clearing browsing data: {err}")
+                                    },
+                                ),
+                            });
+                            shell.refresh_browser_settings_async(cx);
+                        });
+                    }
+                })
+                .detach();
+            }
+            SettingsBrowserEvent::CopyDiagnostics => {
+                let host = self.ensure_cef_host();
+                let diag = host.engine_diagnostics();
+                let sock_str = diag
+                    .socket_path
+                    .as_ref()
+                    .map(|p| {
+                        format!(
+                            "{} ({}/{} bytes)",
+                            p.display(),
+                            p.as_os_str().len(),
+                            bot_browser::engine::SOCKET_PATH_MAX
+                        )
+                    })
+                    .unwrap_or_else(|| "<none>".to_string());
+                let report = format!(
+                    "Fabushi Browser Engine Diagnostics\n\
+                     - App Version: v{}\n\
+                     - Expected Engine: CEF {} ({})\n\
+                     - Status: {:?}\n\
+                     - Installed: {} (env_override={}, disk_bytes={})\n\
+                     - Install Dir: {}\n\
+                     - Executable: {}\n\
+                     - Profile Dir: {}\n\
+                     - IPC Socket: {}\n\
+                     - Host Log: {}\n\
+                     - Stderr Log: {}\n\
+                     - Chromium Major: {} | PID: {} | Tabs: {} | History: {} | Permissions: {}\n\
+                     - Recent Stderr: {}\n",
+                    crate::app::updater::CURRENT_APP_VERSION,
+                    diag.install_info.expected_version,
+                    diag.install_info.target_key.as_deref().unwrap_or("unknown"),
+                    diag.status,
+                    diag.install_info.installed,
+                    diag.install_info.is_env_override,
+                    diag.install_info.disk_bytes,
+                    diag.install_info
+                        .install_dir
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "<none>".to_string()),
+                    diag.install_info
+                        .executable
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "<none>".to_string()),
+                    diag.profile_dir.display(),
+                    sock_str,
+                    diag.host_log_path.display(),
+                    diag.stderr_log_path.display(),
+                    diag.chromium_major,
+                    diag.engine_pid,
+                    diag.tab_count,
+                    diag.history_count,
+                    diag.permission_count,
+                    diag.recent_stderr.as_deref().unwrap_or("<empty>"),
+                );
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(report));
+                let msg = if is_zh {
+                    "已复制浏览器引擎诊断报告到剪贴板。".to_string()
+                } else {
+                    "Copied browser engine diagnostics to clipboard.".to_string()
+                };
+                self.bot_browser.browser_settings_notice = Some((false, msg.clone()));
+                self.show_non_chat_toast(msg, 2400, cx);
+                self.sync_browser_settings_view(cx);
+            }
+        }
     }
 }

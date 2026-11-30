@@ -47,6 +47,7 @@ pub(crate) const SETTINGS_NAV_GROUPS: &[SettingsNavGroup] = &[
         sections: &[
             SettingsSectionType::AiProviders,
             SettingsSectionType::Computers,
+            SettingsSectionType::Browser,
             SettingsSectionType::Advanced,
         ],
     },
@@ -253,6 +254,7 @@ impl SettingsRouter {
             SettingsSectionType::Business => self.ensure_business(cx).into_any_element(),
             SettingsSectionType::Computers => self.ensure_computers(cx).into_any_element(),
             SettingsSectionType::AiProviders => self.ensure_ai_providers(cx).into_any_element(),
+            SettingsSectionType::Browser => self.ensure_browser(cx).into_any_element(),
             SettingsSectionType::Search => self.ensure_search(cx).into_any_element(),
             SettingsSectionType::Language => self.render_language_settings(cx).into_any_element(),
         }

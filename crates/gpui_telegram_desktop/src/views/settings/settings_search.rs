@@ -65,8 +65,9 @@ impl SettingsSearch {
     pub fn take_selected_section(&mut self) -> Option<SettingsSectionType> { self.pending_selected_section.take() }
 
     pub fn init_search_index(&mut self) {
-        let rows: [(&str, &str, SettingsSectionType, &str, &[&str]); 23] = [
+        let rows: [(&str, &str, SettingsSectionType, &str, &[&str]); 24] = [
             ("ai_providers_magpie", "Providers", SettingsSectionType::AiProviders, "Settings > Providers", &["ai", "magpie", "provider", "providers", "subscription", "model", "api", "key", "deepseek", "kimi", "moonshot", "zhipu", "glm", "qwen", "openai", "chatgpt", "anthropic", "claude", "gemini", "grok", "opencode", "cursor", "cline", "ollama", "codex", "masking", "routing", "服务商", "供应商", "模型", "订阅", "密钥", "脱敏", "路由"]),
+            ("browser_settings", "Browser", SettingsSectionType::Browser, "Settings > Browser", &["browser", "chromium", "cef", "engine", "cookies", "import", "history", "permissions", "search", "links", "浏览器", "引擎", "导入", "历史", "权限", "搜索引擎", "链接"]),
             ("account_name", "Edit Name", SettingsSectionType::Information, "Account > Edit Profile", &["first", "last", "name", "profile", "编辑资料", "姓名", "昵称", "个人资料", "手机号", "phone"]),
             ("account_username", "Username", SettingsSectionType::Information, "Account > Edit Profile", &["username", "handle", "t.me", "用户名", "账号"]),
             ("account_bio", "Bio", SettingsSectionType::Information, "Account > Edit Profile", &["bio", "about", "status", "简介", "签名", "个人简介"]),
@@ -105,6 +106,7 @@ impl SettingsSearch {
         }
         match item.id.as_str() {
             "ai_providers_magpie" => ("服务商", "设置 > 服务商"),
+            "browser_settings" => ("浏览器与内置引擎", "设置 > 浏览器"),
             "account_name" => ("编辑姓名与手机号", "账号 > 编辑资料"),
             "account_username" => ("用户名 (@Username)", "账号 > 编辑资料"),
             "account_bio" => ("个人简介 (Bio)", "账号 > 编辑资料"),

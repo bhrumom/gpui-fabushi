@@ -191,6 +191,12 @@ fn gpui_key_to_named(key: &str) -> Option<&'static str> {
     }
 }
 
+/// Events emitted by `CefEngineSurface` up to `BrowserWorkspace`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CefEngineSurfaceEvent {
+    OpenBrowserSettings,
+}
+
 /// Interactive GPUI viewport backed by OpenCode's out-of-process CEF 156 sidecar (`CefEngineHost`).
 pub struct CefEngineSurface {
     host: Arc<CefEngineHost>,
@@ -208,6 +214,8 @@ pub struct CefEngineSurface {
     language_id: String,
     wake_generation: u64,
 }
+
+impl EventEmitter<CefEngineSurfaceEvent> for CefEngineSurface {}
 
 impl CefEngineSurface {
     pub fn new(
@@ -507,9 +515,44 @@ impl CefEngineSurface {
                     .into_any_element()
             };
 
+        let make_settings_btn = |id: &'static str, cx: &mut Context<Self>| -> Stateful<Div> {
+            div()
+                .id(id)
+                .h(px(30.0))
+                .px(px(14.0))
+                .rounded(px(6.0))
+                .bg(ob.bg_control())
+                .border_1()
+                .border_color(ob.border_strong_hairline())
+                .hover(|s| s.bg(ob.bg_control_hover()))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _, _, cx| {
+                        cx.emit(CefEngineSurfaceEvent::OpenBrowserSettings);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ob.text_primary())
+                        .child(if is_zh {
+                            "浏览器设置"
+                        } else {
+                            "Browser settings"
+                        }),
+                )
+        };
+
         match status {
             EngineStatus::NotInstalled => {
                 let ext = make_external_btn(external_url);
+                let settings_btn = make_settings_btn("browser-not-installed-settings-btn", cx);
                 let host = Arc::clone(&self.host);
                 let tokio_handle = self.tokio_handle.clone();
                 let dl_btn = div()
@@ -586,11 +629,13 @@ impl CefEngineSurface {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_center()
                             .gap(px(8.0))
                             .child(dl_btn)
-                            .when_some(ext, |row, btn| row.child(btn)),
+                            .when_some(ext, |row, btn| row.child(btn))
+                            .child(settings_btn),
                     )
                     .into_any_element()
             }
@@ -622,6 +667,16 @@ impl CefEngineSurface {
                 1.0,
                 make_external_btn(external_url),
             ),
+            EngineStatus::Connecting => render_progress(
+                if is_zh {
+                    "正在启动内置浏览器引擎…".to_string()
+                } else {
+                    "Starting built-in browser engine…".to_string()
+                },
+                None,
+                0.65,
+                make_external_btn(external_url),
+            ),
             EngineStatus::Paused(reason) => render_progress(
                 reason.describe(is_zh).to_string(),
                 None,
@@ -630,6 +685,7 @@ impl CefEngineSurface {
             ),
             EngineStatus::Failed(failure) => {
                 let ext = make_external_btn(external_url);
+                let settings_btn = make_settings_btn("browser-failed-settings-btn", cx);
                 let retry_btn = failure.fault.retryable().then(|| {
                     let host = Arc::clone(&self.host);
                     let tokio_handle = self.tokio_handle.clone();
@@ -638,10 +694,8 @@ impl CefEngineSurface {
                         .h(px(30.0))
                         .px(px(14.0))
                         .rounded(px(6.0))
-                        .bg(ob.bg_control())
-                        .border_1()
-                        .border_color(ob.border_strong_hairline())
-                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .bg(ob.accent())
+                        .hover(|s| s.bg(ob.accent_hover()))
                         .cursor_pointer()
                         .flex()
                         .items_center()
@@ -655,11 +709,45 @@ impl CefEngineSurface {
                             div()
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(ob.text_primary())
+                                .text_color(rgb(0xffffff))
                                 .child(if is_zh { "重试" } else { "Retry" }),
                         )
                 });
+                let repair_btn = {
+                    let host = Arc::clone(&self.host);
+                    let tokio_handle = self.tokio_handle.clone();
+                    div()
+                        .id("browser-repair-btn")
+                        .h(px(30.0))
+                        .px(px(14.0))
+                        .rounded(px(6.0))
+                        .bg(ob.bg_control())
+                        .border_1()
+                        .border_color(ob.border_strong_hairline())
+                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let handle = resolve_browser_tokio_handle(tokio_handle.as_ref());
+                            host.reinstall_engine(&handle);
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_primary())
+                                .child(if is_zh {
+                                    "修复并重装"
+                                } else {
+                                    "Repair engine"
+                                }),
+                        )
+                };
                 let desc = failure.fault.describe(is_zh);
+                let detail = failure.detail.clone();
                 div()
                     .id("browser-download-failed")
                     .flex_1()
@@ -670,7 +758,7 @@ impl CefEngineSurface {
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap(px(14.0))
+                    .gap(px(12.0))
                     .child(openbot_browser_icon(
                         OpenBotBrowserIcon::TriangleAlert,
                         22.0,
@@ -678,20 +766,38 @@ impl CefEngineSurface {
                     ))
                     .child(
                         div()
-                            .max_w(px(340.0))
+                            .max_w(px(420.0))
                             .text_size(px(12.5))
                             .text_color(ob.text_secondary())
                             .text_center()
                             .child(desc),
                     )
+                    .when_some(detail, |col, err_tail| {
+                        col.child(
+                            div()
+                                .max_w(px(480.0))
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(6.0))
+                                .bg(ob.bg_surface())
+                                .border_1()
+                                .border_color(ob.border_hairline())
+                                .text_size(px(11.0))
+                                .text_color(ob.text_muted())
+                                .child(err_tail),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_center()
                             .gap(px(8.0))
                             .when_some(retry_btn, |row, btn| row.child(btn))
-                            .when_some(ext, |row, btn| row.child(btn)),
+                            .child(repair_btn)
+                            .when_some(ext, |row, btn| row.child(btn))
+                            .child(settings_btn),
                     )
                     .into_any_element()
             }
@@ -753,6 +859,9 @@ impl Render for CefEngineSurface {
             | EngineStatus::Paused(_)
             | EngineStatus::Failed(_)
             | EngineStatus::Unsupported => {
+                return self.render_engine_status_view(status, cx);
+            }
+            EngineStatus::Connecting if self.rendered_frame.is_none() => {
                 return self.render_engine_status_view(status, cx);
             }
             EngineStatus::Unchecked

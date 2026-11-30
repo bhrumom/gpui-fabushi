@@ -4,9 +4,91 @@
 /// Maximum host characters named as text in prompts, bars, and lists.
 pub const HOST_MAX: usize = 64;
 
+/// Configurable default web search engine for the built-in browser address bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchEngine {
+    #[default]
+    Google,
+    Bing,
+    DuckDuckGo,
+    Baidu,
+}
+
+impl SearchEngine {
+    pub const ALL: &'static [Self] = &[Self::Google, Self::Bing, Self::DuckDuckGo, Self::Baidu];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Google => "google",
+            Self::Bing => "bing",
+            Self::DuckDuckGo => "duckduckgo",
+            Self::Baidu => "baidu",
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bing" => Self::Bing,
+            "duckduckgo" | "ddg" => Self::DuckDuckGo,
+            "baidu" => Self::Baidu,
+            _ => Self::Google,
+        }
+    }
+
+    pub fn display_name(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (Self::Google, true) => "Google",
+            (Self::Google, false) => "Google",
+            (Self::Bing, true) => "必应 (Bing)",
+            (Self::Bing, false) => "Bing",
+            (Self::DuckDuckGo, _) => "DuckDuckGo",
+            (Self::Baidu, true) => "百度 (Baidu)",
+            (Self::Baidu, false) => "Baidu",
+        }
+    }
+
+    pub fn search_url(self, query: &str) -> String {
+        let mut encoded = String::with_capacity(query.len() * 2);
+        for b in query.as_bytes() {
+            match *b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    encoded.push(*b as char);
+                }
+                b' ' => encoded.push('+'),
+                other => {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut encoded, "%{other:02X}");
+                }
+            }
+        }
+        match self {
+            Self::Google => format!("https://www.google.com/search?q={encoded}"),
+            Self::Bing => format!("https://www.bing.com/search?q={encoded}"),
+            Self::DuckDuckGo => format!("https://duckduckgo.com/?q={encoded}"),
+            Self::Baidu => format!("https://www.baidu.com/s?wd={encoded}"),
+        }
+    }
+}
+
 /// Turns user-typed address bar input into a destination URL or Google search (`browser_policy::resolve_address`).
 pub fn resolve_address(raw: &str) -> String {
     browser_policy::resolve_address(raw)
+}
+
+/// Turns user-typed address bar input into a destination URL or a search on the selected `SearchEngine`.
+pub fn resolve_address_with_search_engine(raw: &str, engine: SearchEngine) -> String {
+    let resolved = browser_policy::resolve_address(raw);
+    if engine == SearchEngine::Google {
+        return resolved;
+    }
+    const GOOGLE_PREFIX: &str = "https://www.google.com/search?q=";
+    if resolved.starts_with(GOOGLE_PREFIX) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return engine.search_url(trimmed);
+        }
+    }
+    resolved
 }
 
 /// A URL without its scheme or trailing slash, as tabs and address bars show it.

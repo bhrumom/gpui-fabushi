@@ -1169,7 +1169,10 @@ impl ConversationStage {
                 self.pending_download_url = Some((url, file_name));
             }
             BubbleUiAction::OpenContact(uid) => self.pending_open_profile_peer_id = Some(uid),
-            BubbleUiAction::OpenWebUrl(url) => self.pending_open_url = Some(url),
+            BubbleUiAction::OpenWebUrl(url) => {
+                self.pending_open_url = Some(url);
+                self.pending_open_url_external = false;
+            }
             BubbleUiAction::OpenInstantView(url, title) => self.pending_iv_url = Some((url, title)),
             BubbleUiAction::ToggleErrorDetails(msg_id) => {
                 if !self.expanded_error_msg_ids.insert(msg_id) {
@@ -1282,6 +1285,12 @@ impl ConversationStage {
             }
             RichTextAction::OpenUrl(url) => {
                 self.pending_open_url = Some(url);
+                self.pending_open_url_external = false;
+                cx.notify();
+            }
+            RichTextAction::OpenUrlExternal(url) => {
+                self.pending_open_url = Some(url);
+                self.pending_open_url_external = true;
                 cx.notify();
             }
             RichTextAction::ClickMention(m) | RichTextAction::ClickHashtag(m) | RichTextAction::ClickBotCommand(m) => {

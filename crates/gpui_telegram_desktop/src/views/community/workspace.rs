@@ -3056,7 +3056,7 @@ impl CommunityWorkspace {
                     cx,
                 );
             }
-            RichTextAction::OpenUrl(url) => {
+            RichTextAction::OpenUrl(url) | RichTextAction::OpenUrlExternal(url) => {
                 if let Some(slug) = url.strip_prefix("tg://community/") {
                     self.navigate_to(CommunityRoute::CommunityPage(slug.to_string()), cx);
                 } else {

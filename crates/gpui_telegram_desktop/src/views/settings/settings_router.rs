@@ -21,13 +21,14 @@ use crate::views::settings::sections::{
     settings_notifications_reactions::ReactionsNotifySource,
     settings_privacy_security::SettingsVaultAction,
     SettingsActiveSessionsSections, SettingsAdvancedSections, SettingsAiProvidersSections,
-    SettingsBlockedPeersSections, SettingsBusinessSections, SettingsCallsSections,
-    SettingsChatSections, SettingsComputersSections, SettingsCreditsSections,
-    SettingsFoldersSections, SettingsGlobalTtlSections, SettingsInformationSections,
-    SettingsLocalPasscodeSections, SettingsLocalStorageSections, SettingsMainSections,
-    SettingsNotificationsReactionsSections, SettingsNotificationsSections,
-    SettingsNotificationsTypeSections, SettingsPasskeysSections, SettingsPremiumSections,
-    SettingsPrivacySecuritySections, SettingsShortcutsSections, SettingsWebsitesSections,
+    SettingsBlockedPeersSections, SettingsBrowserEvent, SettingsBrowserSections,
+    SettingsBusinessSections, SettingsCallsSections, SettingsChatSections,
+    SettingsComputersSections, SettingsCreditsSections, SettingsFoldersSections,
+    SettingsGlobalTtlSections, SettingsInformationSections, SettingsLocalPasscodeSections,
+    SettingsLocalStorageSections, SettingsMainSections, SettingsNotificationsReactionsSections,
+    SettingsNotificationsSections, SettingsNotificationsTypeSections, SettingsPasskeysSections,
+    SettingsPremiumSections, SettingsPrivacySecuritySections, SettingsShortcutsSections,
+    SettingsWebsitesSections, BrowserSettingsSnapshot,
 };
 use crate::views::settings::settings_power_saving::SettingsPowerSaving;
 use crate::views::settings::settings_search::SettingsSearch;
@@ -151,6 +152,7 @@ pub enum SettingsRouterEvent {
     VaultCustody(SettingsVaultAction),
     Computers(SettingsComputersEvent),
     AiProviders(SettingsAiProvidersEvent),
+    Browser(SettingsBrowserEvent),
     SelectLanguage(&'static str),
     ToggleLanguage,
     Navigated(SettingsSectionType),
@@ -410,6 +412,18 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         desc_zh: "查看星币余额、充值记录与消费明细",
         keywords: &["stars", "credits", "balance", "wallet", "topup", "星币", "额度", "余额", "充值", "钱包"],
     },
+    SettingsNavSearchRow {
+        section: SettingsSectionType::Browser,
+        title_en: "Browser",
+        title_zh: "浏览器",
+        desc_en: "Built-in Chromium engine, open links in app, search engine, import, site permissions and browsing data",
+        desc_zh: "内置 Chromium 引擎、链接打开方式、默认搜索引擎、数据导入、站点权限与浏览数据",
+        keywords: &[
+            "browser", "chromium", "cef", "engine", "cookies", "import", "history",
+            "permissions", "search", "links", "cache", "diagnostics",
+            "浏览器", "引擎", "导入", "历史", "权限", "搜索引擎", "链接", "缓存", "诊断",
+        ],
+    },
 ];
 
 /// Manages settings navigation stack, modal rendering, and lazy instantiation of all settings sections.
@@ -451,8 +465,10 @@ pub struct SettingsRouter {
     pub settings_business: Option<Entity<SettingsBusinessSections>>,
     pub settings_computers: Option<Entity<SettingsComputersSections>>,
     pub settings_ai_providers: Option<Entity<SettingsAiProvidersSections>>,
+    pub settings_browser: Option<Entity<SettingsBrowserSections>>,
     pub settings_search: Option<Entity<SettingsSearch>>,
     pub update_snapshot: Option<DesktopUpdateSnapshot>,
+    pub browser_snapshot: Option<BrowserSettingsSnapshot>,
     pub(super) last_active_input_key: Option<SettingsActiveInputKey>,
 }
 
@@ -512,7 +528,7 @@ macro_rules! lazy_section {
 }
 
 impl SettingsRouter {
-    /// Creates a new `SettingsRouter` with all 23 settings section entities unallocated (`None`).
+    /// Creates a new `SettingsRouter` with all settings section entities unallocated (`None`).
     pub fn new(
         palette: TdesktopThemePalette,
         is_chinese_locale: bool,
@@ -557,8 +573,10 @@ impl SettingsRouter {
             settings_business: None,
             settings_computers: None,
             settings_ai_providers: None,
+            settings_browser: None,
             settings_search: None,
             update_snapshot: None,
+            browser_snapshot: None,
             last_active_input_key: None,
         }
     }
@@ -570,6 +588,18 @@ impl SettingsRouter {
             adv.update(cx, |sa, sa_cx| {
                 sa.sync_update_snapshot(&snap);
                 sa_cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    /// Stores the latest browser engine & permissions snapshot and projects it into `SettingsBrowserSections` if materialized.
+    pub fn sync_browser_snapshot(&mut self, snap: BrowserSettingsSnapshot, cx: &mut Context<Self>) {
+        self.browser_snapshot = Some(snap.clone());
+        if let Some(ref br) = self.settings_browser {
+            br.update(cx, |sb, sb_cx| {
+                sb.sync_snapshot(snap);
+                sb_cx.notify();
             });
         }
         cx.notify();
@@ -613,6 +643,7 @@ impl SettingsRouter {
             self.settings_business,
             self.settings_computers,
             self.settings_ai_providers,
+            self.settings_browser,
             self.settings_search,
         );
         cx.notify();
@@ -653,6 +684,7 @@ impl SettingsRouter {
             (self.settings_websites, Self::hydrate_websites),
             (self.settings_shortcuts, Self::hydrate_shortcuts),
             (self.settings_business, Self::hydrate_business),
+            (self.settings_browser, Self::hydrate_browser),
         );
         cx.notify();
     }
@@ -790,6 +822,10 @@ impl SettingsRouter {
 
     fn hydrate_business(prefs: &AppPreferences, sb: &mut SettingsBusinessSections) {
         sb.sync_configured_tools(&prefs.business_configured_tools);
+    }
+
+    fn hydrate_browser(prefs: &AppPreferences, sb: &mut SettingsBrowserSections) {
+        sb.sync_preferences(&prefs.browser);
     }
 
     fn stop_mic_test_if_active(&mut self, cx: &mut Context<Self>) {
@@ -968,6 +1004,26 @@ impl SettingsRouter {
             |pal, lang| SettingsAiProvidersSections::new_live(pal, lang),
             Self::observe_ai_providers
         )
+    }
+
+    /// Lazily materializes `SettingsBrowserSections`, hydrates preferences + cached snapshot, and attaches its observer.
+    pub fn ensure_browser(&mut self, cx: &mut Context<Self>) -> Entity<SettingsBrowserSections> {
+        let was_none = self.settings_browser.is_none();
+        let ent = lazy_section!(
+            self,
+            cx,
+            settings_browser,
+            |pal, lang| SettingsBrowserSections::new_live(pal, lang),
+            Self::hydrate_browser,
+            Self::observe_browser
+        );
+        if was_none {
+            if let Some(ref snap) = self.browser_snapshot {
+                let snap = snap.clone();
+                ent.update(cx, |sb, _| sb.sync_snapshot(snap));
+            }
+        }
+        ent
     }
 
     /// Lazily materializes `SettingsSearch`, applies theme/locale, and attaches its observer.
@@ -1357,6 +1413,8 @@ impl SettingsRouter {
         self.settings_premium = None;
         self.settings_shortcuts = None;
         self.settings_business = None;
+        self.settings_browser = None;
+        self.browser_snapshot = None;
         self.nav_search_query.clear();
         self.nav_search_focused = false;
         self.nav_search_selected_index = 0;
@@ -2033,7 +2091,13 @@ mod tests {
     #[std::prelude::v1::test]
     fn openbot_left_nav_has_exactly_10_unique_tabs_and_no_subpage_clutter() {
         let nav_tabs = super::super::settings_router_render::top_level_settings_nav_sections();
-        assert_eq!(nav_tabs.len(), 10, "OpenBot left rail must stay concise at 10 top-level tabs");
+        assert_eq!(nav_tabs.len(), 11, "OpenBot left rail must stay concise at 11 top-level tabs including Browser");
+        assert!(nav_tabs.contains(&SettingsSectionType::Browser));
+
+        let browser_hits_en = SettingsRouter::rank_nav_search_entries("browser");
+        assert_eq!(browser_hits_en[0].section, SettingsSectionType::Browser);
+        let browser_hits_zh = SettingsRouter::rank_nav_search_entries("浏览器");
+        assert_eq!(browser_hits_zh[0].section, SettingsSectionType::Browser);
 
         let mut unique = std::collections::HashSet::new();
         let mut unique_icons = std::collections::HashSet::new();

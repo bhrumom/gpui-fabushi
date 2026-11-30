@@ -5,11 +5,13 @@
 pub mod address;
 pub mod backend_bridge;
 pub mod device;
+pub mod engine_log;
 pub mod failure;
 pub mod find;
 pub mod frame;
 pub mod history;
 pub mod host;
+pub mod import_sources;
 pub mod installer;
 pub mod prompts;
 pub mod protocol;
@@ -17,24 +19,36 @@ pub mod residency;
 pub mod site;
 pub mod site_zoom;
 
-pub use address::{HostDisplay, bare_url, display_host, elide_host_left, host_display, host_of, resolve_address};
+pub use address::{
+    HostDisplay, SearchEngine, bare_url, display_host, elide_host_left, host_display, host_of,
+    resolve_address, resolve_address_with_search_engine,
+};
 pub use backend_bridge::{CefEngineBackend, CefEngineCdpTransport, CefEngineSessionFactory};
 pub use device::{
     DEVICE_SCALE_OPTIONS, Device, DevicePreset, MORE_DEVICE_PRESETS, Profile, QUICK_DEVICE_PRESETS,
     find_device_preset, valid_device_dimension,
 };
+pub use engine_log::{Ended, StderrTail};
 pub use failure::{LoadFailureInfo, LoadFailureKind, refusal_message};
 pub use find::{FindEvent, FindState};
 pub use frame::{BgraFrame, FrameWaker, SurfaceMap, TabSurfaceFrame};
 pub use history::{HighlightSpan, HistoryStore, HistoryVisit, highlight_matches};
-pub use host::{CefEngineHost, CefHostUiEvent, CefTabState};
+pub use host::{CefEngineHost, CefHostUiEvent, CefTabState, EngineDiagnosticsSnapshot};
+pub use import_sources::{
+    DetectedBrowserProfile, DetectedBrowserSource, ExternalBrowserEngine,
+    discover_external_browsers, import_history_from_profile, parse_cookie_file_to_wire,
+    read_history_from_profile,
+};
 pub use installer::{
     CEF_VERSION, DEFAULT_ENGINE_INDEX_URL, ENGINE_DOWNLOAD_MB, ENGINE_REVISION, ENV_ENGINE_APP,
     ENV_ENGINE_BIN, ENV_ENGINE_PROFILE, ENV_ENGINE_SOCKET, ENV_ENGINE_SOURCE, EngineFailure,
-    EngineIndex, EngineRelease, EngineStatus, EngineTargetArtifact, Fault, InstalledEngine,
-    NetFaultKind, PauseReason, current_target_key, download_and_install_engine,
-    expected_engine_version, find_executable_in_dir, locate_installed_engine,
-    resolve_engine_source_url, unpack_engine_archive, verify_file_sha256,
+    EngineIndex, EngineInstallInfo, EngineRelease, EngineStatus, EngineTargetArtifact, Fault,
+    InstalledEngine, NetFaultKind, PauseReason, SOCKET_PATH_MAX, current_target_key,
+    dir_disk_bytes, discard_engine_version, download_and_install_engine,
+    download_and_install_engine_in_root, engine_root_dir, expected_engine_version,
+    find_executable_in_dir, fit_socket_path, inspect_engine_install, locate_installed_engine,
+    locate_installed_engine_in_root, prepare_spawn_socket, resolve_engine_source_url,
+    uninstall_all_engines, unpack_engine_archive, verify_file_sha256,
 };
 pub use prompts::{
     ACTIVATION_DELAY_MS, AuthGate, DialogGate, ExternalLinkAction, InputGuard, PermissionDecision,
@@ -46,7 +60,7 @@ pub use protocol::{
     AuthChallenge, ContextKind, ContextMenuCommand, CookieSameSite, CursorKind, DialogKind,
     DownloadFile, DownloadState, EngineCapabilities, EngineMsg, HostMsg, MOD_ALT, MOD_CMD,
     MOD_CTRL, MOD_SHIFT, PageContextMenu, PageDialog, PermissionKind, PermissionPrompt,
-    PickedElement, PointerBtn, TabSnapshot, WireCookie,
+    PickedElement, PointerBtn, SitePermissionEntry, TabSnapshot, WireCookie,
 };
 pub use residency::{ResidencyEffects, ResidencyEvent, TabResidency, step_residency};
 pub use site::{SiteConnectionKind, SiteInfoEffect, SiteInfoEvent, SiteInfoState, SiteInfoStatus};

@@ -60,7 +60,9 @@ sudo sed -i '/^import json$/a import signal\nsignal.signal(signal.SIGTERM, lambd
 sudo cp "$stage/gpui_telegram_server" "$backup/binaries/gpui_telegram_server"
 sudo sed -i 's/^version = "2.1.9"$/version = "1.6.4"/' "$backup/binaries/gpui_telegram_server"
 sudo cp "$stage/fabushi_miniapp_server" "$backup/binaries/fabushi_miniapp_server"
-sudo chmod 0700 "$stage/"* "$backup/binaries/"*
+for binary in gpui_telegram_server fabushi_miniapp_server; do
+  sudo chmod 0700 "$stage/$binary" "$backup/binaries/$binary"
+done
 sudo /bin/bash .github/scripts/gpui-db-rehearsal.sh "$backup" "$stage" 1.6.4 2.1.9
 test "$(sudo sqlite3 "$backup/sqlite/gpui_telegram.db" 'SELECT server_id FROM mcp_servers_db;')" = fixture
 test "$(sudo sqlite3 "$backup/sqlite/fabushi_miniapp.db" 'SELECT COUNT(*) FROM fixture;')" = 1

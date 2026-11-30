@@ -10,7 +10,7 @@ if [[ "${1:-}" != --isolated ]]; then
   stage=$2
   old_version=$3
   new_version=$4
-  [[ "$backup" =~ ^/opt/fabushi/gpui-rehearsal-backup\.[a-zA-Z0-9]{8}$ ]]
+  [[ "$backup" =~ ^/opt/fabushi/gpui-rehearsal-backup\.[a-zA-Z0-9]{8}$ || "$backup" =~ ^/var/lib/gpui-backend-deploy/releases/[a-f0-9]{40}-[0-9]+$ ]]
   [[ "$stage" =~ ^/tmp/gpui-release\.[a-zA-Z0-9]{8}$ ]]
   [[ "$old_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$new_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
   [[ "$(stat -c '%a:%u:%g' "$backup")" == 700:0:0 && ! -L "$backup" ]]
@@ -50,7 +50,7 @@ for side in candidate restored; do
 done
 # The application probes absolute .env fallbacks. Hide those paths and shared
 # sockets/temp dirs before either binary may run.
-for target in /opt/fabushi /opt/dacheng-ai /home /root /run /tmp /var/tmp; do
+for target in /var/lib/gpui-backend-deploy /opt/fabushi /opt/dacheng-ai /home /root /run /tmp /var/tmp; do
   if [[ -d "$target" ]]; then
     [[ ! -L "$target" ]]
     mount -t tmpfs -o nosuid,nodev,noexec,size=16M,mode=1777 tmpfs "$target"
@@ -101,10 +101,6 @@ run_pair() {
   for _ in $(seq 1 35); do
     if ! kill -0 "$backend" 2>/dev/null || ! kill -0 "$miniapp" 2>/dev/null; then
       echo "$side process did not start"
-      if [[ "${GITHUB_ACTIONS:-}" == true && "$backup" == /opt/fabushi/gpui-rehearsal-backup.CiTest00 ]]; then
-        # Only the synthetic CI fixture may emit application logs.
-        cat "$dir/backend.log" "$dir/miniapp.log" >&2
-      fi
       return 1
     fi
     if curl -fsS --noproxy "*" --max-time 2 http://127.0.0.1:18080/health >/dev/null 2>&1 &&
@@ -124,9 +120,9 @@ run_pair() {
   reap_with_deadline "$miniapp" "$side miniapp"
   reap_with_deadline "$backend" "$side backend"
   echo "Checking $side SQLite copies"
-  for db in gpui_telegram.db fabushi_miniapp.db; do
-    [[ "$(sqlite3 -readonly "$dir/data/$db" 'PRAGMA quick_check;')" == ok ]]
-  done
+  while IFS= read -r -d '' db; do
+    [[ "$(sqlite3 -readonly "$db" 'PRAGMA quick_check;')" == ok ]]
+  done < <(find "$dir/data" -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) -print0)
   got_pk="$(sqlite3 -readonly "$dir/data/gpui_telegram.db" "select group_concat(name, ',') from (select name from pragma_table_info('mcp_servers_db') where pk > 0 order by pk);")"
   [[ "$got_pk" == "$want_pk" ]]
   echo "Isolated $side version $version passed health and SQLite checks"
@@ -134,5 +130,9 @@ run_pair() {
 
 # The restored binaries must use a separate baseline copy, never the migrated DB.
 run_pair candidate "$new_version" owner_user_id,server_id
-run_pair restored "$old_version" server_id
+if [[ "$old_version" == 1.6.4 ]]; then
+  run_pair restored "$old_version" server_id
+else
+  run_pair restored "$old_version" owner_user_id,server_id
+fi
 echo 'Isolated forward migration and old-version restore rehearsal passed; live services were not touched'

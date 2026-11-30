@@ -454,11 +454,6 @@ pub fn render_sidebar_search_bar(state: &SidebarState, palette: &OpenBotPalette)
     let accent_soft = pal(palette, "--openbot-accent-soft", 0x163150);
 
     let filter_active = state.filter != SidebarFilter::All;
-    let search_text = if state.search_query.is_empty() {
-        "Search chats…".to_string()
-    } else {
-        state.search_query.clone()
-    };
 
     let mut chips = div()
         .id("openbot-sidebar-filter-chips")
@@ -515,6 +510,7 @@ pub fn render_sidebar_search_bar(state: &SidebarState, palette: &OpenBotPalette)
                 .child(
                     div()
                         .id("openbot-sidebar-search-input")
+                        .cursor_text()
                         .flex_1()
                         .min_w(px(0.0))
                         .h(px(30.0))
@@ -522,24 +518,41 @@ pub fn render_sidebar_search_bar(state: &SidebarState, palette: &OpenBotPalette)
                         .rounded(px(9.0))
                         .bg(ctrl_bg)
                         .border_1()
-                        .border_color(border)
+                        .border_color(if !state.search_query.is_empty() {
+                            accent
+                        } else {
+                            border
+                        })
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .child(tg_icon_rgba(IconName::Search, 13.0, text_muted))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_size(px(12.5))
-                                .text_color(if state.search_query.is_empty() {
-                                    text_muted
-                                } else {
-                                    text_pri
-                                })
-                                .child(search_text),
-                        )
+                        .child(tg_icon_rgba(
+                            IconName::Search,
+                            13.0,
+                            if !state.search_query.is_empty() {
+                                accent
+                            } else {
+                                text_muted
+                            },
+                        ))
+                        .child(crate::components::ui::render_single_line_input_text(
+                            crate::components::ui::SingleLineInputProps {
+                                text: &state.search_query,
+                                preedit: None,
+                                placeholder: "Search chats…",
+                                focused: !state.search_query.is_empty(),
+                                masked: false,
+                                selected_all: false,
+                                font_size_px: 12.5,
+                                text_color: text_pri,
+                                placeholder_color: text_muted,
+                                caret_color: accent,
+                                preedit_color: text_pri,
+                                preedit_underline_color: Rgba { a: 0.72, ..accent },
+                                selection_bg: Rgba { a: 0.25, ..accent },
+                                anchor_key: crate::components::ui::ImeAnchorKey::OpenBotInput,
+                            },
+                        ))
                         .when(filter_active, |el| {
                             el.child(
                                 div()

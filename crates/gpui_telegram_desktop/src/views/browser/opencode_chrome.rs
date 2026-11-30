@@ -454,24 +454,22 @@ impl BrowserWorkspace {
                 .flex()
                 .items_center()
                 .overflow_hidden()
-                .text_size(px(13.0))
-                .child(
-                    div()
-                        .text_color(if self.url_input.is_empty() {
-                            ob.text_muted()
-                        } else {
-                            ob.text_primary()
-                        })
-                        .truncate()
-                        .child(if self.url_input.is_empty() {
-                            "|".to_string()
-                        } else {
-                            format!("{}|", self.url_input)
-                        }),
-                )
+                .child(crate::components::ui::render_unified_single_line_input(
+                    &self.url_input,
+                    None,
+                    placeholder,
+                    true,
+                    false,
+                    false,
+                    13.0,
+                    crate::components::ui::ImeAnchorKey::BrowserInput,
+                    &self.palette,
+                ))
                 .when_some(completion_suffix, |row, suffix| {
                     row.child(
                         div()
+                            .flex_shrink_0()
+                            .text_size(px(13.0))
                             .text_color(ob.text_muted())
                             .truncate()
                             .child(suffix),
@@ -1528,32 +1526,22 @@ impl BrowserWorkspace {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
+                            crate::components::ui::notify_caret_activity();
                             this.set_active_input(ActiveBrowserInput::FindInPage, Some(window), cx);
                             cx.stop_propagation();
                         }),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .text_size(px(12.5))
-                            .text_color(if query.is_empty() && !active_input {
-                                ob.text_muted()
-                            } else {
-                                ob.text_primary()
-                            })
-                            .child(if active_input {
-                                format!("{query}|")
-                            } else if query.is_empty() {
-                                if is_zh {
-                                    "在页面中查找…".to_string()
-                                } else {
-                                    "Find in page".to_string()
-                                }
-                            } else {
-                                query.clone()
-                            }),
-                    ),
+                    .child(crate::components::ui::render_unified_single_line_input(
+                        &query,
+                        None,
+                        if is_zh { "在页面中查找…" } else { "Find in page" },
+                        active_input,
+                        false,
+                        false,
+                        12.5,
+                        crate::components::ui::ImeAnchorKey::BrowserInput,
+                        &self.palette,
+                    )),
             )
             .when_some(match_label, |row, count_str| {
                 row.child(
@@ -1669,14 +1657,14 @@ impl BrowserWorkspace {
         let w_editing = self.active_input == ActiveBrowserInput::DeviceWidth;
         let h_editing = self.active_input == ActiveBrowserInput::DeviceHeight;
         let width_str = if w_editing {
-            format!("{}|", self.opencode_ui.device_width_draft)
+            self.opencode_ui.device_width_draft.clone()
         } else {
             device
                 .map(|d| d.width.to_string())
                 .unwrap_or_else(|| "1280".to_string())
         };
         let height_str = if h_editing {
-            format!("{}|", self.opencode_ui.device_height_draft)
+            self.opencode_ui.device_height_draft.clone()
         } else {
             device
                 .map(|d| d.height.to_string())
@@ -1714,20 +1702,25 @@ impl BrowserWorkspace {
                 .cursor_text()
                 .flex()
                 .items_center()
-                .justify_center()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
+                        crate::components::ui::notify_caret_activity();
                         this.begin_edit_device_dimension(target.clone(), window, cx);
                         cx.stop_propagation();
                     }),
                 )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(ob.text_primary())
-                        .child(text),
-                )
+                .child(crate::components::ui::render_unified_single_line_input(
+                    &text,
+                    None,
+                    "",
+                    editing,
+                    false,
+                    false,
+                    11.5,
+                    crate::components::ui::ImeAnchorKey::BrowserInput,
+                    &self.palette,
+                ))
         };
 
         div()
@@ -3849,6 +3842,7 @@ impl BrowserWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, window, cx| {
+                                    crate::components::ui::notify_caret_activity();
                                     if this.opencode_ui.dialog_last_id != Some(dlg_id) {
                                         this.opencode_ui.dialog_last_id = Some(dlg_id);
                                         this.opencode_ui.dialog_prompt_draft = prompt_text.clone();
@@ -3861,18 +3855,17 @@ impl BrowserWorkspace {
                                     cx.stop_propagation();
                                 }),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_size(px(12.5))
-                                    .text_color(ob.text_primary())
-                                    .child(if prompt_active {
-                                        format!("{}|", self.opencode_ui.dialog_prompt_draft)
-                                    } else {
-                                        self.opencode_ui.dialog_prompt_draft.clone()
-                                    }),
-                            ),
+                            .child(crate::components::ui::render_unified_single_line_input(
+                                &self.opencode_ui.dialog_prompt_draft,
+                                None,
+                                "",
+                                prompt_active,
+                                false,
+                                false,
+                                12.5,
+                                crate::components::ui::ImeAnchorKey::BrowserInput,
+                                &self.palette,
+                            )),
                     )
                 })
                 .when(show_stop, |col| {
@@ -4086,31 +4079,21 @@ impl BrowserWorkspace {
                                     Some(window),
                                     cx,
                                 );
+                                crate::components::ui::notify_caret_activity();
                                 cx.stop_propagation();
                             }),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .truncate()
-                                .text_size(px(12.5))
-                                .text_color(
-                                    if self.opencode_ui.auth_username_draft.is_empty()
-                                        && !user_active
-                                    {
-                                        ob.text_muted()
-                                    } else {
-                                        ob.text_primary()
-                                    },
-                                )
-                                .child(if user_active {
-                                    format!("{}|", self.opencode_ui.auth_username_draft)
-                                } else if self.opencode_ui.auth_username_draft.is_empty() {
-                                    if is_zh { "用户名" } else { "Username" }.to_string()
-                                } else {
-                                    self.opencode_ui.auth_username_draft.clone()
-                                }),
-                        ),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &self.opencode_ui.auth_username_draft,
+                            None,
+                            if is_zh { "用户名" } else { "Username" },
+                            user_active,
+                            false,
+                            false,
+                            12.5,
+                            crate::components::ui::ImeAnchorKey::BrowserInput,
+                            &self.palette,
+                        )),
                 )
                 .child(
                     div()
@@ -4132,6 +4115,7 @@ impl BrowserWorkspace {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
+                                crate::components::ui::notify_caret_activity();
                                 this.opencode_ui.auth_last_id = Some(auth_id);
                                 this.set_active_input(
                                     ActiveBrowserInput::AuthPassword,
@@ -4141,24 +4125,17 @@ impl BrowserWorkspace {
                                 cx.stop_propagation();
                             }),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .truncate()
-                                .text_size(px(12.5))
-                                .text_color(if masked_pass.is_empty() && !pass_active {
-                                    ob.text_muted()
-                                } else {
-                                    ob.text_primary()
-                                })
-                                .child(if pass_active {
-                                    format!("{masked_pass}|")
-                                } else if masked_pass.is_empty() {
-                                    if is_zh { "密码" } else { "Password" }.to_string()
-                                } else {
-                                    masked_pass
-                                }),
-                        ),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &masked_pass,
+                            None,
+                            if is_zh { "密码" } else { "Password" },
+                            pass_active,
+                            false,
+                            false,
+                            12.5,
+                            crate::components::ui::ImeAnchorKey::BrowserInput,
+                            &self.palette,
+                        )),
                 )
                 .child(
                     div()

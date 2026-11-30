@@ -468,6 +468,7 @@ impl EntityInputHandler for GlobalSearchModal {
     ) {
         let was_composing = self.ime.has_preedit();
         self.insert_committed_text(text, cx);
+        crate::components::ui::notify_caret_activity();
         if was_composing {
             self.ime.mark_ime_committed();
         }
@@ -481,6 +482,7 @@ impl EntityInputHandler for GlobalSearchModal {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        crate::components::ui::notify_caret_activity();
         if new_text.is_empty() {
             self.ime.clear_ime_state();
             let total_chars = self.state.query.chars().count();
@@ -507,9 +509,10 @@ impl EntityInputHandler for GlobalSearchModal {
         &mut self,
         _range_utf16: Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        let container = crate::components::ui::effective_ime_container_bounds(element_bounds, window);
         let chars = self.state.query.chars().count()
             + self
                 .ime
@@ -517,10 +520,16 @@ impl EntityInputHandler for GlobalSearchModal {
                 .as_deref()
                 .map_or(0, |p| p.chars().count());
         let caret_x =
-            element_bounds.origin.x + px(42.0 + (chars as f32 * 8.0).min(240.0));
-        Some(Bounds::new(
-            point(caret_x, element_bounds.origin.y + px(14.0)),
+            container.origin.x + px(42.0 + (chars as f32 * 8.0).min(240.0));
+        let fallback = Bounds::new(
+            point(caret_x, container.origin.y + px(14.0)),
             size(px(2.0), px(20.0)),
+        );
+        Some(crate::components::ui::resolve_ime_bounds_for_window(
+            window,
+            crate::components::ui::ImeAnchorKey::GlobalSearchModal,
+            self.ime.has_preedit(),
+            fallback,
         ))
     }
 
@@ -711,7 +720,9 @@ impl Render for GlobalSearchModal {
                 window.handle_input(&fh, ElementInputHandler::new(bounds, view.clone()), cx);
             },
         )
-        .size_0();
+        .absolute()
+        .inset_0()
+        .size_full();
 
         let query_snapshot = self.state.query.clone();
         let preedit_snapshot = self.ime.ime_preedit.clone().unwrap_or_default();
@@ -985,44 +996,24 @@ impl Render for GlobalSearchModal {
                 .child(label)
         };
 
-        let input_display = if query_snapshot.is_empty() && preedit_snapshot.is_empty() {
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_size(px(15.0))
-                .text_color(text_muted)
-                .child(tr_str(&lang, "搜索", "Search"))
-        } else {
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .flex()
-                .items_center()
-                .text_size(px(15.0))
-                .text_color(text_pri)
-                .when(!query_snapshot.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .when(self.selected_all, |s| s.bg(ob.accent_soft()).rounded(px(3.0)))
-                            .child(query_snapshot),
-                    )
-                })
-                .when(!preedit_snapshot.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .border_b_1()
-                            .border_color(text_pri)
-                            .text_color(text_sec)
-                            .child(preedit_snapshot),
-                    )
-                })
-                .child(div().w(px(1.5)).h(px(17.0)).ml(px(1.0)).bg(text_pri))
-        };
+        let input_display = crate::components::ui::render_single_line_input_text(
+            crate::components::ui::SingleLineInputProps {
+                text: &query_snapshot,
+                preedit: (!preedit_snapshot.is_empty()).then_some(preedit_snapshot.as_str()),
+                placeholder: tr_str(&lang, "搜索", "Search"),
+                focused: true,
+                masked: false,
+                selected_all: self.selected_all,
+                font_size_px: 15.0,
+                text_color: text_pri,
+                placeholder_color: text_muted,
+                caret_color: text_pri,
+                preedit_color: text_sec,
+                preedit_underline_color: text_pri,
+                selection_bg: ob.accent_soft(),
+                anchor_key: crate::components::ui::ImeAnchorKey::GlobalSearchModal,
+            },
+        );
 
         div()
             .id("global-search-backdrop")

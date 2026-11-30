@@ -432,6 +432,13 @@ impl SettingsRouter {
 
         let page_layout = super::settings_theme_ui::compute_settings_page_layout(self);
         let version_label = format!("v{}", crate::app::updater::CURRENT_APP_VERSION);
+        let nav_search_preedit = if search_focused {
+            self.nav_search_ime_preedit.as_deref()
+        } else {
+            None
+        };
+        let nav_search_has_content = !self.nav_search_query.is_empty()
+            || nav_search_preedit.is_some_and(|p| !p.is_empty());
         div()
             .w(px(page_layout.left_nav_px))
             .flex_shrink_0()
@@ -441,6 +448,17 @@ impl SettingsRouter {
             .border_color(ob.border_hairline())
             .flex()
             .flex_col()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.nav_search_focused {
+                        this.nav_search_focused = false;
+                        this.nav_search_ime_preedit = None;
+                        this.sync_active_input_key(cx);
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 div()
                     .w_full()
@@ -461,7 +479,7 @@ impl SettingsRouter {
                     .child(
                         div()
                             .id("settings-nav-search-field")
-                            .cursor_pointer()
+                            .cursor_text()
                             .w_full()
                             .h(px(32.0))
                             .px(px(11.0))
@@ -480,8 +498,10 @@ impl SettingsRouter {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
                                     this.nav_search_focused = true;
                                     this.sync_active_input_key(cx);
+                                    crate::components::ui::notify_caret_activity();
                                     cx.notify();
                                 }),
                             )
@@ -493,31 +513,25 @@ impl SettingsRouter {
                                     .items_center()
                                     .gap(px(7.0))
                                     .child(tg_icon_rgba(IconName::Search, 13.0, text_muted))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .truncate()
-                                            .text_size(px(12.5))
-                                            .text_color(if self.nav_search_query.is_empty() {
-                                                text_muted
-                                            } else {
-                                                text_pri
-                                            })
-                                            .child(if self.nav_search_query.is_empty() {
-                                                tr_str(lang, "搜索设置", "Search settings")
-                                                    .to_string()
-                                            } else {
-                                                self.nav_search_query.clone()
-                                            }),
-                                    ),
+                                    .child(crate::components::ui::render_unified_single_line_input(
+                                        &self.nav_search_query,
+                                        nav_search_preedit,
+                                        tr_str(lang, "搜索设置", "Search settings"),
+                                        search_focused,
+                                        false,
+                                        false,
+                                        12.5,
+                                        crate::components::ui::ImeAnchorKey::SettingsNavSearch,
+                                        &pal,
+                                    )),
                             )
-                            .when(!self.nav_search_query.is_empty(), |el| {
+                            .when(nav_search_has_content, |el| {
                                 el.child(
                                     div()
                                         .cursor_pointer()
                                         .w(px(18.0))
                                         .h(px(18.0))
+                                        .flex_shrink_0()
                                         .rounded_full()
                                         .hover(move |s| s.bg(hover_ctrl))
                                         .flex()
@@ -527,7 +541,9 @@ impl SettingsRouter {
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
                                                 this.nav_search_query.clear();
+                                                this.nav_search_ime_preedit = None;
                                                 this.nav_search_selected_index = 0;
+                                                crate::components::ui::notify_caret_activity();
                                                 cx.notify();
                                                 cx.stop_propagation();
                                             }),
@@ -665,6 +681,14 @@ impl SettingsRouter {
                     .bg(ob.bg_canvas())
                     .flex()
                     .flex_col()
+                    .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                        if this.nav_search_focused {
+                            this.nav_search_focused = false;
+                            this.nav_search_ime_preedit = None;
+                            this.sync_active_input_key(cx);
+                            cx.notify();
+                        }
+                    }))
                     .child(
                         div()
                             .h(px(page_layout.topbar_height_px))

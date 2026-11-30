@@ -35,18 +35,8 @@ pub fn render_sidebar_header<V: 'static>(
     let hover_bg = rgb(palette.dialogs_hover_bg);
     let left_icon = if is_search_focused { IconName::BackArrow } else { IconName::HamburgerMenu };
 
-    let search_placeholder = if is_search_focused {
-        tr_str(lang_id, "| 搜索", "| Search").to_string()
-    } else {
-        tr_str(lang_id, "搜索", "Search").to_string()
-    };
-    let search_display = if query.is_empty() {
-        search_placeholder
-    } else if is_search_focused {
-        format!("{}|", query)
-    } else {
-        query.to_string()
-    };
+    let search_placeholder = tr_str(lang_id, "搜索", "Search");
+    let font_size = if palette.is_apple_style() { 14.0 } else { 13.0 };
 
     div()
         .h(px(SEARCH_HEADER_HEIGHT))
@@ -75,8 +65,9 @@ pub fn render_sidebar_header<V: 'static>(
         .child(
             div()
                 .id("sidebar-search-box")
-                .cursor_pointer()
+                .cursor_text()
                 .flex_1()
+                .min_w(px(0.0))
                 .h(px(SEARCH_HEIGHT))
                 .bg(rgb(palette.composer_bg))
                 .border_1()
@@ -90,11 +81,15 @@ pub fn render_sidebar_header<V: 'static>(
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(6.0))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _w, cx| {
+                    crate::components::ui::notify_caret_activity();
                     on_focus_search(this, cx);
                 }))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .flex()
                         .items_center()
                         .gap(px(6.0))
@@ -104,16 +99,17 @@ pub fn render_sidebar_header<V: 'static>(
                             14.0,
                             if is_search_focused { palette.accent } else { palette.icon_fg },
                         ))
-                        .child(
-                            div()
-                                .text_size(px(if palette.is_apple_style() { 14.0 } else { 13.0 }))
-                                .text_color(if query.is_empty() {
-                                    rgb(palette.text_secondary)
-                                } else {
-                                    rgb(palette.text_primary)
-                                })
-                                .child(search_display),
-                        ),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            query,
+                            None,
+                            search_placeholder,
+                            is_search_focused,
+                            false,
+                            false,
+                            font_size,
+                            crate::components::ui::ImeAnchorKey::SidebarSearch,
+                            palette,
+                        )),
                 )
                 .when(is_search_focused || !query.is_empty(), |el| {
                     el.child(

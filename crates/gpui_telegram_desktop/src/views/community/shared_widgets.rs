@@ -880,7 +880,7 @@ pub fn render_empty_state(
         )
 }
 
-/// Renders committed text + underlined IME composition preedit + caret inside custom GPUI text fields.
+/// Renders committed text + underlined IME composition preedit + blinking caret inside custom GPUI text fields.
 pub fn render_input_display(
     text: &str,
     preedit: Option<&str>,
@@ -888,37 +888,19 @@ pub fn render_input_display(
     is_focused: bool,
     pal: &TdesktopThemePalette,
 ) -> Div {
-    let pre = preedit.unwrap_or("");
-    let is_empty = text.is_empty() && pre.is_empty();
     div()
-        .flex()
-        .flex_wrap()
-        .items_center()
         .w_full()
         .min_w(px(0.0))
-        .text_size(px(13.0))
-        .when(is_empty, |el| {
-            el.text_color(rgb(pal.text_secondary)).child(placeholder.to_string())
-        })
-        .when(!is_empty, |el| {
-            el.text_color(rgb(pal.text_primary))
-                .when(!text.is_empty(), |row| row.child(text.to_string()))
-                .when(!pre.is_empty(), |row| {
-                    row.child(
-                        div()
-                            .px(px(2.0))
-                            .rounded(px(3.0))
-                            .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.18))
-                            .border_b_1()
-                            .border_color(rgb(pal.accent))
-                            .text_color(rgb(pal.text_primary))
-                            .child(pre.to_string()),
-                    )
-                })
-        })
-        .when(is_focused, |el| {
-            el.child(div().w(px(1.5)).h(px(15.0)).ml(px(1.0)).bg(rgb(pal.accent)))
-        })
+        .child(crate::components::ui::render_unified_multiline_input(
+            text,
+            preedit,
+            placeholder,
+            is_focused,
+            false,
+            13.0,
+            crate::components::ui::ImeAnchorKey::CommunityInput,
+            pal,
+        ))
 }
 
 /// Renders the persistent 1-click Human <-> Owned Bot Identity Switcher popover.

@@ -794,7 +794,7 @@ pub fn render_editable_field_box(
 ) -> Stateful<Div> {
     let ob = pal.openbot_palette();
     let border_col = if focused {
-        ob.border_strong_hairline()
+        ob.text_muted()
     } else {
         ob.border_hairline()
     };
@@ -803,7 +803,7 @@ pub fn render_editable_field_box(
     } else {
         None
     };
-    let has_preedit = preedit_opt.is_some();
+    let has_preedit = preedit_opt.as_deref().is_some_and(|p| !p.is_empty());
     let is_empty = field.text.is_empty() && !has_preedit;
     let display_committed = field.text.clone();
     let (before_cur, after_cur) = field.split_at_cursor();
@@ -813,9 +813,10 @@ pub fn render_editable_field_box(
     let caret_col = ob.text_primary();
     let text_pri = ob.text_primary();
     let text_muted = ob.text_muted();
-    let sel_bg = ob.hover();
+    let sel_bg = ob.accent_soft();
+    let anchor_key = crate::components::ui::ImeAnchorKey::ContentHubInput;
 
-    div()
+    let base = div()
         .id(id)
         .cursor_text()
         .w_full()
@@ -828,12 +829,36 @@ pub fn render_editable_field_box(
         .border_1()
         .border_color(border_col)
         .flex()
-        .flex_wrap()
         .gap(px(0.0))
-        .text_size(px(13.0))
+        .text_size(px(13.0));
+
+    if !multiline && after_owned.is_empty() {
+        return base.child(crate::components::ui::render_unified_single_line_input(
+            &display_committed,
+            preedit_opt.as_deref(),
+            placeholder,
+            focused,
+            false,
+            selected_all,
+            13.0,
+            anchor_key,
+            &pal,
+        ));
+    }
+
+    base.flex_wrap()
         .when(is_empty, |el| {
             el.when(focused, |f_el| {
-                f_el.child(div().w(px(1.5)).h(px(15.0)).mr(px(1.0)).bg(caret_col))
+                f_el.child(
+                    div().mr(px(2.0)).flex_shrink_0().child(
+                        crate::components::ui::blinking_caret(
+                            px(15.5),
+                            caret_col,
+                            anchor_key,
+                            false,
+                        ),
+                    ),
+                )
             })
             .child(div().text_color(text_muted).child(placeholder.to_string()))
         })
@@ -846,10 +871,37 @@ pub fn render_editable_field_box(
                     .child(display_committed.clone()),
             )
             .when_some(preedit_opt.clone(), |p_el, pre| {
-                p_el.child(div().text_color(text_pri).underline().child(pre))
+                p_el.child(
+                    div()
+                        .relative()
+                        .text_color(ob.text_secondary())
+                        .border_b_1()
+                        .border_color(caret_col)
+                        .child(pre)
+                        .child(
+                            gpui::canvas(
+                                |bounds, _, _| bounds,
+                                move |bounds, _, window, _| {
+                                    crate::components::ui::record_ime_preedit_anchor(
+                                        window, anchor_key, bounds,
+                                    );
+                                },
+                            )
+                            .absolute()
+                            .inset_0()
+                            .size_full(),
+                        ),
+                )
             })
-            .when(focused, |f_el| {
-                f_el.child(div().w(px(1.5)).h(px(15.0)).bg(caret_col))
+            .when(focused && has_preedit, |f_el| {
+                f_el.child(
+                    crate::components::ui::blinking_caret_preserving_preedit(
+                        px(15.5),
+                        caret_col,
+                        anchor_key,
+                        true,
+                    ),
+                )
             })
         })
         .when(!is_empty && !selected_all && !focused, |el| {
@@ -860,11 +912,36 @@ pub fn render_editable_field_box(
                 b_el.child(div().text_color(text_pri).child(before_owned))
             })
             .when_some(preedit_opt, |p_el, pre| {
-                p_el.child(div().text_color(text_pri).underline().child(pre))
+                p_el.child(
+                    div()
+                        .relative()
+                        .text_color(ob.text_secondary())
+                        .border_b_1()
+                        .border_color(caret_col)
+                        .child(pre)
+                        .child(
+                            gpui::canvas(
+                                |bounds, _, _| bounds,
+                                move |bounds, _, window, _| {
+                                    crate::components::ui::record_ime_preedit_anchor(
+                                        window, anchor_key, bounds,
+                                    );
+                                },
+                            )
+                            .absolute()
+                            .inset_0()
+                            .size_full(),
+                        ),
+                )
             })
-            .when(focused, |f_el| {
-                f_el.child(div().w(px(1.5)).h(px(15.0)).bg(caret_col))
-            })
+            .child(
+                crate::components::ui::blinking_caret_preserving_preedit(
+                    px(15.5),
+                    caret_col,
+                    anchor_key,
+                    has_preedit,
+                ),
+            )
             .when(!after_owned.is_empty(), |a_el| {
                 a_el.child(div().text_color(text_pri).child(after_owned))
             })

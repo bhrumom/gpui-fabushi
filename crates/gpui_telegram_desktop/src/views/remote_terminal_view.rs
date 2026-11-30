@@ -1421,9 +1421,32 @@ impl Render for RemoteTerminalView {
                     )
                     .child(if is_renaming {
                         div()
-                            .text_xs()
-                            .text_color(rgb(0x38BDF8))
-                            .child(format!("{}|", self.rename_draft))
+                            .w(px(96.0))
+                            .cursor_text()
+                            .flex()
+                            .items_center()
+                            .child(crate::components::ui::render_single_line_input_text(
+                                crate::components::ui::SingleLineInputProps {
+                                    text: &self.rename_draft,
+                                    preedit: self.ime_preedit.as_deref(),
+                                    placeholder: "",
+                                    focused: true,
+                                    masked: false,
+                                    selected_all: false,
+                                    font_size_px: 12.0,
+                                    text_color: rgb(0x38BDF8),
+                                    placeholder_color: rgb(0x94A3B8),
+                                    caret_color: rgb(0x38BDF8),
+                                    preedit_color: rgb(0x38BDF8),
+                                    preedit_underline_color: TdesktopThemePalette::rgba_with_alpha(
+                                        0x38BDF8, 0.72,
+                                    ),
+                                    selection_bg: TdesktopThemePalette::rgba_with_alpha(
+                                        0x38BDF8, 0.25,
+                                    ),
+                                    anchor_key: crate::components::ui::ImeAnchorKey::TerminalInput,
+                                },
+                            ))
                     } else {
                         div()
                             .text_xs()

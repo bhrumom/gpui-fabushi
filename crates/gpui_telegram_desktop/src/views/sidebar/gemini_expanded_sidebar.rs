@@ -172,18 +172,7 @@ pub fn render_expanded_gemini_search_bar<V: 'static>(
     } else {
         rgb(palette.dialogs_hover_bg)
     };
-    let search_placeholder = if is_search_focused {
-        tr_str(lang_id, "| 搜索", "| Search").to_string()
-    } else {
-        tr_str(lang_id, "搜索", "Search").to_string()
-    };
-    let search_display = if query.is_empty() {
-        search_placeholder
-    } else if is_search_focused {
-        format!("{}|", query)
-    } else {
-        query.to_string()
-    };
+    let search_placeholder = tr_str(lang_id, "搜索", "Search");
 
     let on_back = on_action.clone();
     let on_focus = on_action.clone();
@@ -245,7 +234,7 @@ pub fn render_expanded_gemini_search_bar<V: 'static>(
         .child(
             div()
                 .id("sidebar-search-box")
-                .cursor_pointer()
+                .cursor_text()
                 .flex_1()
                 .min_w(px(0.0))
                 .h(px(box_height))
@@ -257,9 +246,11 @@ pub fn render_expanded_gemini_search_bar<V: 'static>(
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(6.0))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _ev, _w, cx| {
+                        crate::components::ui::notify_caret_activity();
                         on_focus(this, UnifiedSidebarAction::FocusSearch, cx);
                     }),
                 )
@@ -280,19 +271,17 @@ pub fn render_expanded_gemini_search_bar<V: 'static>(
                                 palette.text_secondary
                             },
                         ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_size(px(13.0))
-                                .text_color(if query.is_empty() {
-                                    rgb(palette.text_secondary)
-                                } else {
-                                    rgb(palette.text_primary)
-                                })
-                                .child(search_display),
-                        ),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            query,
+                            None,
+                            search_placeholder,
+                            is_search_focused,
+                            false,
+                            false,
+                            13.0,
+                            crate::components::ui::ImeAnchorKey::SidebarSearch,
+                            palette,
+                        )),
                 )
                 .when(is_search_focused || !query.is_empty(), |el| {
                     el.child(

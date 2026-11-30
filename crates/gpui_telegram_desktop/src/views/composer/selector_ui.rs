@@ -116,27 +116,37 @@ pub fn render_tabbed_selector_popup<V: 'static>(
                             sep_col
                         })
                         .cursor_text()
-                        .on_click(cx.listener(move |this, _, _, cx| a_focus(this, SelectorUiAction::FocusSearch, cx)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            crate::components::ui::notify_caret_activity();
+                            a_focus(this, SelectorUiAction::FocusSearch, cx);
+                        }))
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(px(6.0))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.0))
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
-                                .child(tg_icon(IconName::Search, 14.0, palette.icon_fg))
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .text_color(rgb(if search_query.is_empty() { palette.text_secondary } else { palette.text_primary }))
-                                        .child(if search_query.is_empty() {
-                                            tr_key_or(lang_id, "lng_dlg_filter", "Search...").to_string()
-                                        } else {
-                                            search_query.to_string()
-                                        }),
-                                ),
+                                .child(tg_icon(
+                                    IconName::Search,
+                                    14.0,
+                                    if search_focused { palette.accent } else { palette.icon_fg },
+                                ))
+                                .child(crate::components::ui::render_unified_single_line_input(
+                                    search_query,
+                                    None,
+                                    tr_key_or(lang_id, "lng_dlg_filter", "Search..."),
+                                    search_focused,
+                                    false,
+                                    false,
+                                    12.5,
+                                    crate::components::ui::ImeAnchorKey::Generic,
+                                    palette,
+                                )),
                         )
                         .when(!search_query.is_empty(), |el| {
                             el.child(

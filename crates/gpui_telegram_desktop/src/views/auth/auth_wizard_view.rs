@@ -202,26 +202,23 @@ impl AuthWizardView {
         let pal = self.palette;
         let field = spec.field;
         let preedit = if spec.is_active {
-            self.ime.ime_preedit.clone()
+            self.ime.ime_preedit.as_deref()
         } else {
             None
         };
-        let is_empty = spec.value.is_empty() && preedit.is_none();
-        let display_val = if spec.is_password {
-            "•".repeat(spec.value.chars().count())
+        let placeholder = if spec.is_active {
+            spec.active_placeholder
         } else {
-            spec.value.to_string()
+            spec.idle_placeholder
         };
-        let active_ph = spec.active_placeholder.to_string();
-        let idle_ph = spec.idle_placeholder.to_string();
 
         let base = if spec.flex_grow {
-            div().flex_1()
+            div().flex_1().min_w(px(0.0))
         } else {
             div().w_full()
         };
 
-        base.cursor_pointer()
+        base.cursor_text()
             .h(px(42.0))
             .rounded(px(10.0))
             .bg(rgb(pal.input_bg))
@@ -235,50 +232,28 @@ impl AuthWizardView {
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(8.0))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
                     this.ime.clear_ime_state();
                     this.active_login_field = field;
                     this.focus_handle.focus(window);
+                    crate::components::ui::notify_caret_activity();
                     cx.notify();
                 }),
             )
-            .child(if is_empty {
-                div()
-                    .text_size(px(13.0))
-                    .text_color(rgb(pal.text_secondary))
-                    .child(if spec.is_active { active_ph } else { idle_ph })
-            } else {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(rgb(pal.text_primary))
-                            .child(display_val),
-                    )
-                    .when_some(preedit, |p_el, p| {
-                        p_el.child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(rgb(pal.accent))
-                                .border_b_1()
-                                .border_color(rgb(pal.accent))
-                                .child(p),
-                        )
-                    })
-                    .when(spec.is_active, |c_el| {
-                        c_el.child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(rgb(pal.accent))
-                                .child("|"),
-                        )
-                    })
-            })
+            .child(crate::components::ui::render_unified_single_line_input(
+                spec.value,
+                preedit,
+                placeholder,
+                spec.is_active,
+                spec.is_password,
+                false,
+                13.0,
+                crate::components::ui::ImeAnchorKey::AuthWizard,
+                &pal,
+            ))
             .when(spec.allow_clear || spec.trailing_icon.is_some(), |el| {
                 el.child(
                     div()
@@ -411,11 +386,7 @@ impl AuthWizardView {
         };
 
         if self.editing_server_url {
-            let draft_display = if self.server_url_draft.is_empty() {
-                "http://<Google-Cloud-IP>:8080".to_string()
-            } else {
-                format!("{}|", self.server_url_draft)
-            };
+            let url_preedit = self.ime.ime_preedit.as_deref();
             div()
                 .w_full()
                 .flex()
@@ -424,21 +395,27 @@ impl AuthWizardView {
                 .child(
                     div()
                         .flex_1()
+                        .min_w(px(0.0))
                         .h(px(34.0))
                         .px(px(12.0))
                         .rounded(px(9.0))
                         .bg(rgb(pal.input_bg))
                         .border_1()
                         .border_color(rgb(pal.accent))
+                        .cursor_text()
                         .flex()
                         .items_center()
-                        .text_size(px(11.5))
-                        .text_color(if self.server_url_draft.is_empty() {
-                            rgb(pal.text_secondary)
-                        } else {
-                            rgb(pal.text_primary)
-                        })
-                        .child(draft_display),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &self.server_url_draft,
+                            url_preedit,
+                            "http://<Google-Cloud-IP>:8080",
+                            true,
+                            false,
+                            false,
+                            11.5,
+                            crate::components::ui::ImeAnchorKey::AuthWizard,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()
@@ -655,7 +632,7 @@ impl AuthWizardView {
                         value: &self.first_name_input,
                         is_active: self.active_login_field == LoginInputField::FirstName,
                         is_password: false,
-                        active_placeholder: tr_str(lang, "| 请输入显示昵称", "| Your Display Name"),
+                        active_placeholder: tr_str(lang, "请输入显示昵称", "Your Display Name"),
                         idle_placeholder: tr_str(lang, "显示昵称", "Your Display Name"),
                         trailing_icon: Some(IconName::Verified),
                         allow_clear: true,
@@ -670,7 +647,7 @@ impl AuthWizardView {
                     value: &self.username_input,
                     is_active: self.active_login_field == LoginInputField::Username,
                     is_password: false,
-                    active_placeholder: tr_str(lang, "| 请输入用户名", "| Username"),
+                    active_placeholder: tr_str(lang, "请输入用户名", "Username"),
                     idle_placeholder: tr_str(lang, "用户名", "Username"),
                     trailing_icon: Some(IconName::ContactsUsers),
                     allow_clear: true,
@@ -684,7 +661,7 @@ impl AuthWizardView {
                     value: &self.password_input,
                     is_active: self.active_login_field == LoginInputField::Password,
                     is_password: true,
-                    active_placeholder: tr_str(lang, "| 请输入密码", "| Password"),
+                    active_placeholder: tr_str(lang, "请输入密码", "Password"),
                     idle_placeholder: tr_str(lang, "密码", "Password"),
                     trailing_icon: Some(IconName::Lock),
                     allow_clear: true,
@@ -854,7 +831,9 @@ impl Render for AuthWizardView {
                 );
             },
         )
-        .size_0();
+        .absolute()
+        .inset_0()
+        .size_full();
 
         let root_bg = if pal.is_apple_style() && !pal.mode.is_dark() {
             pal.dialogs_bg

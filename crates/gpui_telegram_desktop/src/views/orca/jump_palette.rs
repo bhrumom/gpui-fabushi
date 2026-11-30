@@ -757,16 +757,11 @@ impl Render for ScopedJumpPalette {
         let is_empty_query = self.state.query.trim().is_empty();
         let remaining = self.state.remaining_match_count();
 
-        let query_display = if self.state.query.is_empty() {
-            tr_str(
-                lang,
-                "搜索工作树、标签、Bot、PR #123、MR !123 或命令… (Tab 切换过滤芯片)",
-                "Jump to worktree, tab, bot, PR #123, MR !123, or command… (Tab cycles scope chips)",
-            )
-            .to_string()
-        } else {
-            format!("{}|", self.state.query)
-        };
+        let query_placeholder = tr_str(
+            lang,
+            "搜索工作树、标签、Bot、PR #123、MR !123 或命令… (Tab 切换过滤芯片)",
+            "Jump to worktree, tab, bot, PR #123, MR !123, or command… (Tab cycles scope chips)",
+        );
 
         let mut chips_row = div().flex().flex_row().flex_wrap().gap(px(6.0));
         for (idx, chip) in self.state.available_chips.iter().enumerate() {
@@ -1062,19 +1057,26 @@ impl Render for ScopedJumpPalette {
                     )
                     .child(
                         div()
+                            .cursor_text()
                             .px(px(10.0))
                             .py(px(8.0))
                             .rounded(px(8.0))
                             .bg(rgb(pal.input_bg))
                             .border_1()
                             .border_color(rgb(pal.accent))
-                            .text_sm()
-                            .text_color(if self.state.query.is_empty() {
-                                rgb(pal.text_secondary)
-                            } else {
-                                rgb(pal.text_primary)
-                            })
-                            .child(query_display),
+                            .flex()
+                            .items_center()
+                            .child(crate::components::ui::render_unified_single_line_input(
+                                &self.state.query,
+                                None,
+                                query_placeholder,
+                                true,
+                                false,
+                                false,
+                                14.0,
+                                crate::components::ui::ImeAnchorKey::OrcaInput,
+                                &pal,
+                            )),
                     )
                     .child(chips_row)
                     .child(

@@ -1192,6 +1192,8 @@ impl AppShell {
     fn observe_stage_composer_inspector_entities(&self, cx: &mut Context<Self>) {
         let mut prev_stage_search_open = false;
         let mut prev_stage_search_focus_seq = 0u64;
+        let mut prev_model_picker_search_focused = false;
+        let mut prev_side_chats_search_focused = false;
         let mut prev_card_field: Option<(String, crate::views::stage::cards::BotAssistLoginField)> =
             None;
         cx.observe(&self.stage, move |shell, st, cx| {
@@ -1203,6 +1205,8 @@ impl AppShell {
                 show_bot_start_bar,
                 stage_search_open,
                 stage_search_focus_seq,
+                model_picker_search_focused,
+                side_chats_search_focused,
             ) = st.update(cx, |s, _| {
                 (
                     std::mem::take(&mut s.pending_bot_start),
@@ -1212,6 +1216,8 @@ impl AppShell {
                     s.show_bot_start_bar,
                     s.search_open,
                     s.search_focus_seq,
+                    s.model_picker_open && s.model_picker.search_focused,
+                    s.side_chats_popover_open && s.side_chats_search_focused,
                 )
             });
             let chats_unoccluded = shell.is_chats_inline_unoccluded(cx);
@@ -1219,14 +1225,27 @@ impl AppShell {
             let card_input_active = cur_card_field.is_some();
             let stage_search_focused_now = (!prev_stage_search_open && stage_search_open)
                 || (stage_search_open && stage_search_focus_seq != prev_stage_search_focus_seq);
+            let model_picker_focused_now =
+                !prev_model_picker_search_focused && model_picker_search_focused;
+            let side_chats_focused_now =
+                !prev_side_chats_search_focused && side_chats_search_focused;
             let card_input_opening = !prev_card_active && card_input_active;
             let card_field_switched =
                 prev_card_active && card_input_active && cur_card_field != prev_card_field;
+            let stage_any_input_focused_now = stage_search_focused_now
+                || card_input_opening
+                || model_picker_focused_now
+                || side_chats_focused_now;
             let stage_input_closing = (prev_stage_search_open && !stage_search_open)
-                || (prev_card_active && !card_input_active);
+                || (prev_card_active && !card_input_active)
+                || (prev_model_picker_search_focused && !model_picker_search_focused)
+                || (prev_side_chats_search_focused && !side_chats_search_focused);
             let mut blurred_card_for_search = false;
             let mut blurred_search_for_card = false;
-            if chats_unoccluded && (stage_search_focused_now || card_input_opening) {
+            let mut blurred_model_picker = false;
+            let mut blurred_side_chats = false;
+            if chats_unoccluded && stage_any_input_focused_now {
+                crate::components::ui::notify_caret_activity();
                 if shell.content_hub.read(cx).active_input
                     == ContentHubInputTarget::QuickDrawerSearch
                 {
@@ -1237,6 +1256,7 @@ impl AppShell {
                 }
                 shell.clear_all_ime_preedits(cx);
             } else if chats_unoccluded && card_field_switched {
+                crate::components::ui::notify_caret_activity();
                 shell.clear_all_ime_preedits(cx);
             } else if chats_unoccluded
                 && stage_input_closing
@@ -1244,7 +1264,7 @@ impl AppShell {
             {
                 shell.clear_all_ime_preedits(cx);
             }
-            if chats_unoccluded && (stage_search_focused_now || card_input_opening) {
+            if chats_unoccluded && stage_any_input_focused_now {
                 shell.sidebar.update(cx, |sb, scx| {
                     if sb.search_focused {
                         sb.search_focused = false;
@@ -1270,6 +1290,24 @@ impl AppShell {
                     });
                     blurred_search_for_card = true;
                 }
+                if (stage_search_focused_now || card_input_opening || side_chats_focused_now)
+                    && model_picker_search_focused
+                {
+                    st.update(cx, |s, stcx| {
+                        s.model_picker.search_focused = false;
+                        stcx.notify();
+                    });
+                    blurred_model_picker = true;
+                }
+                if (stage_search_focused_now || card_input_opening || model_picker_focused_now)
+                    && side_chats_search_focused
+                {
+                    st.update(cx, |s, stcx| {
+                        s.side_chats_search_focused = false;
+                        stcx.notify();
+                    });
+                    blurred_side_chats = true;
+                }
             }
             prev_stage_search_open = if blurred_search_for_card {
                 false
@@ -1277,6 +1315,16 @@ impl AppShell {
                 stage_search_open
             };
             prev_stage_search_focus_seq = stage_search_focus_seq;
+            prev_model_picker_search_focused = if blurred_model_picker {
+                false
+            } else {
+                model_picker_search_focused
+            };
+            prev_side_chats_search_focused = if blurred_side_chats {
+                false
+            } else {
+                side_chats_search_focused
+            };
             prev_card_field = if blurred_card_for_search {
                 None
             } else {
@@ -1290,7 +1338,7 @@ impl AppShell {
             shell.reconcile_chat_scoped_toasts(cx);
             let is_apple_compose_mode = shell.theme_state.palette.is_apple_style()
                 && shell.sidebar.read(cx).is_plus_menu_open;
-            if (chats_unoccluded && (card_input_opening || stage_search_focused_now))
+            if (chats_unoccluded && stage_any_input_focused_now)
                 || (!is_apple_compose_mode && show_bot_start_bar)
             {
                 shell.blur_composer_and_cancel_ime(cx);
@@ -1341,6 +1389,7 @@ impl AppShell {
             let composer_falling_edge = was_focused && !composer_focus_active;
             shell.prev_composer_focused.set(composer_focus_active);
             if composer_rising_edge {
+                crate::components::ui::notify_caret_activity();
                 shell.sidebar.update(cx, |sb, scx| {
                     if sb.search_focused {
                         sb.search_focused = false;
@@ -1355,6 +1404,14 @@ impl AppShell {
                     }
                     if st.search_open {
                         st.search_open = false;
+                        changed = true;
+                    }
+                    if st.model_picker.search_focused {
+                        st.model_picker.search_focused = false;
+                        changed = true;
+                    }
+                    if st.side_chats_search_focused {
+                        st.side_chats_search_focused = false;
                         changed = true;
                     }
                     if changed {

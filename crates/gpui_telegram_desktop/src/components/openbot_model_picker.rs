@@ -1450,7 +1450,7 @@ pub fn render_openbot_provider_model_picker_card<V: 'static>(
                         .bg(bg_control)
                         .border_1()
                         .border_color(if state.search_focused {
-                            text_muted
+                            ob.accent()
                         } else {
                             border_hairline
                         })
@@ -1462,30 +1462,30 @@ pub fn render_openbot_provider_model_picker_card<V: 'static>(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 on_focus_search(this, OpenBotModelPickerAction::FocusSearch, cx);
                             }),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_size(px(12.5))
-                                .text_color(if search_has_text { text_pri } else { text_muted })
-                                .child(if !search_has_text {
-                                    if state.search_focused {
-                                        "|".to_string()
-                                    } else {
-                                        tr_str(lang, "搜索模型", "Search models").to_string()
-                                    }
-                                } else if state.search_focused {
-                                    format!("{}|", state.search_query)
-                                } else {
-                                    state.search_query.clone()
-                                }),
-                        )
+                        .child(openbot_stage_icon(
+                            OpenBotStageIcon::Search,
+                            13.0,
+                            if state.search_focused {
+                                ob.accent()
+                            } else {
+                                text_muted
+                            },
+                        ))
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &state.search_query,
+                            None,
+                            tr_str(lang, "搜索模型", "Search models"),
+                            state.search_focused,
+                            false,
+                            false,
+                            12.5,
+                            crate::components::ui::ImeAnchorKey::StageModelPickerSearch,
+                            palette,
+                        ))
                         .when(search_has_text, |el| {
                             el.child(
                                 div()

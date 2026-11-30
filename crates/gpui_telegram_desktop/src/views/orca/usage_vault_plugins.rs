@@ -402,22 +402,27 @@ fn render_usage_popover_tail(
                         .bg(rgb(pal.input_bg))
                         .border_1()
                         .border_color(if status_focused { rgb(pal.accent) } else { pal.hairline_border_rgba() })
-                        .text_xs()
-                        .text_color(rgb(pal.text_primary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, w, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 this.set_active_input(IdeInputTarget::ClaudeStatusLine, w, cx);
                             }),
                         )
-                        .child(if ws.state.claude_status_line_draft.is_empty() {
-                            "Zero-network Claude status line (e.g. 5h: 84% (resets in 2h 15m))…".to_string()
-                        } else if status_focused {
-                            format!("{}|", ws.state.claude_status_line_draft)
-                        } else {
-                            ws.state.claude_status_line_draft.clone()
-                        }),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &ws.state.claude_status_line_draft,
+                            None,
+                            "Zero-network Claude status line (e.g. 5h: 84% (resets in 2h 15m))…",
+                            status_focused,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()
@@ -469,28 +474,34 @@ fn render_usage_popover_tail(
                         .id("orca-hotswap-acct-input")
                         .cursor_text()
                         .flex_1()
+                        .min_w(px(0.0))
                         .px(px(7.0))
                         .py(px(5.0))
                         .rounded(px(5.0))
                         .bg(rgb(pal.input_bg))
                         .border_1()
                         .border_color(if acct_focused { rgb(pal.accent) } else { pal.hairline_border_rgba() })
-                        .text_xs()
-                        .text_color(rgb(pal.text_primary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, w, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 this.set_active_input(IdeInputTarget::HotSwapTargetAccount, w, cx);
                             }),
                         )
-                        .child(if ws.state.hotswap_target_account.is_empty() {
-                            "Target account slug (e.g. work-pro)…".to_string()
-                        } else if acct_focused {
-                            format!("{}|", ws.state.hotswap_target_account)
-                        } else {
-                            ws.state.hotswap_target_account.clone()
-                        }),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &ws.state.hotswap_target_account,
+                            None,
+                            "Target account slug (e.g. work-pro)…",
+                            acct_focused,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()
@@ -721,28 +732,34 @@ pub fn render_ai_vault_drawer(
                         .id("orca-vault-query-input")
                         .cursor_text()
                         .flex_1()
+                        .min_w(px(0.0))
                         .px(px(7.0))
                         .py(px(5.0))
                         .rounded(px(5.0))
                         .bg(rgb(pal.input_bg))
                         .border_1()
                         .border_color(if q_focused { rgb(pal.accent) } else { pal.hairline_border_rgba() })
-                        .text_xs()
-                        .text_color(rgb(pal.text_primary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, w, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 this.set_active_input(IdeInputTarget::VaultQuery, w, cx);
                             }),
                         )
-                        .child(if ws.state.vault_query.is_empty() {
-                            "Search AI Vault (FTS5 + identifier split + typo repair)…".to_string()
-                        } else if q_focused {
-                            format!("{}|", ws.state.vault_query)
-                        } else {
-                            ws.state.vault_query.clone()
-                        }),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &ws.state.vault_query,
+                            None,
+                            "Search AI Vault (FTS5 + identifier split + typo repair)…",
+                            q_focused,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()
@@ -755,20 +772,27 @@ pub fn render_ai_vault_drawer(
                         .bg(rgb(pal.input_bg))
                         .border_1()
                         .border_color(if target_focused { rgb(pal.accent) } else { pal.hairline_border_rgba() })
-                        .text_xs()
-                        .text_color(rgb(pal.text_secondary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, w, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 this.set_active_input(IdeInputTarget::VaultHandoffTargetAgent, w, cx);
                             }),
                         )
-                        .child(if target_focused {
-                            format!("{}|", ws.state.vault_handoff_target_agent)
-                        } else {
-                            ws.state.vault_handoff_target_agent.clone()
-                        }),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &ws.state.vault_handoff_target_agent,
+                            None,
+                            "",
+                            target_focused,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()
@@ -1249,28 +1273,34 @@ fn render_plugins_drawer_tail(
                         .id("orca-plugin-id-input")
                         .cursor_text()
                         .flex_1()
+                        .min_w(px(0.0))
                         .px(px(7.0))
                         .py(px(5.0))
                         .rounded(px(5.0))
                         .bg(rgb(pal.input_bg))
                         .border_1()
                         .border_color(if pid_focused { rgb(pal.accent) } else { pal.hairline_border_rgba() })
-                        .text_xs()
-                        .text_color(rgb(pal.text_primary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, w, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 this.set_active_input(IdeInputTarget::PluginIdDraft, w, cx);
                             }),
                         )
-                        .child(if ws.state.plugin_id_draft.is_empty() {
-                            "plugin-id".to_string()
-                        } else if pid_focused {
-                            format!("{}|", ws.state.plugin_id_draft)
-                        } else {
-                            ws.state.plugin_id_draft.clone()
-                        }),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &ws.state.plugin_id_draft,
+                            None,
+                            "plugin-id",
+                            pid_focused,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()
@@ -1283,22 +1313,27 @@ fn render_plugins_drawer_tail(
                         .bg(rgb(pal.input_bg))
                         .border_1()
                         .border_color(if pub_focused { rgb(pal.accent) } else { pal.hairline_border_rgba() })
-                        .text_xs()
-                        .text_color(rgb(pal.text_secondary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, w, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 this.set_active_input(IdeInputTarget::PluginPublisherDraft, w, cx);
                             }),
                         )
-                        .child(if ws.state.plugin_publisher_draft.is_empty() {
-                            "publisher".to_string()
-                        } else if pub_focused {
-                            format!("{}|", ws.state.plugin_publisher_draft)
-                        } else {
-                            ws.state.plugin_publisher_draft.clone()
-                        }),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &ws.state.plugin_publisher_draft,
+                            None,
+                            "publisher",
+                            pub_focused,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()

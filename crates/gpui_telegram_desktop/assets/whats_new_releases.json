@@ -1,5 +1,50 @@
 [
   {
+    "version": "2.1.3",
+    "date": "2026-11-30",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.3",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复 macOS 中文/日文输入法（IME）候选词窗口飘到窗口顶部边框之外的问题：将 `AppShell`、`GlobalSearchModal` 与 `AuthWizardView` 的 IME 宿主画布从 `.size_0()` 修复为全窗口尺寸，并建立窗口坐标系实时锚点追踪（`ImeAnchorKey`）与安全视口钳制，使候选框精准锚定在当前光标与预编辑拼音下方。",
+            "修复聊天输入框与全应用输入框光标静止不闪烁、以及设置左侧导航搜索框选中时完全无光标闪烁的问题：引入统一 530ms 节律闪烁光标组件（输入/移动光标瞬间保持常亮，失焦或切出窗口自动停止），并在全应用所有输入框与搜索框中彻底移除静态竖线（`\"|\"`）占位。",
+            "修复聊天输入框输入法组词期间方向键（上/下/左/右）与编辑键被吞掉导致无法用键盘选择拼音候选词的问题，同时补齐文中光标位置 IME 预编辑插值、选区输入替换及撤销恢复（Undo）能力。",
+            "修复登录向导取消中文输入法组词时误将拼音提交到输入框的问题，以及聊天输入框与模型选择器搜索框、侧边会话搜索框焦点未互斥导致双光标并存的问题。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "全面统一桌面端输入框与搜索框交互视觉体验：覆盖聊天栏、侧边栏搜索、会话内搜索、全局搜索、设置左侧搜索、AI 提供商搜索、OpenBot/Orca 工作区、浏览器地址栏、远程终端与各类弹窗表单，统一提供 I-beam 文本指针、焦点高亮环、预编辑下划线样式、一键清空与失焦清理行为。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed macOS CJK IME candidate windows floating above the top edge of the app window: upgraded `AppShell`, `GlobalSearchModal`, and `AuthWizardView` IME canvases from `.size_0()` to full-window bounds and added painted window-space anchor tracking (`ImeAnchorKey`) with viewport clamping so candidate popups anchor directly beneath the active caret/preedit.",
+            "Fixed static non-blinking carets in the chat composer and missing carets in Settings navigation search: introduced a unified 530ms blinking caret system (solid on typing/navigation, pauses when inactive) and eliminated every static literal `\"|\"` caret across the entire desktop app.",
+            "Fixed arrow and editing keys being swallowed during active IME composition in the chat composer (restoring native candidate navigation), and fixed mid-text IME composition, active selection replacement on commit/preedit, and Undo restoration.",
+            "Fixed AuthWizard accidentally committing cancelled IME pinyin preedit, and enforced mutual focus exclusivity between the chat composer, model picker search, and side-chats search so dual carets never appear simultaneously."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Unified text input and search box visuals and behavior across the entire desktop app—including chat composer, sidebar search, in-chat search, global search, Settings search, AI provider search, OpenBot/Orca workspaces, browser omnibox, remote terminal, and modal forms—with consistent I-beam cursors, focus rings, underlined IME preedit, clear buttons, and blur cleanup."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.2",
     "date": "2026-11-30",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.2",

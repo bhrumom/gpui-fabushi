@@ -31,6 +31,7 @@ pub struct SettingsFoldersSections {
     pub pending_create_folder: bool,
     pub new_folder_title: String,
     pub is_editing_title: bool,
+    pub ime_preedit: Option<String>,
     pub pending_created_folder: Option<(i32, String)>,
     pub pending_deleted_folder_id: Option<i32>,
     pub pending_prefs_sync: bool,
@@ -53,6 +54,7 @@ impl SettingsFoldersSections {
             pending_create_folder: false,
             new_folder_title: String::new(),
             is_editing_title: false,
+            ime_preedit: None,
             pending_created_folder: None,
             pending_deleted_folder_id: None,
             pending_prefs_sync: false,
@@ -71,6 +73,7 @@ impl SettingsFoldersSections {
             pending_create_folder: false,
             new_folder_title: String::new(),
             is_editing_title: false,
+            ime_preedit: None,
             pending_created_folder: None,
             pending_deleted_folder_id: None,
             pending_prefs_sync: false,
@@ -158,29 +161,21 @@ impl Render for SettingsFoldersSections {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     this.is_editing_title = true;
+                                    crate::components::ui::notify_caret_activity();
                                     cx.notify();
                                 }),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(if draft_title.is_empty() && !is_editing_title {
-                                        ob.text_muted()
-                                    } else {
-                                        ob.text_primary()
-                                    })
-                                    .child(if draft_title.is_empty() {
-                                        if is_editing_title {
-                                            "|".to_string()
-                                        } else {
-                                            tr_str(&lang, "输入文件夹名称…", "Folder name...").to_string()
-                                        }
-                                    } else if is_editing_title {
-                                        format!("{}|", draft_title)
-                                    } else {
-                                        draft_title
-                                    }),
-                            ),
+                            .child(crate::components::ui::render_unified_single_line_input(
+                                &draft_title,
+                                self.ime_preedit.as_deref(),
+                                tr_str(&lang, "输入文件夹名称…", "Folder name..."),
+                                is_editing_title,
+                                false,
+                                false,
+                                13.0,
+                                crate::components::ui::ImeAnchorKey::SettingsField,
+                                &pal,
+                            )),
                     )
                     .child(
                         div()

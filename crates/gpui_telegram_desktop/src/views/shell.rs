@@ -4614,7 +4614,10 @@ impl Render for AppShell {
             move |bounds, _, window, cx| {
                 window.handle_input(&focus_handle, ElementInputHandler::new(bounds, view.clone()), cx);
             },
-        ).size_0();
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
 
         let show_conn_banner = self.window_runtime.connecting_widget.should_show_banner();
         let conn_banner_text = self

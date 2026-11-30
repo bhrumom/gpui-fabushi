@@ -1925,6 +1925,7 @@ impl BrowserWorkspace {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
+                            crate::components::ui::notify_caret_activity();
                             this.close_all_browser_popovers();
                             this.set_active_input(
                                 ActiveBrowserInput::BrowserDockInput,
@@ -1934,28 +1935,17 @@ impl BrowserWorkspace {
                             cx.stop_propagation();
                         }),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_size(px(13.5))
-                            .text_color(if has_draft || dock_focused {
-                                ob.text_primary()
-                            } else {
-                                ob.text_muted()
-                            })
-                            .child(if dock_focused {
-                                if self.dock.draft.is_empty() {
-                                    format!("| {placeholder}")
-                                } else {
-                                    format!("{}|", self.dock.draft)
-                                }
-                            } else if self.dock.draft.is_empty() {
-                                placeholder
-                            } else {
-                                self.dock.draft.clone()
-                            }),
-                    ),
+                    .child(crate::components::ui::render_unified_single_line_input(
+                        &self.dock.draft,
+                        None,
+                        &placeholder,
+                        dock_focused,
+                        false,
+                        false,
+                        13.5,
+                        crate::components::ui::ImeAnchorKey::BrowserInput,
+                        &self.palette,
+                    )),
             )
             // Tuck chevron (`⌄`)
             .child(

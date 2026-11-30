@@ -181,7 +181,7 @@ fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Renders an editable field's committed text, IME preedit underline, and caret indicator.
+/// Renders an editable field's committed text, IME preedit underline, and blinking caret indicator.
 pub fn render_ime_text_preview(
     committed: &str,
     preedit: Option<&str>,
@@ -191,63 +191,30 @@ pub fn render_ime_text_preview(
     text_color: u32,
     pal: TdesktopThemePalette,
 ) -> AnyElement {
-    let display_committed = if masked {
-        "•".repeat(committed.chars().count())
+    let colors = crate::components::ui::unified_input_colors(&pal);
+    let effective_text_color = if pal.is_apple_style() {
+        colors.text
     } else {
-        committed.to_string()
+        rgb(text_color).into()
     };
-    let pre = preedit.filter(|s| !s.is_empty());
-    let is_empty = display_committed.is_empty() && pre.is_none();
-
-    let mut row = div()
-        .w_full()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(1.0));
-
-    if is_empty {
-        row = row.child(
-            div()
-                .text_size(px(12.5))
-                .text_color(rgb(pal.text_secondary))
-                .child(placeholder.to_string()),
-        );
-    } else {
-        if !display_committed.is_empty() {
-            row = row.child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(rgb(text_color))
-                    .child(display_committed),
-            );
-        }
-        if let Some(p) = pre {
-            row = row.child(
-                div()
-                    .px(px(2.0))
-                    .rounded(px(3.0))
-                    .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.18))
-                    .border_b_2()
-                    .border_color(rgb(pal.accent))
-                    .text_size(px(12.5))
-                    .text_color(rgb(text_color))
-                    .child(p.to_string()),
-            );
-        }
-    }
-
-    if focused {
-        row = row.child(
-            div()
-                .w(px(1.5))
-                .h(px(14.0))
-                .rounded(px(1.0))
-                .bg(rgb(pal.accent)),
-        );
-    }
-    row.into_any_element()
+    crate::components::ui::render_single_line_input_text(
+        crate::components::ui::SingleLineInputProps {
+            text: committed,
+            preedit,
+            placeholder,
+            focused,
+            masked,
+            selected_all: false,
+            font_size_px: 12.5,
+            text_color: effective_text_color,
+            placeholder_color: colors.placeholder,
+            caret_color: colors.caret,
+            preedit_color: colors.preedit_text,
+            preedit_underline_color: colors.preedit_underline,
+            selection_bg: colors.selection_bg,
+            anchor_key: crate::components::ui::ImeAnchorKey::Generic,
+        },
+    )
 }
 
 /// Parses `"1920x1080 @ 60Hz"` or `"1440×900"` into `(width, height)`.

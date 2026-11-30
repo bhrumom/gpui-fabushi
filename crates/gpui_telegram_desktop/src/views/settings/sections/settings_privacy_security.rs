@@ -1029,7 +1029,6 @@ impl Render for SettingsPrivacySecuritySections {
         let ttl_desc = self.ttl_description_localized(&lang);
         let is_2fa_editing = self.two_factor_editing;
         let two_factor_enabled = self.two_factor_enabled;
-        let masked_pw: String = "•".repeat(self.two_factor_password_draft.chars().count());
 
         let mut security_rows: Vec<AnyElement> = vec![
             settings_action_row(
@@ -1089,17 +1088,20 @@ impl Render for SettingsPrivacySecuritySections {
                             .bg(ob.bg_canvas())
                             .border_1()
                             .border_color(ob.text_primary())
-                            .text_size(px(12.5))
-                            .text_color(if masked_pw.is_empty() {
-                                ob.text_muted()
-                            } else {
-                                ob.text_primary()
-                            })
-                            .child(if masked_pw.is_empty() {
-                                tr_str(&lang, "输入云端两步验证密码…", "Type cloud 2FA password...").to_string()
-                            } else {
-                                format!("{}|", masked_pw)
-                            }),
+                            .cursor_text()
+                            .flex()
+                            .items_center()
+                            .child(crate::components::ui::render_unified_single_line_input(
+                                &self.two_factor_password_draft,
+                                None,
+                                tr_str(&lang, "输入云端两步验证密码…", "Type cloud 2FA password..."),
+                                true,
+                                true,
+                                false,
+                                12.5,
+                                crate::components::ui::ImeAnchorKey::SettingsField,
+                                &pal,
+                            )),
                     )
                     .child(
                         div()

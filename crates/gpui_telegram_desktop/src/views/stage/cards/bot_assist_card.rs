@@ -20,7 +20,6 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::components::ui::{delete_prev_word, pop_last_char, sanitize_paste_text};
 use crate::theme::{tg_icon, IconName, TdesktopThemePalette};
-use crate::views::computer_workbench::render_ime_text_preview;
 use crate::views::stage::cards_interactive::InteractiveCardAction;
 
 const CARD_BG_DARK: u32 = 0x151922;
@@ -1218,18 +1217,31 @@ fn render_login_input_box<V: 'static>(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
+                        crate::components::ui::notify_caret_activity();
                         on_focus(this, cx);
                     }),
                 )
-                .child(div().flex_1().min_w(px(0.0)).child(render_ime_text_preview(
-                    committed,
-                    preedit,
-                    placeholder,
-                    focused,
-                    masked,
-                    CARD_TEXT_PRIMARY,
-                    preview_pal,
-                )))
+                .child(crate::components::ui::render_single_line_input_text(
+                    crate::components::ui::SingleLineInputProps {
+                        text: committed,
+                        preedit,
+                        placeholder,
+                        focused,
+                        masked,
+                        selected_all: false,
+                        font_size_px: 12.5,
+                        text_color: rgb(CARD_TEXT_PRIMARY),
+                        placeholder_color: rgb(preview_pal.text_secondary),
+                        caret_color: rgb(CARD_ACCENT),
+                        preedit_color: rgb(CARD_TEXT_PRIMARY),
+                        preedit_underline_color: TdesktopThemePalette::rgba_with_alpha(
+                            CARD_ACCENT,
+                            0.72,
+                        ),
+                        selection_bg: TdesktopThemePalette::rgba_with_alpha(CARD_ACCENT, 0.25),
+                        anchor_key: crate::components::ui::ImeAnchorKey::BotAssistCard,
+                    },
+                ))
                 .when_some(trailing_toggle, |el, (btn_id, btn_label, on_toggle)| {
                     el.child(
                         div()

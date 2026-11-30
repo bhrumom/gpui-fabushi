@@ -7,6 +7,9 @@ use std::rc::Rc;
 use gpui::*;
 use gpui::prelude::FluentBuilder;
 
+use crate::components::ui::{
+    blinking_caret, evaluate_and_schedule_caret_blink, record_ime_caret_anchor, ImeAnchorKey,
+};
 use crate::i18n::{tr_key_or, tr_str};
 use crate::theme::{tg_icon, IconName, TdesktopThemePalette};
 use crate::views::stage::openbot_stage_chrome::{openbot_stage_icon, OpenBotStageIcon};
@@ -882,6 +885,7 @@ struct ComposerTextElement {
     raw_cursor: usize,
     preedit_len: usize,
     caret_display_byte: usize,
+    is_focused: bool,
     show_caret: bool,
     caret_color: Rgba,
     currently_expanded: bool,
@@ -1010,21 +1014,59 @@ impl Element for ComposerTextElement {
         self.text
             .paint(None, inspector_id, bounds, &mut (), &mut (), window, cx);
 
-        if self.show_caret {
+        if self.is_focused || self.show_caret {
             let lh = f32::from(text_layout.line_height()).max(18.0);
+            let fallback_caret_pos = if self.caret_display_byte == self.display_text.len()
+                && self.display_text.ends_with('\n')
+            {
+                point(bounds.left(), (bounds.bottom() - px(lh)).max(bounds.top()))
+            } else {
+                bounds.origin
+            };
             let caret_pos = text_layout
                 .position_for_index(self.caret_display_byte)
-                .unwrap_or(bounds.origin);
+                .unwrap_or(fallback_caret_pos);
             let caret_h = (lh - 3.0).max(16.0);
             let caret_y = caret_pos.y + px((lh - caret_h) * 0.5);
             let caret_x = caret_pos
                 .x
                 .min((bounds.right() - px(1.5)).max(bounds.left()))
                 .max(bounds.left());
-            window.paint_quad(fill(
-                Bounds::new(point(caret_x, caret_y), size(px(1.5), px(caret_h))),
-                self.caret_color,
-            ));
+
+            if self.is_focused {
+                let caret_anchor = Bounds::new(point(caret_x, caret_y), size(px(2.0), px(caret_h)));
+                let preedit_anchor = if self.preedit_len > 0 {
+                    let pre_pos = text_layout
+                        .position_for_index(self.raw_cursor)
+                        .unwrap_or(caret_pos);
+                    let pre_x = pre_pos
+                        .x
+                        .min((bounds.right() - px(2.0)).max(bounds.left()))
+                        .max(bounds.left());
+                    let pre_y = pre_pos.y + px((lh - caret_h) * 0.5);
+                    let pre_w = if (f32::from(pre_pos.y) - f32::from(caret_pos.y)).abs() < 1.0 {
+                        (caret_x - pre_x).max(px(2.0))
+                    } else {
+                        (bounds.right() - pre_x).max(px(2.0))
+                    };
+                    Some(Bounds::new(point(pre_x, pre_y), size(pre_w, px(caret_h))))
+                } else {
+                    None
+                };
+                record_ime_caret_anchor(window, ImeAnchorKey::Composer, caret_anchor, preedit_anchor);
+            }
+
+            if self.show_caret
+                && evaluate_and_schedule_caret_blink(window, cx, self.preedit_len > 0)
+            {
+                window.paint_quad(
+                    fill(
+                        Bounds::new(point(caret_x, caret_y), size(px(1.5), px(caret_h))),
+                        self.caret_color,
+                    )
+                    .corner_radii(px(0.75)),
+                );
+            }
         }
     }
 }
@@ -1320,6 +1362,7 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
     let is_expanded = is_apple
         && (!cmp_layout.compact || editor_scroll.as_ref().is_some_and(|s| s.sticky_expanded));
 
+    let composer_caret_h = (f32::from(composer_lh) - 3.0).max(16.0);
     let text_el = if is_empty {
         div()
             .w_full()
@@ -1337,11 +1380,14 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
             .when(is_focused, |el| {
                 el.child(
                     div()
-                        .w(px(1.5))
-                        .h(px((font_px + 3.0).max(18.0)))
                         .mr(px(2.0))
                         .flex_shrink_0()
-                        .bg(caret_color),
+                        .child(blinking_caret(
+                            px(composer_caret_h),
+                            caret_color,
+                            ImeAnchorKey::Composer,
+                            false,
+                        )),
                 )
             })
             .child(
@@ -1396,6 +1442,7 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
                 raw_cursor: cur,
                 preedit_len: preedit_str.len(),
                 caret_display_byte: cur + preedit_str.len(),
+                is_focused,
                 show_caret: is_focused && selection.is_none(),
                 caret_color,
                 currently_expanded: is_expanded,

@@ -835,20 +835,6 @@ fn render_members_panel_inner(
     let picker_panel: Option<AnyElement> = picker_open.then(|| {
         let filtered = filter_add_member_candidates(candidates, search_query);
         let row_hover = pal.row_hover_rgba();
-        let combined_empty = search_query.is_empty() && search_preedit.map_or(true, |p| p.is_empty());
-        let search_display = if combined_empty {
-            if search_focused {
-                format!("| {}", tr_str(lang, "搜索联系人或 AI Bot…", "Search contacts or AI Bots…"))
-            } else {
-                tr_str(lang, "搜索联系人或 AI Bot…", "Search contacts or AI Bots…").to_string()
-            }
-        } else if let Some(pre) = search_preedit.filter(|p| !p.is_empty()) {
-            format!("{search_query}{pre}|")
-        } else if search_focused {
-            format!("{search_query}|")
-        } else {
-            search_query.to_string()
-        };
 
         let (_, bot_badge_bg, bot_badge_fg) =
             TdesktopThemePalette::bot_hue_colors("purple", is_dark);
@@ -1089,6 +1075,7 @@ fn render_members_panel_inner(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
+                            crate::components::ui::notify_caret_activity();
                             this.add_member_search_focused = true;
                             cx.notify();
                         }),
@@ -1100,20 +1087,22 @@ fn render_members_panel_inner(
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(tg_icon(IconName::Search, 12.5, pal.text_secondary))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_size(px(12.0))
-                                    .text_color(if combined_empty {
-                                        rgb(pal.text_secondary)
-                                    } else {
-                                        rgb(pal.text_primary)
-                                    })
-                                    .child(search_display),
-                            ),
+                            .child(tg_icon(
+                                IconName::Search,
+                                12.5,
+                                if search_focused { pal.accent } else { pal.text_secondary },
+                            ))
+                            .child(crate::components::ui::render_unified_single_line_input(
+                                search_query,
+                                search_preedit,
+                                tr_str(lang, "搜索联系人或 AI Bot…", "Search contacts or AI Bots…"),
+                                search_focused,
+                                false,
+                                false,
+                                12.0,
+                                crate::components::ui::ImeAnchorKey::InspectorBot,
+                                &pal,
+                            )),
                     )
                     .when(!search_query.is_empty(), |row| {
                         row.child(
@@ -3143,14 +3132,6 @@ pub fn render_openbot_channel_settings_root(
                 }
             }
 
-            let disp = if inspector.add_member_query.is_empty() && search_pre.is_none() {
-                tr_str(lang, "搜索助手或联系人…", "Search agents or contacts…").to_string()
-            } else if let Some(pre) = search_pre {
-                format!("{}{}|", inspector.add_member_query, pre)
-            } else {
-                format!("{}|", inspector.add_member_query)
-            };
-
             div()
                 .w_full()
                 .p(px(10.0))
@@ -3183,24 +3164,32 @@ pub fn render_openbot_channel_settings_root(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 this.openbot_text_focus = None;
                                 this.add_member_search_focused = true;
                                 cx.notify();
                             }),
                         )
-                        .child(tg_icon_rgba(IconName::Search, 13.0, ob.text_muted()))
-                        .child(
-                            div()
-                                .flex_1()
-                                .truncate()
-                                .text_size(px(12.0))
-                                .text_color(if inspector.add_member_query.is_empty() {
-                                    ob.text_muted()
-                                } else {
-                                    ob.text_primary()
-                                })
-                                .child(disp),
-                        ),
+                        .child(tg_icon_rgba(
+                            IconName::Search,
+                            13.0,
+                            if inspector.add_member_search_focused {
+                                ob.accent()
+                            } else {
+                                ob.text_muted()
+                            },
+                        ))
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &inspector.add_member_query,
+                            search_pre.as_deref(),
+                            tr_str(lang, "搜索助手或联系人…", "Search agents or contacts…"),
+                            inspector.add_member_search_focused,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::InspectorBot,
+                            &pal,
+                        )),
                 )
                 .child(list)
                 .into_any_element()

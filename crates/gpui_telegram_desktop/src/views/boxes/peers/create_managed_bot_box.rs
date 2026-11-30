@@ -2312,32 +2312,35 @@ impl Render for CreateManagedBotBoxPeers {
                                         .child(
                                             div()
                                                 .id("fab-field-1")
-                                                .cursor_pointer()
+                                                .cursor_text()
                                                 .w_full()
                                                 .h(px(38.0))
                                                 .px(px(12.0))
                                                 .rounded(px(8.0))
                                                 .bg(bg_control)
                                                 .border_1()
-                                                .border_color(if name_active { text_muted } else { border_strong })
+                                                .border_color(if name_active { ob.accent() } else { border_strong })
                                                 .flex()
                                                 .items_center()
-                                                .text_size(px(14.0))
-                                                .text_color(if self.bot_name.is_empty() { text_muted } else { text_pri })
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, _, cx| {
+                                                        crate::components::ui::notify_caret_activity();
                                                         this.active_field = 1;
                                                         cx.notify();
                                                     }),
                                                 )
-                                                .child(if self.bot_name.is_empty() {
-                                                    tr_str(lang, "新助手", "New agent").to_string()
-                                                } else if name_active {
-                                                    format!("{}|", self.bot_name)
-                                                } else {
-                                                    self.bot_name.clone()
-                                                }),
+                                                .child(crate::components::ui::render_unified_single_line_input(
+                                                    &self.bot_name,
+                                                    None,
+                                                    tr_str(lang, "新助手", "New agent"),
+                                                    name_active,
+                                                    false,
+                                                    false,
+                                                    14.0,
+                                                    crate::components::ui::ImeAnchorKey::ModalDialog,
+                                                    &pal,
+                                                )),
                                         ),
                                 )
                                 .child(
@@ -2359,7 +2362,7 @@ impl Render for CreateManagedBotBoxPeers {
                                         .child(
                                             div()
                                                 .id("fab-field-3")
-                                                .cursor_pointer()
+                                                .cursor_text()
                                                 .w_full()
                                                 .min_h(px(64.0))
                                                 .max_h(px(180.0))
@@ -2367,29 +2370,29 @@ impl Render for CreateManagedBotBoxPeers {
                                                 .rounded(px(8.0))
                                                 .bg(bg_control)
                                                 .border_1()
-                                                .border_color(if desc_active { text_muted } else { border_strong })
-                                                .text_size(px(13.5))
-                                                .line_height(px(19.0))
-                                                .text_color(if self.description.is_empty() { text_muted } else { text_pri })
+                                                .border_color(if desc_active { ob.accent() } else { border_strong })
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, _, cx| {
+                                                        crate::components::ui::notify_caret_activity();
                                                         this.active_field = 3;
                                                         cx.notify();
                                                     }),
                                                 )
-                                                .child(if self.description.is_empty() {
+                                                .child(crate::components::ui::render_unified_multiline_input(
+                                                    &self.description,
+                                                    None,
                                                     tr_str(
                                                         lang,
                                                         "规划行程、比较方案，或者处理日常工作。",
                                                         "Plan trips, compare options, or handle daily work.",
-                                                    )
-                                                    .to_string()
-                                                } else if desc_active {
-                                                    format!("{}|", self.description)
-                                                } else {
-                                                    self.description.clone()
-                                                }),
+                                                    ),
+                                                    desc_active,
+                                                    false,
+                                                    13.5,
+                                                    crate::components::ui::ImeAnchorKey::ModalDialog,
+                                                    &pal,
+                                                )),
                                         ),
                                 )
                                 .child(

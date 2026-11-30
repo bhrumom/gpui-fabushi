@@ -182,11 +182,21 @@ impl Render for SettingsWorkspaceView {
                         .text_size(px(11.5)).font_weight(FontWeight::BOLD).text_color(rgb(pal.active_button_fg))
                         .on_mouse_down(MouseButton::Left, cx.listener(|this, _e, _w, cx| { this.pending_mutation = Some(SettingsMutation::CloseSettings); cx.notify(); }))
                         .child(tg_icon(IconName::BackArrow, 12.0, pal.active_button_fg)).child(tr_str(&lang, "返回", "Back").to_string())))
-                .child(div().p(px(10.0)).child(div().cursor_pointer().h(px(32.0)).px(px(10.0)).rounded(px(16.0)).bg(rgb(pal.input_bg))
-                    .flex().items_center().gap(px(6.0)).text_size(px(12.0)).text_color(rgb(pal.text_secondary))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _e, _w, cx| { this.editing_field = 1; cx.notify(); }))
+                .child(div().p(px(10.0)).child(div().cursor_text().h(px(32.0)).px(px(10.0)).rounded(px(16.0)).bg(rgb(pal.input_bg))
+                    .flex().items_center().gap(px(6.0))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _e, _w, cx| { this.editing_field = 1; crate::components::ui::notify_caret_activity(); cx.notify(); }))
                     .child(tg_icon(IconName::Search, 13.0, pal.icon_fg))
-                    .child(if self.search_filter.is_empty() { tr_str(&lang, "搜索设置...", "Search settings...").to_string() } else { self.search_filter.clone() })))
+                    .child(crate::components::ui::render_unified_single_line_input(
+                        &self.search_filter,
+                        None,
+                        tr_str(&lang, "搜索设置...", "Search settings..."),
+                        self.editing_field == 1,
+                        false,
+                        false,
+                        12.0,
+                        crate::components::ui::ImeAnchorKey::SettingsNavSearch,
+                        &pal,
+                    ))))
                 .child(div().id("settings-left-nav-scroll").flex_1().min_h(px(0.0)).overflow_y_scroll().flex().flex_col()
                     .children(nav_entries.into_iter().filter(|(_, _, z, e)| q.is_empty() || z.to_lowercase().contains(&q) || e.to_lowercase().contains(&q)).map(|(pid, icon, z, e)| {
                         let sel = pid == cur_page;

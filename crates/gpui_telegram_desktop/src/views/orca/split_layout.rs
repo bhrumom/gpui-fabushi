@@ -1153,22 +1153,6 @@ fn render_dual_view_chat_terminal_body(
     }
 
     let draft_active = ws.state.active_input == IdeInputTarget::SessionPromptDraft;
-    let draft_text = if ws.state.session_prompt_draft.is_empty() {
-        if draft_active {
-            "|".to_string()
-        } else {
-            tr_str(
-                lang,
-                "输入提示词或终端指令 (点击聚焦)…",
-                "Enter agent prompt or terminal input (click to focus)…",
-            )
-            .to_string()
-        }
-    } else if draft_active {
-        format!("{}|", ws.state.session_prompt_draft)
-    } else {
-        ws.state.session_prompt_draft.clone()
-    };
 
     div()
         .flex_1()
@@ -1377,6 +1361,7 @@ fn render_dual_view_chat_terminal_body(
                         .id(SharedString::from(format!("orca-session-input-{tab_id}")))
                         .cursor_text()
                         .flex_1()
+                        .min_w(px(0.0))
                         .px(px(8.0))
                         .py(px(6.0))
                         .rounded(px(6.0))
@@ -1387,16 +1372,13 @@ fn render_dual_view_chat_terminal_body(
                         } else {
                             pal.hairline_border_rgba()
                         })
-                        .text_xs()
-                        .text_color(if ws.state.session_prompt_draft.is_empty() {
-                            rgb(pal.text_secondary)
-                        } else {
-                            rgb(pal.text_primary)
-                        })
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, window, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 this.set_active_input(
                                     IdeInputTarget::SessionPromptDraft,
                                     window,
@@ -1404,7 +1386,21 @@ fn render_dual_view_chat_terminal_body(
                                 );
                             }),
                         )
-                        .child(draft_text),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &ws.state.session_prompt_draft,
+                            None,
+                            tr_str(
+                                lang,
+                                "输入提示词或终端指令 (点击聚焦)…",
+                                "Enter agent prompt or terminal input (click to focus)…",
+                            ),
+                            draft_active,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()

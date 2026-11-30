@@ -1104,13 +1104,6 @@ impl OrcaBotsWorkspace {
 
     fn render_sidebar(&self, pal: TdesktopThemePalette, lang: &str, cx: &mut Context<Self>) -> AnyElement {
         let new_bot_active = self.state.active_input == BotsInputTarget::NewBotName;
-        let new_bot_display = if self.state.new_bot_name.is_empty() && !new_bot_active {
-            tr_str(lang, "新建机器人名称…", "New bot name…").to_string()
-        } else if new_bot_active {
-            format!("{}|", self.state.new_bot_name)
-        } else {
-            self.state.new_bot_name.clone()
-        };
 
         div()
             .id("orca-bots-sidebar")
@@ -1181,6 +1174,7 @@ impl OrcaBotsWorkspace {
                                 div()
                                     .id("orca-new-bot-input")
                                     .flex_1()
+                                    .min_w(px(0.0))
                                     .cursor_text()
                                     .px(px(8.0))
                                     .py(px(5.0))
@@ -1192,12 +1186,13 @@ impl OrcaBotsWorkspace {
                                     } else {
                                         pal.hairline_border_rgba()
                                     })
-                                    .text_xs()
-                                    .text_color(rgb(pal.text_primary))
+                                    .flex()
+                                    .items_center()
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|ws, _, window, cx| {
                                             cx.stop_propagation();
+                                            crate::components::ui::notify_caret_activity();
                                             ws.set_active_input(
                                                 BotsInputTarget::NewBotName,
                                                 window,
@@ -1205,7 +1200,17 @@ impl OrcaBotsWorkspace {
                                             );
                                         }),
                                     )
-                                    .child(new_bot_display),
+                                    .child(crate::components::ui::render_unified_single_line_input(
+                                        &self.state.new_bot_name,
+                                        None,
+                                        tr_str(lang, "新建机器人名称…", "New bot name…"),
+                                        new_bot_active,
+                                        false,
+                                        false,
+                                        12.0,
+                                        crate::components::ui::ImeAnchorKey::OrcaInput,
+                                        &pal,
+                                    )),
                             )
                             .child(
                                 div()

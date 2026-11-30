@@ -1367,6 +1367,7 @@ impl EntityInputHandler for AuthWizardView {
     ) {
         let was_composing = self.ime.has_preedit();
         self.insert_committed_text(text, cx);
+        crate::components::ui::notify_caret_activity();
         if was_composing {
             self.ime.mark_ime_committed();
         }
@@ -1380,27 +1381,37 @@ impl EntityInputHandler for AuthWizardView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(committed) = self.ime.handle_replace_and_mark(new_text) {
-            self.insert_committed_text(&committed, cx);
-            self.ime.mark_ime_committed();
-        } else {
+        crate::components::ui::notify_caret_activity();
+        if new_text.is_empty() {
+            self.ime.clear_ime_state();
             cx.notify();
+            return;
         }
+        self.ime.ime_preedit = Some(new_text.to_string());
+        self.ime.clear_commit_fence();
+        cx.notify();
     }
 
     fn bounds_for_range(
         &mut self,
         _range_utf16: Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let center_x = element_bounds.origin.x + element_bounds.size.width / 2.0;
-        let center_y = element_bounds.origin.y + element_bounds.size.height / 2.0;
+        let container = crate::components::ui::effective_ime_container_bounds(element_bounds, window);
+        let center_x = container.origin.x + container.size.width / 2.0;
+        let center_y = container.origin.y + container.size.height / 2.0;
         let (committed, preedit) = self.active_text_and_preedit();
         let char_count = committed.chars().count() + preedit.as_deref().map_or(0, |p| p.chars().count());
         let caret_x = center_x - px(140.0) + px((char_count as f32 * 8.0).min(280.0));
-        Some(Bounds::new(point(caret_x, center_y + px(10.0)), size(px(2.0), px(20.0))))
+        let fallback = Bounds::new(point(caret_x, center_y + px(10.0)), size(px(2.0), px(20.0)));
+        Some(crate::components::ui::resolve_ime_bounds_for_window(
+            window,
+            crate::components::ui::ImeAnchorKey::AuthWizard,
+            self.ime.has_preedit(),
+            fallback,
+        ))
     }
 
     fn character_index_for_point(

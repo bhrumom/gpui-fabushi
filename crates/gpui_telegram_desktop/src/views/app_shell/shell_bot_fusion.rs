@@ -7652,17 +7652,7 @@ impl AppShell {
             || q_lower.starts_with("https://")
             || (q_lower.contains('.') && !q_lower.contains(' '));
 
-        let search_display = if query.is_empty() {
-            if focused {
-                format!("| {}", tr_str(lang, "搜索文件或输入 URL", "Search files or enter URL"))
-            } else {
-                tr_str(lang, "搜索文件或输入 URL", "Search files or enter URL").to_string()
-            }
-        } else if focused {
-            format!("{query}|")
-        } else {
-            query.clone()
-        };
+        let search_placeholder = tr_str(lang, "搜索文件或输入 URL", "Search files or enter URL");
 
         #[derive(Clone, Copy)]
         enum NewTabAction {
@@ -7808,6 +7798,7 @@ impl AppShell {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
+                            crate::components::ui::notify_caret_activity();
                             this.blur_side_terminals(cx);
                             this.bot_fusion.side_panel.new_tab_search_focused = true;
                             this.composer.update(cx, |c, ccx| {
@@ -7820,21 +7811,23 @@ impl AppShell {
                     .child(openbot_stage_icon(
                         OpenBotStageIcon::Search,
                         15.0,
-                        ob.text_muted(),
+                        if focused {
+                            ob.accent()
+                        } else {
+                            ob.text_muted()
+                        },
                     ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_size(px(13.5))
-                            .text_color(if query.is_empty() {
-                                ob.text_dim()
-                            } else {
-                                ob.text_primary()
-                            })
-                            .child(search_display),
-                    )
+                    .child(crate::components::ui::render_unified_single_line_input(
+                        &query,
+                        None,
+                        search_placeholder,
+                        focused,
+                        false,
+                        false,
+                        13.5,
+                        crate::components::ui::ImeAnchorKey::SidePanelSearch,
+                        pal,
+                    ))
                     .when(!query.is_empty(), |box_el| {
                         box_el.child(
                             div()
@@ -8043,16 +8036,10 @@ impl AppShell {
 
         match tab.kind {
             WorkspaceCustomTabKind::Page => {
-                let body_display = if tab.body.is_empty() {
-                    if focused {
-                        format!("| {}", tr_str(lang, "开始输入页面笔记或文档内容…", "Start typing your page notes…"))
-                    } else {
-                        tr_str(lang, "点击此处开始撰写页面笔记或文档内容…", "Click here to start writing…").to_string()
-                    }
-                } else if focused {
-                    format!("{}|", tab.body)
+                let page_placeholder = if focused {
+                    tr_str(lang, "开始输入页面笔记或文档内容…", "Start typing your page notes…")
                 } else {
-                    tab.body.clone()
+                    tr_str(lang, "点击此处开始撰写页面笔记或文档内容…", "Click here to start writing…")
                 };
                 div()
                     .flex_1()
@@ -8074,6 +8061,7 @@ impl AppShell {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
+                                    crate::components::ui::notify_caret_activity();
                                     this.blur_side_terminals(cx);
                                     this.bot_fusion.side_panel.custom_tab_editor_focused = true;
                                     this.bot_fusion.side_panel.new_tab_search_focused = false;
@@ -8099,17 +8087,16 @@ impl AppShell {
                                             .text_color(ob.text_primary())
                                             .child(tab.title.clone()),
                                     )
-                                    .child(
-                                        div()
-                                            .text_size(px(14.5))
-                                            .line_height(px(23.0))
-                                            .text_color(if tab.body.is_empty() {
-                                                ob.text_dim()
-                                            } else {
-                                                ob.text_primary()
-                                            })
-                                            .child(body_display),
-                                    ),
+                                    .child(crate::components::ui::render_unified_multiline_input(
+                                        &tab.body,
+                                        None,
+                                        page_placeholder,
+                                        focused,
+                                        false,
+                                        14.5,
+                                        crate::components::ui::ImeAnchorKey::SidePanelEditor,
+                                        pal,
+                                    )),
                             ),
                     )
                     .into_any_element()
@@ -8340,11 +8327,6 @@ impl AppShell {
                     .get(slide_idx)
                     .cloned()
                     .unwrap_or_else(|| (tab.title.clone(), String::new()));
-                let body_display = if focused {
-                    format!("{slide_body}|")
-                } else {
-                    slide_body
-                };
                 let slide_strip = div()
                     .w(px(132.0))
                     .h_full()
@@ -8467,6 +8449,7 @@ impl AppShell {
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
+                                            crate::components::ui::notify_caret_activity();
                                             this.blur_side_terminals(cx);
                                             this.bot_fusion.side_panel.custom_tab_editor_focused = true;
                                             this.bot_fusion.side_panel.new_tab_search_focused = false;
@@ -8502,13 +8485,16 @@ impl AppShell {
                                                     .text_color(ob.text_primary())
                                                     .child(slide_title),
                                             )
-                                            .child(
-                                                div()
-                                                    .text_size(px(15.0))
-                                                    .line_height(px(25.0))
-                                                    .text_color(ob.text_secondary())
-                                                    .child(body_display),
-                                            ),
+                                            .child(crate::components::ui::render_unified_multiline_input(
+                                                &slide_body,
+                                                None,
+                                                tr_str(lang, "输入幻灯片内容…", "Type slide content…"),
+                                                focused,
+                                                false,
+                                                15.0,
+                                                crate::components::ui::ImeAnchorKey::SidePanelEditor,
+                                                pal,
+                                            )),
                                     ),
                             ),
                     )

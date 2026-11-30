@@ -421,6 +421,7 @@ pub struct SettingsRouter {
     pub standalone_computers_mode: bool,
     pub nav_search_query: String,
     pub nav_search_focused: bool,
+    pub nav_search_ime_preedit: Option<String>,
     pub nav_search_selected_index: usize,
     pub palette: TdesktopThemePalette,
     pub lang_id: &'static str,
@@ -526,6 +527,7 @@ impl SettingsRouter {
             standalone_computers_mode: false,
             nav_search_query: String::new(),
             nav_search_focused: false,
+            nav_search_ime_preedit: None,
             nav_search_selected_index: 0,
             palette,
             lang_id,
@@ -1050,6 +1052,7 @@ impl SettingsRouter {
         let target = Self::resolve_global_search_settings_section(&item.id)?;
         self.is_open = true;
         self.nav_search_focused = false;
+        self.nav_search_ime_preedit = None;
         if target != SettingsSectionType::Computers {
             self.standalone_computers_mode = false;
         }
@@ -1067,6 +1070,7 @@ impl SettingsRouter {
     ) {
         self.is_open = true;
         self.nav_search_focused = false;
+        self.nav_search_ime_preedit = None;
         if self.settings_section == SettingsSectionType::Calls && target != SettingsSectionType::Calls {
             self.stop_mic_test_if_active(cx);
         }
@@ -1099,6 +1103,7 @@ impl SettingsRouter {
     pub fn select_nav_tab(&mut self, target: SettingsSectionType, cx: &mut Context<Self>) {
         self.is_open = true;
         self.nav_search_focused = false;
+        self.nav_search_ime_preedit = None;
         if self.settings_section == SettingsSectionType::Calls && target != SettingsSectionType::Calls {
             self.stop_mic_test_if_active(cx);
         }
@@ -1121,6 +1126,7 @@ impl SettingsRouter {
         self.nav_search_query.clear();
         self.nav_search_selected_index = 0;
         self.nav_search_focused = false;
+        self.nav_search_ime_preedit = None;
         if target.is_top_level_nav_tab() {
             self.select_nav_tab(target, cx);
             return;
@@ -1218,12 +1224,14 @@ impl SettingsRouter {
     /// 1st Esc clears `nav_search_query` (returns `true`, keeping settings open);
     /// 2nd Esc closes settings (`is_open = false`, returns `false`).
     pub fn handle_escape_key(&mut self) -> bool {
-        if !self.nav_search_query.is_empty() {
+        if !self.nav_search_query.is_empty() || self.nav_search_ime_preedit.is_some() {
             self.nav_search_query.clear();
+            self.nav_search_ime_preedit = None;
             self.nav_search_selected_index = 0;
             return true;
         }
         self.nav_search_focused = false;
+        self.nav_search_ime_preedit = None;
         self.is_open = false;
         false
     }
@@ -1511,7 +1519,7 @@ impl SettingsRouter {
         Some(ime.text_and_preedit(committed))
     }
 
-    /// Mirrors IME preedit text onto the active settings section input controller (`Computers` or `AiProviders`).
+    /// Mirrors IME preedit text onto the active settings input (left nav search or active section).
     pub fn set_active_input_ime_preedit(
         &mut self,
         preedit: Option<&str>,
@@ -1520,15 +1528,48 @@ impl SettingsRouter {
         let Some(cur_key) = self.current_active_input_key(cx) else {
             return false;
         };
-        if preedit.is_some_and(|s| !s.is_empty()) {
+        let normalized = preedit.filter(|s| !s.is_empty()).map(str::to_string);
+        if normalized.is_some() {
             self.last_active_input_key = Some(cur_key);
         }
+        if self.nav_search_focused {
+            self.nav_search_ime_preedit = normalized;
+            cx.notify();
+            return true;
+        }
         match self.settings_section {
+            SettingsSectionType::Information => {
+                let si = self.ensure_information(cx);
+                si.update(cx, |si, si_cx| {
+                    si.ime_preedit = normalized;
+                    si_cx.notify();
+                });
+                cx.notify();
+                true
+            }
+            SettingsSectionType::Folders => {
+                let sf = self.ensure_folders(cx);
+                sf.update(cx, |sf, sf_cx| {
+                    sf.ime_preedit = normalized;
+                    sf_cx.notify();
+                });
+                cx.notify();
+                true
+            }
+            SettingsSectionType::Search => {
+                let ss = self.ensure_search(cx);
+                ss.update(cx, |ss, ss_cx| {
+                    ss.ime_preedit = normalized;
+                    ss_cx.notify();
+                });
+                cx.notify();
+                true
+            }
             SettingsSectionType::PrivacySecurity => {
                 let sp = self.ensure_privacy(cx);
                 sp.update(cx, |sp, sp_cx| {
                     sp.recovery_key_ime_preedit = if sp.recovery_key_editing {
-                        preedit.filter(|s| !s.is_empty()).map(str::to_string)
+                        normalized
                     } else {
                         None
                     };
@@ -1553,9 +1594,39 @@ impl SettingsRouter {
         }
     }
 
-    /// Clears IME preedit across any already-instantiated settings section without lazy allocation.
+    /// Clears IME preedit across nav search and any already-instantiated settings section without lazy allocation.
     pub fn clear_all_preedits(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
+        if self.nav_search_ime_preedit.take().is_some() {
+            changed = true;
+        }
+        if let Some(si) = self.settings_information.clone() {
+            if si.read(cx).ime_preedit.is_some() {
+                si.update(cx, |si, si_cx| {
+                    si.ime_preedit = None;
+                    si_cx.notify();
+                });
+                changed = true;
+            }
+        }
+        if let Some(sf) = self.settings_folders.clone() {
+            if sf.read(cx).ime_preedit.is_some() {
+                sf.update(cx, |sf, sf_cx| {
+                    sf.ime_preedit = None;
+                    sf_cx.notify();
+                });
+                changed = true;
+            }
+        }
+        if let Some(ss) = self.settings_search.clone() {
+            if ss.read(cx).ime_preedit.is_some() {
+                ss.update(cx, |ss, ss_cx| {
+                    ss.ime_preedit = None;
+                    ss_cx.notify();
+                });
+                changed = true;
+            }
+        }
         if let Some(sp) = self.settings_privacy.clone() {
             if sp.read(cx).recovery_key_ime_preedit.is_some() {
                 sp.update(cx, |sp, sp_cx| {

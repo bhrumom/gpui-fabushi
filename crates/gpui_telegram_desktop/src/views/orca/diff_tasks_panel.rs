@@ -511,26 +511,34 @@ fn render_annotate_diff_body_wrapper(
                         .id("orca-diff-file-input")
                         .cursor_text()
                         .flex_1()
+                        .min_w(px(0.0))
                         .px(px(7.0))
                         .py(px(5.0))
                         .rounded(px(5.0))
                         .bg(rgb(pal.input_bg))
                         .border_1()
                         .border_color(if fp_focused { rgb(pal.accent) } else { pal.hairline_border_rgba() })
-                        .text_xs()
-                        .text_color(rgb(pal.text_primary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, w, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 this.set_active_input(IdeInputTarget::DiffFilePath, w, cx);
                             }),
                         )
-                        .child(if fp_focused {
-                            format!("{}|", ws.state.diff_file_path)
-                        } else {
-                            ws.state.diff_file_path.clone()
-                        }),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &ws.state.diff_file_path,
+                            None,
+                            "",
+                            fp_focused,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()
@@ -587,28 +595,34 @@ fn render_annotate_diff_body_wrapper(
                         .id("orca-diff-ann-body-input")
                         .cursor_text()
                         .flex_1()
+                        .min_w(px(0.0))
                         .px(px(7.0))
                         .py(px(5.0))
                         .rounded(px(5.0))
                         .bg(rgb(pal.input_bg))
                         .border_1()
                         .border_color(if body_focused { rgb(pal.accent) } else { pal.hairline_border_rgba() })
-                        .text_xs()
-                        .text_color(rgb(pal.text_primary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, w, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 this.set_active_input(IdeInputTarget::DiffAnnotationBody, w, cx);
                             }),
                         )
-                        .child(if ws.state.diff_annotation_body_draft.is_empty() {
-                            "Line-anchored review comment…".to_string()
-                        } else if body_focused {
-                            format!("{}|", ws.state.diff_annotation_body_draft)
-                        } else {
-                            ws.state.diff_annotation_body_draft.clone()
-                        }),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &ws.state.diff_annotation_body_draft,
+                            None,
+                            "Line-anchored review comment…",
+                            body_focused,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()
@@ -757,50 +771,61 @@ fn render_commit_pr_section(
                         .bg(rgb(pal.input_bg))
                         .border_1()
                         .border_color(if scope_focused { rgb(pal.accent) } else { pal.hairline_border_rgba() })
-                        .text_xs()
-                        .text_color(rgb(pal.text_primary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, w, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 this.set_active_input(IdeInputTarget::CommitScope, w, cx);
                             }),
                         )
-                        .child(if ws.state.commit_scope.is_empty() {
-                            "scope".to_string()
-                        } else if scope_focused {
-                            format!("{}|", ws.state.commit_scope)
-                        } else {
-                            ws.state.commit_scope.clone()
-                        }),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &ws.state.commit_scope,
+                            None,
+                            "scope",
+                            scope_focused,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()
                         .id("orca-commit-summary-input")
                         .cursor_text()
                         .flex_1()
+                        .min_w(px(0.0))
                         .px(px(7.0))
                         .py(px(5.0))
                         .rounded(px(5.0))
                         .bg(rgb(pal.input_bg))
                         .border_1()
                         .border_color(if summary_focused { rgb(pal.accent) } else { pal.hairline_border_rgba() })
-                        .text_xs()
-                        .text_color(rgb(pal.text_primary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, w, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 this.set_active_input(IdeInputTarget::CommitSummary, w, cx);
                             }),
                         )
-                        .child(if ws.state.commit_summary.is_empty() {
-                            "Conventional commit summary…".to_string()
-                        } else if summary_focused {
-                            format!("{}|", ws.state.commit_summary)
-                        } else {
-                            ws.state.commit_summary.clone()
-                        }),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &ws.state.commit_summary,
+                            None,
+                            "Conventional commit summary…",
+                            summary_focused,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 ),
         )
         .child(
@@ -813,28 +838,34 @@ fn render_commit_pr_section(
                         .id("orca-commit-parent-pr-input")
                         .cursor_text()
                         .flex_1()
+                        .min_w(px(0.0))
                         .px(px(7.0))
                         .py(px(5.0))
                         .rounded(px(5.0))
                         .bg(rgb(pal.input_bg))
                         .border_1()
                         .border_color(if parent_focused { rgb(pal.accent) } else { pal.hairline_border_rgba() })
-                        .text_xs()
-                        .text_color(rgb(pal.text_primary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, w, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 this.set_active_input(IdeInputTarget::CommitParentPr, w, cx);
                             }),
                         )
-                        .child(if ws.state.commit_parent_pr.is_empty() {
-                            "Stacked parent PR (optional, e.g. #412)…".to_string()
-                        } else if parent_focused {
-                            format!("{}|", ws.state.commit_parent_pr)
-                        } else {
-                            ws.state.commit_parent_pr.clone()
-                        }),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &ws.state.commit_parent_pr,
+                            None,
+                            "Stacked parent PR (optional, e.g. #412)…",
+                            parent_focused,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()
@@ -1069,54 +1100,68 @@ fn render_tasks_hub_section(
                         .id("orca-hub-search-input")
                         .cursor_text()
                         .flex_1()
+                        .min_w(px(0.0))
                         .px(px(7.0))
                         .py(px(5.0))
                         .rounded(px(5.0))
                         .bg(rgb(pal.input_bg))
                         .border_1()
                         .border_color(if search_focused { rgb(pal.accent) } else { pal.hairline_border_rgba() })
-                        .text_xs()
-                        .text_color(rgb(pal.text_primary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, w, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 this.set_active_input(IdeInputTarget::TaskHubSearch, w, cx);
                             }),
                         )
-                        .child(if ws.state.tasks_hub_search.is_empty() {
-                            "Search issues across GitHub/GitLab/Linear/Jira…".to_string()
-                        } else if search_focused {
-                            format!("{}|", ws.state.tasks_hub_search)
-                        } else {
-                            ws.state.tasks_hub_search.clone()
-                        }),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &ws.state.tasks_hub_search,
+                            None,
+                            "Search issues across GitHub/GitLab/Linear/Jira…",
+                            search_focused,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()
                         .id("orca-hub-tpl-input")
                         .cursor_text()
                         .flex_1()
+                        .min_w(px(0.0))
                         .px(px(7.0))
                         .py(px(5.0))
                         .rounded(px(5.0))
                         .bg(rgb(pal.input_bg))
                         .border_1()
                         .border_color(if tpl_focused { rgb(pal.accent) } else { pal.hairline_border_rgba() })
-                        .text_xs()
-                        .text_color(rgb(pal.text_secondary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, w, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 this.set_active_input(IdeInputTarget::TaskHubCommandTemplate, w, cx);
                             }),
                         )
-                        .child(if tpl_focused {
-                            format!("{}|", ws.state.issue_command_template)
-                        } else {
-                            ws.state.issue_command_template.clone()
-                        }),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &ws.state.issue_command_template,
+                            None,
+                            "",
+                            tpl_focused,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 ),
         )
         .child(

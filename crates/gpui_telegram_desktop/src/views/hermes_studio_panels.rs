@@ -40,6 +40,7 @@ pub(crate) fn studio_input_box(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, window, cx| {
+                crate::components::ui::notify_caret_activity();
                 this.active_input = target;
                 if let Some(ref f) = this.focus_handle {
                     f.focus(window);
@@ -48,18 +49,29 @@ pub(crate) fn studio_input_box(
             }),
         )
         .when(multiline, |el| el.min_h(px(120.0)).items_start())
-        .text_xs()
-        .text_color(rgb(if value.is_empty() {
-            pal.text_secondary
+        .child(if multiline {
+            crate::components::ui::render_unified_multiline_input(
+                value,
+                None,
+                placeholder,
+                is_active,
+                false,
+                12.0,
+                crate::components::ui::ImeAnchorKey::StudioInput,
+                &pal,
+            )
         } else {
-            pal.text_primary
-        }))
-        .child(if value.is_empty() {
-            placeholder.to_string()
-        } else if is_active {
-            format!("{}|", value)
-        } else {
-            value.to_string()
+            crate::components::ui::render_unified_single_line_input(
+                value,
+                None,
+                placeholder,
+                is_active,
+                false,
+                false,
+                12.0,
+                crate::components::ui::ImeAnchorKey::StudioInput,
+                &pal,
+            )
         })
 }
 

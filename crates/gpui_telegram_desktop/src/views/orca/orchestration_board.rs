@@ -706,22 +706,27 @@ fn render_runs_and_dag_section(
                         } else {
                             pal.hairline_border_rgba()
                         })
-                        .text_xs()
-                        .text_color(rgb(pal.text_primary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, w, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 this.set_active_input(IdeInputTarget::NewRunTitle, w, cx);
                             }),
                         )
-                        .child(if ws.state.new_run_title.is_empty() {
-                            if run_focused { "|".to_string() } else { "New run title…".to_string() }
-                        } else if run_focused {
-                            format!("{}|", ws.state.new_run_title)
-                        } else {
-                            ws.state.new_run_title.clone()
-                        }),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &ws.state.new_run_title,
+                            None,
+                            "New run title…",
+                            run_focused,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()
@@ -769,6 +774,7 @@ fn render_runs_and_dag_section(
                                     .id("orca-new-task-input")
                                     .cursor_text()
                                     .flex_1()
+                                    .min_w(px(0.0))
                                     .px(px(7.0))
                                     .py(px(5.0))
                                     .rounded(px(5.0))
@@ -779,12 +785,13 @@ fn render_runs_and_dag_section(
                                     } else {
                                         pal.hairline_border_rgba()
                                     })
-                                    .text_xs()
-                                    .text_color(rgb(pal.text_primary))
+                                    .flex()
+                                    .items_center()
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _ev, w, cx| {
                                             cx.stop_propagation();
+                                            crate::components::ui::notify_caret_activity();
                                             this.set_active_input(
                                                 IdeInputTarget::NewTaskTitle,
                                                 w,
@@ -792,13 +799,17 @@ fn render_runs_and_dag_section(
                                             );
                                         }),
                                     )
-                                    .child(if ws.state.new_task_title.is_empty() {
-                                        "New DAG task title…".to_string()
-                                    } else if task_focused {
-                                        format!("{}|", ws.state.new_task_title)
-                                    } else {
-                                        ws.state.new_task_title.clone()
-                                    }),
+                                    .child(crate::components::ui::render_unified_single_line_input(
+                                        &ws.state.new_task_title,
+                                        None,
+                                        "New DAG task title…",
+                                        task_focused,
+                                        false,
+                                        false,
+                                        12.0,
+                                        crate::components::ui::ImeAnchorKey::OrcaInput,
+                                        &pal,
+                                    )),
                             )
                             .child(
                                 div()
@@ -815,12 +826,13 @@ fn render_runs_and_dag_section(
                                     } else {
                                         pal.hairline_border_rgba()
                                     })
-                                    .text_xs()
-                                    .text_color(rgb(pal.text_secondary))
+                                    .flex()
+                                    .items_center()
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _ev, w, cx| {
                                             cx.stop_propagation();
+                                            crate::components::ui::notify_caret_activity();
                                             this.set_active_input(
                                                 IdeInputTarget::NewTaskDeps,
                                                 w,
@@ -828,13 +840,17 @@ fn render_runs_and_dag_section(
                                             );
                                         }),
                                     )
-                                    .child(if ws.state.new_task_deps.is_empty() {
-                                        "deps (csv)".to_string()
-                                    } else if deps_focused {
-                                        format!("{}|", ws.state.new_task_deps)
-                                    } else {
-                                        ws.state.new_task_deps.clone()
-                                    }),
+                                    .child(crate::components::ui::render_unified_single_line_input(
+                                        &ws.state.new_task_deps,
+                                        None,
+                                        "deps (csv)",
+                                        deps_focused,
+                                        false,
+                                        false,
+                                        12.0,
+                                        crate::components::ui::ImeAnchorKey::OrcaInput,
+                                        &pal,
+                                    )),
                             )
                             .child(
                                 div()
@@ -1345,26 +1361,34 @@ fn render_mailbox_section(
                         } else {
                             pal.hairline_border_rgba()
                         })
-                        .text_xs()
-                        .text_color(rgb(pal.text_primary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, w, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 this.set_active_input(IdeInputTarget::MailboxRecipient, w, cx);
                             }),
                         )
-                        .child(if rec_focused {
-                            format!("{}|", ws.state.mailbox_target_input)
-                        } else {
-                            ws.state.mailbox_target_input.clone()
-                        }),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &ws.state.mailbox_target_input,
+                            None,
+                            "",
+                            rec_focused,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()
                         .id("orca-mb-body-input")
                         .cursor_text()
                         .flex_1()
+                        .min_w(px(0.0))
                         .px(px(7.0))
                         .py(px(5.0))
                         .rounded(px(5.0))
@@ -1375,22 +1399,27 @@ fn render_mailbox_section(
                         } else {
                             pal.hairline_border_rgba()
                         })
-                        .text_xs()
-                        .text_color(rgb(pal.text_primary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, w, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 this.set_active_input(IdeInputTarget::MailboxBody, w, cx);
                             }),
                         )
-                        .child(if ws.state.mailbox_body_draft.is_empty() {
-                            "Mailbox message body…".to_string()
-                        } else if body_focused {
-                            format!("{}|", ws.state.mailbox_body_draft)
-                        } else {
-                            ws.state.mailbox_body_draft.clone()
-                        }),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &ws.state.mailbox_body_draft,
+                            None,
+                            "Mailbox message body…",
+                            body_focused,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()
@@ -1597,6 +1626,7 @@ fn render_gates_section(
                         .id("orca-gate-prompt-input")
                         .cursor_text()
                         .flex_1()
+                        .min_w(px(0.0))
                         .px(px(7.0))
                         .py(px(5.0))
                         .rounded(px(5.0))
@@ -1607,22 +1637,27 @@ fn render_gates_section(
                         } else {
                             pal.hairline_border_rgba()
                         })
-                        .text_xs()
-                        .text_color(rgb(pal.text_primary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, w, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 this.set_active_input(IdeInputTarget::GatePrompt, w, cx);
                             }),
                         )
-                        .child(if ws.state.gate_prompt_draft.is_empty() {
-                            "Gate prompt / note…".to_string()
-                        } else if prompt_focused {
-                            format!("{}|", ws.state.gate_prompt_draft)
-                        } else {
-                            ws.state.gate_prompt_draft.clone()
-                        }),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &ws.state.gate_prompt_draft,
+                            None,
+                            "Gate prompt / note…",
+                            prompt_focused,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()

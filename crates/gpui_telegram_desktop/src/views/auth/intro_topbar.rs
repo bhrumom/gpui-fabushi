@@ -16,13 +16,7 @@ pub fn render_intro_top_bar(widget: &IntroWidget, cx: &mut Context<IntroWidget>)
     let can_back = widget.can_go_back();
     let editing = widget.server_url_editing;
     let connected = widget.server_connected;
-    let server_display = if editing {
-        format!("{}|", widget.server_url)
-    } else if widget.server_url.is_empty() {
-        "http://127.0.0.1:8080".to_string()
-    } else {
-        widget.server_url.clone()
-    };
+    let server_url_value = widget.server_url.clone();
 
     div()
         .w_full()
@@ -95,9 +89,11 @@ pub fn render_intro_top_bar(widget: &IntroWidget, cx: &mut Context<IntroWidget>)
                         )
                         .child(
                             div()
-                                .cursor_pointer()
-                                .text_size(px(12.0))
-                                .text_color(rgb(palette.text_primary))
+                                .cursor_text()
+                                .min_w(px(130.0))
+                                .max_w(px(240.0))
+                                .flex()
+                                .items_center()
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _w, cx| {
@@ -107,10 +103,21 @@ pub fn render_intro_top_bar(widget: &IntroWidget, cx: &mut Context<IntroWidget>)
                                                 this.server_url.clone(),
                                             ));
                                         }
+                                        crate::components::ui::notify_caret_activity();
                                         cx.notify();
                                     }),
                                 )
-                                .child(server_display),
+                                .child(crate::components::ui::render_unified_single_line_input(
+                                    &server_url_value,
+                                    None,
+                                    "http://127.0.0.1:8080",
+                                    editing,
+                                    false,
+                                    false,
+                                    12.0,
+                                    crate::components::ui::ImeAnchorKey::AuthWizard,
+                                    &palette,
+                                )),
                         )
                         .when(editing, |el| {
                             el.child(

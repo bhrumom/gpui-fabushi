@@ -4655,12 +4655,28 @@ fn render_top_hud_bar<V: 'static>(
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .min_w(px(140.0))
-                    .max_w(px(220.0))
-                    .truncate()
-                    .text_size(px(12.5))
-                    .text_color(text_pri)
-                    .child(format!("{}|", state.input_buffer)),
+                    .w(px(176.0))
+                    .cursor_text()
+                    .flex()
+                    .items_center()
+                    .child(crate::components::ui::render_single_line_input_text(
+                        crate::components::ui::SingleLineInputProps {
+                            text: &state.input_buffer,
+                            preedit: None,
+                            placeholder: "",
+                            focused: true,
+                            masked: false,
+                            selected_all: false,
+                            font_size_px: 12.5,
+                            text_color: text_pri,
+                            placeholder_color: text_mut,
+                            caret_color: accent,
+                            preedit_color: text_pri,
+                            preedit_underline_color: Rgba { a: 0.72, ..accent },
+                            selection_bg: Rgba { a: 0.25, ..accent },
+                            anchor_key: crate::components::ui::ImeAnchorKey::OpenBotInput,
+                        },
+                    )),
             )
             .child(
                 div()
@@ -5918,11 +5934,7 @@ fn render_interactive_node_card<V: 'static>(
         &state.active_text_input,
         WorkflowTextInputTarget::EditStepName { node_id } if node_id == &node.id
     );
-    let step_title = if editing_name {
-        format!("{}|", state.input_buffer)
-    } else {
-        display_step_name(node, lang)
-    };
+    let step_title = display_step_name(node, lang);
     let a_edit_name = on_action.clone();
     let nid_name = node.id.clone();
 
@@ -5957,18 +5969,45 @@ fn render_interactive_node_card<V: 'static>(
                 } else {
                     tg_icon_rgba(node_kind_icon(node.kind), 13.0, kind_accent).into_any_element()
                 })
-                .child(
+                .child(if editing_name {
+                    div()
+                        .id(SharedString::from(format!("wfn-label-name-{}", node.id)))
+                        .w(px(160.0))
+                        .cursor_text()
+                        .flex()
+                        .items_center()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(crate::components::ui::render_single_line_input_text(
+                            crate::components::ui::SingleLineInputProps {
+                                text: &state.input_buffer,
+                                preedit: None,
+                                placeholder: &step_title,
+                                focused: true,
+                                masked: false,
+                                selected_all: false,
+                                font_size_px: 12.0,
+                                text_color: text_pri,
+                                placeholder_color: text_mut,
+                                caret_color: sel_accent,
+                                preedit_color: text_pri,
+                                preedit_underline_color: Rgba { a: 0.72, ..sel_accent },
+                                selection_bg: Rgba { a: 0.25, ..sel_accent },
+                                anchor_key: crate::components::ui::ImeAnchorKey::OpenBotInput,
+                            },
+                        ))
+                } else {
                     div()
                         .id(SharedString::from(format!("wfn-label-name-{}", node.id)))
                         .truncate()
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(if editing_name || selected { text_pri } else { text_sec })
+                        .text_color(if selected { text_pri } else { text_sec })
                         .when(!read_only, |el| {
                             el.cursor_text().on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
+                                    crate::components::ui::notify_caret_activity();
                                     a_edit_name(
                                         this,
                                         WorkflowUiAction::StartEditStepName(nid_name.clone()),
@@ -5977,8 +6016,8 @@ fn render_interactive_node_card<V: 'static>(
                                 }),
                             )
                         })
-                        .child(step_title),
-                )
+                        .child(step_title)
+                })
                 .when(is_locked, |el| {
                     el.child(tg_icon_rgba(IconName::Lock, 11.0, text_mut))
                 }),
@@ -6011,13 +6050,6 @@ fn render_interactive_node_card<V: 'static>(
                 if node_id == &node.id && fk == field_key
         );
         let raw_val = node_field_str(node, field_key);
-        let display = if is_editing {
-            format!("{}|", state.input_buffer)
-        } else if raw_val.is_empty() {
-            placeholder.to_string()
-        } else {
-            raw_val.to_string()
-        };
         let a_start = on_action.clone();
         let a_ok = on_action.clone();
         let nid_f = node.id.clone();
@@ -6038,6 +6070,7 @@ fn render_interactive_node_card<V: 'static>(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
+                        crate::components::ui::notify_caret_activity();
                         a_start(
                             this,
                             WorkflowUiAction::StartEditNodeField {
@@ -6050,19 +6083,66 @@ fn render_interactive_node_card<V: 'static>(
                 )
             })
             .when(is_editing, |el| {
-                el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                el.cursor_text()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             })
-            .child(
+            .child(if is_editing {
+                let pre = crate::components::ui::active_shell_ime_preedit_for(
+                    crate::components::ui::ImeAnchorKey::OpenBotInput,
+                );
+                let has_pre = pre.as_deref().is_some_and(|s| !s.is_empty());
+                let empty_edit = state.input_buffer.is_empty() && !has_pre;
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .text_size(px(12.0))
+                    .line_height(px(17.0))
+                    .when(empty_edit, |el| {
+                        el.child(crate::components::ui::blinking_caret(
+                            px(15.0),
+                            sel_accent,
+                            crate::components::ui::ImeAnchorKey::OpenBotInput,
+                            false,
+                        ))
+                        .child(div().ml(px(2.0)).text_color(text_mut).child(placeholder))
+                    })
+                    .when(!empty_edit, |el| {
+                        el.when(!state.input_buffer.is_empty(), |r| {
+                            r.child(div().text_color(text_pri).child(state.input_buffer.clone()))
+                        })
+                        .when_some(pre.filter(|s| !s.is_empty()), |r, p| {
+                            r.child(
+                                div()
+                                    .border_b_1()
+                                    .border_color(Rgba { a: 0.72, ..sel_accent })
+                                    .text_color(text_pri)
+                                    .child(p),
+                            )
+                        })
+                        .child(crate::components::ui::blinking_caret(
+                            px(15.0),
+                            sel_accent,
+                            crate::components::ui::ImeAnchorKey::OpenBotInput,
+                            has_pre,
+                        ))
+                    })
+            } else {
                 div()
                     .text_size(px(12.0))
                     .line_height(px(17.0))
-                    .text_color(if raw_val.is_empty() && !is_editing {
+                    .text_color(if raw_val.is_empty() {
                         text_mut
                     } else {
                         text_pri
                     })
-                    .child(display),
-            )
+                    .child(if raw_val.is_empty() {
+                        placeholder.to_string()
+                    } else {
+                        raw_val.to_string()
+                    })
+            })
             .when(is_editing, |el| {
                 el.child(
                     div()
@@ -7408,27 +7488,29 @@ fn render_bottom_tool_dock<V: 'static>(
                     } else {
                         border_hair
                     })
+                    .cursor_text()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(tg_icon_rgba(IconName::Search, 12.0, text_mut))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_size(px(12.0))
-                            .text_color(if state.add_menu_query.is_empty() {
-                                text_mut
-                            } else {
-                                text_pri
-                            })
-                            .child(if state.add_menu_query.is_empty() {
-                                tr_str(lang, "搜索要添加的节点…", "Search nodes to add…").to_string()
-                            } else {
-                                format!("{}|", state.add_menu_query)
-                            }),
-                    ),
+                    .child(tg_icon_rgba(IconName::Search, 12.0, accent))
+                    .child(crate::components::ui::render_single_line_input_text(
+                        crate::components::ui::SingleLineInputProps {
+                            text: &state.add_menu_query,
+                            preedit: None,
+                            placeholder: tr_str(lang, "搜索要添加的节点…", "Search nodes to add…"),
+                            focused: true,
+                            masked: false,
+                            selected_all: false,
+                            font_size_px: 12.0,
+                            text_color: text_pri,
+                            placeholder_color: text_mut,
+                            caret_color: accent,
+                            preedit_color: text_pri,
+                            preedit_underline_color: Rgba { a: 0.72, ..accent },
+                            selection_bg: Rgba { a: 0.25, ..accent },
+                            anchor_key: crate::components::ui::ImeAnchorKey::OpenBotInput,
+                        },
+                    )),
             );
 
         let mut any_match = false;
@@ -8223,29 +8305,34 @@ fn render_workflow_search_popover<V: 'static>(
                 .bg(bg_raised)
                 .border_1()
                 .border_color(accent)
+                .cursor_text()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(6.0))
-                .child(tg_icon_rgba(IconName::Search, 12.0, text_mut))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(12.5))
-                        .text_color(if state.search_query.is_empty() {
-                            text_mut
-                        } else {
-                            text_pri
-                        })
-                        .child(if state.search_query.is_empty() {
-                            tr_str(lang, "搜索步骤、提示词和结果…", "Search steps & prompts…")
-                                .to_string()
-                        } else {
-                            format!("{}|", state.search_query)
-                        }),
-                )
+                .child(tg_icon_rgba(IconName::Search, 12.0, accent))
+                .child(crate::components::ui::render_single_line_input_text(
+                    crate::components::ui::SingleLineInputProps {
+                        text: &state.search_query,
+                        preedit: None,
+                        placeholder: tr_str(
+                            lang,
+                            "搜索步骤、提示词和结果…",
+                            "Search steps & prompts…",
+                        ),
+                        focused: true,
+                        masked: false,
+                        selected_all: false,
+                        font_size_px: 12.5,
+                        text_color: text_pri,
+                        placeholder_color: text_mut,
+                        caret_color: accent,
+                        preedit_color: text_pri,
+                        preedit_underline_color: Rgba { a: 0.72, ..accent },
+                        selection_bg: Rgba { a: 0.25, ..accent },
+                        anchor_key: crate::components::ui::ImeAnchorKey::OpenBotInput,
+                    },
+                ))
                 .child(
                     div()
                         .id("wfn-search-close")
@@ -8405,15 +8492,33 @@ fn render_folder_name_dialog<V: 'static>(
                 )
                 .child(
                     div()
+                        .cursor_text()
                         .px(px(10.0))
                         .py(px(8.0))
                         .rounded(px(9.0))
                         .bg(bg_raised)
                         .border_1()
                         .border_color(accent)
-                        .text_size(px(13.0))
-                        .text_color(text_pri)
-                        .child(format!("{}|", state.input_buffer)),
+                        .flex()
+                        .items_center()
+                        .child(crate::components::ui::render_single_line_input_text(
+                            crate::components::ui::SingleLineInputProps {
+                                text: &state.input_buffer,
+                                preedit: None,
+                                placeholder: "",
+                                focused: true,
+                                masked: false,
+                                selected_all: false,
+                                font_size_px: 13.0,
+                                text_color: text_pri,
+                                placeholder_color: text_mut,
+                                caret_color: accent,
+                                preedit_color: text_pri,
+                                preedit_underline_color: Rgba { a: 0.72, ..accent },
+                                selection_bg: Rgba { a: 0.25, ..accent },
+                                anchor_key: crate::components::ui::ImeAnchorKey::OpenBotInput,
+                            },
+                        )),
                 )
                 .child(
                     div()
@@ -8515,9 +8620,15 @@ fn render_import_workflow_dialog<V: 'static>(
                         .text_color(text_pri)
                         .child(tr_str(lang, "导入工作流 (.openbot-workflow.json)", "Import workflow (.openbot-workflow.json)")),
                 )
-                .child(
+                .child({
+                    let pre = crate::components::ui::active_shell_ime_preedit_for(
+                        crate::components::ui::ImeAnchorKey::OpenBotInput,
+                    );
+                    let has_pre = pre.as_deref().is_some_and(|s| !s.is_empty());
+                    let is_empty = state.input_buffer.is_empty() && !has_pre;
                     div()
                         .id("wfn-import-textarea")
+                        .cursor_text()
                         .min_h(px(120.0))
                         .max_h(px(200.0))
                         .overflow_y_scroll()
@@ -8526,23 +8637,46 @@ fn render_import_workflow_dialog<V: 'static>(
                         .bg(bg_raised)
                         .border_1()
                         .border_color(accent)
+                        .flex()
+                        .flex_wrap()
+                        .items_start()
                         .text_size(px(12.0))
-                        .text_color(if state.input_buffer.is_empty() {
-                            text_mut
-                        } else {
-                            text_pri
-                        })
-                        .child(if state.input_buffer.is_empty() {
-                            tr_str(
-                                lang,
-                                "粘贴 .openbot-workflow.json 内容后点击导入…",
-                                "Paste .openbot-workflow.json contents and click Import…",
+                        .when(is_empty, |el| {
+                            el.child(crate::components::ui::blinking_caret(
+                                px(15.0),
+                                accent,
+                                crate::components::ui::ImeAnchorKey::OpenBotInput,
+                                false,
+                            ))
+                            .child(
+                                div().ml(px(2.0)).text_color(text_mut).child(tr_str(
+                                    lang,
+                                    "粘贴 .openbot-workflow.json 内容后点击导入…",
+                                    "Paste .openbot-workflow.json contents and click Import…",
+                                )),
                             )
-                            .to_string()
-                        } else {
-                            format!("{}|", state.input_buffer)
-                        }),
-                )
+                        })
+                        .when(!is_empty, |el| {
+                            el.when(!state.input_buffer.is_empty(), |r| {
+                                r.child(div().text_color(text_pri).child(state.input_buffer.clone()))
+                            })
+                            .when_some(pre.filter(|s| !s.is_empty()), |r, p| {
+                                r.child(
+                                    div()
+                                        .border_b_1()
+                                        .border_color(Rgba { a: 0.72, ..accent })
+                                        .text_color(text_pri)
+                                        .child(p),
+                                )
+                            })
+                            .child(crate::components::ui::blinking_caret(
+                                px(15.0),
+                                accent,
+                                crate::components::ui::ImeAnchorKey::OpenBotInput,
+                                has_pre,
+                            ))
+                        })
+                })
                 .when_some(state.import_error.clone(), |el, err| {
                     el.child(div().text_size(px(11.5)).text_color(danger).child(err))
                 })

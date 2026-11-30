@@ -379,13 +379,6 @@ fn render_chat_tab(
         .cloned()
         .collect();
     let draft_active = ws.state.active_input == BotsInputTarget::BotChatDraft;
-    let draft_text = if ws.state.chat_draft.is_empty() && !draft_active {
-        tr_str(lang, "向此机器人发送指令或粘贴设计抓取…", "Message this bot or attach Design Mode capture…").to_string()
-    } else if draft_active {
-        format!("{}|", ws.state.chat_draft)
-    } else {
-        ws.state.chat_draft.clone()
-    };
 
     div()
         .id("orca-bot-chat-tab")
@@ -495,6 +488,7 @@ fn render_chat_tab(
                     div()
                         .id("orca-bot-chat-input")
                         .flex_1()
+                        .min_w(px(0.0))
                         .cursor_text()
                         .px(px(10.0))
                         .py(px(8.0))
@@ -506,20 +500,31 @@ fn render_chat_tab(
                         } else {
                             pal.hairline_border_rgba()
                         })
-                        .text_xs()
-                        .text_color(if ws.state.chat_draft.is_empty() && !draft_active {
-                            rgb(pal.text_secondary)
-                        } else {
-                            rgb(pal.text_primary)
-                        })
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|ws, _, window, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 ws.set_active_input(BotsInputTarget::BotChatDraft, window, cx);
                             }),
                         )
-                        .child(draft_text),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &ws.state.chat_draft,
+                            None,
+                            tr_str(
+                                lang,
+                                "向此机器人发送指令或粘贴设计抓取…",
+                                "Message this bot or attach Design Mode capture…",
+                            ),
+                            draft_active,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()
@@ -553,13 +558,6 @@ fn render_items_tab(
 ) -> AnyElement {
     let now_ms = chrono::Utc::now().timestamp_millis();
     let input_active = ws.state.active_input == BotsInputTarget::NewItemTitle;
-    let title_display = if ws.state.new_item_title.is_empty() && !input_active {
-        tr_str(lang, "新建 Bot 事项标题…", "New bot item title…").to_string()
-    } else if input_active {
-        format!("{}|", ws.state.new_item_title)
-    } else {
-        ws.state.new_item_title.clone()
-    };
 
     div()
         .id("orca-bot-items-tab")
@@ -591,6 +589,7 @@ fn render_items_tab(
                     div()
                         .id("orca-new-item-input")
                         .flex_1()
+                        .min_w(px(0.0))
                         .cursor_text()
                         .px(px(10.0))
                         .py(px(6.0))
@@ -602,16 +601,27 @@ fn render_items_tab(
                         } else {
                             pal.hairline_border_rgba()
                         })
-                        .text_xs()
-                        .text_color(rgb(pal.text_primary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|ws, _, window, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 ws.set_active_input(BotsInputTarget::NewItemTitle, window, cx);
                             }),
                         )
-                        .child(title_display),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &ws.state.new_item_title,
+                            None,
+                            tr_str(lang, "新建 Bot 事项标题…", "New bot item title…"),
+                            input_active,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()
@@ -1050,13 +1060,6 @@ fn render_memory_settings_card(
     cx: &mut Context<OrcaBotsWorkspace>,
 ) -> AnyElement {
     let forget_active = ws.state.active_input == BotsInputTarget::MemoryForgetQuery;
-    let forget_text = if ws.state.memory_forget_query.is_empty() && !forget_active {
-        tr_str(lang, "输入要遗忘的记忆关键词…", "Query to forget from MEMORY.md…").to_string()
-    } else if forget_active {
-        format!("{}|", ws.state.memory_forget_query)
-    } else {
-        ws.state.memory_forget_query.clone()
-    };
     let tidy = &ws.state.tidy_up_state;
     let latest_undoable = ws.state.memory_history.iter().rev().find(|r| r.undoable);
 
@@ -1116,6 +1119,7 @@ fn render_memory_settings_card(
                     div()
                         .id("orca-mem-forget-input")
                         .flex_1()
+                        .min_w(px(0.0))
                         .cursor_text()
                         .px(px(8.0))
                         .py(px(5.0))
@@ -1127,16 +1131,31 @@ fn render_memory_settings_card(
                         } else {
                             pal.hairline_border_rgba()
                         })
-                        .text_xs()
-                        .text_color(rgb(pal.text_primary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|ws, _, window, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 ws.set_active_input(BotsInputTarget::MemoryForgetQuery, window, cx);
                             }),
                         )
-                        .child(forget_text),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &ws.state.memory_forget_query,
+                            None,
+                            tr_str(
+                                lang,
+                                "输入要遗忘的记忆关键词…",
+                                "Query to forget from MEMORY.md…",
+                            ),
+                            forget_active,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()

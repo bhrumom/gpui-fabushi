@@ -19,6 +19,7 @@ pub struct SearchResultItem {
 
 pub struct SettingsSearch {
     pub query: String,
+    pub ime_preedit: Option<String>,
     pub all_entries: Vec<SearchResultItem>,
     pub results: Vec<SearchResultItem>,
     pub recent_entry_ids: Vec<String>,
@@ -33,6 +34,7 @@ impl SettingsSearch {
     pub fn new() -> Self {
         Self {
             query: String::new(),
+            ime_preedit: None,
             all_entries: Vec::new(),
             results: Vec::new(),
             recent_entry_ids: Vec::new(),
@@ -219,38 +221,39 @@ impl Render for SettingsSearch {
         settings_container(pal)
             .child(
                 div()
+                    .cursor_text()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.0))
                     .w_full()
                     .px(px(12.0))
-                    .py(px(9.0))
+                    .py(px(8.0))
                     .rounded_full()
                     .bg(ob.bg_control())
                     .border_1()
                     .border_color(ob.border_strong_hairline())
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.0))
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
                             .child(tg_icon_rgba(IconName::Search, 14.0, ob.text_muted()))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(if query_empty {
-                                        ob.text_muted()
-                                    } else {
-                                        ob.text_primary()
-                                    })
-                                    .child(if query_empty {
-                                        tr_str(&lang, "搜索设置...", "Search settings...").to_string()
-                                    } else {
-                                        self.query.clone()
-                                    }),
-                            ),
+                            .child(crate::components::ui::render_unified_single_line_input(
+                                &self.query,
+                                self.ime_preedit.as_deref(),
+                                tr_str(&lang, "搜索设置...", "Search settings..."),
+                                true,
+                                false,
+                                false,
+                                13.5,
+                                crate::components::ui::ImeAnchorKey::SettingsField,
+                                &pal,
+                            )),
                     )
                     .when(!query_empty, |el| {
                         el.child(

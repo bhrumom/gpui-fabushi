@@ -157,13 +157,6 @@ fn render_template_gallery_dialog(
     let templates = ws.state.filter_templates(selected_cat);
     let skills = BotTemplateInstaller::list_bundled_skills();
     let name_active = ws.state.active_input == BotsInputTarget::TemplateCustomName;
-    let name_text = if custom_name.is_empty() && !name_active {
-        tr_str(lang, "可选自定义机器人名称…", "Optional custom bot name…").to_string()
-    } else if name_active {
-        format!("{custom_name}|")
-    } else {
-        custom_name
-    };
 
     let body = div()
         .flex()
@@ -247,16 +240,27 @@ fn render_template_gallery_dialog(
                 } else {
                     pal.hairline_border_rgba()
                 })
-                .text_xs()
-                .text_color(rgb(pal.text_primary))
+                .flex()
+                .items_center()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|ws, _, window, cx| {
                         cx.stop_propagation();
+                        crate::components::ui::notify_caret_activity();
                         ws.set_active_input(BotsInputTarget::TemplateCustomName, window, cx);
                     }),
                 )
-                .child(name_text),
+                .child(crate::components::ui::render_unified_single_line_input(
+                    &custom_name,
+                    None,
+                    tr_str(lang, "可选自定义机器人名称…", "Optional custom bot name…"),
+                    name_active,
+                    false,
+                    false,
+                    12.0,
+                    crate::components::ui::ImeAnchorKey::OrcaInput,
+                    &pal,
+                )),
         )
         .when_some(last_installed, |el, res| {
             el.child(
@@ -457,13 +461,6 @@ fn render_create_group_dialog(
         _ => (String::new(), Vec::new()),
     };
     let active = ws.state.active_input == BotsInputTarget::NewGroupName;
-    let display = if name.is_empty() && !active {
-        tr_str(lang, "输入多机器人群组名称…", "Multi-bot group room name…").to_string()
-    } else if active {
-        format!("{name}|")
-    } else {
-        name
-    };
 
     let body = div()
         .flex()
@@ -483,16 +480,27 @@ fn render_create_group_dialog(
                 } else {
                     pal.hairline_border_rgba()
                 })
-                .text_xs()
-                .text_color(rgb(pal.text_primary))
+                .flex()
+                .items_center()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|ws, _, window, cx| {
                         cx.stop_propagation();
+                        crate::components::ui::notify_caret_activity();
                         ws.set_active_input(BotsInputTarget::NewGroupName, window, cx);
                     }),
                 )
-                .child(display),
+                .child(crate::components::ui::render_unified_single_line_input(
+                    &name,
+                    None,
+                    tr_str(lang, "输入多机器人群组名称…", "Multi-bot group room name…"),
+                    active,
+                    false,
+                    false,
+                    12.0,
+                    crate::components::ui::ImeAnchorKey::OrcaInput,
+                    &pal,
+                )),
         )
         .child(
             div()
@@ -773,22 +781,27 @@ fn render_group_room_dialog(
                         } else {
                             pal.hairline_border_rgba()
                         })
-                        .text_xs()
-                        .text_color(rgb(pal.text_primary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|ws, _, window, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 ws.set_active_input(BotsInputTarget::NewThreadTitle, window, cx);
                             }),
                         )
-                        .child(if new_thread_title.is_empty() && !thread_active {
-                            "New thread title…".to_string()
-                        } else if thread_active {
-                            format!("{new_thread_title}|")
-                        } else {
-                            new_thread_title
-                        }),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &new_thread_title,
+                            None,
+                            "New thread title…",
+                            thread_active,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()
@@ -880,6 +893,7 @@ fn render_group_room_dialog(
                     div()
                         .id("grp-msg-draft-input")
                         .flex_1()
+                        .min_w(px(0.0))
                         .cursor_text()
                         .px(px(9.0))
                         .py(px(6.0))
@@ -891,22 +905,31 @@ fn render_group_room_dialog(
                         } else {
                             pal.hairline_border_rgba()
                         })
-                        .text_xs()
-                        .text_color(rgb(pal.text_primary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|ws, _, window, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 ws.set_active_input(BotsInputTarget::GroupMessageDraft, window, cx);
                             }),
                         )
-                        .child(if draft.is_empty() && !draft_active {
-                            tr_str(lang, "输入群消息并 @提及机器人…", "Post to group room (@mention bots)…").to_string()
-                        } else if draft_active {
-                            format!("{draft}|")
-                        } else {
-                            draft
-                        }),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &draft,
+                            None,
+                            tr_str(
+                                lang,
+                                "输入群消息并 @提及机器人…",
+                                "Post to group room (@mention bots)…",
+                            ),
+                            draft_active,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()
@@ -1099,6 +1122,7 @@ fn render_package_dialog(
                     div()
                         .id("pkg-import-b64-input")
                         .flex_1()
+                        .min_w(px(0.0))
                         .cursor_text()
                         .px(px(9.0))
                         .py(px(6.0))
@@ -1110,12 +1134,13 @@ fn render_package_dialog(
                         } else {
                             pal.hairline_border_rgba()
                         })
-                        .text_xs()
-                        .text_color(rgb(pal.text_primary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|ws, _, window, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 ws.set_active_input(
                                     BotsInputTarget::PackageImportBase64,
                                     window,
@@ -1123,12 +1148,29 @@ fn render_package_dialog(
                                 );
                             }),
                         )
-                        .child(if import_b64.is_empty() && !active {
-                            "Paste Bot Package v1 base64 zip…".to_string()
-                        } else if active {
-                            format!("{}|", import_b64.chars().take(64).collect::<String>())
-                        } else {
-                            format!("{}… ({} chars)", import_b64.chars().take(40).collect::<String>(), import_b64.len())
+                        .child({
+                            let shown = if active {
+                                import_b64.chars().take(64).collect::<String>()
+                            } else if import_b64.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    "{}… ({} chars)",
+                                    import_b64.chars().take(40).collect::<String>(),
+                                    import_b64.len()
+                                )
+                            };
+                            crate::components::ui::render_unified_single_line_input(
+                                &shown,
+                                None,
+                                "Paste Bot Package v1 base64 zip…",
+                                active,
+                                false,
+                                false,
+                                12.0,
+                                crate::components::ui::ImeAnchorKey::OrcaInput,
+                                &pal,
+                            )
                         }),
                 )
                 .child(
@@ -1261,22 +1303,27 @@ fn render_team_share_dialog(
                 } else {
                     pal.hairline_border_rgba()
                 })
-                .text_xs()
-                .text_color(rgb(pal.text_primary))
+                .flex()
+                .items_center()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|ws, _, window, cx| {
                         cx.stop_propagation();
+                        crate::components::ui::notify_caret_activity();
                         ws.set_active_input(BotsInputTarget::E2eePeerIdentityJson, window, cx);
                     }),
                 )
-                .child(if peer_json.is_empty() && !peer_active {
-                    "Paste peer TeamSharePublicIdentity JSON…".to_string()
-                } else if peer_active {
-                    format!("{peer_json}|")
-                } else {
-                    peer_json
-                }),
+                .child(crate::components::ui::render_unified_single_line_input(
+                    &peer_json,
+                    None,
+                    "Paste peer TeamSharePublicIdentity JSON…",
+                    peer_active,
+                    false,
+                    false,
+                    12.0,
+                    crate::components::ui::ImeAnchorKey::OrcaInput,
+                    &pal,
+                )),
         )
         .child(
             div()
@@ -1343,22 +1390,27 @@ fn render_team_share_dialog(
                 } else {
                     pal.hairline_border_rgba()
                 })
-                .text_xs()
-                .text_color(rgb(pal.text_primary))
+                .flex()
+                .items_center()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|ws, _, window, cx| {
                         cx.stop_propagation();
+                        crate::components::ui::notify_caret_activity();
                         ws.set_active_input(BotsInputTarget::E2eeOfferJson, window, cx);
                     }),
                 )
-                .child(if incoming_json.is_empty() && !offer_active {
-                    "Paste incoming SealedTeamShareOffer JSON…".to_string()
-                } else if offer_active {
-                    format!("{incoming_json}|")
-                } else {
-                    incoming_json
-                }),
+                .child(crate::components::ui::render_unified_single_line_input(
+                    &incoming_json,
+                    None,
+                    "Paste incoming SealedTeamShareOffer JSON…",
+                    offer_active,
+                    false,
+                    false,
+                    12.0,
+                    crate::components::ui::ImeAnchorKey::OrcaInput,
+                    &pal,
+                )),
         )
         .child(
             div()
@@ -1534,6 +1586,7 @@ fn render_cross_app_import_dialog(
                     div()
                         .id("imp-paste-input")
                         .flex_1()
+                        .min_w(px(0.0))
                         .cursor_text()
                         .px(px(9.0))
                         .py(px(6.0))
@@ -1545,22 +1598,27 @@ fn render_cross_app_import_dialog(
                         } else {
                             pal.hairline_border_rgba()
                         })
-                        .text_xs()
-                        .text_color(rgb(pal.text_primary))
+                        .flex()
+                        .items_center()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|ws, _, window, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 ws.set_active_input(BotsInputTarget::ImportPasteText, window, cx);
                             }),
                         )
-                        .child(if paste_text.is_empty() && !paste_active {
-                            "Paste foreign bot export markdown reply (<=200KB, auto-redacts secrets)…".to_string()
-                        } else if paste_active {
-                            format!("{paste_text}|")
-                        } else {
-                            paste_text
-                        }),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            &paste_text,
+                            None,
+                            "Paste foreign bot export markdown reply (<=200KB, auto-redacts secrets)…",
+                            paste_active,
+                            false,
+                            false,
+                            12.0,
+                            crate::components::ui::ImeAnchorKey::OrcaInput,
+                            &pal,
+                        )),
                 )
                 .child(
                     div()
@@ -1713,22 +1771,27 @@ fn render_hand_over_dialog(
             } else {
                 pal.hairline_border_rgba()
             })
-            .text_xs()
-            .text_color(rgb(pal.text_primary))
+            .flex()
+            .items_center()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |ws, _, window, cx| {
                     cx.stop_propagation();
+                    crate::components::ui::notify_caret_activity();
                     ws.set_active_input(target, window, cx);
                 }),
             )
-            .child(if val.is_empty() && !active {
-                placeholder.to_string()
-            } else if active {
-                format!("{val}|")
-            } else {
-                val
-            })
+            .child(crate::components::ui::render_unified_single_line_input(
+                &val,
+                None,
+                placeholder,
+                active,
+                false,
+                false,
+                12.0,
+                crate::components::ui::ImeAnchorKey::OrcaInput,
+                &pal,
+            ))
     };
 
     let body = div()

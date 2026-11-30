@@ -2806,6 +2806,7 @@ impl EntityInputHandler for ChannelCreateDialogModal {
             self.ime.ime_preedit = Some(new_text.to_string());
             self.ime.clear_commit_fence();
         }
+        crate::components::ui::notify_caret_activity();
         cx.notify();
     }
 
@@ -2813,24 +2814,31 @@ impl EntityInputHandler for ChannelCreateDialogModal {
         &mut self,
         _range_utf16: std::ops::Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        let container = crate::components::ui::effective_ime_container_bounds(element_bounds, window);
         let chars = self.active_text().chars().count()
             + self
                 .ime
                 .ime_preedit
                 .as_deref()
                 .map_or(0, |p| p.chars().count());
-        let caret_x = element_bounds.origin.x + px(28.0 + (chars as f32 * 8.5).min(280.0));
+        let caret_x = container.origin.x + px(28.0 + (chars as f32 * 8.5).min(280.0));
         let y_off = match self.active_field {
             ChannelCreateInputField::Name => 112.0,
             ChannelCreateInputField::Instructions => 182.0,
             ChannelCreateInputField::MemberSearch => 258.0,
         };
-        Some(Bounds::new(
-            point(caret_x, element_bounds.origin.y + px(y_off)),
+        let fallback = Bounds::new(
+            point(caret_x, container.origin.y + px(y_off)),
             size(px(2.0), px(22.0)),
+        );
+        Some(crate::components::ui::resolve_ime_bounds_for_window(
+            window,
+            crate::components::ui::ImeAnchorKey::ChannelCreateModal,
+            self.ime.has_preedit(),
+            fallback,
         ))
     }
 
@@ -3131,9 +3139,6 @@ impl Render for ChannelCreateDialogModal {
             &dlg_layout.surface_hex,
             0x212121,
         ));
-        let name_empty = name_base.is_empty() && name_preedit.is_empty();
-        let instructions_empty = instructions_base.is_empty() && instructions_preedit.is_empty();
-        let search_empty = search_base.is_empty() && search_preedit.is_empty();
         let card = div()
             .id("openbot-channel-create-dialog-card")
             .relative()
@@ -3245,60 +3250,23 @@ impl Render for ChannelCreateDialogModal {
                                             cx.notify();
                                         }),
                                     )
-                                    .child(if name_empty {
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(14.0))
-                                            .text_color(ob.text_dim())
-                                            .when(name_focused, |el| {
-                                                el.child(
-                                                    div()
-                                                        .w(px(1.5))
-                                                        .h(px(16.0))
-                                                        .mr(px(2.0))
-                                                        .bg(ob.text_primary()),
-                                                )
-                                            })
-                                            .child(if is_zh {
+                                    .child(
+                                        crate::components::ui::render_unified_single_line_input(
+                                            &name_base,
+                                            (!name_preedit.is_empty()).then_some(name_preedit.as_str()),
+                                            if is_zh {
                                                 "例如：产品设计讨论组"
                                             } else {
                                                 "e.g. Design Sync"
-                                            })
-                                    } else {
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(14.0))
-                                            .text_color(ob.text_primary())
-                                            .when(!name_base.is_empty(), |el| el.child(name_base))
-                                            .when(!name_preedit.is_empty(), |el| {
-                                                el.child(
-                                                    div()
-                                                        .border_b_1()
-                                                        .border_color(ob.text_primary())
-                                                        .text_color(ob.text_secondary())
-                                                        .child(name_preedit),
-                                                )
-                                            })
-                                            .when(name_focused, |el| {
-                                                el.child(
-                                                    div()
-                                                        .w(px(1.5))
-                                                        .h(px(16.0))
-                                                        .ml(px(1.0))
-                                                        .bg(ob.text_primary()),
-                                                )
-                                            })
-                                    }),
+                                            },
+                                            name_focused,
+                                            false,
+                                            false,
+                                            14.0,
+                                            crate::components::ui::ImeAnchorKey::ChannelCreateModal,
+                                            &self.palette,
+                                        ),
+                                    ),
                             ),
                     )
                     .child(
@@ -3344,66 +3312,29 @@ impl Render for ChannelCreateDialogModal {
                                                 this.active_field =
                                                     ChannelCreateInputField::Instructions;
                                             }
+                                            crate::components::ui::notify_caret_activity();
                                             window.focus(&this.focus_handle);
                                             cx.notify();
                                         }),
                                     )
-                                    .child(if instructions_empty {
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(13.0))
-                                            .text_color(ob.text_dim())
-                                            .when(instructions_focused, |el| {
-                                                el.child(
-                                                    div()
-                                                        .w(px(1.5))
-                                                        .h(px(15.0))
-                                                        .mr(px(2.0))
-                                                        .bg(ob.text_primary()),
-                                                )
-                                            })
-                                            .child(if is_zh {
+                                    .child(
+                                        crate::components::ui::render_unified_single_line_input(
+                                            &instructions_base,
+                                            (!instructions_preedit.is_empty())
+                                                .then_some(instructions_preedit.as_str()),
+                                            if is_zh {
                                                 "例如：本群用于产品评审，默认简洁中文输出"
                                             } else {
                                                 "e.g. Shared rules or goals for agents in this channel"
-                                            })
-                                    } else {
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(13.0))
-                                            .text_color(ob.text_primary())
-                                            .when(!instructions_base.is_empty(), |el| {
-                                                el.child(instructions_base)
-                                            })
-                                            .when(!instructions_preedit.is_empty(), |el| {
-                                                el.child(
-                                                    div()
-                                                        .border_b_1()
-                                                        .border_color(ob.text_primary())
-                                                        .text_color(ob.text_secondary())
-                                                        .child(instructions_preedit),
-                                                )
-                                            })
-                                            .when(instructions_focused, |el| {
-                                                el.child(
-                                                    div()
-                                                        .w(px(1.5))
-                                                        .h(px(15.0))
-                                                        .ml(px(1.0))
-                                                        .bg(ob.text_primary()),
-                                                )
-                                            })
-                                    }),
+                                            },
+                                            instructions_focused,
+                                            false,
+                                            false,
+                                            13.0,
+                                            crate::components::ui::ImeAnchorKey::ChannelCreateModal,
+                                            &self.palette,
+                                        ),
+                                    ),
                             ),
                     )
                     .child(
@@ -3457,6 +3388,7 @@ impl Render for ChannelCreateDialogModal {
                                                 this.ime.clear_ime_state();
                                                 this.active_field = ChannelCreateInputField::MemberSearch;
                                             }
+                                            crate::components::ui::notify_caret_activity();
                                             window.focus(&this.focus_handle);
                                             cx.notify();
                                         }),
@@ -3466,60 +3398,24 @@ impl Render for ChannelCreateDialogModal {
                                         14.0,
                                         ob.text_muted(),
                                     ))
-                                    .child(if search_empty {
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(13.0))
-                                            .text_color(ob.text_dim())
-                                            .when(search_focused, |el| {
-                                                el.child(
-                                                    div()
-                                                        .w(px(1.5))
-                                                        .h(px(15.0))
-                                                        .mr(px(2.0))
-                                                        .bg(ob.text_primary()),
-                                                )
-                                            })
-                                            .child(if is_zh {
+                                    .child(
+                                        crate::components::ui::render_unified_single_line_input(
+                                            &search_base,
+                                            (!search_preedit.is_empty())
+                                                .then_some(search_preedit.as_str()),
+                                            if is_zh {
                                                 "搜索助手或联系人…"
                                             } else {
                                                 "Search agents or contacts…"
-                                            })
-                                    } else {
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(13.0))
-                                            .text_color(ob.text_primary())
-                                            .when(!search_base.is_empty(), |el| el.child(search_base))
-                                            .when(!search_preedit.is_empty(), |el| {
-                                                el.child(
-                                                    div()
-                                                        .border_b_1()
-                                                        .border_color(ob.text_primary())
-                                                        .text_color(ob.text_secondary())
-                                                        .child(search_preedit),
-                                                )
-                                            })
-                                            .when(search_focused, |el| {
-                                                el.child(
-                                                    div()
-                                                        .w(px(1.5))
-                                                        .h(px(15.0))
-                                                        .ml(px(1.0))
-                                                        .bg(ob.text_primary()),
-                                                )
-                                            })
-                                    }),
+                                            },
+                                            search_focused,
+                                            false,
+                                            false,
+                                            13.0,
+                                            crate::components::ui::ImeAnchorKey::ChannelCreateModal,
+                                            &self.palette,
+                                        ),
+                                    ),
                             )
                             .child(list),
                     ),

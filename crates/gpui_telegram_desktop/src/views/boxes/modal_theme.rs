@@ -346,16 +346,6 @@ pub fn modal_field<V: 'static>(
     cx: &mut Context<V>,
 ) -> impl IntoElement {
     let ob = pal.openbot_palette();
-    let display = if value.is_empty() {
-        placeholder.to_string()
-    } else {
-        value.to_string()
-    };
-    let text_col = if value.is_empty() {
-        ob.text_muted()
-    } else {
-        ob.text_primary()
-    };
 
     div()
         .flex()
@@ -370,10 +360,11 @@ pub fn modal_field<V: 'static>(
         )
         .child(
             div()
-                .cursor_pointer()
+                .cursor_text()
                 .w_full()
+                .min_h(px(34.0))
                 .px(px(11.0))
-                .py(px(8.0))
+                .py(px(7.0))
                 .rounded(px(8.0))
                 .bg(ob.bg_control())
                 .border_1()
@@ -382,16 +373,27 @@ pub fn modal_field<V: 'static>(
                 } else {
                     ob.border_strong_hairline()
                 })
-                .text_size(px(13.0))
-                .text_color(text_col)
+                .flex()
+                .items_center()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _e, _w, cx| {
                         access(this).active_field = field;
+                        crate::components::ui::notify_caret_activity();
                         cx.notify();
                     }),
                 )
-                .child(display),
+                .child(crate::components::ui::render_unified_single_line_input(
+                    value,
+                    None,
+                    placeholder,
+                    is_focused,
+                    false,
+                    false,
+                    13.0,
+                    crate::components::ui::ImeAnchorKey::ModalDialog,
+                    &pal,
+                )),
         )
 }
 

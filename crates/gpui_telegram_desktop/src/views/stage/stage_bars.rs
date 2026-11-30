@@ -767,12 +767,6 @@ pub fn render_stage_search_bar<V: 'static>(
     } else {
         format!("{} / {}", search_match_cursor + 1, search_match_total)
     };
-    let display_text = if search_query.is_empty() {
-        tr_str(lang_id, "| 搜索当前对话消息…", "| Search messages in this chat…").to_string()
-    } else {
-        format!("{}|", search_query)
-    };
-
     let is_apple = palette.is_apple_style();
     if is_apple {
         let ob = palette.openbot_palette();
@@ -788,9 +782,10 @@ pub fn render_stage_search_bar<V: 'static>(
             .rounded(px(12.0))
             .bg(ob.bg_control())
             .border_1()
-            .border_color(ob.border_strong_hairline())
+            .border_color(ob.accent())
             .shadow(palette.popover_shadows())
             .occlude()
+            .cursor_text()
             .flex()
             .items_center()
             .gap(px(6.0))
@@ -798,29 +793,22 @@ pub fn render_stage_search_bar<V: 'static>(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
+                    crate::components::ui::notify_caret_activity();
                     a_focus(this, TopBarUiAction::FocusSearch, cx);
                 }),
             )
-            .child(openbot_stage_icon(OpenBotStageIcon::Search, 14.0, ob.text_muted()))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(px(13.0))
-                    .text_color(if search_query.is_empty() {
-                        ob.text_dim()
-                    } else {
-                        ob.text_primary()
-                    })
-                    .child(if search_query.is_empty() {
-                        tr_str(lang_id, "搜索消息…", "Find in chat…").to_string()
-                    } else {
-                        format!("{}|", search_query)
-                    }),
-            )
+            .child(openbot_stage_icon(OpenBotStageIcon::Search, 14.0, ob.accent()))
+            .child(crate::components::ui::render_unified_single_line_input(
+                search_query,
+                None,
+                tr_str(lang_id, "搜索消息…", "Find in chat…"),
+                true,
+                false,
+                false,
+                13.0,
+                crate::components::ui::ImeAnchorKey::StageSearch,
+                palette,
+            ))
             .when(!search_query.is_empty(), |el| {
                 el.child(
                     div()
@@ -912,6 +900,7 @@ pub fn render_stage_search_bar<V: 'static>(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, _, cx| {
+                crate::components::ui::notify_caret_activity();
                 a_focus(this, TopBarUiAction::FocusSearch, cx);
             }),
         )
@@ -921,23 +910,32 @@ pub fn render_stage_search_bar<V: 'static>(
                 .items_center()
                 .gap(px(8.0))
                 .flex_1()
+                .min_w(px(0.0))
                 .child(tg_icon(IconName::Search, 15.0, palette.accent))
                 .child(
                     div()
                         .flex_1()
+                        .min_w(px(0.0))
+                        .cursor_text()
                         .px(px(12.0))
                         .py(px(5.0))
                         .rounded(px(8.0))
                         .bg(rgb(palette.input_bg))
                         .border_1()
                         .border_color(rgb(palette.accent))
-                        .text_size(px(13.0))
-                        .text_color(if search_query.is_empty() {
-                            rgb(palette.text_secondary)
-                        } else {
-                            rgb(palette.text_primary)
-                        })
-                        .child(display_text),
+                        .flex()
+                        .items_center()
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            search_query,
+                            None,
+                            tr_str(lang_id, "搜索当前对话消息…", "Search messages in this chat…"),
+                            true,
+                            false,
+                            false,
+                            13.0,
+                            crate::components::ui::ImeAnchorKey::StageSearch,
+                            palette,
+                        )),
                 ),
         )
         .child(
@@ -3776,18 +3774,6 @@ pub fn render_side_chats_popover<V: 'static>(
         }
     }
 
-    let search_display = if search_query.is_empty() {
-        if search_focused {
-            format!("| {}", tr_str(lang_id, "搜索", "Search"))
-        } else {
-            tr_str(lang_id, "搜索", "Search").to_string()
-        }
-    } else if search_focused {
-        format!("{search_query}|")
-    } else {
-        search_query.to_string()
-    };
-
     let card = div()
         .id("muse-side-chats-popover")
         .absolute()
@@ -3835,29 +3821,30 @@ pub fn render_side_chats_popover<V: 'static>(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
                                 a_search_focus(this, TopBarUiAction::FocusSideChatsSearch, cx);
                             }),
                         )
                         .child(openbot_stage_icon(
                             OpenBotStageIcon::Search,
                             13.5,
-                            ob.text_muted(),
+                            if search_focused {
+                                ob.accent()
+                            } else {
+                                ob.text_muted()
+                            },
                         ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_size(px(12.5))
-                                .text_color(if search_query.is_empty() {
-                                    ob.text_dim()
-                                } else {
-                                    ob.text_primary()
-                                })
-                                .child(search_display),
-                        )
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            search_query,
+                            None,
+                            tr_str(lang_id, "搜索", "Search"),
+                            search_focused,
+                            false,
+                            false,
+                            12.5,
+                            crate::components::ui::ImeAnchorKey::StageSideChatsSearch,
+                            palette,
+                        ))
                         .when(!search_query.is_empty(), |box_el| {
                             box_el.child(
                                 div()

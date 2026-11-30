@@ -3526,7 +3526,7 @@ impl SettingsAiProvidersSections {
                             .bg(bg_control)
                             .border_1()
                             .border_color(if search_focused {
-                                text_muted
+                                ob.accent()
                             } else {
                                 border_hairline
                             })
@@ -3536,6 +3536,8 @@ impl SettingsAiProvidersSections {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    crate::components::ui::notify_caret_activity();
                                     this.ensure_ime_controller(cx);
                                     this.active_field = AiProviderField::PresetSearch;
                                     cx.notify();
@@ -3544,19 +3546,49 @@ impl SettingsAiProvidersSections {
                             .child(openbot_stage_icon(
                                 OpenBotStageIcon::Search,
                                 13.0,
-                                text_muted,
+                                if search_focused { ob.accent() } else { text_muted },
                             ))
                             .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(
-                                render_ime_text_preview(
+                                crate::components::ui::render_unified_single_line_input(
                                     &self.preset_search,
                                     search_preedit.as_deref(),
                                     tr_str(lang, "搜索服务商", "Search providers"),
                                     search_focused,
                                     false,
-                                    pal.text_primary,
-                                    pal,
+                                    false,
+                                    12.5,
+                                    crate::components::ui::ImeAnchorKey::SettingsField,
+                                    &pal,
                                 ),
-                            )),
+                            ))
+                            .when(!self.preset_search.is_empty(), |box_el| {
+                                box_el.child(
+                                    div()
+                                        .id("magpie-preset-search-clear")
+                                        .cursor_pointer()
+                                        .w(px(16.0))
+                                        .h(px(16.0))
+                                        .rounded_full()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.0))
+                                        .text_color(text_muted)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                crate::components::ui::notify_caret_activity();
+                                                this.preset_search.clear();
+                                                this.set_ime_preedit(None, cx);
+                                                this.active_field = AiProviderField::PresetSearch;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("×"),
+                                )
+                            }),
                     ),
             );
 
@@ -5158,7 +5190,7 @@ impl SettingsAiProvidersSections {
                                 .bg(bg_control)
                                 .border_1()
                                 .border_color(if model_search_focused {
-                                    text_muted
+                                    ob.accent()
                                 } else {
                                     border_hairline
                                 })
@@ -5168,6 +5200,8 @@ impl SettingsAiProvidersSections {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        crate::components::ui::notify_caret_activity();
                                         this.ensure_ime_controller(cx);
                                         this.active_field = AiProviderField::ProviderModelSearch;
                                         cx.notify();
@@ -5176,19 +5210,50 @@ impl SettingsAiProvidersSections {
                                 .child(openbot_stage_icon(
                                     OpenBotStageIcon::Search,
                                     13.0,
-                                    text_muted,
+                                    if model_search_focused { ob.accent() } else { text_muted },
                                 ))
                                 .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(
-                                    render_ime_text_preview(
+                                    crate::components::ui::render_unified_single_line_input(
                                         &self.provider_model_search,
                                         model_search_preedit.as_deref(),
                                         tr_str(lang, "搜索模型", "Search models"),
                                         model_search_focused,
                                         false,
-                                        pal.text_primary,
-                                        pal,
+                                        false,
+                                        12.5,
+                                        crate::components::ui::ImeAnchorKey::SettingsField,
+                                        &pal,
                                     ),
-                                )),
+                                ))
+                                .when(!self.provider_model_search.is_empty(), |box_el| {
+                                    box_el.child(
+                                        div()
+                                            .id("openbot-provider-model-search-clear")
+                                            .cursor_pointer()
+                                            .w(px(16.0))
+                                            .h(px(16.0))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.0))
+                                            .text_color(text_muted)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    crate::components::ui::notify_caret_activity();
+                                                    this.provider_model_search.clear();
+                                                    this.set_ime_preedit(None, cx);
+                                                    this.active_field =
+                                                        AiProviderField::ProviderModelSearch;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("×"),
+                                    )
+                                }),
                         ),
                 );
 

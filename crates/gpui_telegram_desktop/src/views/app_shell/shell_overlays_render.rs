@@ -1179,22 +1179,28 @@ impl AppShell {
                             .child(
                                 div()
                                     .w_full()
+                                    .cursor_text()
                                     .px(px(pal.scaled_px(10.0)))
                                     .py(px(pal.scaled_px(7.0)))
                                     .rounded(px(pal.scaled_px(9.0)))
                                     .bg(rgb(pal.input_bg))
                                     .border_1()
-                                    .border_color(pal.separator_rgba())
+                                    .border_color(rgb(pal.accent))
                                     .flex()
                                     .items_center()
                                     .gap(px(pal.scaled_px(8.0)))
-                                    .child(tg_icon(IconName::Search, pal.scaled_px(14.0), pal.icon_fg))
-                                    .child(
-                                        div()
-                                            .text_size(px(pal.scaled_px(13.0)))
-                                            .text_color(rgb(if contact_q.is_empty() { pal.text_secondary } else { pal.text_primary }))
-                                            .child(if contact_q.is_empty() { tr_str(lang, "搜索", "Search").to_string() } else { contact_q }),
-                                    ),
+                                    .child(tg_icon(IconName::Search, pal.scaled_px(14.0), pal.accent))
+                                    .child(crate::components::ui::render_unified_single_line_input(
+                                        &contact_q,
+                                        None,
+                                        tr_str(lang, "搜索", "Search"),
+                                        true,
+                                        false,
+                                        false,
+                                        pal.scaled_px(13.0),
+                                        crate::components::ui::ImeAnchorKey::ContactsModal,
+                                        &pal,
+                                    )),
                             ),
                     )
                     .child(
@@ -1349,22 +1355,31 @@ impl AppShell {
 
         let make_field = |field: CreationInputField, label: &str, value: &str, placeholder: &str, cx: &mut Context<Self>| -> AnyElement {
             let focused = active_field == field;
-            let shown = if value.is_empty() {
-                if focused { "|".to_string() } else { placeholder.to_string() }
-            } else if focused { format!("{value}|") } else { value.to_string() };
             div().w_full().flex().flex_col().gap(px(pal.scaled_px(5.0)))
                 .child(div().text_size(px(pal.scaled_px(12.0))).font_weight(FontWeight::MEDIUM).text_color(rgb(if focused { pal.accent } else { pal.text_secondary })).child(label.to_string()))
                 .child(
                     div().w_full().px(px(pal.scaled_px(12.0))).py(px(pal.scaled_px(9.5))).rounded(px(pal.scaled_px(10.0))).bg(rgb(pal.input_bg))
                         .border_1().border_color(if focused { rgb(pal.accent).into() } else { pal.separator_rgba() }).cursor_text()
+                        .flex().items_center()
                         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            crate::components::ui::notify_caret_activity();
                             if this.sidebar.read(cx).active_creation_field != field {
                                 this.clear_all_ime_preedits(cx);
                             }
                             this.sidebar.update(cx, |sb, scx| { sb.active_creation_field = field; scx.notify(); });
                             cx.notify();
                         }))
-                        .child(div().text_size(px(pal.scaled_px(13.5))).text_color(rgb(if value.is_empty() && !focused { pal.text_secondary } else { pal.text_primary })).child(shown)),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            value,
+                            None,
+                            placeholder,
+                            focused,
+                            false,
+                            false,
+                            pal.scaled_px(13.5),
+                            crate::components::ui::ImeAnchorKey::CreationModal,
+                            &pal,
+                        )),
                 )
                 .into_any_element()
         };
@@ -1893,12 +1908,8 @@ impl AppShell {
     pub fn render_passcode_lock_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = self.theme_state.palette;
         let lang = self.active_lang_id();
-        let pin_len = self.overlays.passcode_unlock_input.chars().count();
-        let masked_pin = if pin_len == 0 {
-            tr_str(lang, "输入本地锁定密码…", "Enter your local passcode…").to_string()
-        } else {
-            format!("{}|", "•".repeat(pin_len))
-        };
+        let passcode_val = self.overlays.passcode_unlock_input.clone();
+        let passcode_empty = passcode_val.is_empty();
         let err_opt = self.overlays.passcode_unlock_error.clone();
         let lock_canvas_bg = if pal.is_apple_style() && !pal.mode.is_dark() {
             pal.dialogs_bg
@@ -1967,6 +1978,7 @@ impl AppShell {
                     .child(
                         div()
                             .id("passcode-lock-input")
+                            .cursor_text()
                             .w_full()
                             .px(px(pal.scaled_px(14.0)))
                             .py(px(pal.scaled_px(10.0)))
@@ -1980,14 +1992,17 @@ impl AppShell {
                             }))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .text_size(px(pal.scaled_px(if pin_len == 0 { 13.0 } else { 18.0 })))
-                            .text_color(rgb(if pin_len == 0 {
-                                pal.text_secondary
-                            } else {
-                                pal.text_primary
-                            }))
-                            .child(masked_pin),
+                            .child(crate::components::ui::render_unified_single_line_input(
+                                &passcode_val,
+                                None,
+                                tr_str(lang, "输入本地锁定密码…", "Enter your local passcode…"),
+                                true,
+                                true,
+                                false,
+                                pal.scaled_px(if passcode_empty { 13.0 } else { 16.0 }),
+                                crate::components::ui::ImeAnchorKey::PasscodeLock,
+                                &pal,
+                            )),
                     )
                     .when_some(err_opt, |col, err| {
                         col.child(
@@ -3424,39 +3439,14 @@ impl AppShell {
                                             .flex_1()
                                             .min_w(px(pal.scaled_px(120.0)))
                                             .h(px(pal.scaled_px(26.0)))
+                                            .cursor_text()
                                             .flex()
                                             .items_center()
                                             .overflow_hidden()
-                                            .when(!query.is_empty(), |el| {
-                                                el.child(
-                                                    div()
-                                                        .text_size(px(pal.scaled_px(13.0)))
-                                                        .text_color(rgb(pal.text_primary))
-                                                        .child(query.clone()),
-                                                )
-                                            })
-                                            .when_some(preedit.clone(), |el, p| {
-                                                el.child(
-                                                    div()
-                                                        .border_b_1()
-                                                        .border_color(rgb(pal.accent))
-                                                        .text_size(px(pal.scaled_px(13.0)))
-                                                        .text_color(rgb(pal.text_primary))
-                                                        .child(p),
-                                                )
-                                            })
-                                            .when(to_bar_focused, |el| {
-                                                el.child(
-                                                    div()
-                                                        .w(px(1.5))
-                                                        .h(px(pal.scaled_px(15.0)))
-                                                        .rounded_full()
-                                                        .flex_shrink_0()
-                                                        .bg(rgb(pal.accent)),
-                                                )
-                                            })
-                                            .when(query.is_empty() && preedit.is_none(), |el| {
-                                                let hint = if selected_chips.is_empty() {
+                                            .child(crate::components::ui::render_unified_single_line_input(
+                                                &query,
+                                                preedit.as_deref(),
+                                                if selected_chips.is_empty() {
                                                     tr_str(
                                                         lang,
                                                         "输入联系人、@用户名或选择 AI Bot…",
@@ -3468,21 +3458,14 @@ impl AppShell {
                                                         "继续添加成员以创建群聊…",
                                                         "Add more members to create a group…",
                                                     )
-                                                };
-                                                el.child(
-                                                    div()
-                                                        .ml(px(2.0))
-                                                        .truncate()
-                                                        .text_size(px(pal.scaled_px(13.0)))
-                                                        .text_color(
-                                                            TdesktopThemePalette::rgba_with_alpha(
-                                                                pal.text_secondary,
-                                                                0.72,
-                                                            ),
-                                                        )
-                                                        .child(hint),
-                                                )
-                                            }),
+                                                },
+                                                to_bar_focused,
+                                                false,
+                                                false,
+                                                pal.scaled_px(13.0),
+                                                crate::components::ui::ImeAnchorKey::AppleCompose,
+                                                &pal,
+                                            )),
                                     ),
                             )
                             .child(
@@ -3611,6 +3594,7 @@ impl AppShell {
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
+                                        crate::components::ui::notify_caret_activity();
                                         this.focus_apple_compose_title_field(cx);
                                     }),
                                 )
@@ -3626,61 +3610,21 @@ impl AppShell {
                                         .text_color(rgb(pal.text_secondary))
                                         .child(tr_str(lang, "群聊名称：", "Group name: ")),
                                 )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .flex()
-                                        .items_center()
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(pal.scaled_px(12.5)))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(pal.text_primary))
-                                                .child(if title_focused {
-                                                    custom_group_title.clone()
-                                                } else {
-                                                    effective_title
-                                                }),
-                                        )
-                                        .when_some(title_preedit.clone(), |el, p| {
-                                            el.child(
-                                                div()
-                                                    .border_b_1()
-                                                    .border_color(rgb(pal.accent))
-                                                    .text_size(px(pal.scaled_px(12.5)))
-                                                    .text_color(rgb(pal.text_primary))
-                                                    .child(p),
-                                            )
-                                        })
-                                        .when(title_focused, |el| {
-                                            el.child(
-                                                div()
-                                                    .w(px(1.5))
-                                                    .h(px(pal.scaled_px(13.0)))
-                                                    .rounded_full()
-                                                    .flex_shrink_0()
-                                                    .bg(rgb(pal.accent)),
-                                            )
-                                        })
-                                        .when(
-                                            title_focused
-                                                && custom_group_title.is_empty()
-                                                && title_preedit.is_none(),
-                                            |el| {
-                                                el.child(
-                                                    div()
-                                                        .ml(px(3.0))
-                                                        .truncate()
-                                                        .text_size(px(pal.scaled_px(12.0)))
-                                                        .text_color(rgb(pal.text_secondary))
-                                                        .child(auto_group_title.clone()),
-                                                )
-                                            },
-                                        ),
-                                ),
+                                .child(crate::components::ui::render_unified_single_line_input(
+                                    if title_focused {
+                                        &custom_group_title
+                                    } else {
+                                        &effective_title
+                                    },
+                                    title_preedit.as_deref(),
+                                    &auto_group_title,
+                                    title_focused,
+                                    false,
+                                    false,
+                                    pal.scaled_px(12.5),
+                                    crate::components::ui::ImeAnchorKey::AppleCompose,
+                                    &pal,
+                                )),
                         )
                         .child(
                             div()

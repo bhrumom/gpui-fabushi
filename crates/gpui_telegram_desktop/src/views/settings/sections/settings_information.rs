@@ -46,6 +46,7 @@ pub struct SettingsInformationSections {
     pub accounts: Vec<AccountEntry>,
     pub save_pending: bool,
     pub active_field: ProfileEditField,
+    pub ime_preedit: Option<String>,
     pub pending_save_profile: bool,
     pub pending_logout: bool,
     pub pending_nav_section: Option<SettingsSectionType>,
@@ -72,6 +73,7 @@ impl SettingsInformationSections {
             ],
             save_pending: false,
             active_field: ProfileEditField::None,
+            ime_preedit: None,
             pending_save_profile: false,
             pending_logout: false,
             pending_nav_section: None,
@@ -291,6 +293,7 @@ impl Render for SettingsInformationSections {
             (false, false) => tr_str(&lang, "未设置用户名或手机号", "No username or phone set").to_string(),
         };
 
+        let info_preedit = self.ime_preedit.clone();
         let render_edit_box = |field: ProfileEditField,
                                label: &str,
                                value: &str,
@@ -298,16 +301,10 @@ impl Render for SettingsInformationSections {
                                cx: &mut Context<Self>|
          -> AnyElement {
             let is_focused = active_field == field;
-            let shown = if value.is_empty() {
-                if is_focused {
-                    "|".to_string()
-                } else {
-                    placeholder.to_string()
-                }
-            } else if is_focused {
-                format!("{}|", value)
+            let preedit = if is_focused {
+                info_preedit.as_deref()
             } else {
-                value.to_string()
+                None
             };
             div()
                 .flex_1()
@@ -331,7 +328,7 @@ impl Render for SettingsInformationSections {
                         .w_full()
                         .min_h(px(36.0))
                         .px(px(12.0))
-                        .py(px(8.0))
+                        .py(px(7.0))
                         .rounded(px(8.0))
                         .bg(ob.bg_control())
                         .border_1()
@@ -347,19 +344,21 @@ impl Render for SettingsInformationSections {
                             MouseButton::Left,
                             cx.listener(move |this, _e, _w, cx| {
                                 this.active_field = field;
+                                crate::components::ui::notify_caret_activity();
                                 cx.notify();
                             }),
                         )
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(if value.is_empty() && !is_focused {
-                                    ob.text_muted()
-                                } else {
-                                    ob.text_primary()
-                                })
-                                .child(shown),
-                        ),
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            value,
+                            preedit,
+                            placeholder,
+                            is_focused,
+                            false,
+                            false,
+                            13.0,
+                            crate::components::ui::ImeAnchorKey::SettingsField,
+                            &pal,
+                        )),
                 )
                 .into_any_element()
         };

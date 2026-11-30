@@ -901,6 +901,7 @@ impl CanonicalComposer {
             // so macOS NSTextInputClient never double-inserts characters alongside ks.key_char.
             _ => return,
         }
+        crate::components::ui::notify_caret_activity();
         self.sync_autocomplete();
         cx.notify();
         cx.stop_propagation();
@@ -944,6 +945,7 @@ impl CanonicalComposer {
             ComposerBarAction::FocusInput => {
                 self.is_input_focused = true;
                 self.editor.selector_search_focused = false;
+                crate::components::ui::notify_caret_activity();
             }
             ComposerBarAction::SetCursorByte { byte_idx, shift } => {
                 self.is_input_focused = true;
@@ -953,6 +955,7 @@ impl CanonicalComposer {
                 }
                 self.editor
                     .set_cursor_byte(&mut self.ime_machine, byte_idx, shift);
+                crate::components::ui::notify_caret_activity();
                 self.sync_autocomplete();
             }
             ComposerBarAction::SendOrSave => self.submit_primary(),

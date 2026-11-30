@@ -562,8 +562,61 @@ impl AppShell {
 
     /// Atomically clears `self.ime` and ALL mirrored child IME preedit buffers without allocating
     /// lazy views and without canceling `self.composer.ime_machine`.
+    pub(crate) fn anchor_key_for_target(
+        &self,
+        target: &ShellInputTarget,
+        cx: &App,
+    ) -> crate::components::ui::ImeAnchorKey {
+        use crate::components::ui::ImeAnchorKey;
+        match target {
+            ShellInputTarget::AuthWizard => ImeAnchorKey::AuthWizard,
+            ShellInputTarget::PasscodeLock => ImeAnchorKey::PasscodeLock,
+            ShellInputTarget::OrcaSecurityModal
+            | ShellInputTarget::OrcaJumpPalette
+            | ShellInputTarget::OrcaBotsInput
+            | ShellInputTarget::OrcaIdeInput => ImeAnchorKey::OrcaInput,
+            ShellInputTarget::ComputerTerminal(_) | ShellInputTarget::SidePanelTerminal => {
+                ImeAnchorKey::TerminalInput
+            }
+            ShellInputTarget::PublishReviewModal | ShellInputTarget::ContentHubInput => {
+                ImeAnchorKey::ContentHubInput
+            }
+            ShellInputTarget::ModalContainer
+            | ShellInputTarget::CreateBotBox(_)
+            | ShellInputTarget::MiniAppInput(_) => ImeAnchorKey::ModalDialog,
+            ShellInputTarget::StudioInput => ImeAnchorKey::StudioInput,
+            ShellInputTarget::SettingsInput => {
+                if self.settings_router.read(cx).nav_search_focused {
+                    ImeAnchorKey::SettingsNavSearch
+                } else {
+                    ImeAnchorKey::SettingsField
+                }
+            }
+            ShellInputTarget::CreationModal => ImeAnchorKey::CreationModal,
+            ShellInputTarget::ContactsModal => ImeAnchorKey::ContactsModal,
+            ShellInputTarget::AppleCompose => ImeAnchorKey::AppleCompose,
+            ShellInputTarget::InspectorBot => ImeAnchorKey::InspectorBot,
+            ShellInputTarget::BotAssistCard => ImeAnchorKey::BotAssistCard,
+            ShellInputTarget::BrowserInput => ImeAnchorKey::BrowserInput,
+            ShellInputTarget::CommunityInput => ImeAnchorKey::CommunityInput,
+            ShellInputTarget::OpenBotInput => ImeAnchorKey::OpenBotInput,
+            ShellInputTarget::SidebarSearch => ImeAnchorKey::SidebarSearch,
+            ShellInputTarget::StageSearch => ImeAnchorKey::StageSearch,
+            ShellInputTarget::StageModelPickerSearch => ImeAnchorKey::StageModelPickerSearch,
+            ShellInputTarget::StageSideChatsSearch => ImeAnchorKey::StageSideChatsSearch,
+            ShellInputTarget::SidePanelNewTabSearch => ImeAnchorKey::SidePanelSearch,
+            ShellInputTarget::SidePanelCustomTabEditor => ImeAnchorKey::SidePanelEditor,
+            ShellInputTarget::Composer | ShellInputTarget::Absorbed => ImeAnchorKey::Composer,
+        }
+    }
+
     pub fn clear_all_ime_preedits(&mut self, cx: &mut Context<Self>) {
+        let had_shell_preedit = self.ime.has_preedit();
         self.ime.clear_ime_state();
+        crate::components::ui::clear_active_shell_ime_preedit();
+        if had_shell_preedit {
+            cx.notify();
+        }
         self.bot_browser.ime_preedit_input_gen = None;
         self.community_ime_preedit_input_gen = None;
         if let Some(cw) = self.community_workspace.clone() {
@@ -676,6 +729,18 @@ impl AppShell {
     }
 
     fn combined_active_text(&self, cx: &App) -> String {
+        if self.resolve_input_target(cx) == ShellInputTarget::Composer {
+            let c = self.composer.read(cx);
+            let text = c.text();
+            let cur = crate::views::composer::editor_state::clamp_char_boundary(
+                text,
+                c.ime_machine.cursor_index,
+            );
+            return match c.ime_machine.preedit_text().filter(|p| !p.is_empty()) {
+                Some(p) => format!("{}{p}{}", &text[..cur], &text[cur..]),
+                None => text.to_string(),
+            };
+        }
         let (committed, preedit) = self.active_text_and_preedit(cx);
         match preedit { Some(p) => format!("{committed}{p}"), None => committed }
     }
@@ -1062,6 +1127,7 @@ impl AppShell {
 
     /// Inserts sanitized committed/pasted text into the currently focused shell input target.
     pub fn insert_committed_text(&mut self, raw_text: &str, cx: &mut Context<Self>) {
+        crate::components::ui::notify_caret_activity();
         let target = self.resolve_input_target(cx);
         self.clear_all_ime_preedits(cx);
         let clean = sanitize_paste_text(raw_text, false);
@@ -1360,6 +1426,18 @@ impl AppShell {
                 self.composer.update(cx, |c, ccx| {
                     if !clean.is_empty() {
                         c.is_input_focused = true;
+                        c.editor.push_undo(&c.ime_machine);
+                        let cur = crate::views::composer::editor_state::clamp_char_boundary(
+                            c.ime_machine.text(),
+                            c.ime_machine.cursor_index,
+                        );
+                        if let Some((s, e)) =
+                            c.editor.clamped_selected_range(c.ime_machine.text(), cur)
+                        {
+                            c.ime_machine.text_buffer.replace_range(s..e, "");
+                            c.ime_machine.cursor_index = s;
+                            c.editor.selection_anchor = None;
+                        }
                         if c.ime_machine.is_composing() {
                             c.ime_machine.on_ime_commit(&clean);
                         } else {
@@ -2106,6 +2184,7 @@ impl AppShell {
         is_alt: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        crate::components::ui::notify_caret_activity();
         if key == "escape" {
             return self.handle_escape_key(is_shift, cx);
         }
@@ -3217,79 +3296,70 @@ impl AppShell {
                         cx.notify();
                         true
                     }
+                    "delete" | "left" | "right" | "up" | "down" | "home" | "end"
+                        if composer_composing =>
+                    {
+                        false
+                    }
                     "delete" => {
                         self.composer.update(cx, |c, ccx| {
-                            if !c.ime_machine.is_composing() {
-                                c.editor.delete_forward(&mut c.ime_machine);
-                                c.sync_autocomplete();
-                                ccx.notify();
-                            }
+                            c.editor.delete_forward(&mut c.ime_machine);
+                            c.sync_autocomplete();
+                            ccx.notify();
                         });
                         cx.notify();
                         true
                     }
                     "left" => {
                         self.composer.update(cx, |c, ccx| {
-                            if !c.ime_machine.is_composing() {
-                                c.editor.move_left(&mut c.ime_machine, is_shift, is_alt);
-                                c.sync_autocomplete();
-                                ccx.notify();
-                            }
+                            c.editor.move_left(&mut c.ime_machine, is_shift, is_alt);
+                            c.sync_autocomplete();
+                            ccx.notify();
                         });
                         cx.notify();
                         true
                     }
                     "right" => {
                         self.composer.update(cx, |c, ccx| {
-                            if !c.ime_machine.is_composing() {
-                                c.editor.move_right(&mut c.ime_machine, is_shift, is_alt);
-                                c.sync_autocomplete();
-                                ccx.notify();
-                            }
+                            c.editor.move_right(&mut c.ime_machine, is_shift, is_alt);
+                            c.sync_autocomplete();
+                            ccx.notify();
                         });
                         cx.notify();
                         true
                     }
                     "up" => {
                         self.composer.update(cx, |c, ccx| {
-                            if !c.ime_machine.is_composing() {
-                                c.editor.move_up(&mut c.ime_machine, is_shift);
-                                c.sync_autocomplete();
-                                ccx.notify();
-                            }
+                            c.editor.move_up(&mut c.ime_machine, is_shift);
+                            c.sync_autocomplete();
+                            ccx.notify();
                         });
                         cx.notify();
                         true
                     }
                     "down" => {
                         self.composer.update(cx, |c, ccx| {
-                            if !c.ime_machine.is_composing() {
-                                c.editor.move_down(&mut c.ime_machine, is_shift);
-                                c.sync_autocomplete();
-                                ccx.notify();
-                            }
+                            c.editor.move_down(&mut c.ime_machine, is_shift);
+                            c.sync_autocomplete();
+                            ccx.notify();
                         });
                         cx.notify();
                         true
                     }
                     "home" => {
                         self.composer.update(cx, |c, ccx| {
-                            if !c.ime_machine.is_composing() {
-                                c.editor.move_home(&mut c.ime_machine, is_shift);
-                                c.sync_autocomplete();
-                                ccx.notify();
-                            }
+                            c.editor.move_home(&mut c.ime_machine, is_shift);
+                            c.sync_autocomplete();
+                            ccx.notify();
                         });
                         cx.notify();
                         true
                     }
                     "end" => {
                         self.composer.update(cx, |c, ccx| {
-                            if !c.ime_machine.is_composing() {
-                                c.editor.move_end(&mut c.ime_machine, is_shift);
-                                c.sync_autocomplete();
-                                ccx.notify();
-                            }
+                            c.editor.move_end(&mut c.ime_machine, is_shift);
+                            c.sync_autocomplete();
+                            ccx.notify();
                         });
                         cx.notify();
                         true
@@ -3409,6 +3479,7 @@ impl AppShell {
 
     /// Updates or clears the active IME preedit (equivalent to `EntityInputHandler::replace_and_mark_text_in_range`).
     pub fn update_ime_marked_text(&mut self, new_text: &str, cx: &mut Context<Self>) {
+        crate::components::ui::notify_caret_activity();
         let target = self.resolve_input_target(cx);
         if target == ShellInputTarget::AuthWizard {
             self.auth_wizard.update(cx, |w, wcx| {
@@ -3435,6 +3506,7 @@ impl AppShell {
             cx.notify();
             return;
         }
+        let anchor_key = self.anchor_key_for_target(&target, cx);
         if target != ShellInputTarget::PublishReviewModal
             && self.content_hub.read(cx).publish_modal.pending_close_ime_clear
         {
@@ -3462,8 +3534,19 @@ impl AppShell {
             }
             ShellInputTarget::Composer => {
                 self.ime.clear_commit_fence();
+                crate::components::ui::clear_active_shell_ime_preedit();
                 self.composer.update(cx, |c, ccx| {
                     c.is_input_focused = true;
+                    let cur = crate::views::composer::editor_state::clamp_char_boundary(
+                        c.ime_machine.text(),
+                        c.ime_machine.cursor_index,
+                    );
+                    if c.editor
+                        .clamped_selected_range(c.ime_machine.text(), cur)
+                        .is_some()
+                    {
+                        c.editor.backspace_or_delete_sel(&mut c.ime_machine);
+                    }
                     c.ime_machine.on_ime_update(new_text, new_text.len());
                     c.sync_autocomplete();
                     ccx.notify();
@@ -3472,6 +3555,7 @@ impl AppShell {
             ShellInputTarget::ComputerTerminal(ov) => {
                 self.ime.ime_preedit = Some(new_text.to_string());
                 self.ime.clear_commit_fence();
+                crate::components::ui::set_active_shell_ime_preedit(anchor_key, Some(new_text));
                 ov.update(cx, |w, wcx| {
                     if w.is_interactive_pty_focused(wcx) {
                         let _ = w.replace_and_mark_terminal_input(new_text, wcx);
@@ -3491,6 +3575,7 @@ impl AppShell {
                 if self.is_publish_review_modal_input_active(cx) {
                     self.ime.ime_preedit = Some(new_text.to_string());
                     self.ime.clear_commit_fence();
+                    crate::components::ui::set_active_shell_ime_preedit(anchor_key, Some(new_text));
                     self.content_hub.update(cx, |h, hcx| {
                         h.publish_modal.set_ime_preedit(Some(new_text));
                         hcx.notify();
@@ -3509,6 +3594,7 @@ impl AppShell {
                 if let Some(snap) = modal_snap {
                     self.ime.ime_preedit = Some(new_text.to_string());
                     self.ime.clear_commit_fence();
+                    crate::components::ui::set_active_shell_ime_preedit(anchor_key, Some(new_text));
                     self.last_ime_modal_snapshot = Some(snap);
                 } else {
                     self.clear_all_ime_preedits(cx);
@@ -3517,6 +3603,7 @@ impl AppShell {
             ShellInputTarget::SettingsInput => {
                 self.ime.ime_preedit = Some(new_text.to_string());
                 self.ime.clear_commit_fence();
+                crate::components::ui::set_active_shell_ime_preedit(anchor_key, Some(new_text));
                 self.settings_router.update(cx, |sr, scx| {
                     let _ = sr.set_active_input_ime_preedit(Some(new_text), scx);
                 });
@@ -3524,12 +3611,14 @@ impl AppShell {
             ShellInputTarget::InspectorBot => {
                 self.ime.ime_preedit = Some(new_text.to_string());
                 self.ime.clear_commit_fence();
+                crate::components::ui::set_active_shell_ime_preedit(anchor_key, Some(new_text));
                 self.inspector
                     .update(cx, |ins, icx| ins.set_bot_ime_preedit(Some(new_text), icx));
             }
             ShellInputTarget::BotAssistCard => {
                 self.ime.ime_preedit = Some(new_text.to_string());
                 self.ime.clear_commit_fence();
+                crate::components::ui::set_active_shell_ime_preedit(anchor_key, Some(new_text));
                 self.stage.update(cx, |st, stcx| {
                     st.bot_assist_ime_preedit = Some(new_text.to_string());
                     stcx.notify();
@@ -3538,6 +3627,7 @@ impl AppShell {
             ShellInputTarget::ContentHubInput => {
                 self.ime.ime_preedit = Some(new_text.to_string());
                 self.ime.clear_commit_fence();
+                crate::components::ui::set_active_shell_ime_preedit(anchor_key, Some(new_text));
                 self.content_hub.update(cx, |h, hcx| {
                     h.set_active_input_ime_preedit(Some(new_text));
                     hcx.notify();
@@ -3546,6 +3636,7 @@ impl AppShell {
             ShellInputTarget::BrowserInput => {
                 self.ime.ime_preedit = Some(new_text.to_string());
                 self.ime.clear_commit_fence();
+                crate::components::ui::set_active_shell_ime_preedit(anchor_key, Some(new_text));
                 self.bot_browser.ime_preedit_input_gen = self
                     .browser_workspace
                     .as_ref()
@@ -3554,6 +3645,7 @@ impl AppShell {
             ShellInputTarget::CommunityInput => {
                 self.ime.ime_preedit = Some(new_text.to_string());
                 self.ime.clear_commit_fence();
+                crate::components::ui::set_active_shell_ime_preedit(anchor_key, Some(new_text));
                 self.community_ime_preedit_input_gen = self
                     .community_workspace
                     .as_ref()
@@ -3565,6 +3657,7 @@ impl AppShell {
             ShellInputTarget::SidePanelTerminal => {
                 self.ime.ime_preedit = Some(new_text.to_string());
                 self.ime.clear_commit_fence();
+                crate::components::ui::set_active_shell_ime_preedit(anchor_key, Some(new_text));
                 if let Some(tid) = self.active_focused_side_terminal_id(cx) {
                     if let Some(handle) = self.bot_fusion.side_terminal_sessions.get(&tid) {
                         handle.view.update(cx, |v, vcx| {
@@ -3593,6 +3686,7 @@ impl AppShell {
             | ShellInputTarget::SidePanelCustomTabEditor => {
                 self.ime.ime_preedit = Some(new_text.to_string());
                 self.ime.clear_commit_fence();
+                crate::components::ui::set_active_shell_ime_preedit(anchor_key, Some(new_text));
             }
             ShellInputTarget::AuthWizard => {}
         }
@@ -3625,11 +3719,56 @@ impl EntityInputHandler for AppShell {
     }
 
     fn selected_text_range(&mut self, _: bool, _: &mut Window, cx: &mut Context<Self>) -> Option<UTF16Selection> {
+        if self.resolve_input_target(cx) == ShellInputTarget::Composer {
+            let c = self.composer.read(cx);
+            let text = c.text();
+            let cur = crate::views::composer::editor_state::clamp_char_boundary(
+                text,
+                c.ime_machine.cursor_index,
+            );
+            let preedit_utf16 = c
+                .ime_machine
+                .preedit_text()
+                .filter(|p| !p.is_empty())
+                .map_or(0, utf16_len);
+            if preedit_utf16 > 0 {
+                let end = utf16_len(&text[..cur]) + preedit_utf16;
+                return Some(UTF16Selection {
+                    range: end..end,
+                    reversed: false,
+                });
+            }
+            if let Some((start, end)) = c.editor.clamped_selected_range(text, cur) {
+                let s16 = utf16_len(&text[..start]);
+                let e16 = utf16_len(&text[..end]);
+                let reversed = c.editor.selection_anchor.map_or(false, |a| a > cur);
+                return Some(UTF16Selection {
+                    range: s16..e16,
+                    reversed,
+                });
+            }
+            let pos = utf16_len(&text[..cur]);
+            return Some(UTF16Selection {
+                range: pos..pos,
+                reversed: false,
+            });
+        }
         let total = self.active_utf16_len(cx);
         Some(UTF16Selection { range: total..total, reversed: false })
     }
 
     fn marked_text_range(&self, _: &mut Window, cx: &mut Context<Self>) -> Option<Range<usize>> {
+        if self.resolve_input_target(cx) == ShellInputTarget::Composer {
+            let c = self.composer.read(cx);
+            let pre = c.ime_machine.preedit_text().filter(|p| !p.is_empty())?;
+            let text = c.text();
+            let cur = crate::views::composer::editor_state::clamp_char_boundary(
+                text,
+                c.ime_machine.cursor_index,
+            );
+            let start = utf16_len(&text[..cur]);
+            return Some(start..start + utf16_len(pre));
+        }
         let (committed, preedit) = self.active_text_and_preedit(cx);
         preedit.filter(|p| !p.is_empty()).map(|p| {
             let start = utf16_len(&committed);
@@ -3656,11 +3795,12 @@ impl EntityInputHandler for AppShell {
         self.update_ime_marked_text(new_text, cx);
     }
 
-    fn bounds_for_range(&mut self, _: Range<usize>, element_bounds: Bounds<Pixels>, _: &mut Window, cx: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+    fn bounds_for_range(&mut self, _: Range<usize>, element_bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Option<Bounds<Pixels>> {
         let target = self.resolve_input_target(cx);
+        let container = crate::components::ui::effective_ime_container_bounds(element_bounds, window);
         let full_text = self.combined_active_text(cx);
         let char_count = full_text.chars().count();
-        match target {
+        let fallback = match target {
             ShellInputTarget::AuthWizard
             | ShellInputTarget::PasscodeLock
             | ShellInputTarget::OrcaSecurityModal
@@ -3674,15 +3814,15 @@ impl EntityInputHandler for AppShell {
             | ShellInputTarget::ContactsModal
             | ShellInputTarget::CreateBotBox(_)
             | ShellInputTarget::MiniAppInput(_) => {
-                let cx_mid = element_bounds.origin.x + element_bounds.size.width / 2.0;
-                let cy_mid = element_bounds.origin.y + element_bounds.size.height / 2.0;
+                let cx_mid = container.origin.x + container.size.width / 2.0;
+                let cy_mid = container.origin.y + container.size.height / 2.0;
                 let caret_x = cx_mid - px(140.0) + px((char_count as f32 * 8.0).min(280.0));
                 let caret_y = if matches!(target, ShellInputTarget::AuthWizard) {
                     cy_mid + px(10.0)
                 } else {
                     cy_mid - px(24.0)
                 };
-                Some(Bounds::new(point(caret_x, caret_y), size(px(2.0), px(20.0))))
+                Bounds::new(point(caret_x, caret_y), size(px(2.0), px(20.0)))
             }
             ShellInputTarget::AppleCompose => {
                 let (sb_width, chip_count, title_focused) = {
@@ -3699,64 +3839,64 @@ impl EntityInputHandler for AppShell {
                     (chip_count as f32 * 82.0).min(320.0)
                 };
                 let apple_w = self.apple_sidebar.read(cx).effective_width();
-                let caret_x = element_bounds.origin.x
+                let caret_x = container.origin.x
                     + px(apple_w + sb_width + 82.0 + chip_offset + (char_count as f32 * 8.0).min(260.0));
                 let caret_y =
-                    element_bounds.origin.y + px(if title_focused { 66.0 } else { 22.0 });
-                Some(Bounds::new(point(caret_x, caret_y), size(px(2.0), px(18.0))))
+                    container.origin.y + px(if title_focused { 66.0 } else { 22.0 });
+                Bounds::new(point(caret_x, caret_y), size(px(2.0), px(18.0)))
             }
             ShellInputTarget::InspectorBot => {
-                let caret_x = (element_bounds.origin.x + element_bounds.size.width - px(290.0)
+                let caret_x = (container.origin.x + container.size.width - px(290.0)
                     + px((char_count as f32 * 7.0).min(220.0)))
-                .max(element_bounds.origin.x + px(40.0));
-                let caret_y = element_bounds.origin.y + px(380.0);
-                Some(Bounds::new(point(caret_x, caret_y), size(px(2.0), px(18.0))))
+                .max(container.origin.x + px(40.0));
+                let caret_y = container.origin.y + px(380.0);
+                Bounds::new(point(caret_x, caret_y), size(px(2.0), px(18.0)))
             }
             ShellInputTarget::BotAssistCard => {
                 let apple_w = self.apple_sidebar.read(cx).effective_width();
                 let sb_w = self.sidebar.read(cx).effective_width();
-                let caret_x = (element_bounds.origin.x + px(apple_w + sb_w + 60.0)
+                let caret_x = (container.origin.x + px(apple_w + sb_w + 60.0)
                     + px((char_count as f32 * 7.5).min(240.0)))
-                .min(element_bounds.origin.x + element_bounds.size.width - px(80.0));
-                let caret_y = (element_bounds.origin.y + element_bounds.size.height - px(220.0))
-                    .max(element_bounds.origin.y + px(100.0));
-                Some(Bounds::new(point(caret_x, caret_y), size(px(2.0), px(18.0))))
+                .min(container.origin.x + container.size.width - px(80.0));
+                let caret_y = (container.origin.y + container.size.height - px(220.0))
+                    .max(container.origin.y + px(100.0));
+                Bounds::new(point(caret_x, caret_y), size(px(2.0), px(18.0)))
             }
             ShellInputTarget::ContentHubInput => {
                 let sidebar_w = self.apple_sidebar.read(cx).effective_width();
-                let caret_x = element_bounds.origin.x
+                let caret_x = container.origin.x
                     + px(sidebar_w + 36.0 + (char_count as f32 * 7.5).min(220.0));
-                let caret_y = element_bounds.origin.y + px(72.0);
-                Some(Bounds::new(point(caret_x, caret_y), size(px(2.0), px(18.0))))
+                let caret_y = container.origin.y + px(72.0);
+                Bounds::new(point(caret_x, caret_y), size(px(2.0), px(18.0)))
             }
             ShellInputTarget::BrowserInput => {
                 let apple_w = self.apple_sidebar.read(cx).effective_width();
-                let caret_x = element_bounds.origin.x
+                let caret_x = container.origin.x
                     + px(apple_w + 140.0)
                     + px((char_count as f32 * 7.5).min(360.0));
-                Some(Bounds::new(
-                    point(caret_x, element_bounds.origin.y + px(28.0)),
+                Bounds::new(
+                    point(caret_x, container.origin.y + px(28.0)),
                     size(px(2.0), px(18.0)),
-                ))
+                )
             }
             ShellInputTarget::CommunityInput
             | ShellInputTarget::OrcaBotsInput
             | ShellInputTarget::OrcaIdeInput => {
                 let apple_w = self.apple_sidebar.read(cx).effective_width();
-                let caret_x = element_bounds.origin.x
+                let caret_x = container.origin.x
                     + px(apple_w + 260.0 + (char_count as f32 * 8.0).min(420.0));
-                Some(Bounds::new(
-                    point(caret_x, element_bounds.origin.y + px(140.0)),
+                Bounds::new(
+                    point(caret_x, container.origin.y + px(140.0)),
                     size(px(2.0), px(18.0)),
-                ))
+                )
             }
             ShellInputTarget::OpenBotInput => {
                 let apple_w = self.apple_sidebar.read(cx).effective_width();
-                let caret_x = element_bounds.origin.x
+                let caret_x = container.origin.x
                     + px(apple_w + 416.0)
                     + px((char_count as f32 * 7.5).min(360.0));
-                let caret_y = element_bounds.origin.y + element_bounds.size.height - px(52.0);
-                Some(Bounds::new(point(caret_x, caret_y), size(px(2.0), px(18.0))))
+                let caret_y = container.origin.y + container.size.height - px(52.0);
+                Bounds::new(point(caret_x, caret_y), size(px(2.0), px(18.0)))
             }
             ShellInputTarget::StageSearch
             | ShellInputTarget::StageModelPickerSearch
@@ -3766,24 +3906,24 @@ impl EntityInputHandler for AppShell {
             | ShellInputTarget::SidePanelCustomTabEditor => {
                 let apple_w = self.apple_sidebar.read(cx).effective_width();
                 let sb_w = self.sidebar.read(cx).effective_width();
-                let caret_x = element_bounds.origin.x
+                let caret_x = container.origin.x
                     + px(apple_w + sb_w + 48.0)
                     + px((char_count as f32 * 8.0).min(280.0));
-                Some(Bounds::new(
-                    point(caret_x, element_bounds.origin.y + px(84.0)),
+                Bounds::new(
+                    point(caret_x, container.origin.y + px(84.0)),
                     size(px(2.0), px(18.0)),
-                ))
+                )
             }
             ShellInputTarget::SidebarSearch => {
                 let apple_w = self.apple_sidebar.read(cx).effective_width();
                 let sb_chars = self.sidebar.read(cx).search_query.chars().count();
-                let caret_x = element_bounds.origin.x
+                let caret_x = container.origin.x
                     + px(apple_w + 48.0)
                     + px((sb_chars as f32 * 7.5).min(200.0));
-                Some(Bounds::new(
-                    point(caret_x, element_bounds.origin.y + px(22.0)),
+                Bounds::new(
+                    point(caret_x, container.origin.y + px(22.0)),
                     size(px(2.0), px(18.0)),
-                ))
+                )
             }
             ShellInputTarget::Composer | ShellInputTarget::Absorbed => {
                 let mut advance = 0.0f32;
@@ -3799,15 +3939,33 @@ impl EntityInputHandler for AppShell {
                 let apple_w = self.apple_sidebar.read(cx).effective_width();
                 let sb_w = self.sidebar.read(cx).effective_width();
                 let base_x = apple_w + sb_w + 64.0;
-                let max_w = (f32::from(element_bounds.size.width) - base_x - 140.0).max(100.0);
-                let caret_x = element_bounds.origin.x + px(base_x + advance.clamp(0.0, max_w));
-                let caret_y = element_bounds.origin.y + element_bounds.size.height - px(36.0);
-                Some(Bounds::new(point(caret_x, caret_y), size(px(2.0), px(20.0))))
+                let max_w = (f32::from(container.size.width) - base_x - 140.0).max(100.0);
+                let caret_x = container.origin.x + px(base_x + advance.clamp(0.0, max_w));
+                let caret_y = container.origin.y + container.size.height - px(36.0);
+                Bounds::new(point(caret_x, caret_y), size(px(2.0), px(20.0)))
             }
-        }
+        };
+        let anchor_key = self.anchor_key_for_target(&target, cx);
+        let prefer_preedit = self.has_active_ime_preedit(cx);
+        Some(crate::components::ui::resolve_ime_bounds_for_window(
+            window,
+            anchor_key,
+            prefer_preedit,
+            fallback,
+        ))
     }
 
     fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
+        if self.resolve_input_target(cx) == ShellInputTarget::Composer {
+            let c = self.composer.read(cx);
+            let text = c.text();
+            let cur = crate::views::composer::editor_state::clamp_char_boundary(
+                text,
+                c.ime_machine.cursor_index,
+            );
+            let pre = c.ime_machine.preedit_text().map_or(0, utf16_len);
+            return Some(utf16_len(&text[..cur]) + pre);
+        }
         Some(self.active_utf16_len(cx))
     }
 }

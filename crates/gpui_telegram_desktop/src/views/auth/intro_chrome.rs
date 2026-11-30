@@ -130,13 +130,6 @@ pub fn render_input_box(
     } else {
         rgb(palette.text_secondary)
     };
-    let is_empty = value_display.is_empty();
-    let text_col = if is_empty {
-        rgb(palette.text_secondary)
-    } else {
-        rgb(palette.text_primary)
-    };
-
     div()
         .w(px(300.0))
         .px(px(12.0))
@@ -145,7 +138,7 @@ pub fn render_input_box(
         .bg(rgb(palette.input_bg))
         .border_1()
         .border_color(border_col)
-        .cursor_pointer()
+        .cursor_text()
         .flex()
         .flex_col()
         .gap(px(3.0))
@@ -159,21 +152,20 @@ pub fn render_input_box(
         .child(
             div()
                 .h(px(22.0))
+                .w_full()
                 .flex()
                 .items_center()
-                .text_size(px(14.5))
-                .text_color(text_col)
-                .child(if is_empty {
-                    if focused {
-                        format!("| {}", placeholder)
-                    } else {
-                        placeholder.to_string()
-                    }
-                } else if focused {
-                    format!("{}|", value_display)
-                } else {
-                    value_display
-                }),
+                .child(crate::components::ui::render_unified_single_line_input(
+                    &value_display,
+                    None,
+                    placeholder,
+                    focused,
+                    false,
+                    false,
+                    14.5,
+                    crate::components::ui::ImeAnchorKey::AuthWizard,
+                    palette,
+                )),
         )
 }
 

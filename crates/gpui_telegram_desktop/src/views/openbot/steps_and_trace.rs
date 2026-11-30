@@ -1160,6 +1160,7 @@ pub fn render_trace_waterfall_dialog(
         )
         .child(
             div()
+                .cursor_text()
                 .h(px(30.0))
                 .px(px(10.0))
                 .rounded(px(8.0))
@@ -1169,26 +1170,33 @@ pub fn render_trace_waterfall_dialog(
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(8.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .flex()
                         .items_center()
                         .gap(px(6.0))
                         .child(tg_icon_rgba(IconName::Search, 13.0, text_muted))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(if state.search_query.is_empty() {
-                                    text_muted
-                                } else {
-                                    text_primary
-                                })
-                                .child(if state.search_query.is_empty() {
-                                    "Filter spans (Cmd+F)…".to_string()
-                                } else {
-                                    state.search_query.clone()
-                                }),
-                        ),
+                        .child(crate::components::ui::render_single_line_input_text(
+                            crate::components::ui::SingleLineInputProps {
+                                text: &state.search_query,
+                                preedit: None,
+                                placeholder: "Filter spans (Cmd+F)…",
+                                focused: !state.search_query.is_empty(),
+                                masked: false,
+                                selected_all: false,
+                                font_size_px: 12.0,
+                                text_color: text_primary,
+                                placeholder_color: text_muted,
+                                caret_color: text_primary,
+                                preedit_color: text_primary,
+                                preedit_underline_color: text_muted,
+                                selection_bg: border,
+                                anchor_key: crate::components::ui::ImeAnchorKey::OpenBotInput,
+                            },
+                        )),
                 )
                 .child(
                     div()

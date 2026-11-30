@@ -264,18 +264,41 @@ test("OAuth 2.1 discovery returns HTTPS metadata and RFC 9207 iss support on bot
   }
 });
 
-test("unauthenticated POST /mcp (empty or JSON) and GET /mcp return 401 with HTTPS WWW-Authenticate", async () => {
+test("unauthenticated POST /mcp (empty or JSON) and GET /mcp return 401 with HTTPS WWW-Authenticate and full scopes", async () => {
   const { mockFetch } = makeLegacyHttpOriginMock();
+  const expectedScopes = [
+    "devices:read",
+    "devices:connect",
+    "screen:view",
+    "input:control",
+    "terminal:exec",
+    "files:read",
+    "files:write",
+    "assist:manage",
+    "power:control",
+    "messaging:read",
+    "messaging:write",
+    "chats:read",
+    "miniapp:control",
+    "tasks:manage",
+  ];
+
+  const assertFullChallenge = (wwwAuth) => {
+    assert.match(
+      wwwAuth,
+      /resource_metadata="https:\/\/mcp\.ombhrum\.com\/\.well-known\/oauth-protected-resource"/,
+    );
+    for (const sc of expectedScopes) {
+      assert.ok(wwwAuth.includes(sc), `expected scope ${sc} in WWW-Authenticate: ${wwwAuth}`);
+    }
+  };
 
   const emptyPost = await handleRequest(
     new Request("https://mcp.ombhrum.com/mcp", { method: "POST" }),
     mockFetch,
   );
   assert.equal(emptyPost.status, 401);
-  assert.match(
-    emptyPost.headers.get("www-authenticate"),
-    /resource_metadata="https:\/\/mcp\.ombhrum\.com\/\.well-known\/oauth-protected-resource"/,
-  );
+  assertFullChallenge(emptyPost.headers.get("www-authenticate"));
 
   const jsonPost = await handleRequest(
     new Request("https://mcp.ombhrum.com/mcp", {
@@ -288,20 +311,14 @@ test("unauthenticated POST /mcp (empty or JSON) and GET /mcp return 401 with HTT
   assert.equal(jsonPost.status, 401);
   const body = await jsonPost.json();
   assert.equal(body.id, 42);
-  assert.match(
-    jsonPost.headers.get("www-authenticate"),
-    /resource_metadata="https:\/\/mcp\.ombhrum\.com\/\.well-known\/oauth-protected-resource"/,
-  );
+  assertFullChallenge(jsonPost.headers.get("www-authenticate"));
 
   const getSse = await handleRequest(
     new Request("https://mcp.ombhrum.com/mcp", { method: "GET" }),
     mockFetch,
   );
   assert.equal(getSse.status, 401);
-  assert.match(
-    getSse.headers.get("www-authenticate"),
-    /resource_metadata="https:\/\/mcp\.ombhrum\.com\/\.well-known\/oauth-protected-resource"/,
-  );
+  assertFullChallenge(getSse.headers.get("www-authenticate"));
 });
 
 test("OAuth authorize + approve + token handles HTTPS resource, RFC 9207 iss, Secure cookies, and rejects evil resource", async () => {

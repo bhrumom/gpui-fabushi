@@ -42,6 +42,21 @@ pub const MCP_SUPPORTED_SCOPES: &[&str] = &[
     "tasks:manage",
 ];
 
+/// Default OAuth scopes advertised in `401 WWW-Authenticate` and used when an MCP client
+/// omits `scope` on `/oauth/authorize` so computer viewing, input, terminal, file, and
+/// workspace tools work immediately after a single consent approval.
+pub const MCP_DEFAULT_SCOPES: &[&str] = MCP_SUPPORTED_SCOPES;
+
+pub fn default_mcp_oauth_scope_string() -> String {
+    MCP_DEFAULT_SCOPES.join(" ")
+}
+
+fn is_legacy_minimal_scope_request(scopes: &[String]) -> bool {
+    scopes.len() == 2
+        && scopes.iter().any(|s| s == "devices:read")
+        && scopes.iter().any(|s| s == "devices:connect")
+}
+
 const OAUTH_TX_COOKIE_NAME: &str = "fbmcp_oauth_sess";
 const OAUTH_USER_COOKIE_NAME: &str = "fbmcp_user_sess";
 const OAUTH_TX_TTL_MS: i64 = 15 * 60_000;
@@ -709,7 +724,7 @@ pub async fn oauth_authorize_get(
         }
     };
     if requested_scopes.is_empty() {
-        requested_scopes = vec!["devices:read".to_string(), "devices:connect".to_string()];
+        requested_scopes = MCP_DEFAULT_SCOPES.iter().map(|s| (*s).to_string()).collect();
     }
 
     let resource = match validate_target_resource(q.resource.as_deref(), &base_url) {
@@ -2097,12 +2112,20 @@ fn render_consent_html(
         .map(|m| format!(r#"<div class="err">{}</div>"#, html_escape(m)))
         .unwrap_or_default();
 
+    let expand_all_defaults = tx.requested_scopes.is_empty()
+        || is_legacy_minimal_scope_request(&tx.requested_scopes);
     let mut scope_items = String::new();
-    for s in &tx.requested_scopes {
+    for s in MCP_SUPPORTED_SCOPES {
         let s_esc = html_escape(s);
         let (zh, en) = scope_label(s);
+        let checked_attr = if expand_all_defaults || tx.requested_scopes.iter().any(|req| req == s)
+        {
+            " checked"
+        } else {
+            ""
+        };
         scope_items.push_str(&format!(
-            r#"<label class="chk" style="margin:0;font-weight:400;"><input type="checkbox" name="scopes" value="{s_esc}" checked /><div><div><strong>{s_esc}</strong> · {zh}</div><div style="color:var(--muted);font-size:12px;">{en}</div></div></label>"#
+            r#"<label class="chk" style="margin:0;font-weight:400;"><input type="checkbox" name="scopes" value="{s_esc}"{checked_attr} /><div><div><strong>{s_esc}</strong> · {zh}</div><div style="color:var(--muted);font-size:12px;">{en}</div></div></label>"#
         ));
     }
 
@@ -2120,7 +2143,13 @@ fn render_consent_html(
         r#"<!DOCTYPE html>
 <html lang="zh-CN" data-fabushi-oauth-ui="v2">
 <head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>授权 AI 客户端 / Authorize MCP Client</title>{BASE_CSS}</head>
+<title>授权 AI 客户端 / Authorize MCP Client</title>{BASE_CSS}
+<style>
+  .scope-head {{ display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px; }}
+  .scope-list {{ max-height:280px; overflow-y:auto; padding-right:4px; }}
+  .scope-hint {{ margin:10px 0 0; font-size:12px; color:var(--muted); line-height:1.5; }}
+</style>
+</head>
 <body>
   <div class="card">
     <div class="fb-hero fb-hero--sm">{FABUSHI_ROBOT_SVG}</div>
@@ -2132,8 +2161,14 @@ fn render_consent_html(
       <input type="hidden" name="tx_id" value="{tx_id}" />
       <input type="hidden" name="csrf_token" value="{csrf}" />
       <div class="box">
-        <div style="font-size:13px;font-weight:600;margin-bottom:6px;">申请的权限范围 / Requested Permissions</div>
-        {scope_items}
+        <div class="scope-head">
+          <div style="font-size:13px;font-weight:600;">申请的权限范围 / Requested Permissions</div>
+          <button type="button" class="fb-pill-btn" onclick="const boxes=[...document.querySelectorAll('input[name=&quot;scopes&quot;]')];const all=boxes.every(b=>b.checked);boxes.forEach(b=>b.checked=!all);">全选 / Toggle All</button>
+        </div>
+        <div class="scope-list">
+          {scope_items}
+        </div>
+        <p class="scope-hint">授权后，{client_name} 将可直接操作所选设备（无需在 Fabushi 桌面端逐次弹窗确认）；您可随时在「设置 &gt; 电脑 &gt; MCP」中撤销此授权。</p>
       </div>
       <div class="box">
         <div style="font-size:13px;font-weight:600;margin-bottom:6px;">允许控制的设备 / Allowed Devices</div>

@@ -544,6 +544,31 @@ impl ComputerControlService {
         req: RemoteComputerCommandRequest,
         header_device_id: Option<&str>,
     ) -> CoreResult<RemoteComputerCommandResult> {
+        self.execute_remote_command_inner(owner_user_id, req, header_device_id, false)
+            .await
+    }
+
+    /// Executes a remote computer command already authorized via an Official MCP OAuth 2.1 token
+    /// (verified scope, device allowlist, and active grant family). Runs directly on the target
+    /// desktop without per-action desktop confirmation prompts while still honoring explicit
+    /// `ComputerRunPolicy::Disabled`.
+    pub async fn execute_remote_command_preauthorized(
+        &self,
+        owner_user_id: u64,
+        req: RemoteComputerCommandRequest,
+        header_device_id: Option<&str>,
+    ) -> CoreResult<RemoteComputerCommandResult> {
+        self.execute_remote_command_inner(owner_user_id, req, header_device_id, true)
+            .await
+    }
+
+    async fn execute_remote_command_inner(
+        &self,
+        owner_user_id: u64,
+        req: RemoteComputerCommandRequest,
+        header_device_id: Option<&str>,
+        preauthorized_by_oauth: bool,
+    ) -> CoreResult<RemoteComputerCommandResult> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let caller_device_id = req
             .caller_device_id
@@ -647,27 +672,31 @@ impl ComputerControlService {
             && caller_device_id.is_some()
             && caller_device_id == node_rec.dto.device_id;
 
-        let requires_user_approval = match evaluate_node_authorization(
-            &node_rec.dto,
-            caller_device_id.as_deref(),
-            req.caller_bot_id,
-            &req.operation,
-            is_same_device_owner,
-            bot_profile.as_ref(),
-        ) {
-            Ok(req_approval) => req_approval,
-            Err(reason) => {
-                let _ = self.db.record_computer_audit(
-                    &command_id,
-                    owner_user_id,
-                    &node_rec.dto.node_id,
-                    &caller_label,
-                    op_summary(&req.operation),
-                    false,
-                    403,
-                    now_ms,
-                );
-                return Err(TelegramError::PermissionDenied(reason));
+        let requires_user_approval = if preauthorized_by_oauth {
+            false
+        } else {
+            match evaluate_node_authorization(
+                &node_rec.dto,
+                caller_device_id.as_deref(),
+                req.caller_bot_id,
+                &req.operation,
+                is_same_device_owner,
+                bot_profile.as_ref(),
+            ) {
+                Ok(req_approval) => req_approval,
+                Err(reason) => {
+                    let _ = self.db.record_computer_audit(
+                        &command_id,
+                        owner_user_id,
+                        &node_rec.dto.node_id,
+                        &caller_label,
+                        op_summary(&req.operation),
+                        false,
+                        403,
+                        now_ms,
+                    );
+                    return Err(TelegramError::PermissionDenied(reason));
+                }
             }
         };
 

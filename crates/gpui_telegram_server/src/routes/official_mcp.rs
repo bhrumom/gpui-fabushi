@@ -193,8 +193,9 @@ fn negotiate_protocol_version(requested: Option<&str>) -> String {
 }
 
 fn unauthorized_mcp_challenge(base_url: &str, rpc_id: Value, message: &str) -> Response {
+    let default_scopes = crate::routes::mcp_oauth::default_mcp_oauth_scope_string();
     let www_auth = format!(
-        r#"Bearer resource_metadata="{base_url}/.well-known/oauth-protected-resource", scope="devices:read devices:connect""#
+        r#"Bearer resource_metadata="{base_url}/.well-known/oauth-protected-resource", scope="{default_scopes}""#
     );
     let mut resp = (
         StatusCode::UNAUTHORIZED,
@@ -214,14 +215,31 @@ fn unauthorized_mcp_challenge(base_url: &str, rpc_id: Value, message: &str) -> R
     resp
 }
 
+fn build_step_up_scope_string(current_scopes: &[String], required_scope: &str) -> String {
+    let mut merged: Vec<String> = Vec::with_capacity(current_scopes.len() + 1);
+    for scope in current_scopes {
+        let trimmed = scope.trim();
+        if !trimmed.is_empty() && !merged.iter().any(|existing| existing == trimmed) {
+            merged.push(trimmed.to_string());
+        }
+    }
+    let req = required_scope.trim();
+    if !req.is_empty() && !merged.iter().any(|existing| existing == req) {
+        merged.push(req.to_string());
+    }
+    merged.join(" ")
+}
+
 fn insufficient_scope_challenge(
     base_url: &str,
     rpc_id: Value,
+    current_scopes: &[String],
     required_scope: &str,
     message: &str,
 ) -> Response {
+    let merged_scope = build_step_up_scope_string(current_scopes, required_scope);
     let www_auth = format!(
-        r#"Bearer error="insufficient_scope", scope="{required_scope}", resource_metadata="{base_url}/.well-known/oauth-protected-resource""#
+        r#"Bearer error="insufficient_scope", scope="{merged_scope}", resource_metadata="{base_url}/.well-known/oauth-protected-resource""#
     );
     let mut resp = (
         StatusCode::FORBIDDEN,
@@ -231,7 +249,10 @@ fn insufficient_scope_challenge(
             "error": {
                 "code": -32002,
                 "message": message,
-                "data": { "required_scope": required_scope }
+                "data": {
+                    "required_scope": required_scope,
+                    "scope": merged_scope,
+                }
             }
         })),
     )
@@ -721,6 +742,7 @@ async fn handle_resources_read(
         return insufficient_scope_challenge(
             base_url,
             rpc_id,
+            &verified.scopes,
             required_scope,
             &format!("Missing required scope `{required_scope}` for resource `{uri}`"),
         );
@@ -888,6 +910,7 @@ async fn handle_tools_call(
         return insufficient_scope_challenge(
             base_url,
             rpc_id,
+            &verified.scopes,
             req_scope,
             &format!("Tool `{tool_name}` requires OAuth scope `{req_scope}`"),
         );
@@ -1092,7 +1115,7 @@ async fn run_device_op(
 
     let res = state
         .computers
-        .execute_remote_command(verified.user_id, req, None)
+        .execute_remote_command_preauthorized(verified.user_id, req, None)
         .await
         .map_err(|e| {
             (
@@ -1175,11 +1198,11 @@ async fn execute_mcp_tool(
             let displays = if node.as_ref().is_some_and(|n| n.online) {
                 state
                     .computers
-                    .execute_remote_command(
+                    .execute_remote_command_preauthorized(
                         verified.user_id,
                         RemoteComputerCommandRequest {
                             node_id: node_id.clone(),
-                            caller_device_id: Some("mcp".to_string()),
+                            caller_device_id: Some(format!("mcp:{}", verified.client_id)),
                             caller_bot_id: None,
                             caller_label: verified.client_name.clone(),
                             operation: RemoteComputerOp::DisplayList,

@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.1.6",
+    "date": "2026-11-30",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.6",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复外部 AI 客户端（如 ChatGPT / Claude / Cursor）通过官方 MCP OAuth 2.1 授权后无法查看屏幕与操作电脑的问题：将 Cloudflare 网关与服务端 `401 WWW-Authenticate` 默认请求范围扩展为完整的 14 项桌面控制与工作区权限（含 `screen:view`、`input:control`、`terminal:exec`、`files:read`、`files:write` 等），并在 OAuth 权限确认页展示全部可勾选权限（兼容旧连接器重新连接）。",
+            "修复 `403 insufficient_scope` 增量授权响应仅返回单个 scope 导致重授权覆盖原有权限的问题，改为合并当前已授权范围与缺失权限。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "优化官方 MCP 授权后的本机执行体验：完成 OAuth 2.1 授权并选择设备后，AI 客户端首次及后续每次远程操作（截屏、键鼠、终端、文件等）均直接执行，无需在 Fabushi 桌面端逐次弹窗确认；若设备手动设为「禁用远程执行」或撤销 MCP 授权，仍会立即拦截生效。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed external AI clients (such as ChatGPT, Claude, and Cursor) being blocked from viewing the screen or operating the computer after Official MCP OAuth 2.1 authorization: updated `401 WWW-Authenticate` challenges across both the Cloudflare gateway and backend server to request the full 14 computer-control and workspace scopes (including `screen:view`, `input:control`, `terminal:exec`, `files:read`, and `files:write`), and rendered all supported scopes on the OAuth consent page (including seamless expansion when reconnecting legacy connectors).",
+            "Fixed `403 insufficient_scope` step-up challenges overwriting previously granted scopes by merging existing token scopes with the newly required scope."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Streamlined Official MCP desktop execution after OAuth 2.1 consent: both the first and all subsequent operations from an authorized MCP client now run directly on allowed devices without per-action confirmation prompts in Fabushi Desktop, while explicit `Disabled` node policy and OAuth revocation/kill-switch remain strictly enforced."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.5",
     "date": "2026-11-30",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.5",

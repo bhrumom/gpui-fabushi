@@ -333,7 +333,24 @@ async fn mcp_oauth_discovery_and_401_rfc9728_challenge() {
         www.contains(r#"resource_metadata="https://mcp.ombhrum.com/.well-known/oauth-protected-resource""#),
         "unexpected WWW-Authenticate: {www}"
     );
-    assert!(www.contains(r#"scope="devices:read devices:connect""#), "www={www}");
+    for required in [
+        "devices:read",
+        "devices:connect",
+        "screen:view",
+        "input:control",
+        "terminal:exec",
+        "files:read",
+        "files:write",
+        "assist:manage",
+        "power:control",
+        "messaging:read",
+        "messaging:write",
+        "chats:read",
+        "miniapp:control",
+        "tasks:manage",
+    ] {
+        assert!(www.contains(required), "missing default scope `{required}` in www={www}");
+    }
 
     // 2. RFC 9728 Protected Resource Metadata (both root and /mcp suffix)
     for path in [
@@ -1308,7 +1325,10 @@ async fn official_mcp_protocol_tools_image_scope_device_allowlist_and_audit() {
     assert_eq!(sc_st, StatusCode::FORBIDDEN);
     let sc_www = sc_hdrs.get(header::WWW_AUTHENTICATE).unwrap().to_str().unwrap();
     assert!(sc_www.contains(r#"error="insufficient_scope""#), "www={sc_www}");
-    assert!(sc_www.contains(r#"scope="terminal:exec""#), "www={sc_www}");
+    assert!(
+        sc_www.contains(r#"scope="devices:read terminal:exec""#),
+        "step-up challenge should preserve existing scopes alongside required scope: www={sc_www}"
+    );
 
     // 8. resources/list & resources/read & GET /mcp SSE & audit log & active remote session
     let (rl_st, _, rl_val) = h
@@ -2246,5 +2266,319 @@ async fn mcp_oauth_split_key_v2_login_and_desktop_ui_assets() {
     assert_eq!(raw_st, StatusCode::OK, "Split-Key V2 raw password fallback should succeed");
     assert!(String::from_utf8_lossy(&raw_bytes).contains(r#"action="/oauth/authorize/approve""#));
 }
+
+#[tokio::test]
+async fn mcp_oauth_full_consent_scopes_and_no_desktop_confirmation_needed() {
+    let h = TestServerHarness::new();
+    let (uid, user_tok) = h.register_user("mcp_direct_user", "DirectPass123!");
+
+    // Register a default LocalDevice (`ComputerRunPolicy::AskEveryTime`) with NO pre-listed
+    // authorized_controllers — matching a brand-new Fabushi Desktop installation.
+    let node_ask = h
+        .register_local_node(
+            &user_tok,
+            "dev-mac-default",
+            "My MacBook",
+            ComputerRunPolicy::AskEveryTime,
+        )
+        .await;
+    // Also register a second node with AlwaysAllowAuthorized + unrelated controller entry,
+    // and a third node explicitly Disabled to confirm Disabled is still strictly enforced.
+    let node_allowlist = h
+        .register_local_node(
+            &user_tok,
+            "dev-mac-allowlist",
+            "Office Mac",
+            ComputerRunPolicy::AlwaysAllowAuthorized,
+        )
+        .await;
+    let _ = h
+        .json_req(
+            Method::PATCH,
+            &format!("/api/v1/computers/{}/policy", urlencoding_component(&node_allowlist.node_id)),
+            Some(&user_tok),
+            Some(json!({
+                "add_controller": {
+                    "controller_id": "some-other-device",
+                    "kind": "device",
+                    "display_name": "Other Phone",
+                    "added_at_ms": 0
+                }
+            })),
+        )
+        .await;
+    let node_disabled = h
+        .register_local_node(
+            &user_tok,
+            "dev-mac-disabled",
+            "Disabled Mac",
+            ComputerRunPolicy::Disabled,
+        )
+        .await;
+
+    // Register an OAuth client and verify consent page rendering across 3 scope scenarios:
+    // (a) empty scope, (b) legacy minimal `devices:read devices:connect`, (c) explicit narrow `devices:read`.
+    let redirect_uri = "https://chatgpt.com/connector_platform_oauth_redirect";
+    let (reg_st, _, reg_val) = h
+        .json_req(
+            Method::POST,
+            "/oauth/register",
+            None,
+            Some(json!({
+                "client_name": "ChatGPT Desktop Connector",
+                "redirect_uris": [redirect_uri],
+                "token_endpoint_auth_method": "none"
+            })),
+        )
+        .await;
+    assert_eq!(reg_st, StatusCode::CREATED);
+    let cid = reg_val["client_id"].as_str().unwrap().to_string();
+    let verifier = "direct_mcp_pkce_verifier_0123456789_abcdef_0123456789_xyz";
+    let challenge = pkce_challenge(verifier);
+
+    let fetch_consent_html = |scope_opt: Option<&str>| {
+        let cid = cid.clone();
+        let challenge = challenge.clone();
+        let h_router = h.router.clone();
+        let scope_owned = scope_opt.map(ToString::to_string);
+        async move {
+            let mut auth_uri = format!(
+                "/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&code_challenge={}&code_challenge_method=S256&resource={}",
+                urlencoding_component(&cid),
+                urlencoding_component(redirect_uri),
+                urlencoding_component(&challenge),
+                urlencoding_component("http://127.0.0.1:8443/mcp"),
+            );
+            if let Some(sc) = scope_owned {
+                auth_uri.push_str("&scope=");
+                auth_uri.push_str(&urlencoding_component(&sc));
+            }
+            let auth_resp = h_router
+                .clone()
+                .oneshot(Request::builder().method(Method::GET).uri(&auth_uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(auth_resp.status(), StatusCode::OK);
+            let auth_hdrs = auth_resp.headers().clone();
+            let auth_bytes = to_bytes(auth_resp.into_body(), 1024 * 1024).await.unwrap();
+            let login_html = String::from_utf8_lossy(&auth_bytes);
+            let cookie = extract_cookie_pair(&auth_hdrs, "fbmcp_oauth_sess").unwrap();
+            let tx_id = extract_hidden_input(&login_html, "tx_id").unwrap();
+            let csrf = extract_hidden_input(&login_html, "csrf_token").unwrap();
+
+            let login_form = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("tx_id", &tx_id)
+                .append_pair("csrf_token", &csrf)
+                .append_pair("username", "mcp_direct_user")
+                .append_pair("password", "DirectPass123!")
+                .finish();
+            let login_resp = h_router
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/oauth/authorize/login")
+                        .header(header::COOKIE, &cookie)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(login_form))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(login_resp.status(), StatusCode::OK);
+            let bytes = to_bytes(login_resp.into_body(), 1024 * 1024).await.unwrap();
+            (cookie, tx_id, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+
+    // (a) Empty scope -> all 14 scopes rendered and pre-checked
+    let (_, _, html_empty) = fetch_consent_html(None).await;
+    for sc in [
+        "devices:read",
+        "devices:connect",
+        "screen:view",
+        "input:control",
+        "terminal:exec",
+        "files:read",
+        "files:write",
+        "power:control",
+    ] {
+        assert!(
+            html_empty.contains(&format!(r#"value="{sc}" checked"#)),
+            "empty scope consent page should pre-check `{sc}`"
+        );
+    }
+
+    // (b) Legacy cached reconnect (`devices:read devices:connect`) -> all 14 scopes rendered & pre-checked
+    let (_, _, html_legacy) = fetch_consent_html(Some("devices:read devices:connect")).await;
+    for sc in ["screen:view", "input:control", "terminal:exec", "files:read", "files:write"] {
+        assert!(
+            html_legacy.contains(&format!(r#"value="{sc}" checked"#)),
+            "legacy reconnect consent page should pre-check `{sc}`"
+        );
+    }
+
+    // (c) Explicit narrow scope (`devices:read`) -> all scopes visible, only `devices:read` pre-checked
+    let (_, _, html_narrow) = fetch_consent_html(Some("devices:read")).await;
+    assert!(html_narrow.contains(r#"value="devices:read" checked"#));
+    assert!(
+        html_narrow.contains(r#"value="screen:view" />"#),
+        "narrow scope consent page should show `screen:view` unchecked for opt-in"
+    );
+
+    // Complete OAuth with default scopes (no scope param passed!) -> token receives all 14 scopes
+    let (at_direct, _, _, _, _) = run_full_oauth_pkce_flow(
+        &h,
+        "mcp_direct_user",
+        "DirectPass123!",
+        "devices:read devices:connect screen:view input:control terminal:exec files:read files:write",
+        "all",
+        &[],
+    )
+    .await;
+
+    // Spawn mock desktop worker strictly matching real desktop behavior:
+    // ONLY executes commands where `!requires_user_approval || approved` (never approves prompts).
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let router_bg = h.router.clone();
+    let tok_bg = user_tok.clone();
+    let seen_approval_flags = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<(String, bool, bool)>::new()));
+    let seen_flags_bg = std::sync::Arc::clone(&seen_approval_flags);
+    let worker = tokio::spawn(async move {
+        let mut completed = std::collections::HashSet::<String>::new();
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                _ = tokio::time::sleep(tokio::time::Duration::from_millis(15)) => {
+                    for dev_id in ["dev-mac-default", "dev-mac-allowlist"] {
+                        let poll_req = Request::builder()
+                            .method(Method::GET)
+                            .uri("/api/v1/computers/local/poll")
+                            .header(header::AUTHORIZATION, format!("Bearer {tok_bg}"))
+                            .header("X-Device-Id", dev_id)
+                            .body(Body::empty())
+                            .unwrap();
+                        let resp = router_bg.clone().oneshot(poll_req).await.unwrap();
+                        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+                        let v: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
+                        if let Some(cmds) = v.as_array().or_else(|| v["commands"].as_array()) {
+                            for cmd in cmds {
+                                let cmd_id = cmd["command_id"].as_str().unwrap_or("").to_string();
+                                if cmd_id.is_empty() || !completed.insert(cmd_id.clone()) {
+                                    continue;
+                                }
+                                let req_app = cmd["requires_user_approval"].as_bool().unwrap_or(true);
+                                let approved = cmd["approved"].as_bool().unwrap_or(false);
+                                seen_flags_bg.lock().push((cmd_id.clone(), req_app, approved));
+                                // Real desktop skips commands awaiting confirmation:
+                                if req_app && !approved {
+                                    continue;
+                                }
+                                let op_type = cmd["operation"]["op"].as_str().unwrap_or("");
+                                let mut result = RemoteComputerCommandResult {
+                                    command_id: cmd_id.clone(),
+                                    node_id: cmd["node_id"].as_str().unwrap_or("").to_string(),
+                                    ok: true,
+                                    exit_code: 0,
+                                    stdout: format!("direct-ok:{op_type}"),
+                                    stderr: String::new(),
+                                    entries: vec![],
+                                    frame_data_url: None,
+                                    executed_by: dev_id.to_string(),
+                                    duration_ms: 4,
+                                };
+                                if op_type == "capture_screen" {
+                                    result.frame_data_url = Some(ONE_PIXEL_PNG_DATA_URL.to_string());
+                                }
+                                let comp_req = Request::builder()
+                                    .method(Method::POST)
+                                    .uri(format!("/api/v1/computers/commands/{}/complete", urlencoding_component(&cmd_id)))
+                                    .header(header::AUTHORIZATION, format!("Bearer {tok_bg}"))
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Body::from(serde_json::to_vec(&result).unwrap()))
+                                    .unwrap();
+                                let _ = router_bg.clone().oneshot(comp_req).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    // Execute FIRST and SUBSEQUENT computer operations on the default AskEveryTime node:
+    // none may pause for desktop confirmation.
+    for (id, name, args) in [
+        (1, "get_device_status", json!({ "node_id": node_ask.node_id })),
+        (2, "capture_screen", json!({ "node_id": node_ask.node_id })),
+        (3, "mouse_action", json!({ "node_id": node_ask.node_id, "action": "click", "x": 120, "y": 240 })),
+        (4, "terminal_exec", json!({ "node_id": node_ask.node_id, "command": "whoami" })),
+        (5, "capture_screen", json!({ "node_id": node_allowlist.node_id })),
+    ] {
+        let (st, _, val) = h
+            .json_req(
+                Method::POST,
+                "/mcp",
+                Some(&at_direct),
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": args }
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "tool `{name}` failed: {val}");
+        assert!(
+            val.get("error").is_none(),
+            "tool `{name}` returned JSON-RPC error on default AskEveryTime device: {val}"
+        );
+        assert!(
+            h.state
+                .computers
+                .pending_approvals_for_device(uid, Some("dev-mac-default"))
+                .is_empty(),
+            "MCP command must never enqueue a desktop approval prompt"
+        );
+    }
+
+    let recorded = seen_approval_flags.lock().clone();
+    assert_eq!(recorded.len(), 5, "all 5 operations should have reached the device");
+    for (cmd_id, req_app, approved) in recorded {
+        assert!(
+            !req_app && approved,
+            "command {cmd_id} expected requires_user_approval=false & approved=true, got ({req_app}, {approved})"
+        );
+    }
+
+    // Explicit ComputerRunPolicy::Disabled MUST still reject MCP commands.
+    let (dis_st, _, dis_val) = h
+        .json_req(
+            Method::POST,
+            "/mcp",
+            Some(&at_direct),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "capture_screen",
+                    "arguments": { "node_id": node_disabled.node_id }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(dis_st, StatusCode::OK);
+    assert!(
+        dis_val["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("disabled"),
+        "Disabled node must still reject MCP execution: {dis_val}"
+    );
+
+    let _ = stop_tx.send(());
+    let _ = worker.await;
+}
+
 
 

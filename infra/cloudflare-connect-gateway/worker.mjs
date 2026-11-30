@@ -19,6 +19,24 @@ export const DEFAULT_PUBLIC_HOST = "connect.ombhrum.com";
 export const ALLOWED_PUBLIC_HOSTS = new Set(["connect.ombhrum.com", "mcp.ombhrum.com"]);
 const DESKTOP_LOOPBACK_CALLBACK = "http://127.0.0.1:28417/mcp-auth";
 
+export const DEFAULT_MCP_OAUTH_SCOPES = [
+  "devices:read",
+  "devices:connect",
+  "screen:view",
+  "input:control",
+  "terminal:exec",
+  "files:read",
+  "files:write",
+  "assist:manage",
+  "power:control",
+  "messaging:read",
+  "messaging:write",
+  "chats:read",
+  "miniapp:control",
+  "tasks:manage",
+];
+export const DEFAULT_MCP_OAUTH_SCOPE_STR = DEFAULT_MCP_OAUTH_SCOPES.join(" ");
+
 const LEGACY_MAPPED_MCP_VERSIONS = new Set([
   "2026-07-28",
   "2026-06-18",
@@ -187,7 +205,7 @@ function unauthorizedMcpResponse(publicBase, rpcId = null) {
       headers: corsHeaders({
         "content-type": "application/json; charset=utf-8",
         "cache-control": "no-store",
-        "www-authenticate": `Bearer resource_metadata="${publicBase}/.well-known/oauth-protected-resource", scope="devices:read devices:connect"`,
+        "www-authenticate": `Bearer resource_metadata="${publicBase}/.well-known/oauth-protected-resource", scope="${DEFAULT_MCP_OAUTH_SCOPE_STR}"`,
       }),
     },
   );
@@ -589,18 +607,20 @@ export async function handleRequest(request, fetchImpl = fetch, originBase = ORI
   if (pathname === "/mcp") {
     const authHeader = (request.headers.get("authorization") || "").trim();
     const hasBearer = /^Bearer\s+\S+/i.test(authHeader);
-    if (request.method === "POST" && !hasBearer) {
+    if ((request.method === "POST" || request.method === "GET") && !hasBearer) {
       let rpcId = null;
-      try {
-        const text = await request.text();
-        if (text && text.trim()) {
-          const parsed = JSON.parse(text);
-          if (parsed && typeof parsed === "object" && "id" in parsed) {
-            rpcId = parsed.id;
+      if (request.method === "POST") {
+        try {
+          const text = await request.text();
+          if (text && text.trim()) {
+            const parsed = JSON.parse(text);
+            if (parsed && typeof parsed === "object" && "id" in parsed) {
+              rpcId = parsed.id;
+            }
           }
+        } catch (_) {
+          rpcId = null;
         }
-      } catch (_) {
-        rpcId = null;
       }
       return unauthorizedMcpResponse(publicBase, rpcId);
     }

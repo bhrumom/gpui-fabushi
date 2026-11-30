@@ -20,7 +20,7 @@ from pathlib import Path
 assert os.getuid() != 0
 assert not Path("/opt/fabushi/gpui-rehearsal-backup.CiTest00").exists()
 assert not Path("/tmp/gpui-release.CiTest00").exists()
-assert not Path("/proc/1/root/run/systemd/private").exists()
+assert not Path("/run/systemd/private").exists()
 import subprocess
 assert len(subprocess.check_output(["/usr/sbin/ip", "-o", "link", "show"]).splitlines()) == 1
 
@@ -63,10 +63,10 @@ sudo cp "$stage/fabushi_miniapp_server" "$backup/binaries/fabushi_miniapp_server
 for binary in gpui_telegram_server fabushi_miniapp_server; do
   sudo chmod 0700 "$stage/$binary" "$backup/binaries/$binary"
 done
-sudo /bin/bash .github/scripts/gpui-db-rehearsal.sh "$backup" "$stage" 1.6.4 2.1.9
+sudo env GITHUB_ACTIONS=true /bin/bash .github/scripts/gpui-db-rehearsal.sh "$backup" "$stage" 1.6.4 2.1.9
 test "$(sudo sqlite3 "$backup/sqlite/gpui_telegram.db" 'SELECT server_id FROM mcp_servers_db;')" = fixture
 test "$(sudo sqlite3 "$backup/sqlite/fabushi_miniapp.db" 'SELECT COUNT(*) FROM fixture;')" = 1
-if sudo /bin/bash .github/scripts/gpui-db-rehearsal.sh "$backup" /tmp/not-allowed 1.6.4 2.1.9; then
+if sudo env GITHUB_ACTIONS=true /bin/bash .github/scripts/gpui-db-rehearsal.sh "$backup" /tmp/not-allowed 1.6.4 2.1.9; then
   echo 'A non-staging path was incorrectly accepted' >&2
   exit 1
 fi

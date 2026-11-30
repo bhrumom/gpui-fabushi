@@ -68,7 +68,14 @@ run_pair() {
   miniapp=$!
   ready=false
   for _ in $(seq 1 35); do
-    kill -0 "$backend" "$miniapp" || { echo "$side process did not start"; return 1; }
+    if ! kill -0 "$backend" 2>/dev/null || ! kill -0 "$miniapp" 2>/dev/null; then
+      echo "$side process did not start"
+      if [[ "${GITHUB_ACTIONS:-}" == true && "$backup" == /opt/fabushi/gpui-rehearsal-backup.CiTest00 ]]; then
+        # Only the synthetic CI fixture may emit application logs.
+        cat "$dir/backend.log" "$dir/miniapp.log" >&2
+      fi
+      return 1
+    fi
     if curl -fsS --max-time 2 http://127.0.0.1:18080/health >/dev/null 2>&1 &&
        curl -fsS --max-time 2 http://127.0.0.1:18090/health >/dev/null 2>&1; then
       ready=true

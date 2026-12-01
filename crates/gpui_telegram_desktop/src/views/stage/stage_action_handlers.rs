@@ -1574,10 +1574,20 @@ impl ConversationStage {
                         self.pending_todo_append_prompt = Some(msg_id);
                     }
                 }
-                InteractiveCardAction::OpenHtmlWidget(_msg_id, url) => {
-                    if url.starts_with("http://") || url.starts_with("https://") {
-                        self.pending_open_url = Some(url);
-                        self.pending_open_url_external = false;
+                InteractiveCardAction::OpenHtmlWidget(msg_id, url) => {
+                    if crate::views::stage::cards_interactive::is_safe_html_widget_url(&url) {
+                        let bot_id = self
+                            .message_meta
+                            .get(&msg_id)
+                            .and_then(|m| m.html_widget_bot_id)
+                            .or_else(|| {
+                                self.messages
+                                    .iter()
+                                    .find(|m| m.id == msg_id)
+                                    .map(|m| m.sender_id)
+                                    .filter(|&id| id > 0)
+                            });
+                        self.pending_open_html_widget = Some((msg_id, url, bot_id));
                     }
                 }
                 InteractiveCardAction::CallBack(_msg_id, video) => {

@@ -18,8 +18,9 @@ use crate::views::app_shell::shell_settings_sync::apply_folders_to_shell;
 use crate::views::app_shell::shell_state::reconcile_stage_message_list;
 use crate::views::app_shell::shell_truth::{
     apply_poll_card_meta, decode_inline_keyboard_json, decode_service_action_type, derive_initials,
-    overlay_rich_message_metadata, proto_keyboard_to_stage, proto_poll_card_to_stage_content,
-    ClientCallFence, SessionRequestFence,
+    is_safe_inline_external_url, overlay_rich_message_metadata, proto_keyboard_to_stage,
+    proto_poll_card_to_stage_content, proto_reply_markup_to_inline_stage, ClientCallFence,
+    SessionRequestFence,
 };
 use crate::views::chat_sidebar::DialogDeliveryStatus;
 use crate::views::conversation_stage::PinnedBannerEntry;
@@ -955,9 +956,10 @@ impl AppShell {
                 };
                 let target_id = u64::try_from(msg.id.0).unwrap_or(0);
                 let updated_kb = msg
-                    .inline_keyboard
-                    .as_deref()
-                    .map(proto_keyboard_to_stage);
+                    .reply_markup
+                    .as_ref()
+                    .and_then(proto_reply_markup_to_inline_stage)
+                    .or_else(|| msg.inline_keyboard.as_deref().map(proto_keyboard_to_stage));
                 let mut triggers_provider_refresh = false;
                 let edit_date_str = msg
                     .edit_date
@@ -985,7 +987,7 @@ impl AppShell {
                                 chat_u64,
                                 target_id,
                                 &text,
-                                updated_kb,
+                                updated_kb.clone(),
                             );
                             st_cx.notify();
                         });
@@ -1104,6 +1106,27 @@ impl AppShell {
                         });
                     }
                     _ => {}
+                }
+                // Apply inline keyboard update / empty-clear across ALL MessageContent variants
+                if let Some(kb_opt) = updated_kb {
+                    if target_id > 0 {
+                        self.stage.update(cx, |st, st_cx| {
+                            if st.active_chat_id == Some(chat_u64) {
+                                if let Some(m) = st.messages.iter_mut().find(|m| m.id == target_id) {
+                                    m.bot_keyboard = kb_opt.clone();
+                                    st.row_heights_probe.borrow_mut().remove(&target_id);
+                                    st.row_height_cache.measured_heights.remove(&target_id);
+                                    st.row_height_cache.mark_dirty();
+                                }
+                            }
+                            if let Some(hist) = st.chat_histories.get_mut(&chat_u64) {
+                                if let Some(m) = hist.iter_mut().find(|m| m.id == target_id) {
+                                    m.bot_keyboard = kb_opt;
+                                }
+                            }
+                            st_cx.notify();
+                        });
+                    }
                 }
                 if triggers_provider_refresh {
                     self.refresh_magpie_state(cx);
@@ -1373,16 +1396,27 @@ impl AppShell {
             } => {
                 let target_u64 = u64::try_from(ev_chat.0).unwrap_or(0);
                 let tid = draft.as_ref().and_then(|d| d.topic_id).unwrap_or(0);
-                let text = draft.map(|d| d.text).unwrap_or_default();
-                if target_u64 > 0 {
-                    self.session_sync
-                        .last_draft_by_chat_topic
-                        .insert((target_u64, tid), text.clone());
-                    if tid == 0 {
-                        self.sidebar.update(cx, |sb, sb_cx| {
-                            sb.set_draft(target_u64, text);
-                            sb_cx.notify();
-                        });
+                let is_bot_streaming_draft = draft.as_ref().is_some_and(|d| {
+                    self.stage
+                        .read(cx)
+                        .streaming_bot_drafts_by_chat
+                        .get(&target_u64)
+                        .is_some_and(|(_, streaming_txt)| {
+                            d.reply_to_msg_id.is_some() || d.text == *streaming_txt
+                        })
+                });
+                if !is_bot_streaming_draft {
+                    let text = draft.map(|d| d.text).unwrap_or_default();
+                    if target_u64 > 0 {
+                        self.session_sync
+                            .last_draft_by_chat_topic
+                            .insert((target_u64, tid), text.clone());
+                        if tid == 0 {
+                            self.sidebar.update(cx, |sb, sb_cx| {
+                                sb.set_draft(target_u64, text);
+                                sb_cx.notify();
+                            });
+                        }
                     }
                 }
                 cx.notify();
@@ -1925,7 +1959,7 @@ impl AppShell {
             }
             UpdateEvent::BotActivityChanged {
                 chat_id: ev_chat,
-                bot_user_id: _,
+                bot_user_id,
                 state,
                 detail,
             } => {
@@ -1938,8 +1972,12 @@ impl AppShell {
                 };
                 if target_chat_u64 > 0 {
                     let is_idle = state.trim().is_empty() || state.eq_ignore_ascii_case("idle");
+                    let is_streaming_draft = state.eq_ignore_ascii_case("streaming_draft");
+                    let lang = self.active_lang_id();
                     let sidebar_indicator = if is_idle {
                         None
+                    } else if is_streaming_draft {
+                        Some(tr_str(lang, "正在流式回复...", "Streaming reply...").to_string())
                     } else {
                         Some(match state.as_str() {
                             "tool" => detail
@@ -1975,11 +2013,24 @@ impl AppShell {
                         sb_cx.notify();
                     });
                     self.stage.update(cx, |st, st_cx| {
+                        if is_streaming_draft {
+                            if let Some(ref draft_txt) = detail {
+                                st.set_streaming_bot_draft(
+                                    target_chat_u64,
+                                    bot_user_id.0,
+                                    draft_txt.clone(),
+                                );
+                            }
+                        } else if is_idle {
+                            st.clear_streaming_bot_draft(target_chat_u64, Some(bot_user_id.0));
+                        }
                         if st.active_chat_id == Some(target_chat_u64) {
                             if !is_group_or_channel && !st.is_group_chat {
                                 st.is_bot_chat = true;
                             }
-                            st.set_bot_activity(&state, detail);
+                            if !is_streaming_draft {
+                                st.set_bot_activity(&state, detail);
+                            }
                             st_cx.notify();
                         }
                     });
@@ -2189,6 +2240,74 @@ impl AppShell {
                         );
                     }
                 }
+            }
+            UpdateEvent::CallbackQueryAnswered {
+                query_id: _,
+                chat_id: ev_chat,
+                message_id,
+                text,
+                show_alert,
+                url,
+            } => {
+                use crate::views::boxes::modal_types::ModalDialogKind;
+                let target_u64 = if ev_chat.0 > 0 {
+                    ev_chat.0 as u64
+                } else {
+                    u64::try_from(chat_id.0).unwrap_or(0)
+                };
+                let mid_u64 = u64::try_from(message_id.0).unwrap_or(0);
+                self.stage.update(cx, |st, st_cx| {
+                    if mid_u64 > 0 {
+                        st.pending_callback_buttons.retain(|(m, _)| *m != mid_u64);
+                    } else {
+                        st.pending_callback_buttons.clear();
+                    }
+                    st_cx.notify();
+                });
+                let trimmed_text = text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                if show_alert {
+                    if let Some(body) = trimmed_text {
+                        let lang = self.active_lang_id();
+                        let title = tr_str(lang, "机器人提示", "Bot Alert");
+                        self.open_modal_dialog(
+                            title,
+                            ModalDialogKind::InfoDocument {
+                                title: title.to_string(),
+                                body,
+                            },
+                            400.0,
+                            240.0,
+                            cx,
+                        );
+                    }
+                } else if let Some(toast_txt) = trimmed_text {
+                    if target_u64 > 0 && self.stage.read(cx).active_chat_id == Some(target_u64) {
+                        self.show_chat_toast(target_u64, toast_txt, 2800, cx);
+                    } else {
+                        self.show_toast(toast_txt, 2800, cx);
+                    }
+                }
+                if let Some(raw_url) = url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !self.try_handle_or_swallow_apple_deep_link(raw_url, false, cx) {
+                        if is_safe_inline_external_url(raw_url) {
+                            if raw_url.to_ascii_lowercase().starts_with("tg://") {
+                                let _ = self.handle_deep_link(raw_url, cx);
+                            } else if !self.launch_miniapp_from_uri(
+                                raw_url,
+                                (target_u64 > 0).then_some(target_u64),
+                                gpui_telegram_proto::miniapp_contracts::MiniAppLaunchMode::InlineKeyboard,
+                                cx,
+                            ) {
+                                self.open_external_url_with_toast(raw_url, cx);
+                            }
+                        }
+                    }
+                }
+                cx.notify();
             }
             _ => {}
         }
@@ -2695,9 +2814,15 @@ impl AppShell {
             }
         };
         let inline_kb = msg
-            .inline_keyboard
-            .as_deref()
-            .and_then(proto_keyboard_to_stage)
+            .reply_markup
+            .as_ref()
+            .and_then(proto_reply_markup_to_inline_stage)
+            .flatten()
+            .or_else(|| {
+                msg.inline_keyboard
+                    .as_deref()
+                    .and_then(proto_keyboard_to_stage)
+            })
             .or_else(|| {
                 serde_json::to_value(&msg.content)
                     .ok()
@@ -2817,6 +2942,16 @@ impl AppShell {
             }
             gpui_telegram_proto::message::MessageContent::Poll(poll) => {
                 apply_poll_card_meta(&mut incoming_meta, poll);
+                Vec::new()
+            }
+            gpui_telegram_proto::message::MessageContent::HtmlWidget(w) => {
+                let u = w.widget_url.trim();
+                if !u.is_empty() {
+                    incoming_meta.html_widget_url = Some(u.to_string());
+                }
+                incoming_meta.html_widget_bot_id =
+                    (w.bot_id > 0).then_some(w.bot_id).or_else(|| (msg.sender_id.0 > 0).then_some(msg.sender_id.0));
+                incoming_meta.html_widget_state_json = w.state_json.clone();
                 Vec::new()
             }
             _ => Vec::new(),
@@ -2975,12 +3110,23 @@ impl AppShell {
         if is_current_chat && topic_matches_active_view {
             self.stage.update(cx, |st, st_cx| {
                 if server_id > 0 {
+                    if let Some(prev) = st.message_meta.get(&server_id) {
+                        if incoming_meta.via_bot_id.is_none() {
+                            incoming_meta.via_bot_id = prev.via_bot_id;
+                        }
+                        if incoming_meta.via_bot_username.is_none() {
+                            incoming_meta.via_bot_username = prev.via_bot_username.clone();
+                        }
+                    }
                     st.message_meta.insert(server_id, incoming_meta);
                 }
                 if let Some(exp) = expires_at_opt {
                     if server_id > 0 {
                         st.message_expirations.insert(server_id, exp);
                     }
+                }
+                if !is_outgoing {
+                    st.clear_streaming_bot_draft(chat_u64, Some(msg.sender_id.0));
                 }
                 if !is_outgoing
                     && !group_run_still_active
@@ -3008,7 +3154,18 @@ impl AppShell {
         } else {
             self.stage.update(cx, |st, _| {
                 if server_id > 0 {
+                    if let Some(prev) = st.message_meta.get(&server_id) {
+                        if incoming_meta.via_bot_id.is_none() {
+                            incoming_meta.via_bot_id = prev.via_bot_id;
+                        }
+                        if incoming_meta.via_bot_username.is_none() {
+                            incoming_meta.via_bot_username = prev.via_bot_username.clone();
+                        }
+                    }
                     st.message_meta.insert(server_id, incoming_meta);
+                }
+                if !is_outgoing {
+                    st.clear_streaming_bot_draft(chat_u64, Some(msg.sender_id.0));
                 }
                 if let Some(exp) = expires_at_opt {
                     if server_id > 0 {
@@ -3032,6 +3189,42 @@ impl AppShell {
                     hist.push(model);
                 }
             });
+        }
+        if !is_outgoing {
+            if let Some(ref rm) = msg.reply_markup {
+                let is_group = self
+                    .session_sync
+                    .rich_chats_by_id
+                    .get(&chat_u64)
+                    .is_some_and(|rc| rc.is_group || rc.chat_type > 0);
+                let reply_to_my_msg = msg.reply_to.as_ref().is_some_and(|r| {
+                    let target_rid = u64::try_from(r.reply_to_msg_id.0).unwrap_or(0);
+                    target_rid > 0
+                        && self
+                            .stage
+                            .read(cx)
+                            .messages
+                            .iter()
+                            .any(|m| m.id == target_rid && m.is_outgoing())
+                });
+                let mentions_me = self.session_sync.username.as_deref().is_some_and(|u| {
+                    let clean = u.trim().trim_start_matches('@');
+                    !clean.is_empty()
+                        && sidebar_preview
+                            .to_ascii_lowercase()
+                            .contains(&format!("@{}", clean.to_ascii_lowercase()))
+                });
+                let is_targeted_to_me = !is_group || reply_to_my_msg || mentions_me;
+                self.apply_message_reply_markup(
+                    chat_u64,
+                    server_id,
+                    &sender_name,
+                    &sidebar_preview,
+                    rm,
+                    is_targeted_to_me,
+                    cx,
+                );
+            }
         }
 
         let is_bot_chat = self.is_chat_bot(chat_u64, cx)

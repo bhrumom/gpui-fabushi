@@ -40,6 +40,7 @@ pub enum BotProfileBoxAction {
     OpenMiniAppTos,
     Report,
     ToggleStopAndBlock,
+    OpenDeveloperManagement(u64),
 }
 
 pub const BOT_PROFILE_COPIED_FEEDBACK_DURATION_MS: u64 = 2_000;
@@ -47,6 +48,8 @@ pub const BOT_PROFILE_COPIED_FEEDBACK_DURATION_MS: u64 = 2_000;
 pub struct BotProfileBox {
     pub is_visible: bool,
     pub profile: BotPublicProfileDto,
+    pub viewer_is_owner: bool,
+    pub media_previews: Vec<gpui_telegram_client::net::m2_dtos::BotMediaPreviewDto>,
     pub palette: TdesktopThemePalette,
     pub language_id: String,
     pub pending_actions: VecDeque<BotProfileBoxAction>,
@@ -63,6 +66,8 @@ impl BotProfileBox {
         Self {
             is_visible: true,
             profile,
+            viewer_is_owner: false,
+            media_previews: Vec::new(),
             palette,
             language_id: lang_id.into(),
             pending_actions: VecDeque::new(),
@@ -381,6 +386,19 @@ impl Render for BotProfileBox {
                 cx,
             ));
         }
+        if self.viewer_is_owner && bot_id > 0 {
+            list_card = list_card.child(popup_menu_row(
+                "bot-profile-box-dev-console-row",
+                IconName::SettingsGear,
+                tr_str(lang, "BotFather 开发者管理", "BotFather Developer Console"),
+                pal.accent,
+                pal,
+                move |this, _| {
+                    this.emit(BotProfileBoxAction::OpenDeveloperManagement(bot_id));
+                },
+                cx,
+            ));
+        }
         list_card = list_card
             .child(popup_menu_row(
                 "bot-profile-box-privacy-row",
@@ -675,6 +693,54 @@ impl Render for BotProfileBox {
                                 .text_size(px(11.0))
                                 .text_color(rgb(pal.success))
                                 .child(hint),
+                        )
+                    })
+                    .when(!self.media_previews.is_empty(), |col| {
+                        let previews = self.media_previews.clone();
+                        col.child(
+                            div()
+                                .id("bot-profile-box-media-previews")
+                                .w_full()
+                                .p(px(10.0))
+                                .rounded(px(12.0))
+                                .bg(rgb(pal.card_bg))
+                                .border_1()
+                                .border_color(rgb(pal.border_fg))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(pal.text_secondary))
+                                        .child(tr_str(lang, "机器人功能预览", "Bot Media Previews")),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .children(previews.into_iter().take(6).map(|p| {
+                                            let badge = if p.media_type.eq_ignore_ascii_case("video") {
+                                                "🎬"
+                                            } else {
+                                                "🖼"
+                                            };
+                                            let title = p
+                                                .caption
+                                                .filter(|c| !c.trim().is_empty())
+                                                .unwrap_or(p.file_id);
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(4.0))
+                                                .rounded(px(8.0))
+                                                .bg(rgb(pal.input_bg))
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(pal.text_primary))
+                                                .child(format!("{badge} {title}"))
+                                        })),
+                                ),
                         )
                     })
                     .when(has_main_app, |col| {

@@ -110,6 +110,14 @@ impl ModalContainer {
         self.dialog.privacy_allow_user_ids.clear();
         self.dialog.privacy_deny_user_ids.clear();
         self.dialog.forward_targets.clear();
+        if let Some(ref mut tok) = self.dialog.bot_dev_rotated_token {
+            tok.zeroize();
+        }
+        self.dialog.bot_dev_rotated_token = None;
+        self.dialog.bot_dev_localized_entries.clear();
+        self.dialog.bot_dev_media_previews.clear();
+        self.dialog.bot_dev_transfer_candidates.clear();
+        self.dialog.bot_dev_status = None;
         self.dialog.pending_outcome = None;
     }
 

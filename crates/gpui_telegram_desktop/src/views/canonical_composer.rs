@@ -222,10 +222,27 @@ pub struct CanonicalComposer {
     pub hermes_slash_enabled: bool,
     pub(crate) hermes_ac_pinned_by_button: bool,
     pub bot_slash_commands: Vec<BotSlashCommandItem>,
+    pub append_bot_username_on_slash: bool,
     pub bot_ac_visible: bool,
     pub bot_ac_matches: Vec<BotSlashCommandItem>,
     pub bot_ac_selected: usize,
     pub(crate) bot_ac_pinned_by_button: bool,
+    // M5 Part 2: Live Inline `@bot <query>` popup state (TD-F69)
+    pub inline_bot_query_active: Option<(String, String)>,
+    pub inline_bot_loading: bool,
+    pub inline_bot_query_id: Option<String>,
+    pub inline_bot_results: Vec<gpui_telegram_client::net::m2_dtos::InlineBotResultItemDto>,
+    pub inline_bot_next_offset: Option<String>,
+    pub inline_bot_switch_pm: Option<(String, Option<String>)>,
+    pub inline_bot_selected: usize,
+    pub pending_inline_bot_fetch: Option<(String, String, Option<String>)>,
+    pub pending_inline_bot_choose: Option<(
+        String,
+        Option<String>,
+        String,
+        gpui_telegram_client::net::m2_dtos::InlineBotResultItemDto,
+    )>,
+    pub pending_inline_bot_switch_pm: Option<(String, Option<String>)>,
     pub bot_dollar_items: Vec<crate::views::drawer::BotFusionDollarCandidate>,
     pub dollar_ac_visible: bool,
     pub dollar_ac_matches: Vec<crate::views::drawer::BotFusionDollarCandidate>,
@@ -329,10 +346,21 @@ impl CanonicalComposer {
             hermes_slash_enabled: false,
             hermes_ac_pinned_by_button: false,
             bot_slash_commands: Vec::new(),
+            append_bot_username_on_slash: false,
             bot_ac_visible: false,
             bot_ac_matches: Vec::new(),
             bot_ac_selected: 0,
             bot_ac_pinned_by_button: false,
+            inline_bot_query_active: None,
+            inline_bot_loading: false,
+            inline_bot_query_id: None,
+            inline_bot_results: Vec::new(),
+            inline_bot_next_offset: None,
+            inline_bot_switch_pm: None,
+            inline_bot_selected: 0,
+            pending_inline_bot_fetch: None,
+            pending_inline_bot_choose: None,
+            pending_inline_bot_switch_pm: None,
             bot_dollar_items: Vec::new(),
             dollar_ac_visible: false,
             dollar_ac_matches: Vec::new(),
@@ -580,18 +608,28 @@ impl CanonicalComposer {
         let text = self.bot_menu_controls.text.clone();
         let url = self.bot_menu_controls.menu_url.clone();
         let is_active = self.bot_menu_controls.is_active;
+        let mode = self.bot_menu_controls.mode;
         let accent = self.palette.accent;
         let ent = cx.new(|_| {
             let mut ctrl = HistoryViewBotMenuButtonViewControls::new();
             ctrl.accent_color = accent;
             if is_active {
-                ctrl.set_bot_menu(bot_id, bot_username, text, url);
+                if mode == crate::views::stage::view::controls::history_view_bot_menu_button::BotMenuButtonMode::Commands {
+                    ctrl.set_commands_menu(bot_id, bot_username, text);
+                } else {
+                    ctrl.set_bot_menu(bot_id, bot_username, text, url);
+                }
             }
             ctrl
         });
         cx.observe(&ent, |comp: &mut CanonicalComposer, e: Entity<HistoryViewBotMenuButtonViewControls>, cx: &mut Context<CanonicalComposer>| {
-            if let Some(launch) = e.update(cx, |m, _| m.take_launch()) {
+            let (launch, toggle_cmds) = e.update(cx, |m, _| (m.take_launch(), m.take_toggle_commands()));
+            if let Some(launch) = launch {
                 comp.pending_launch_miniapp = Some(launch);
+                cx.notify();
+            }
+            if toggle_cmds {
+                comp.toggle_bot_commands_popup();
                 cx.notify();
             }
         }).detach();
@@ -614,6 +652,20 @@ impl CanonicalComposer {
         self.sync_bot_menu_compact_state(None);
     }
 
+    pub fn set_bot_commands_menu(
+        &mut self,
+        bot_id: u64,
+        bot_username: impl Into<String>,
+        text: impl Into<String>,
+    ) {
+        if self.is_compose_isolated {
+            return;
+        }
+        self.bot_menu_controls.accent_color = self.palette.accent;
+        self.bot_menu_controls.set_commands_menu(bot_id, bot_username, text);
+        self.sync_bot_menu_compact_state(None);
+    }
+
     pub fn sync_bot_menu_with_cx(
         &mut self,
         bot_id: u64,
@@ -632,6 +684,31 @@ impl CanonicalComposer {
         ent.update(cx, |ctrl, c_cx| {
             ctrl.accent_color = accent;
             ctrl.set_bot_menu(bot_id, bot_username, text, menu_url);
+            if ctrl.is_small != is_small {
+                let lbl = ctrl.text.clone();
+                ctrl.refresh(lbl, is_small);
+            }
+            c_cx.notify();
+        });
+    }
+
+    pub fn sync_bot_commands_menu_with_cx(
+        &mut self,
+        bot_id: u64,
+        bot_username: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_compose_isolated {
+            return;
+        }
+        self.set_bot_commands_menu(bot_id, bot_username.clone(), text.clone());
+        let accent = self.palette.accent;
+        let is_small = self.bot_menu_controls.is_small;
+        let ent = self.ensure_bot_menu_entity(cx);
+        ent.update(cx, |ctrl, c_cx| {
+            ctrl.accent_color = accent;
+            ctrl.set_commands_menu(bot_id, bot_username, text);
             if ctrl.is_small != is_small {
                 let lbl = ctrl.text.clone();
                 ctrl.refresh(lbl, is_small);
@@ -750,8 +827,73 @@ impl CanonicalComposer {
         self.voice_gesture.cancel();
         self.pending_launch_miniapp = None;
         self.clear_bot_reply_keyboard();
+        self.clear_inline_bot_state();
+        self.append_bot_username_on_slash = false;
         self.is_input_focused = false;
         self.is_compose_isolated = true;
+    }
+
+    pub fn clear_inline_bot_state(&mut self) {
+        self.inline_bot_query_active = None;
+        self.inline_bot_loading = false;
+        self.inline_bot_query_id = None;
+        self.inline_bot_results.clear();
+        self.inline_bot_next_offset = None;
+        self.inline_bot_switch_pm = None;
+        self.inline_bot_selected = 0;
+        self.pending_inline_bot_fetch = None;
+    }
+
+    pub fn apply_inline_bot_results(
+        &mut self,
+        bot_username: &str,
+        query: &str,
+        resp: gpui_telegram_client::net::m2_dtos::InlineBotQueryResponseDto,
+        append: bool,
+    ) {
+        let matches_active = self.inline_bot_query_active.as_ref().is_some_and(|(b, q)| {
+            b.eq_ignore_ascii_case(bot_username) && q == query
+        });
+        if !matches_active {
+            return;
+        }
+        self.inline_bot_loading = false;
+        self.inline_bot_query_id = (!resp.query_id.trim().is_empty()).then_some(resp.query_id);
+        self.inline_bot_next_offset = resp.next_offset.filter(|s| !s.trim().is_empty());
+        let switch_pm = resp
+            .switch_pm_text
+            .filter(|s| !s.trim().is_empty())
+            .map(|t| (t, resp.switch_pm_parameter.clone()))
+            .or_else(|| {
+                resp.button.as_ref().and_then(|btn| {
+                    let text = btn.get("text")?.as_str()?.trim();
+                    if text.is_empty() {
+                        return None;
+                    }
+                    let param = btn
+                        .get("start_parameter")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string)
+                        .or_else(|| {
+                            btn.get("web_app")
+                                .and_then(|w| w.get("url"))
+                                .and_then(|v| v.as_str())
+                                .map(|u| format!("web_app:{u}"))
+                        });
+                    Some((text.to_string(), param))
+                })
+            });
+        self.inline_bot_switch_pm = switch_pm;
+        if append {
+            for item in resp.results {
+                if !self.inline_bot_results.iter().any(|e| e.id == item.id) {
+                    self.inline_bot_results.push(item);
+                }
+            }
+        } else {
+            self.inline_bot_results = resp.results;
+            self.inline_bot_selected = 0;
+        }
     }
 
     pub fn set_attach_mini_apps(&mut self, apps: Vec<ComposerAttachMiniApp>, peer_type_mask: u8) {
@@ -772,6 +914,7 @@ impl CanonicalComposer {
         };
         self.set_text(prefill);
         self.is_input_focused = true;
+        self.sync_autocomplete();
     }
 
     pub fn set_hermes_commands(&mut self, descriptors: Vec<HermesCommandDescriptor>) {
@@ -922,6 +1065,10 @@ impl CanonicalComposer {
     pub fn cancel_reply_or_edit(&mut self) {
         self.replying_to = None;
         self.editing_message = None;
+        if self.bot_keyboard.force_reply && !self.bot_keyboard.has_markup() {
+            self.bot_keyboard.placeholder = None;
+            self.bot_keyboard.force_reply = false;
+        }
     }
 
     /// Calculate effective line count considering explicit newlines and line length wrapping

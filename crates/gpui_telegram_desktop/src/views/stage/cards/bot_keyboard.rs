@@ -22,9 +22,12 @@ impl InlineBotKeyboardView {
                     .children(row.iter().map(|btn| {
                         let icon = match &btn.button_type {
                             InlineButtonType::Callback(_) => "",
-                            InlineButtonType::Url(_) => " ↗",
+                            InlineButtonType::Url(_) | InlineButtonType::LoginUrl { .. } => " ↗",
                             InlineButtonType::WebApp(_) => " 🌐",
-                            InlineButtonType::SwitchInline(_) => " 🔍",
+                            InlineButtonType::SwitchInline(_)
+                            | InlineButtonType::SwitchInlineCurrentChat(_) => " 🔍",
+                            InlineButtonType::CopyText(_) => " 📋",
+                            InlineButtonType::Pay => " 💳",
                         };
 
                         div()

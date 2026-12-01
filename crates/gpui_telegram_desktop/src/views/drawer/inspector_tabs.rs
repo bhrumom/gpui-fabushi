@@ -293,6 +293,7 @@ pub enum InspectorAction {
     OpenBotSettings(u64),
     OpenAiProvidersSettings,
     OpenAddBotToGroup(u64),
+    OpenBotDeveloperConsole(u64),
     ReportBot(u64),
     ToggleBlockBot(u64),
     // Native Bot Fusion (OpenBot + Orca unified inside existing Bot Inspector)

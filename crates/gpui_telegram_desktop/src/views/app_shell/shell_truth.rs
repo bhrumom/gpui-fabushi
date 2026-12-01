@@ -183,6 +183,25 @@ pub fn derive_initials(title: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Strictly validates URLs used by inline keyboard buttons (`Url`, `WebApp`, `LoginUrl`)
+/// and `CallbackQueryAnswered.url`. Allows ONLY `http://`, `https://`, and `tg://` schemes,
+/// rejecting `javascript:`, `data:`, `file:`, `vbscript:`, and any control characters.
+pub fn is_safe_inline_external_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("javascript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("file:")
+        || lower.starts_with("vbscript:")
+    {
+        return false;
+    }
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("tg://")
+}
+
 pub fn proto_keyboard_to_stage(
     rows: &[Vec<gpui_telegram_proto::message::InlineKeyboardButton>],
 ) -> Option<Vec<Vec<InlineKeyboardButton>>> {
@@ -193,10 +212,25 @@ pub fn proto_keyboard_to_stage(
                 .iter()
                 .filter(|b| !b.text.trim().is_empty())
                 .map(|b| {
-                    let button_type = if let Some(ref url) = b.url {
+                    let button_type = if let Some(web_url) = b.effective_web_app_url() {
+                        InlineButtonType::WebApp(web_url.to_string())
+                    } else if let Some(ref login) = b.login_url {
+                        InlineButtonType::LoginUrl {
+                            url: login.url.clone(),
+                            forward_text: login.forward_text.clone(),
+                            bot_username: login.bot_username.clone(),
+                            request_write_access: login.request_write_access,
+                        }
+                    } else if let Some(ref url) = b.url {
                         InlineButtonType::Url(url.clone())
-                    } else if let Some(ref web) = b.web_app_url {
-                        InlineButtonType::WebApp(web.clone())
+                    } else if let Some(ref copy) = b.copy_text {
+                        InlineButtonType::CopyText(copy.clone())
+                    } else if let Some(ref q_cur) = b.switch_inline_query_current_chat {
+                        InlineButtonType::SwitchInlineCurrentChat(q_cur.clone())
+                    } else if let Some(ref q) = b.switch_inline_query {
+                        InlineButtonType::SwitchInline(q.clone())
+                    } else if b.pay {
+                        InlineButtonType::Pay
                     } else if let Some(ref cb) = b.callback_data {
                         InlineButtonType::Callback(cb.clone())
                     } else {
@@ -212,6 +246,19 @@ pub fn proto_keyboard_to_stage(
         })
         .collect();
     if converted.is_empty() { None } else { Some(converted) }
+}
+
+/// Converts a `ReplyMarkup::InlineKeyboard` into `Some(Option<rows>)`, returning `Some(None)`
+/// when the markup carries an empty inline keyboard (explicitly clearing a previous keyboard).
+pub fn proto_reply_markup_to_inline_stage(
+    rm: &gpui_telegram_proto::message::ReplyMarkup,
+) -> Option<Option<Vec<Vec<InlineKeyboardButton>>>> {
+    match rm {
+        gpui_telegram_proto::message::ReplyMarkup::InlineKeyboard(ikm) => {
+            Some(proto_keyboard_to_stage(&ikm.inline_keyboard))
+        }
+        _ => None,
+    }
 }
 
 pub fn decode_inline_keyboard_json(
@@ -593,7 +640,13 @@ pub fn historical_message_to_model(
         reply_to,
         reactions,
         content,
-        bot_keyboard: hm.content.as_ref().and_then(decode_inline_keyboard_json),
+        bot_keyboard: hm
+            .reply_markup
+            .as_ref()
+            .and_then(proto_reply_markup_to_inline_stage)
+            .flatten()
+            .or_else(|| hm.inline_keyboard.as_deref().and_then(proto_keyboard_to_stage))
+            .or_else(|| hm.content.as_ref().and_then(decode_inline_keyboard_json)),
         is_pinned: false,
     }
 }
@@ -1423,6 +1476,28 @@ pub fn extract_historical_message_meta(hm: &HistoricalMessage) -> MessageRichMet
                     })
                     .collect();
             }
+        } else if matches!(kind_lower.as_deref(), Some("htmlwidget") | Some("html_widget")) {
+            meta.html_widget_url = payload
+                .get("widget_url")
+                .or_else(|| payload.get("url"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            meta.html_widget_bot_id = payload
+                .get("bot_id")
+                .or_else(|| payload.get("bot_user_id"))
+                .and_then(|v| v.as_u64())
+                .filter(|&id| id > 0)
+                .or_else(|| (hm.sender_id > 0).then_some(hm.sender_id));
+            meta.html_widget_state_json = payload
+                .get("state_json")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(ToString::to_string)
+                        .or_else(|| serde_json::to_string(v).ok())
+                })
+                .filter(|s| !s.trim().is_empty());
         }
     }
     meta
@@ -1829,6 +1904,15 @@ pub fn apply_fenced_history_response_preserving(
                 if extracted.quiz_explanation.is_some() {
                     existing.quiz_explanation = extracted.quiz_explanation;
                 }
+            }
+            if extracted.html_widget_url.is_some() {
+                existing.html_widget_url = extracted.html_widget_url;
+            }
+            if extracted.html_widget_bot_id.is_some() {
+                existing.html_widget_bot_id = extracted.html_widget_bot_id;
+            }
+            if extracted.html_widget_state_json.is_some() {
+                existing.html_widget_state_json = extracted.html_widget_state_json;
             }
         } else {
             stage.message_meta.insert(hm.message_id, extracted);

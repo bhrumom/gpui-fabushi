@@ -374,6 +374,40 @@ pub fn detect_autocomplete_trigger(text: &str, cursor: usize) -> Option<(char, S
     }
 }
 
+/// Parses a live inline-bot prefix `@<bot_username> <query>` at the start of the composer.
+///
+/// Explicitly rejects OpenBot structured reference chips (`@[Label](kind:id)`), context prefixes
+/// (`@file:`, `@dir:`, `@url:`, `@diff`), and group broadcast mentions (`@everyone`, `@all`, `@here`).
+pub fn parse_inline_bot_query_prefix(text: &str) -> Option<(String, String)> {
+    let rest = text.strip_prefix('@')?;
+    if rest.starts_with('[') {
+        return None;
+    }
+    let space_idx = rest.find(' ')?;
+    let uname = &rest[..space_idx];
+    if uname.len() < 3 || uname.len() > 32 {
+        return None;
+    }
+    if !uname
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    if uname.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    let lower = uname.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "file" | "dir" | "url" | "diff" | "everyone" | "all" | "here" | "channel"
+    ) {
+        return None;
+    }
+    let query = rest[space_idx + 1..].to_string();
+    Some((uname.to_string(), query))
+}
+
 /// If the cursor sits immediately after a completed OpenBot structured reference chip
 /// (`@[Display Name](kind:id)`, `@everyone`, or `$skill:<slug>` / `$mcp:<slug>` / `$workflow:<slug>` /
 /// `$routine:<slug>`, optionally followed by a single trailing space), returns `(start_byte, end_byte)`

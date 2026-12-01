@@ -72,11 +72,15 @@ impl ConversationStage {
         self.pending_media_url = None;
         self.pending_open_url = None;
         self.pending_open_url_external = false;
+        self.pending_open_html_widget = None;
         self.pending_media_viewer = None;
         self.pending_media_viewer_items = None;
         self.pending_iv_url = None;
         self.pending_bot_action = None;
         self.pending_bot_button_action = None;
+        self.pending_callback_buttons.clear();
+        self.streaming_bot_draft = None;
+        self.streaming_bot_drafts_by_chat.clear();
         self.pending_edit_message = None;
         self.pending_forward_message_ids = None;
         self.pending_delete_message_ids = None;
@@ -1212,6 +1216,7 @@ impl ConversationStage {
                 }),
                 OpenBotBubbleExtra {
                     text_selection: text_selection_ctx.as_ref(),
+                    pending_callback_buttons: Some(&self.pending_callback_buttons),
                     ..OpenBotBubbleExtra::default()
                 },
                 &self.palette,

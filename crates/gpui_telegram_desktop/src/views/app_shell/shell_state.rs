@@ -81,6 +81,9 @@ pub struct ShellSessionSyncState {
     pub webpage_preview_attempted: HashSet<String>,
     pub my_avatar_media_id: Option<String>,
     pub active_stories: Vec<gpui_telegram_proto::contracts::StoryDto>,
+    pub reply_markup_by_chat: HashMap<u64, gpui_telegram_proto::message::ReplyMarkup>,
+    pub inline_query_debounce_gen: u64,
+    pub bot_privacy_mode_by_id: HashMap<u64, bool>,
 }
 
 impl Default for ShellSessionSyncState {
@@ -135,6 +138,9 @@ impl ShellSessionSyncState {
             webpage_preview_attempted: HashSet::new(),
             my_avatar_media_id: None,
             active_stories: Vec::new(),
+            reply_markup_by_chat: HashMap::new(),
+            inline_query_debounce_gen: 0,
+            bot_privacy_mode_by_id: HashMap::new(),
         }
     }
 
@@ -160,6 +166,8 @@ impl ShellSessionSyncState {
         self.username = Some(username);
         self.send_as_peers = SendAsPeersSession::new(user_id);
         self.draft_debounce_gen = self.draft_debounce_gen.wrapping_add(1);
+        self.inline_query_debounce_gen = self.inline_query_debounce_gen.wrapping_add(1);
+        self.reply_markup_by_chat.clear();
         self.draft_op_gen_by_chat.clear();
         self.in_flight_send_draft_gen_by_chat.clear();
         self.chat_list_in_flight_since = None;
@@ -199,6 +207,8 @@ impl ShellSessionSyncState {
         self.pending_jump_message = None;
         self.webpage_preview_attempted.clear();
         self.active_stories.clear();
+        self.reply_markup_by_chat.clear();
+        self.bot_privacy_mode_by_id.clear();
     }
 
     /// Resets account-bound session identity, cached peer maps, and optimistic tracking on logout.
@@ -212,6 +222,7 @@ impl ShellSessionSyncState {
         self.clear_peer_and_draft_caches();
         self.send_as_peers = SendAsPeersSession::default();
         self.draft_debounce_gen = self.draft_debounce_gen.wrapping_add(1);
+        self.inline_query_debounce_gen = self.inline_query_debounce_gen.wrapping_add(1);
         self.clear_message_tracking();
         self.chat_list_in_flight_since = None;
         self.history_in_flight_chat = None;

@@ -1482,27 +1482,45 @@ impl AppShell {
             }
             if let Some(btn) = kb_press {
                 if !is_compose_or_modal && !comp_isolated {
+                    let lang = shell.active_lang_id();
                     match btn.kind {
                         BotKeyboardButtonKind::WebApp(url) => {
                             if !shell.try_handle_or_swallow_apple_deep_link(&url, false, cx) {
-                                shell.launch_miniapp_from_composer(0, "", "", &url, cx);
+                                if crate::views::app_shell::shell_truth::is_safe_inline_external_url(&url)
+                                    || gpui_telegram_proto::miniapp_contracts::parse_miniapp_uri(&url).is_some()
+                                {
+                                    shell.launch_miniapp_from_composer(0, "", "", &url, cx);
+                                } else {
+                                    shell.enqueue_localized_toast(
+                                        "已阻止不安全的链接协议",
+                                        "Blocked unsafe URL scheme",
+                                        2200,
+                                        cx,
+                                    );
+                                }
                             }
                         }
                         BotKeyboardButtonKind::Url(url) => {
                             if !shell.try_handle_or_swallow_apple_deep_link(&url, false, cx) {
-                                let chat_opt = shell.stage.read(cx).active_chat_id;
-                                if !shell.launch_miniapp_from_uri(
-                                    &url,
-                                    chat_opt,
-                                    MiniAppLaunchMode::InlineKeyboard,
-                                    cx,
-                                ) {
+                                if !crate::views::app_shell::shell_truth::is_safe_inline_external_url(&url)
+                                    && gpui_telegram_proto::miniapp_contracts::parse_miniapp_uri(&url).is_none()
+                                {
                                     shell.enqueue_localized_toast(
-                                        "已触发链接按钮",
-                                        "Link triggered",
-                                        1800,
+                                        "已阻止不安全的链接协议",
+                                        "Blocked unsafe URL scheme",
+                                        2200,
                                         cx,
                                     );
+                                } else {
+                                    let chat_opt = shell.stage.read(cx).active_chat_id;
+                                    if !shell.launch_miniapp_from_uri(
+                                        &url,
+                                        chat_opt,
+                                        MiniAppLaunchMode::InlineKeyboard,
+                                        cx,
+                                    ) {
+                                        shell.open_external_url_with_toast(&url, cx);
+                                    }
                                 }
                             }
                         }
@@ -1513,28 +1531,220 @@ impl AppShell {
                                     &String::from_utf8_lossy(&bytes),
                                 ),
                             };
-                            if !handled_apple && !btn.text.trim().is_empty() {
-                                shell.append_outgoing_text(btn.text, cx);
+                            if !handled_apple {
+                                if let Ok(cb_data) = std::str::from_utf8(&bytes) {
+                                    let trimmed = cb_data.trim().to_string();
+                                    if !trimmed.is_empty() {
+                                        if let Some(cid) = crate::views::app_shell::shell_actions::resolve_active_target_chat_id(
+                                            shell.stage.read(cx).active_chat_id,
+                                            shell.sidebar.read(cx).active_chat_id,
+                                        ) {
+                                            let msg_id = shell
+                                                .stage
+                                                .read(cx)
+                                                .messages
+                                                .iter()
+                                                .rev()
+                                                .find(|m| !m.is_outgoing())
+                                                .map(|m| m.id)
+                                                .unwrap_or(0);
+                                            shell.dispatch_real_bot_callback(cid, msg_id, trimmed, cx);
+                                        }
+                                    }
+                                }
                             }
                         }
-                        BotKeyboardButtonKind::SwitchInline { query, .. } => {
-                            let focus_composer = shell.can_focus_chat_composer(cx);
-                            shell.composer.update(cx, |c, ccx| {
-                                c.set_text(query);
-                                c.is_input_focused = focus_composer;
-                                ccx.notify();
+                        BotKeyboardButtonKind::SwitchInline { query, same_peer } => {
+                            let active_chat = crate::views::app_shell::shell_actions::resolve_active_target_chat_id(
+                                shell.stage.read(cx).active_chat_id,
+                                shell.sidebar.read(cx).active_chat_id,
+                            );
+                            let bot_uname = active_chat
+                                .and_then(|cid| shell.session_sync.rich_chats_by_id.get(&cid))
+                                .and_then(|rc| rc.peer_username.as_deref().or(rc.username.as_deref()))
+                                .map(|s| s.trim().trim_start_matches('@').to_string())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "BotFather".to_string());
+                            if same_peer {
+                                let focus_composer = shell.can_focus_chat_composer(cx);
+                                shell.composer.update(cx, |c, ccx| {
+                                    c.prefill_inline_bot_query(&bot_uname, &query);
+                                    c.is_input_focused = focus_composer;
+                                    ccx.notify();
+                                });
+                            } else {
+                                shell.open_modal_dialog(
+                                    tr_str(lang, "选择对话", "Choose Chat"),
+                                    ModalDialogKind::ChooseChatForInline {
+                                        bot_username: bot_uname,
+                                        query,
+                                    },
+                                    420.0,
+                                    460.0,
+                                    cx,
+                                );
+                            }
+                        }
+                        BotKeyboardButtonKind::RequestPhone => {
+                            shell.refresh_contacts(cx);
+                            let own_name = shell
+                                .session_sync
+                                .username
+                                .clone()
+                                .unwrap_or_else(|| "Me".to_string());
+                            let own_phone = shell
+                                .settings_router
+                                .read(cx)
+                                .settings_main
+                                .as_ref()
+                                .map(|m| m.read(cx).profile.phone.clone())
+                                .unwrap_or_default();
+                            shell.open_modal_dialog(
+                                tr_str(lang, "分享联系方式", "Share Contact"),
+                                ModalDialogKind::ShareContact,
+                                420.0,
+                                440.0,
+                                cx,
+                            );
+                            shell.modal_container.update(cx, |m, mcx| {
+                                if !own_phone.trim().is_empty() {
+                                    m.dialog.primary_input = own_phone;
+                                }
+                                if !own_name.trim().is_empty() {
+                                    m.dialog.secondary_input = own_name;
+                                }
+                                mcx.notify();
                             });
                         }
-                        BotKeyboardButtonKind::Default
-                        | BotKeyboardButtonKind::RequestPhone
-                        | BotKeyboardButtonKind::RequestLocation
-                        | BotKeyboardButtonKind::RequestPoll
-                        | BotKeyboardButtonKind::Buy => {
+                        BotKeyboardButtonKind::RequestLocation => {
+                            shell.open_modal_dialog(
+                                tr_str(lang, "发送位置", "Send Location"),
+                                ModalDialogKind::SendLocation,
+                                420.0,
+                                420.0,
+                                cx,
+                            );
+                        }
+                        BotKeyboardButtonKind::RequestPoll => {
+                            shell.open_modal_dialog(
+                                tr_str(lang, "创建投票", "Create Poll"),
+                                ModalDialogKind::CreatePoll,
+                                440.0,
+                                540.0,
+                                cx,
+                            );
+                        }
+                        BotKeyboardButtonKind::RequestPollKind(kind) => {
+                            let is_quiz = kind
+                                .as_deref()
+                                .is_some_and(|k| k.eq_ignore_ascii_case("quiz"));
+                            shell.open_modal_dialog(
+                                tr_str(lang, "创建投票", "Create Poll"),
+                                ModalDialogKind::CreatePoll,
+                                440.0,
+                                540.0,
+                                cx,
+                            );
+                            if is_quiz {
+                                shell.modal_container.update(cx, |m, mcx| {
+                                    m.dialog.poll_quiz_mode = true;
+                                    mcx.notify();
+                                });
+                            }
+                        }
+                        BotKeyboardButtonKind::RequestPeer {
+                            request_id,
+                            peer_type,
+                            user_is_bot,
+                            max_quantity,
+                        } => {
+                            let mut candidates: Vec<(u64, String, bool)> = shell
+                                .session_sync
+                                .contacts_list
+                                .iter()
+                                .map(|c| {
+                                    let name = format!(
+                                        "{} {}",
+                                        c.first_name.trim(),
+                                        c.last_name.as_deref().unwrap_or("").trim()
+                                    )
+                                    .trim()
+                                    .to_string();
+                                    (
+                                        c.user_id,
+                                        if name.is_empty() {
+                                            c.username.clone().unwrap_or_else(|| format!("User #{}", c.user_id))
+                                        } else {
+                                            name
+                                        },
+                                        false,
+                                    )
+                                })
+                                .collect();
+                            for (cid, rc) in &shell.session_sync.rich_chats_by_id {
+                                let pid = rc.peer_user_id.unwrap_or(*cid);
+                                if pid > 0 && !candidates.iter().any(|(id, _, _)| *id == pid) {
+                                    candidates.push((pid, rc.title.clone(), rc.is_bot));
+                                }
+                            }
+                            shell.open_modal_dialog(
+                                tr_str(lang, "选择共享对象", "Choose Requested Peer"),
+                                ModalDialogKind::ChooseRequestedPeer {
+                                    request_id,
+                                    peer_type,
+                                    user_is_bot,
+                                    max_quantity,
+                                    candidates,
+                                },
+                                420.0,
+                                460.0,
+                                cx,
+                            );
+                        }
+                        BotKeyboardButtonKind::Buy => {
+                            let balance_stars = shell
+                                .settings_router
+                                .read(cx)
+                                .settings_credits
+                                .as_ref()
+                                .map(|c| c.read(cx).balance_stars)
+                                .unwrap_or(0);
+                            shell.open_modal_dialog(
+                                tr_str(lang, "确认支付", "Confirm Payment"),
+                                ModalDialogKind::SendCredits {
+                                    invoice_title: btn.text,
+                                    stars_amount: 10,
+                                    balance_stars,
+                                },
+                                420.0,
+                                340.0,
+                                cx,
+                            );
+                        }
+                        BotKeyboardButtonKind::Default => {
                             if !btn.text.trim().is_empty() {
                                 shell.append_non_composer_outgoing_text(btn.text, cx);
                             }
                         }
                     }
+                }
+            }
+            if !is_compose_or_modal && !comp_isolated {
+                let (inline_fetch, inline_choose, inline_switch_pm) = comp.update(cx, |c, _| {
+                    (
+                        c.pending_inline_bot_fetch.take(),
+                        c.pending_inline_bot_choose.take(),
+                        c.pending_inline_bot_switch_pm.take(),
+                    )
+                });
+                if let Some((bot, q, off)) = inline_fetch {
+                    shell.handle_inline_bot_query_fetch(bot, q, off, cx);
+                }
+                if let Some((bot, qid, q, item)) = inline_choose {
+                    shell.handle_inline_bot_result_choose(bot, qid, q, item, cx);
+                }
+                if let Some((bot, param)) = inline_switch_pm {
+                    shell.handle_inline_bot_switch_pm(bot, param, cx);
                 }
             }
             shell.handle_composer_pending_actions(cx);

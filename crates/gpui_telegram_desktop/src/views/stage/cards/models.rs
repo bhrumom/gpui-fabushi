@@ -110,6 +110,15 @@ pub enum InlineButtonType {
     Url(String),
     WebApp(String),
     SwitchInline(String),
+    SwitchInlineCurrentChat(String),
+    CopyText(String),
+    LoginUrl {
+        url: String,
+        forward_text: Option<String>,
+        bot_username: Option<String>,
+        request_write_access: bool,
+    },
+    Pay,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

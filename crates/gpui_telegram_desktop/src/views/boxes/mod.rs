@@ -155,4 +155,5 @@ pub mod modal_render_media_bg;
 pub mod modal_render_security;
 pub mod modal_render_misc;
 pub mod modal_render_admin;
+pub mod modal_render_bot_dev;
 pub mod modal_render;

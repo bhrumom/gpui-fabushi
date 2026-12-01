@@ -91,8 +91,15 @@ impl AppShell {
                         sender_name: sender,
                         snippet,
                     });
-                    c_cx.notify();
                 }
+                if c.bot_keyboard.single_use && !c.bot_keyboard.persistent {
+                    c.is_bot_keyboard_open = false;
+                }
+                if c.bot_keyboard.force_reply && !c.bot_keyboard.has_markup() {
+                    c.bot_keyboard.placeholder = None;
+                    c.bot_keyboard.force_reply = false;
+                }
+                c_cx.notify();
             });
             let mut from_stage = None;
             self.stage.update(cx, |st, st_cx| {
@@ -103,6 +110,12 @@ impl AppShell {
             });
             from_composer.or(from_stage)
         } else {
+            self.composer.update(cx, |c, c_cx| {
+                if c.bot_keyboard.single_use && !c.bot_keyboard.persistent {
+                    c.is_bot_keyboard_open = false;
+                    c_cx.notify();
+                }
+            });
             None
         };
         let reply_to_id = reply_ref

@@ -354,6 +354,8 @@ pub struct CreateManagedBotBoxPeers {
     pub advanced_open: bool,
     pub hero_wink_toggle: bool,
     pub ai_models: crate::views::drawer::InspectorAiModelCatalog,
+    pub created_bot_token_banner: Option<(u64, String, String)>,
+    pub pending_open_manage_bot_id: Option<u64>,
 }
 
 impl Default for CreateManagedBotBoxPeers {
@@ -414,7 +416,18 @@ impl CreateManagedBotBoxPeers {
             advanced_open: false,
             hero_wink_toggle: false,
             ai_models: crate::views::drawer::InspectorAiModelCatalog::default(),
+            created_bot_token_banner: None,
+            pending_open_manage_bot_id: None,
         }
+    }
+
+    pub fn set_created_bot_token_banner(&mut self, bot_id: u64, username: String, bot_token: String) {
+        self.is_submitting = false;
+        self.created_bot_token_banner = Some((bot_id, username, bot_token));
+    }
+
+    pub fn take_open_manage_bot_id(&mut self) -> Option<u64> {
+        self.pending_open_manage_bot_id.take()
     }
 
     pub fn sync_ai_models(&mut self, catalog: crate::views::drawer::InspectorAiModelCatalog) {
@@ -2640,6 +2653,92 @@ impl Render for CreateManagedBotBoxPeers {
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
+                    .when_some(self.created_bot_token_banner.clone(), |el, (created_bid, created_uname, created_tok)| {
+                        let tok_copy = created_tok.clone();
+                        el.child(
+                            div()
+                                .id("create-managed-bot-token-banner")
+                                .w(px(560.0))
+                                .max_w_full()
+                                .mx_auto()
+                                .p(px(12.0))
+                                .rounded(px(10.0))
+                                .bg(bg_control)
+                                .border_1()
+                                .border_color(ob.success())
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ob.success())
+                                        .child(format!(
+                                            "{} @{}",
+                                            tr_str(lang, "机器人已创建，请妥善保存令牌", "Bot created! Save your API token"),
+                                            created_uname.trim_start_matches('@')
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(text_pri)
+                                        .child(created_tok),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .id("create-bot-copy-token-btn")
+                                                .cursor_pointer()
+                                                .px(px(10.0))
+                                                .py(px(5.0))
+                                                .rounded(px(6.0))
+                                                .bg(rgb(pal.accent))
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xFFFFFF))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.write_to_clipboard(ClipboardItem::new_string(tok_copy.clone()));
+                                                        this.status_message = Some(
+                                                            tr_str(&this.language_id, "已复制 Bot API 令牌", "Bot API token copied").to_string(),
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(tr_str(lang, "复制令牌", "Copy Token")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("create-bot-manage-btn")
+                                                .cursor_pointer()
+                                                .px(px(10.0))
+                                                .py(px(5.0))
+                                                .rounded(px(6.0))
+                                                .bg(bg_control)
+                                                .border_1()
+                                                .border_color(border_strong)
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(text_pri)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.pending_open_manage_bot_id = Some(created_bid);
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(tr_str(lang, "管理机器人", "Manage Bot")),
+                                        ),
+                                ),
+                        )
+                    })
                     .when_some(fabushi_body, |el, body| el.child(body))
                     .when(is_coding, |el| {
                         el.child(

@@ -3469,6 +3469,143 @@ impl AppShell {
                     cx,
                 );
             }
+            ModalActionOutcome::ChooseChatForInlineSelected {
+                target_chat_id,
+                bot_username,
+                query,
+            } => {
+                self.open_or_select_chat(target_chat_id, None, true, cx);
+                let focus_composer = self.can_focus_chat_composer(cx);
+                self.composer.update(cx, |c, ccx| {
+                    c.prefill_inline_bot_query(&bot_username, &query);
+                    c.is_input_focused = focus_composer;
+                    ccx.notify();
+                });
+            }
+            ModalActionOutcome::ConfirmBotLoginUrl {
+                url,
+                bot_username: _,
+                request_write_access: _,
+            } => {
+                self.open_external_url_with_toast(&url, cx);
+            }
+            ModalActionOutcome::ChooseRequestedPeerSelected {
+                request_id,
+                peer_type,
+                peer_id,
+                peer_name,
+            } => {
+                if let Some(cid) = resolve_active_target_chat_id(
+                    self.stage.read(cx).active_chat_id,
+                    self.sidebar.read(cx).active_chat_id,
+                ) {
+                    if let Some(fence) = self.capture_client_fence() {
+                        let summary = format!(
+                            "Shared {} {} (#{}, req #{})",
+                            if peer_type.is_empty() { "peer" } else { peer_type.as_str() },
+                            peer_name,
+                            peer_id,
+                            request_id
+                        );
+                        let payload_json = serde_json::json!({
+                            "request_id": request_id,
+                            "peer_type": peer_type,
+                            "peer_id": peer_id,
+                            "peer_name": peer_name,
+                        })
+                        .to_string();
+                        let req = gpui_telegram_client::net::m2_dtos::ExtendedSendMessageRequest {
+                            chat_id: cid as i64,
+                            text: Some(summary.clone()),
+                            content: Some(gpui_telegram_proto::message::MessageContent::ServiceAction(
+                                gpui_telegram_proto::message::ServiceActionItem {
+                                    action: "peer_shared".to_string(),
+                                    text: summary.clone(),
+                                    actor_user_id: self.session_sync.user_id,
+                                    target_user_ids: vec![peer_id],
+                                    payload_json: Some(payload_json),
+                                },
+                            )),
+                            ..Default::default()
+                        };
+                        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                            if !fence.preflight_ui(&weak, app).await {
+                                return;
+                            }
+                            let _ = fence.client.send_message_extended(&req).await;
+                            let _ = weak.update(app, |shell, cx| {
+                                if fence.is_valid(shell) {
+                                    shell.show_chat_toast(cid, summary, 2200, cx);
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                }
+            }
+            ModalActionOutcome::BotDevRotateToken { bot_id } => {
+                self.bot_dev_rotate_token(bot_id, cx);
+            }
+            ModalActionOutcome::BotDevUpdatePrivacyMode {
+                bot_id,
+                can_read_all_group_messages,
+            } => {
+                self.bot_dev_update_privacy_mode(bot_id, can_read_all_group_messages, cx);
+            }
+            ModalActionOutcome::BotDevLoadLocalizedInfo {
+                bot_id,
+                language_code,
+            } => {
+                self.load_bot_dev_localized_info(bot_id, language_code, cx);
+            }
+            ModalActionOutcome::BotDevSaveLocalizedInfo {
+                bot_id,
+                language_code,
+                name,
+                description,
+                short_description,
+            } => {
+                self.bot_dev_save_localized_info(
+                    bot_id,
+                    language_code,
+                    name,
+                    description,
+                    short_description,
+                    cx,
+                );
+            }
+            ModalActionOutcome::BotDevRefreshMediaPreviews {
+                bot_id,
+                language_code,
+            } => {
+                self.refresh_bot_dev_media_previews(bot_id, language_code, cx);
+            }
+            ModalActionOutcome::BotDevAddMediaPreview {
+                bot_id,
+                language_code,
+                media_type,
+                file_id,
+                caption,
+            } => {
+                self.bot_dev_add_media_preview(
+                    bot_id,
+                    language_code,
+                    media_type,
+                    file_id,
+                    caption,
+                    cx,
+                );
+            }
+            ModalActionOutcome::BotDevDeleteMediaPreview { bot_id, preview_id } => {
+                self.bot_dev_delete_media_preview(bot_id, preview_id, cx);
+            }
+            ModalActionOutcome::BotDevTransferOwnership {
+                bot_id,
+                new_owner_user_id,
+                password,
+            } => {
+                self.bot_dev_transfer_ownership(bot_id, new_owner_user_id, password, cx);
+            }
         }
         cx.notify();
     }

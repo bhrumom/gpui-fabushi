@@ -1208,6 +1208,24 @@ impl AppShell {
                                 res
                             })
                         });
+                        // Populate via_bot_username from known bot registries for historical inline messages
+                        let resolved_via_bots: Vec<(u64, String)> = msgs_for_bg
+                            .iter()
+                            .filter_map(|hm| {
+                                let bid = hm.via_bot_id?;
+                                let uname = shell.resolve_bot_username_by_id(bid)?;
+                                Some((hm.message_id, uname))
+                            })
+                            .collect();
+                        if !resolved_via_bots.is_empty() {
+                            shell.stage.update(cx, |st, st_cx| {
+                                for (mid, uname) in resolved_via_bots {
+                                    st.message_meta.entry(mid).or_default().via_bot_username =
+                                        Some(uname);
+                                }
+                                st_cx.notify();
+                            });
+                        }
                         if ok && shell.stage.read(cx).active_chat_id == Some(chat_id) {
                             if let Some(tid) = active_topic_id {
                                 let topic_snapshot = shell.stage.read(cx).messages.clone();
@@ -1223,6 +1241,49 @@ impl AppShell {
                                         st.jump_to_message(jump_mid);
                                         st_cx.notify();
                                     });
+                                }
+                            }
+                            // Restore newest incoming ReplyKeyboard / ReplyKeyboardRemove / ForceReply from history
+                            let is_group = shell
+                                .session_sync
+                                .rich_chats_by_id
+                                .get(&chat_id)
+                                .is_some_and(|rc| rc.is_group || rc.chat_type > 0);
+                            let peer_title = shell.stage.read(cx).chat_title.clone();
+                            let my_uid = shell.session_sync.user_id.unwrap_or(0);
+                            let my_uname_lower = shell
+                                .session_sync
+                                .username
+                                .as_deref()
+                                .map(|u| format!("@{}", u.trim().trim_start_matches('@').to_ascii_lowercase()));
+                            for hm in msgs_for_bg.iter().rev() {
+                                let is_out = hm
+                                    .is_outgoing
+                                    .unwrap_or(my_uid > 0 && hm.sender_id == my_uid);
+                                if is_out {
+                                    continue;
+                                }
+                                if let Some(ref rm) = hm.reply_markup {
+                                    if matches!(
+                                        rm,
+                                        gpui_telegram_proto::message::ReplyMarkup::InlineKeyboard(_)
+                                    ) {
+                                        continue;
+                                    }
+                                    let mentions_me = my_uname_lower.as_deref().is_some_and(|m| {
+                                        m.len() > 1 && hm.text.to_ascii_lowercase().contains(m)
+                                    });
+                                    let is_targeted = !is_group || mentions_me;
+                                    shell.apply_message_reply_markup(
+                                        chat_id,
+                                        hm.message_id,
+                                        &peer_title,
+                                        &hm.text,
+                                        rm,
+                                        is_targeted,
+                                        cx,
+                                    );
+                                    break;
                                 }
                             }
                             let (_, media, files, links, voices) =

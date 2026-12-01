@@ -8146,6 +8146,29 @@ pub fn render_openbot_bot_subpage(
                         ),
                     ],
                 ))
+                .when(inspector.profile.is_viewer_owner && target_bot_id > 0, |col| {
+                    col.child(ob_inset_group(
+                        tr_str(lang, "机器人开发者管理", "BotFather Developer Controls"),
+                        &ob,
+                        vec![
+                            ob_inset_row(
+                                "bot-settings-botfather-console-row",
+                                IconName::SettingsGear,
+                                tr_str(lang, "打开 BotFather 开发者控制台", "Open BotFather Developer Console"),
+                                Some(tr_str(lang, "令牌 / 隐私 / 多语言 / 预览 / 转让", "Token / Privacy / Locale / Previews / Transfer").to_string()),
+                                true,
+                                false,
+                                &ob,
+                                move |this, _| {
+                                    this.pending_action = Some(
+                                        InspectorAction::OpenBotDeveloperConsole(target_bot_id),
+                                    );
+                                },
+                                cx,
+                            ),
+                        ],
+                    ))
+                })
                 .child(ob_inset_group(tr_str(lang, "会话与危险操作", "Danger Zone"), &ob, danger_rows))
                 .when_some(guard, |col, g| {
                     let is_danger = inspector

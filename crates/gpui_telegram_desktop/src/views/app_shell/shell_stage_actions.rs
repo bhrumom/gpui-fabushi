@@ -2568,7 +2568,22 @@ impl AppShell {
             return;
         }
 
-        self.append_non_composer_outgoing_text(trimmed, cx);
+        // Only slash commands (e.g., `/help` from clicking a BotCommand entity) are sent as outgoing messages;
+        // non-slash callback payloads MUST invoke the real callback query endpoint and NEVER leak plain text.
+        if trimmed.starts_with('/') {
+            self.append_non_composer_outgoing_text(trimmed, cx);
+        } else if let Some(cid) = active_chat {
+            let msg_id = self
+                .stage
+                .read(cx)
+                .messages
+                .iter()
+                .rev()
+                .find(|m| !m.is_outgoing())
+                .map(|m| m.id)
+                .unwrap_or(0);
+            self.dispatch_real_bot_callback(cid, msg_id, trimmed, cx);
+        }
     }
 
     /// Drains pending user intents queued by `ConversationStage` and routes each to shell actions or RPCs.
@@ -2584,7 +2599,7 @@ impl AppShell {
             (reply_req, edit_req, fwd_ids, del_ids, pin_req, tr_id, poll_vote, react_reqs),
             (voice_play, video_note_play, dl_req, drops, open_prof),
             (clear_hist, export_chat, toggle_mute, change_wallpaper, toggle_pin_chat, set_ttl_secs, toggle_block_peer, delete_or_leave_chat),
-            (bot_act, bot_btn_act),
+            (bot_act, bot_btn_act, open_html_widget),
         ) = self.stage.update(cx, |st, _| {
             (
                 (mem::take(&mut st.pending_call_request), mem::take(&mut st.pending_video_call)),
@@ -2616,7 +2631,11 @@ impl AppShell {
                     mem::take(&mut st.pending_toggle_pin_chat), st.pending_set_ttl_seconds.take(),
                     mem::take(&mut st.pending_toggle_block_peer), mem::take(&mut st.pending_delete_or_leave_chat),
                 ),
-                (st.pending_bot_action.take(), st.pending_bot_button_action.take()),
+                (
+                    st.pending_bot_action.take(),
+                    st.pending_bot_button_action.take(),
+                    st.pending_open_html_widget.take(),
+                ),
             )
         });
         if self.stage.read(cx).more_menu_open && self.sidebar.read(cx).is_plus_menu_open {
@@ -2675,6 +2694,19 @@ impl AppShell {
                         cx,
                     );
                 }
+            }
+        }
+        if let Some((_widget_msg_id, widget_url, widget_bot_id)) = open_html_widget {
+            if !self.try_handle_or_swallow_apple_deep_link(&widget_url, false, cx)
+                && crate::views::stage::cards_interactive::is_safe_html_widget_url(&widget_url)
+            {
+                let _ = self.launch_miniapp_from_webapp_button(
+                    &widget_url,
+                    active_chat,
+                    widget_bot_id,
+                    MiniAppLaunchMode::InlineKeyboard,
+                    cx,
+                );
             }
         }
         let media_gal = media_gal_items.or_else(|| {
@@ -3410,6 +3442,7 @@ impl AppShell {
             self.composer.update(cx, |c, ccx| {
                 c.set_text(prefix);
                 c.is_input_focused = true;
+                c.sync_autocomplete();
                 ccx.notify();
             });
         }

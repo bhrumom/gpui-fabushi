@@ -90,6 +90,18 @@ pub struct ActiveModalDialog {
     pub topic_icon_color: i32,
     pub topic_is_pinned: bool,
     pub topic_is_closed: bool,
+    // M5 Part 2: BotDeveloperConsole state
+    pub bot_dev_tab: u8,
+    pub bot_dev_can_read_all_group_messages: bool,
+    pub bot_dev_rotated_token: Option<String>,
+    pub bot_dev_confirm_rotate: bool,
+    pub bot_dev_lang_code: String,
+    pub bot_dev_localized_entries: Vec<gpui_telegram_client::net::m2_dtos::BotLocalizedInfoDto>,
+    pub bot_dev_media_previews: Vec<gpui_telegram_client::net::m2_dtos::BotMediaPreviewDto>,
+    pub bot_dev_preview_media_type: String,
+    pub bot_dev_status: Option<String>,
+    pub bot_dev_loading: bool,
+    pub bot_dev_transfer_candidates: Vec<(u64, String)>,
 }
 
 impl ActiveModalDialog {
@@ -173,6 +185,17 @@ impl ActiveModalDialog {
             topic_icon_color: 0x6FB9F0,
             topic_is_pinned: false,
             topic_is_closed: false,
+            bot_dev_tab: 0,
+            bot_dev_can_read_all_group_messages: false,
+            bot_dev_rotated_token: None,
+            bot_dev_confirm_rotate: false,
+            bot_dev_lang_code: String::new(),
+            bot_dev_localized_entries: Vec::new(),
+            bot_dev_media_previews: Vec::new(),
+            bot_dev_preview_media_type: "photo".to_string(),
+            bot_dev_status: None,
+            bot_dev_loading: false,
+            bot_dev_transfer_candidates: Vec::new(),
         }
     }
 
@@ -218,12 +241,23 @@ impl ActiveModalDialog {
     pub fn close(&mut self) {
         if matches!(
             self.kind,
-            Some(ModalDialogKind::TransferOwnership { .. } | ModalDialogKind::PasscodeSetup)
+            Some(
+                ModalDialogKind::TransferOwnership { .. }
+                    | ModalDialogKind::PasscodeSetup
+                    | ModalDialogKind::BotDeveloperConsole { .. }
+            )
         ) {
             self.primary_input.zeroize();
             self.secondary_input.zeroize();
             self.tertiary_input.zeroize();
         }
+        if let Some(ref mut tok) = self.bot_dev_rotated_token {
+            tok.zeroize();
+        }
+        self.bot_dev_rotated_token = None;
+        self.bot_dev_confirm_rotate = false;
+        self.bot_dev_status = None;
+        self.bot_dev_loading = false;
         self.kind = None;
         self.validation_error = None;
         self.export_status_path = None;
@@ -367,6 +401,21 @@ impl ActiveModalDialog {
                 self.secondary_input = last_name.clone();
                 self.tertiary_input = phone.clone();
             }
+            ModalDialogKind::BotDeveloperConsole { .. } => {
+                self.bot_dev_tab = 0;
+                if let Some(ref mut tok) = self.bot_dev_rotated_token {
+                    tok.zeroize();
+                }
+                self.bot_dev_rotated_token = None;
+                self.bot_dev_confirm_rotate = false;
+                self.bot_dev_status = None;
+                self.bot_dev_loading = false;
+                self.bot_dev_preview_media_type = "photo".to_string();
+                self.selected_transfer_user_id = self
+                    .bot_dev_transfer_candidates
+                    .first()
+                    .map(|(id, _)| *id);
+            }
             _ => {}
         }
         self.kind = Some(kind);
@@ -446,7 +495,10 @@ impl ActiveModalDialog {
                 | ModalDialogKind::TransferOwnership { .. }
                 | ModalDialogKind::ManageForumTopic { .. }
                 | ModalDialogKind::EditContact { .. }
-                | ModalDialogKind::CreateStory,
+                | ModalDialogKind::CreateStory
+                | ModalDialogKind::ChooseChatForInline { .. }
+                | ModalDialogKind::ChooseRequestedPeer { .. }
+                | ModalDialogKind::BotDeveloperConsole { .. },
             ) => true,
             Some(ModalDialogKind::StoriesViewer { .. }) => !self.stories.is_empty(),
             _ => false,

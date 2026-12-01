@@ -79,6 +79,9 @@ pub struct MessageRichMeta {
     pub reaction_voters: HashMap<String, Vec<u64>>,
     pub discussion_chat_id: Option<u64>,
     pub comments_count: Option<u32>,
+    pub html_widget_url: Option<String>,
+    pub html_widget_bot_id: Option<u64>,
+    pub html_widget_state_json: Option<String>,
 }
 
 use std::collections::VecDeque;

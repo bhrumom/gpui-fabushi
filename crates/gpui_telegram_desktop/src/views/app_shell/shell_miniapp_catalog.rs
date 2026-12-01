@@ -529,6 +529,16 @@ impl AppShell {
             let is_bot_chat = rc_opt.as_ref().is_some_and(|rc| rc.is_bot) || sb_is_bot;
             if !is_bot_chat {
                 clear_bot_composer_and_inspector(self, attach_apps, peer_mask, cx);
+                if peer_mask == peer_types::GROUP {
+                    let group_slash_items = self.collect_group_bot_slash_commands(cid, &lang);
+                    if !group_slash_items.is_empty() {
+                        self.composer.update(cx, |comp, c_cx| {
+                            comp.append_bot_username_on_slash = true;
+                            comp.set_bot_slash_commands(group_slash_items);
+                            c_cx.notify();
+                        });
+                    }
+                }
                 return;
             }
             let peer_uid = rc_opt
@@ -756,7 +766,10 @@ impl AppShell {
             })
             .collect();
 
+        let show_commands_menu = !has_web_app_menu && menu_type.eq_ignore_ascii_case("commands");
+
         self.composer.update(cx, |comp, c_cx| {
+            comp.append_bot_username_on_slash = false;
             comp.set_attach_mini_apps(attach_apps, peer_mask);
             comp.set_bot_slash_commands(slash_items);
             comp.set_hermes_slash_enabled(is_viewer_owner_fabushi && !is_coding_agent_bot);
@@ -781,6 +794,11 @@ impl AppShell {
                     })
                     .unwrap_or_else(|| tr_str(&lang, "打开", "Open").to_string());
                 comp.sync_bot_menu_with_cx(bot_id, bot_username.clone(), btn_label, btn_url, c_cx);
+            } else if show_commands_menu {
+                let cmd_label = exact_menu_text
+                    .clone()
+                    .unwrap_or_else(|| tr_str(&lang, "菜单", "Menu").to_string());
+                comp.sync_bot_commands_menu_with_cx(bot_id, bot_username.clone(), cmd_label, c_cx);
             } else {
                 comp.clear_bot_menu(Some(c_cx));
             }
@@ -2500,24 +2518,36 @@ impl AppShell {
         self.prepare_for_lower_z_overlay_open(cx);
         let pal = self.theme_state.palette;
         let lang = self.active_lang_id().to_string();
+        let bot_id = prof.bot.bot_user_id.max(0) as u64;
+        let is_owner = self
+            .session_sync
+            .user_id
+            .is_some_and(|uid| prof.bot.owner_user_id == uid as i64);
         if let Some(ref existing) = self.miniapps.bot_profile_box {
             existing.update(cx, |bx, bx_cx| {
                 bx.set_palette(pal);
                 bx.set_language(lang);
                 bx.open(prof);
+                bx.viewer_is_owner = is_owner;
+                bx.media_previews.clear();
                 bx_cx.notify();
             });
+            self.refresh_bot_dev_media_previews(bot_id, None, cx);
             self.reconcile_chat_scoped_toasts(cx);
             return;
         }
         let ent = cx.new(|_| {
-            crate::views::boxes::peers::bot_profile_box::BotProfileBox::new(prof, pal, lang)
+            let mut bx =
+                crate::views::boxes::peers::bot_profile_box::BotProfileBox::new(prof, pal, lang);
+            bx.viewer_is_owner = is_owner;
+            bx
         });
         cx.observe(&ent, |shell, bx, cx| {
             shell.drain_bot_profile_box_actions(&bx, cx);
         })
         .detach();
         self.miniapps.bot_profile_box = Some(ent);
+        self.refresh_bot_dev_media_previews(bot_id, None, cx);
         self.reconcile_chat_scoped_toasts(cx);
     }
 

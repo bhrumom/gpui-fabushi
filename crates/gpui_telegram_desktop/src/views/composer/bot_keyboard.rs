@@ -28,6 +28,66 @@ pub enum BotKeyboardButtonKind {
     SwitchInline { query: String, same_peer: bool },
     WebApp(String),
     Buy,
+    RequestPollKind(Option<String>),
+    RequestPeer {
+        request_id: i32,
+        peer_type: String,
+        user_is_bot: Option<bool>,
+        max_quantity: Option<u32>,
+    },
+}
+
+/// Converts a protocol `ReplyKeyboardMarkup` into composer `(rows, flags_mask, placeholder)`.
+pub fn proto_reply_keyboard_to_composer(
+    rk: &gpui_telegram_proto::message::ReplyKeyboardMarkup,
+) -> (Vec<Vec<BotKeyboardButton>>, u32, Option<String>) {
+    let mut flags_mask = 0u32;
+    if rk.one_time {
+        flags_mask |= flags::SINGLE_USE;
+    }
+    if rk.resize {
+        flags_mask |= flags::RESIZE;
+    }
+    if rk.persistent {
+        flags_mask |= flags::PERSISTENT;
+    }
+    let rows: Vec<Vec<BotKeyboardButton>> = rk
+        .keyboard
+        .iter()
+        .filter_map(|row| {
+            let btns: Vec<BotKeyboardButton> = row
+                .iter()
+                .filter(|b| !b.text.trim().is_empty())
+                .map(|b| {
+                    let kind = if let Some(ref wa) = b.web_app {
+                        BotKeyboardButtonKind::WebApp(wa.url.clone())
+                    } else if b.request_contact {
+                        BotKeyboardButtonKind::RequestPhone
+                    } else if b.request_location {
+                        BotKeyboardButtonKind::RequestLocation
+                    } else if let Some(ref poll) = b.request_poll {
+                        if poll.kind.is_some() {
+                            BotKeyboardButtonKind::RequestPollKind(poll.kind.clone())
+                        } else {
+                            BotKeyboardButtonKind::RequestPoll
+                        }
+                    } else if let Some(ref peer) = b.request_peer {
+                        BotKeyboardButtonKind::RequestPeer {
+                            request_id: peer.request_id,
+                            peer_type: peer.peer_type.clone(),
+                            user_is_bot: peer.user_is_bot,
+                            max_quantity: peer.max_quantity,
+                        }
+                    } else {
+                        BotKeyboardButtonKind::Default
+                    };
+                    BotKeyboardButton::new(b.text.clone(), kind)
+                })
+                .collect();
+            if btns.is_empty() { None } else { Some(btns) }
+        })
+        .collect();
+    (rows, flags_mask, rk.input_field_placeholder.clone())
 }
 
 /// Reply keyboard button item.
@@ -54,6 +114,7 @@ pub struct BotKeyboard {
     pub single_use: bool,
     pub persistent: bool,
     pub force_reply: bool,
+    pub selective: bool,
     pub maximize_size: bool,
     pub max_outer_height: f32,
     pub selected_button: Option<(usize, usize)>,
@@ -68,6 +129,7 @@ impl BotKeyboard {
             single_use: false,
             persistent: false,
             force_reply: false,
+            selective: false,
             maximize_size: false,
             max_outer_height: 240.0,
             selected_button: None,
@@ -97,6 +159,7 @@ impl BotKeyboard {
         self.single_use = false;
         self.persistent = false;
         self.force_reply = false;
+        self.selective = false;
         self.maximize_size = false;
         self.selected_button = None;
         self.updated_at = chrono::Utc::now().timestamp();
@@ -190,6 +253,16 @@ impl BotKeyboard {
                         let is_sel = self.selected_button == Some((r_idx, c_idx));
                         let btn_clone = btn.clone();
                         let cb = on_press.clone();
+                        let icon_prefix: Option<&'static str> = match &btn.kind {
+                            BotKeyboardButtonKind::RequestPhone => Some("📞"),
+                            BotKeyboardButtonKind::RequestLocation => Some("📍"),
+                            BotKeyboardButtonKind::RequestPoll
+                            | BotKeyboardButtonKind::RequestPollKind(_) => Some("📊"),
+                            BotKeyboardButtonKind::RequestPeer { .. } => Some("👤"),
+                            BotKeyboardButtonKind::WebApp(_) => Some("🌐"),
+                            BotKeyboardButtonKind::Buy => Some("💳"),
+                            _ => None,
+                        };
                         div()
                             .id(SharedString::from(format!("bot-reply-kb-{r_idx}-{c_idx}")))
                             .flex_1()
@@ -206,6 +279,7 @@ impl BotKeyboard {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .gap(px(5.0))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
@@ -213,6 +287,13 @@ impl BotKeyboard {
                                     cb(this, r_idx, c_idx, btn_clone.clone(), cx);
                                 }),
                             )
+                            .when_some(icon_prefix, |d, sym| {
+                                d.child(
+                                    div()
+                                        .text_size(px(palette.scaled_px(12.5)))
+                                        .child(sym),
+                                )
+                            })
                             .child(
                                 div()
                                     .text_size(px(palette.scaled_px(13.0)))

@@ -36,6 +36,7 @@ pub mod session;
 pub mod shell_actions;
 pub mod shell_bot_browser;
 pub mod shell_bot_fusion;
+pub mod shell_bot_interactive;
 pub mod shell_calls_rtc;
 pub mod shell_coding_host;
 pub mod shell_community;

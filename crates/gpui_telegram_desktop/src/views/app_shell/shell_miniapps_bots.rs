@@ -12,7 +12,7 @@ use crate::components::bots::bot_attach_web_view::{
 };
 use crate::i18n::tr_str;
 use crate::views::app_shell::shell_actions::resolve_active_target_chat_id;
-use crate::views::app_shell::shell_truth::{proto_keyboard_to_stage, ClientCallFence};
+use crate::views::app_shell::shell_truth::{is_safe_inline_external_url, ClientCallFence};
 use crate::views::boxes::modal_types::ModalDialogKind;
 use crate::views::boxes::peers::bot_profile_box::{BotProfileBox, BotProfileBoxAction};
 use crate::views::boxes::peers::create_managed_bot_box::CreateManagedBotBoxPeers;
@@ -401,6 +401,7 @@ impl AppShell {
             closed,
             open_providers,
             recovery_action,
+            open_manage_bot_id,
             av_shape,
             av_color,
         ) = box_ent.update(cx, |b, _| {
@@ -413,10 +414,21 @@ impl AppShell {
                 b.take_close(),
                 b.take_open_providers_settings(),
                 b.take_provider_recovery_action(),
+                b.take_open_manage_bot_id(),
                 av_shape,
                 av_color,
             )
         });
+        if let Some(manage_bid) = open_manage_bot_id {
+            self.clear_ime_if_create_bot_box_unoccluded(cx);
+            self.miniapps.create_bot_box = None;
+            if !self.is_compose_or_creation_modal_active(cx) {
+                self.exit_compose_or_modal_isolation(true, cx);
+            }
+            self.open_bot_developer_console(manage_bid, cx);
+            cx.notify();
+            return;
+        }
         if let Some(act) = recovery_action {
             use crate::components::openbot_model_picker::OpenBotModelPickerAction;
             match act {
@@ -700,9 +712,18 @@ impl AppShell {
                             shell.refresh_chats(cx);
                             shell.refresh_miniapps_catalog(None, cx);
                             if modal_still_open {
-                                shell.clear_ime_if_create_bot_box_unoccluded(cx);
-                                shell.miniapps.create_bot_box = None;
+                                if !created.bot_token.trim().is_empty() {
+                                    let bid_u64 = created.bot.bot_user_id.max(0) as u64;
+                                    let uname = created.bot.username.clone();
+                                    let tok = created.bot_token.clone();
+                                    let _ = box_weak.update(cx, |bx, bcx| {
+                                        bx.set_created_bot_token_banner(bid_u64, uname, tok);
+                                        bcx.notify();
+                                    });
+                                }
                                 if let Some(cid) = created.companion_chat_id.filter(|&id| id > 0) {
+                                    shell.clear_ime_if_create_bot_box_unoccluded(cx);
+                                    shell.miniapps.create_bot_box = None;
                                     shell.open_or_select_chat(
                                         cid as u64,
                                         Some(created.bot.display_name.clone()),
@@ -713,9 +734,6 @@ impl AppShell {
                                     shell.finish_compose_isolation_for_switched_chat(cid as u64, cx);
                                     shell.show_chat_toast(cid as u64, toast_msg, 2600, cx);
                                 } else {
-                                    if !shell.is_compose_or_creation_modal_active(cx) {
-                                        shell.exit_compose_or_modal_isolation(true, cx);
-                                    }
                                     shell.show_non_chat_toast(toast_msg, 2600, cx);
                                 }
                             } else {
@@ -1411,6 +1429,14 @@ impl AppShell {
                 if self.try_handle_or_swallow_apple_deep_link(&url, false, cx) {
                     return;
                 }
+                if !is_safe_inline_external_url(&url) && parse_miniapp_uri(&url).is_none() {
+                    self.show_toast(
+                        tr_str(lang, "已阻止不安全的链接协议", "Blocked unsafe URL scheme"),
+                        2400,
+                        cx,
+                    );
+                    return;
+                }
                 let sender_uid = self
                     .stage
                     .read(cx)
@@ -1438,28 +1464,46 @@ impl AppShell {
                 if self.try_handle_or_swallow_apple_deep_link(&url, false, cx) {
                     return;
                 }
+                if !is_safe_inline_external_url(&url) && parse_miniapp_uri(&url).is_none() {
+                    self.show_toast(
+                        tr_str(lang, "已阻止不安全的链接协议", "Blocked unsafe URL scheme"),
+                        2400,
+                        cx,
+                    );
+                    return;
+                }
+                if url.trim().to_ascii_lowercase().starts_with("tg://") {
+                    if self.handle_deep_link(&url, cx) {
+                        return;
+                    }
+                }
                 if !self.launch_miniapp_from_uri(
                     &url,
                     active_chat,
                     MiniAppLaunchMode::InlineKeyboard,
                     cx,
                 ) {
-                    cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-                    #[cfg(target_os = "macos")]
-                    let _ = std::process::Command::new("open").arg(&url).spawn();
-                    self.show_toast(
-                        format!("{}: {}", tr_str(lang, "已复制链接", "Copied URL"), url),
-                        2400,
-                        cx,
-                    );
+                    self.open_external_url_with_toast(&url, cx);
                 }
             }
-            InlineButtonType::SwitchInline(q) => {
-                let bot_uname = active_chat
-                    .and_then(|cid| self.session_sync.rich_chats_by_id.get(&cid))
-                    .and_then(|rc| rc.peer_username.as_deref().or(rc.username.as_deref()))
-                    .map(|s| s.trim().trim_start_matches('@').to_string())
-                    .filter(|s| !s.is_empty())
+            InlineButtonType::SwitchInlineCurrentChat(q) => {
+                let sender_uid = self
+                    .stage
+                    .read(cx)
+                    .messages
+                    .iter()
+                    .find(|m| m.id == msg_id)
+                    .map(|m| m.sender_id as i64)
+                    .filter(|&id| id > 0);
+                let bot_uname = sender_uid
+                    .and_then(|uid| self.resolve_bot_username_by_id(uid))
+                    .or_else(|| {
+                        active_chat
+                            .and_then(|cid| self.session_sync.rich_chats_by_id.get(&cid))
+                            .and_then(|rc| rc.peer_username.as_deref().or(rc.username.as_deref()))
+                            .map(|s| s.trim().trim_start_matches('@').to_string())
+                            .filter(|s| !s.is_empty())
+                    })
                     .unwrap_or_else(|| "BotFather".to_string());
                 let focus_composer = self.can_focus_chat_composer(cx);
                 self.composer.update(cx, |c, c_cx| {
@@ -1468,6 +1512,118 @@ impl AppShell {
                     c_cx.notify();
                 });
                 cx.notify();
+            }
+            InlineButtonType::SwitchInline(q) => {
+                let sender_uid = self
+                    .stage
+                    .read(cx)
+                    .messages
+                    .iter()
+                    .find(|m| m.id == msg_id)
+                    .map(|m| m.sender_id as i64)
+                    .filter(|&id| id > 0);
+                let bot_uname = sender_uid
+                    .and_then(|uid| self.resolve_bot_username_by_id(uid))
+                    .or_else(|| {
+                        active_chat
+                            .and_then(|cid| self.session_sync.rich_chats_by_id.get(&cid))
+                            .and_then(|rc| rc.peer_username.as_deref().or(rc.username.as_deref()))
+                            .map(|s| s.trim().trim_start_matches('@').to_string())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_else(|| "BotFather".to_string());
+                self.open_modal_dialog(
+                    tr_str(lang, "选择对话", "Choose Chat"),
+                    ModalDialogKind::ChooseChatForInline {
+                        bot_username: bot_uname,
+                        query: q,
+                    },
+                    420.0,
+                    460.0,
+                    cx,
+                );
+            }
+            InlineButtonType::CopyText(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                if let Some(cid) = active_chat {
+                    self.show_chat_toast(cid, tr_str(lang, "已复制", "Copied"), 2000, cx);
+                } else {
+                    self.show_toast(tr_str(lang, "已复制", "Copied"), 2000, cx);
+                }
+            }
+            InlineButtonType::LoginUrl {
+                url,
+                forward_text,
+                bot_username,
+                request_write_access,
+            } => {
+                if self.try_handle_or_swallow_apple_deep_link(&url, false, cx) {
+                    return;
+                }
+                let trimmed = url.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                if !(lower.starts_with("http://") || lower.starts_with("https://"))
+                    || !is_safe_inline_external_url(trimmed)
+                {
+                    self.show_toast(
+                        tr_str(lang, "已阻止不安全的登录链接", "Blocked unsafe login URL"),
+                        2400,
+                        cx,
+                    );
+                    return;
+                }
+                self.open_modal_dialog(
+                    tr_str(lang, "确认登录外部网站", "Confirm Bot Login URL"),
+                    ModalDialogKind::BotLoginUrlConfirm {
+                        url: trimmed.to_string(),
+                        forward_text,
+                        bot_username,
+                        request_write_access,
+                    },
+                    440.0,
+                    320.0,
+                    cx,
+                );
+            }
+            InlineButtonType::Pay => {
+                let (invoice_title, stars_amount) = self
+                    .stage
+                    .read(cx)
+                    .messages
+                    .iter()
+                    .find(|m| m.id == msg_id)
+                    .and_then(|m| match &m.content {
+                        MessageContent::Invoice {
+                            title,
+                            amount_stars,
+                            ..
+                        } => Some((title.clone(), *amount_stars)),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            tr_str(lang, "机器人支付账单", "Bot Invoice Payment").to_string(),
+                            10,
+                        )
+                    });
+                let balance_stars = self
+                    .settings_router
+                    .read(cx)
+                    .settings_credits
+                    .as_ref()
+                    .map(|c| c.read(cx).balance_stars)
+                    .unwrap_or(0);
+                self.open_modal_dialog(
+                    tr_str(lang, "确认支付", "Confirm Payment"),
+                    ModalDialogKind::SendCredits {
+                        invoice_title,
+                        stars_amount,
+                        balance_stars,
+                    },
+                    420.0,
+                    340.0,
+                    cx,
+                );
             }
             InlineButtonType::Callback(data) => {
                 if self.try_handle_or_swallow_apple_deep_link(&data, true, cx) {
@@ -1493,97 +1649,7 @@ impl AppShell {
                 let Some(cid) = active_chat else {
                     return;
                 };
-                if self.session_sync.session_token.is_none() {
-                    return;
-                }
-                let Some(fence) = self.capture_client_fence() else {
-                    return;
-                };
-                let data_for_task = trimmed.clone();
-                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                    if !fence.preflight_ui(&weak, app).await {
-                        return;
-                    }
-                    let res = fence
-                        .client
-                        .send_chat_callback_with_token(
-                            &fence.token,
-                            fence.client_epoch,
-                            cid as i64,
-                            msg_id as i64,
-                            &data_for_task,
-                        )
-                        .await;
-                    let _ = weak.update(app, |shell, cx| {
-                        if !fence.is_valid(shell) {
-                            return;
-                        }
-                        match res {
-                            Ok(result) => {
-                                if let Some(ref toast) = result.toast {
-                                    if shell.stage.read(cx).active_chat_id == Some(cid) {
-                                        shell.show_chat_toast(cid, toast, 2400, cx);
-                                    }
-                                }
-                                let updated_txt = result.updated_text.clone();
-                                let updated_kb = result
-                                    .inline_keyboard
-                                    .as_deref()
-                                    .and_then(proto_keyboard_to_stage);
-                                if updated_txt.is_some() || updated_kb.is_some() {
-                                    shell.stage.update(cx, |st, st_cx| {
-                                        if let Some(m) =
-                                            st.messages.iter_mut().find(|m| m.id == msg_id)
-                                        {
-                                            if let Some(ref new_txt) = updated_txt {
-                                                if let MessageContent::Text {
-                                                    ref mut text,
-                                                    ref mut is_edited,
-                                                } = m.content
-                                                {
-                                                    *text = new_txt.clone();
-                                                    *is_edited = true;
-                                                }
-                                            }
-                                            if updated_kb.is_some() {
-                                                m.bot_keyboard = updated_kb;
-                                            }
-                                        }
-                                        st_cx.notify();
-                                    });
-                                }
-                                if let Some(next_cid) = result
-                                    .companion_chat_id
-                                    .filter(|&id| id > 0 && id as u64 != cid)
-                                {
-                                    let title = result
-                                        .companion_bot
-                                        .as_ref()
-                                        .map(|b| b.display_name.clone());
-                                    shell.open_or_select_chat(next_cid as u64, title, true, cx);
-                                } else if shell.stage.read(cx).active_chat_id == Some(cid) {
-                                    shell.load_historical_messages(cid, cx);
-                                }
-                                if result.app.is_some()
-                                    || result.companion_bot.is_some()
-                                    || data_for_task.contains("newbot")
-                                    || data_for_task.contains("newapp")
-                                    || data_for_task.contains("deleteapp")
-                                {
-                                    shell.refresh_miniapps_catalog(None, cx);
-                                    shell.refresh_chats(cx);
-                                }
-                            }
-                            Err(e) => {
-                                if shell.stage.read(cx).active_chat_id == Some(cid) {
-                                    shell.show_chat_toast(cid, format!("Callback failed: {}", e), 2400, cx);
-                                }
-                            }
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
+                self.dispatch_real_bot_callback(cid, msg_id, trimmed, cx);
             }
         }
     }
@@ -1603,12 +1669,30 @@ impl AppShell {
             );
             return;
         }
+        if !is_safe_inline_external_url(trimmed) {
+            self.show_toast(
+                tr_str(lang, "已阻止不安全的链接协议", "Blocked unsafe URL scheme"),
+                2400,
+                cx,
+            );
+            return;
+        }
+        if trimmed.to_ascii_lowercase().starts_with("tg://") {
+            if self.handle_deep_link(trimmed, cx) {
+                return;
+            }
+        }
         cx.write_to_clipboard(ClipboardItem::new_string(trimmed.to_string()));
-        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
             #[cfg(target_os = "macos")]
             let _ = std::process::Command::new("open").arg(trimmed).spawn();
             #[cfg(target_os = "linux")]
             let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+            #[cfg(target_os = "windows")]
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", trimmed])
+                .spawn();
         }
         self.show_toast(
             format!("{}: {}", tr_str(lang, "已打开链接", "Opened URL"), trimmed),
@@ -1924,6 +2008,10 @@ impl AppShell {
                 BotProfileBoxAction::ToggleStopAndBlock => {
                     let bot_id = prof.bot.bot_user_id.max(0) as u64;
                     self.toggle_bot_block_status(bot_id, cx);
+                }
+                BotProfileBoxAction::OpenDeveloperManagement(bot_id) => {
+                    self.miniapps.bot_profile_box = None;
+                    self.open_bot_developer_console(bot_id, cx);
                 }
             }
         }

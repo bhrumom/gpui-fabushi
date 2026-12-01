@@ -1101,6 +1101,9 @@ impl AppShell {
             InspectorAction::ToggleBlockBot(bot_id) => {
                 self.toggle_bot_block_status(bot_id, cx);
             }
+            InspectorAction::OpenBotDeveloperConsole(bot_id) => {
+                self.open_bot_developer_console(bot_id, cx);
+            }
             act @ (InspectorAction::OpenBotComputersSubpage
             | InspectorAction::CloseBotComputersSubpage
             | InspectorAction::OpenRemoteWorkbench { .. }

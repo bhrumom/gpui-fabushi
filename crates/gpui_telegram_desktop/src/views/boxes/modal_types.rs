@@ -211,6 +211,29 @@ pub enum ModalDialogKind {
         subtitle: String,
         link_url: String,
     },
+    // M5 Part 2: First-Class Bot Interactive UX & BotFather Management Console
+    ChooseChatForInline {
+        bot_username: String,
+        query: String,
+    },
+    BotLoginUrlConfirm {
+        url: String,
+        forward_text: Option<String>,
+        bot_username: Option<String>,
+        request_write_access: bool,
+    },
+    ChooseRequestedPeer {
+        request_id: i32,
+        peer_type: String,
+        user_is_bot: Option<bool>,
+        max_quantity: Option<u32>,
+        candidates: Vec<(u64, String, bool)>,
+    },
+    BotDeveloperConsole {
+        bot_id: u64,
+        bot_username: String,
+        bot_display_name: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -499,6 +522,61 @@ pub enum ModalActionOutcome {
         rule: PrivacyRuleOption,
         allow_user_ids: Vec<u64>,
         deny_user_ids: Vec<u64>,
+    },
+    // M5 Part 2: Inline Switch, LoginUrl Confirm, RequestPeer & BotFather Developer Console
+    ChooseChatForInlineSelected {
+        target_chat_id: u64,
+        bot_username: String,
+        query: String,
+    },
+    ConfirmBotLoginUrl {
+        url: String,
+        bot_username: Option<String>,
+        request_write_access: bool,
+    },
+    ChooseRequestedPeerSelected {
+        request_id: i32,
+        peer_type: String,
+        peer_id: u64,
+        peer_name: String,
+    },
+    BotDevRotateToken {
+        bot_id: u64,
+    },
+    BotDevUpdatePrivacyMode {
+        bot_id: u64,
+        can_read_all_group_messages: bool,
+    },
+    BotDevLoadLocalizedInfo {
+        bot_id: u64,
+        language_code: String,
+    },
+    BotDevSaveLocalizedInfo {
+        bot_id: u64,
+        language_code: String,
+        name: Option<String>,
+        description: Option<String>,
+        short_description: Option<String>,
+    },
+    BotDevRefreshMediaPreviews {
+        bot_id: u64,
+        language_code: Option<String>,
+    },
+    BotDevAddMediaPreview {
+        bot_id: u64,
+        language_code: Option<String>,
+        media_type: String,
+        file_id: String,
+        caption: Option<String>,
+    },
+    BotDevDeleteMediaPreview {
+        bot_id: u64,
+        preview_id: String,
+    },
+    BotDevTransferOwnership {
+        bot_id: u64,
+        new_owner_user_id: u64,
+        password: Option<String>,
     },
 }
 

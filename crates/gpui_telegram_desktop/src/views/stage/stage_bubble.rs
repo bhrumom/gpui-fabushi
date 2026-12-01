@@ -309,6 +309,7 @@ pub struct OpenBotBubbleExtra<'a> {
     pub turn_duration_ms: Option<u64>,
     pub has_turn_trace: bool,
     pub text_selection: Option<&'a RichTextSelectionContext>,
+    pub pending_callback_buttons: Option<&'a HashSet<(u64, String)>>,
 }
 
 /// Parsed provider / tool / raw JSON error payload rendered as a collapsible OpenBot failed step.
@@ -1074,6 +1075,7 @@ pub fn render_message_row_openbot<V: 'static>(
             copied_code_msg,
             bot_assist,
             extra.text_selection,
+            extra.pending_callback_buttons,
             palette,
             lang_id,
             cx,
@@ -1939,9 +1941,16 @@ pub fn render_message_row_openbot<V: 'static>(
 
     if let Some(kb) = &msg.bot_keyboard {
         let a_bot = on_action.clone();
-        stack = stack.child(render_inline_bot_keyboard(msg_id, kb, palette, cx, move |this, i, cx| {
-            a_bot(this, BubbleUiAction::Interactive(i), cx);
-        }));
+        stack = stack.child(render_inline_bot_keyboard(
+            msg_id,
+            kb,
+            extra.pending_callback_buttons,
+            palette,
+            cx,
+            move |this, i, cx| {
+                a_bot(this, BubbleUiAction::Interactive(i), cx);
+            },
+        ));
     }
 
     if is_apple && !has_any_selection && bubble_layout.pending_error_retry {
@@ -2477,6 +2486,7 @@ fn render_bubble_inner_content_ext<V: 'static>(
     copied_code_msg: Option<u64>,
     bot_assist: Option<BotAssistRenderContext<'_>>,
     text_selection: Option<&RichTextSelectionContext>,
+    pending_callback_buttons: Option<&HashSet<(u64, String)>>,
     palette: &TdesktopThemePalette,
     lang_id: &str,
     cx: &mut Context<V>,
@@ -2695,9 +2705,16 @@ fn render_bubble_inner_content_ext<V: 'static>(
         }
         MessageContent::BotKeyboard { rows } => {
             let a_i = on_action.clone();
-            render_inline_bot_keyboard(msg_id, rows, palette, cx, move |this, ia, cx| {
-                a_i(this, BubbleUiAction::Interactive(ia), cx);
-            })
+            render_inline_bot_keyboard(
+                msg_id,
+                rows,
+                pending_callback_buttons,
+                palette,
+                cx,
+                move |this, ia, cx| {
+                    a_i(this, BubbleUiAction::Interactive(ia), cx);
+                },
+            )
         }
         MessageContent::GenerativeCard(card) => {
             let a_i = on_action.clone();
@@ -2940,10 +2957,12 @@ fn render_bubble_inner_content_ext<V: 'static>(
         }
         MessageContent::HtmlWidget { html, title, .. } => {
             let a_i = on_action.clone();
+            let widget_url = meta.and_then(|m| m.html_widget_url.as_deref());
             render_html_widget_card(
                 msg_id,
                 html,
                 title.as_deref(),
+                widget_url,
                 palette,
                 lang_id,
                 cx,

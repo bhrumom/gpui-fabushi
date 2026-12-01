@@ -26,6 +26,10 @@ use crate::views::boxes::modal_render_admin::{
     render_join_by_invite_link, render_link_discussion_group, render_manage_forum_topic,
     render_manage_invite_links, render_manage_join_requests, render_transfer_ownership,
 };
+use crate::views::boxes::modal_render_bot_dev::{
+    render_bot_developer_console, render_bot_login_url_confirm, render_choose_chat_for_inline,
+    render_choose_requested_peer,
+};
 use crate::views::boxes::modal_render_security::{
     render_connection_proxy, render_edit_privacy, render_passcode_setup,
 };
@@ -241,6 +245,55 @@ pub fn render_dialog_overlay<V: 'static>(
             link_url,
         } => crate::views::boxes::modal_render_social::render_qr_card(
             dlg, title, subtitle, link_url, access, on_close, cx,
+        ),
+        ModalDialogKind::ChooseChatForInline {
+            bot_username,
+            query,
+        } => render_choose_chat_for_inline(dlg, bot_username, query, access, on_close, cx),
+        ModalDialogKind::BotLoginUrlConfirm {
+            url,
+            forward_text,
+            bot_username,
+            request_write_access,
+        } => render_bot_login_url_confirm(
+            dlg,
+            url,
+            forward_text,
+            bot_username,
+            request_write_access,
+            access,
+            on_close,
+            cx,
+        ),
+        ModalDialogKind::ChooseRequestedPeer {
+            request_id,
+            peer_type,
+            user_is_bot,
+            max_quantity,
+            candidates,
+        } => render_choose_requested_peer(
+            dlg,
+            request_id,
+            peer_type,
+            user_is_bot,
+            max_quantity,
+            candidates,
+            access,
+            on_close,
+            cx,
+        ),
+        ModalDialogKind::BotDeveloperConsole {
+            bot_id,
+            bot_username,
+            bot_display_name,
+        } => render_bot_developer_console(
+            dlg,
+            bot_id,
+            bot_username,
+            bot_display_name,
+            access,
+            on_close,
+            cx,
         ),
     };
 

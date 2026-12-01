@@ -670,6 +670,7 @@ pub fn render_invoice_card<V: 'static>(
 pub fn render_inline_bot_keyboard<V: 'static>(
     msg_id: u64,
     rows: &[Vec<InlineKeyboardButton>],
+    pending_callbacks: Option<&std::collections::HashSet<(u64, String)>>,
     palette: &TdesktopThemePalette,
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, InteractiveCardAction, &mut Context<V>) + Clone + 'static,
@@ -680,7 +681,24 @@ pub fn render_inline_bot_keyboard<V: 'static>(
         for (c_idx, btn) in row.iter().enumerate() {
             let label = btn.text.clone();
             let btype = btn.button_type.clone();
-            let is_ext = matches!(btype, InlineButtonType::Url(_) | InlineButtonType::WebApp(_));
+            let is_pending = match &btype {
+                InlineButtonType::Callback(data) => pending_callbacks
+                    .is_some_and(|set| set.contains(&(msg_id, data.trim().to_string()))),
+                _ => false,
+            };
+            let glyph: Option<&'static str> = if is_pending {
+                Some("⏳")
+            } else {
+                match &btype {
+                    InlineButtonType::Callback(_) => None,
+                    InlineButtonType::Url(_) | InlineButtonType::LoginUrl { .. } => Some("↗"),
+                    InlineButtonType::WebApp(_) => Some("🌐"),
+                    InlineButtonType::CopyText(_) => Some("📋"),
+                    InlineButtonType::SwitchInline(_)
+                    | InlineButtonType::SwitchInlineCurrentChat(_) => Some("🔍"),
+                    InlineButtonType::Pay => Some("💳"),
+                }
+            };
             let act = on_action.clone();
             row_el = row_el.child(
                 div()
@@ -692,6 +710,7 @@ pub fn render_inline_bot_keyboard<V: 'static>(
                     .px(px(8.0))
                     .rounded(px(8.0))
                     .bg(palette.service_pill_rgba())
+                    .when(is_pending, |el| el.opacity(0.65))
                     .cursor_pointer()
                     .hover(|s| s.opacity(0.85))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -710,12 +729,12 @@ pub fn render_inline_bot_keyboard<V: 'static>(
                             .truncate()
                             .child(label),
                     )
-                    .when(is_ext, |el| {
+                    .when_some(glyph, |el, sym| {
                         el.child(
                             div()
                                 .text_size(px(10.0))
                                 .text_color(rgb(palette.service_pill_fg))
-                                .child("↗"),
+                                .child(sym),
                         )
                     }),
             );
@@ -1229,10 +1248,27 @@ pub fn sanitize_html_widget_summary(html: &str) -> String {
     collapsed.chars().take(280).collect()
 }
 
+pub fn is_safe_html_widget_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("javascript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("file:")
+        || lower.starts_with("vbscript:")
+    {
+        return false;
+    }
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
 pub fn render_html_widget_card<V: 'static>(
     msg_id: u64,
     html: &str,
     title: Option<&str>,
+    widget_url: Option<&str>,
     palette: &TdesktopThemePalette,
     lang_id: &str,
     cx: &mut Context<V>,
@@ -1243,8 +1279,12 @@ pub fn render_html_widget_card<V: 'static>(
         .filter(|t| !t.trim().is_empty())
         .unwrap_or(if is_zh { "交互式卡片" } else { "Interactive Widget" });
     let summary = sanitize_html_widget_summary(html);
-    let url_hint = html.trim().to_string();
-    let is_http = url_hint.starts_with("http://") || url_hint.starts_with("https://");
+    let url_hint = widget_url
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| html.trim().to_string());
+    let is_safe_http = is_safe_html_widget_url(&url_hint);
     let act_open = on_action;
 
     div()
@@ -1291,7 +1331,7 @@ pub fn render_html_widget_card<V: 'static>(
                     .child(summary),
             )
         })
-        .when(is_http, |el| {
+        .when(is_safe_http, |el| {
             el.child(
                 div()
                     .id(SharedString::from(format!("html-widget-open-{msg_id}")))
@@ -1307,7 +1347,7 @@ pub fn render_html_widget_card<V: 'static>(
                             cx,
                         );
                     }))
-                    .child(if is_zh { "打开预览 ↗" } else { "Open Preview ↗" }),
+                    .child(if is_zh { "在沙盒中打开 ↗" } else { "Open Sandboxed Widget ↗" }),
             )
         })
         .into_any_element()

@@ -727,11 +727,15 @@ pub struct ConversationStage {
     pub pending_media_url: Option<(String, bool)>,
     pub pending_open_url: Option<String>,
     pub pending_open_url_external: bool,
+    pub pending_open_html_widget: Option<(u64, String, Option<u64>)>,
     pub pending_media_viewer: Option<(Vec<(String, bool, Option<String>)>, usize)>,
     pub pending_media_viewer_items: Option<(Vec<crate::views::media_viewer::MediaViewerItem>, usize)>,
     pub pending_iv_url: Option<(String, String)>,
     pub pending_bot_action: Option<String>,
     pub pending_bot_button_action: Option<(u64, InlineButtonType)>,
+    pub pending_callback_buttons: std::collections::HashSet<(u64, String)>,
+    pub streaming_bot_draft: Option<(u64, String)>,
+    pub streaming_bot_drafts_by_chat: std::collections::HashMap<u64, (u64, String)>,
     pub pending_edit_message: Option<(u64, String)>,
     pub pending_forward_message_ids: Option<Vec<u64>>,
     pub pending_delete_message_ids: Option<Vec<u64>>,
@@ -983,11 +987,15 @@ impl ConversationStage {
             pending_media_url: None,
             pending_open_url: None,
             pending_open_url_external: false,
+            pending_open_html_widget: None,
             pending_media_viewer: None,
             pending_media_viewer_items: None,
             pending_iv_url: None,
             pending_bot_action: None,
             pending_bot_button_action: None,
+            pending_callback_buttons: std::collections::HashSet::new(),
+            streaming_bot_draft: None,
+            streaming_bot_drafts_by_chat: std::collections::HashMap::new(),
             pending_edit_message: None,
             pending_forward_message_ids: None,
             pending_delete_message_ids: None,
@@ -2723,6 +2731,39 @@ impl ConversationStage {
         self.bot_activity_detail = detail.filter(|d| !d.trim().is_empty());
     }
 
+    pub fn set_streaming_bot_draft(&mut self, chat_id: u64, bot_user_id: u64, text: String) {
+        if text.trim().is_empty() {
+            self.clear_streaming_bot_draft(chat_id, Some(bot_user_id));
+            return;
+        }
+        self.streaming_bot_drafts_by_chat
+            .insert(chat_id, (bot_user_id, text.clone()));
+        if self.active_chat_id == Some(chat_id) {
+            self.streaming_bot_draft = Some((bot_user_id, text));
+        }
+    }
+
+    pub fn clear_streaming_bot_draft(&mut self, chat_id: u64, bot_user_id: Option<u64>) {
+        let should_clear = match (self.streaming_bot_drafts_by_chat.get(&chat_id), bot_user_id) {
+            (Some((existing_uid, _)), Some(uid)) => *existing_uid == uid || uid == 0,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if should_clear {
+            self.streaming_bot_drafts_by_chat.remove(&chat_id);
+        }
+        if self.active_chat_id == Some(chat_id) {
+            let active_clear = match (&self.streaming_bot_draft, bot_user_id) {
+                (Some((existing_uid, _)), Some(uid)) => *existing_uid == uid || uid == 0,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if active_clear {
+                self.streaming_bot_draft = None;
+            }
+        }
+    }
+
     pub fn set_bot_prestart_state(
         &mut self,
         description_card: Option<String>,
@@ -2774,6 +2815,7 @@ impl ConversationStage {
             self.bot_activity_detail = None;
             self.bot_activity_started_at_ms = None;
             self.bot_activity_steps_expanded = false;
+            self.streaming_bot_draft = self.streaming_bot_drafts_by_chat.get(&chat_id).cloned();
             self.live_agent_steps.clear();
             self.is_viewer_owner_fabushi_bot = false;
             self.pending_bot_start = false;
@@ -3401,6 +3443,7 @@ impl ConversationStage {
                     turn_duration_ms: self.message_turn_durations_ms.get(&msg.id).copied(),
                     has_turn_trace: self.message_turn_traces.contains_key(&msg.id),
                     text_selection: text_selection_ctx.as_ref(),
+                    pending_callback_buttons: Some(&self.pending_callback_buttons),
                 },
                 &row_palette,
                 &self.lang_id,
@@ -4134,6 +4177,80 @@ impl Render for ConversationStage {
                         el.child(div().id("stage-top-spacer").w_full().h(px(top_spacer_height)).flex_shrink_0())
                     })
                     .children(message_rows)
+                    .when_some(self.streaming_bot_draft.clone(), |el, (draft_bot_uid, draft_text)| {
+                        let is_zh = self.lang_id.starts_with("zh");
+                        let badge = if is_zh { "正在流式回复..." } else { "Streaming..." };
+                        let bg_col = rgb(self.palette.msg_in_bg);
+                        let fg_col = rgb(self.palette.text_primary);
+                        let accent_col = rgb(self.palette.accent);
+                        let cursor_el = div()
+                            .id(SharedString::from(format!("streaming-draft-cursor-{draft_bot_uid}")))
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(accent_col)
+                            .child("▍")
+                            .with_animation(
+                                "streaming-bot-draft-cursor-pulse",
+                                Animation::new(Duration::from_millis(850))
+                                    .repeat()
+                                    .with_easing(pulsating_between(0.25, 1.0)),
+                                |d, delta| d.opacity(delta),
+                            );
+                        el.child(
+                            div()
+                                .id("stage-streaming-bot-draft-bubble")
+                                .w_full()
+                                .px(px(16.0))
+                                .py(px(6.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .justify_start()
+                                .child(
+                                    div()
+                                        .max_w(px(540.0))
+                                        .min_w(px(160.0))
+                                        .px(px(14.0))
+                                        .py(px(10.0))
+                                        .rounded(px(14.0))
+                                        .bg(bg_col)
+                                        .border_1()
+                                        .border_color(TdesktopThemePalette::rgba_with_alpha(
+                                            self.palette.accent,
+                                            0.35,
+                                        ))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(accent_col)
+                                                        .child(badge),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_end()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.5))
+                                                        .text_color(fg_col)
+                                                        .child(draft_text),
+                                                )
+                                                .child(cursor_el),
+                                        ),
+                                ),
+                        )
+                    })
                     .when_some(
                         {
                             let now_ms = stage_now_ms() as i64;

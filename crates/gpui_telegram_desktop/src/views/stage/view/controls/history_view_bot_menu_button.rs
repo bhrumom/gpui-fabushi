@@ -6,11 +6,21 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use crate::theme::TdesktopThemePalette;
 
+/// Configurable Bot Menu Button mode (`setChatMenuButton`: `default` / `commands` / `web_app`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotMenuButtonMode {
+    #[default]
+    Hidden,
+    Commands,
+    WebApp,
+}
+
 /// Authentic bot menu button model and GPUI component
 pub struct HistoryViewBotMenuButtonViewControls {
     pub text: String,
     pub is_small: bool,
     pub is_active: bool,
+    pub mode: BotMenuButtonMode,
     pub width_px: f32,
     pub emoji_id: Option<u64>,
     pub bot_id: u64,
@@ -18,6 +28,7 @@ pub struct HistoryViewBotMenuButtonViewControls {
     pub menu_url: String,
     pub accent_color: u32,
     pub pending_launch: Option<(u64, String, String, String)>,
+    pub pending_toggle_commands: bool,
 }
 
 impl HistoryViewBotMenuButtonViewControls {
@@ -26,6 +37,7 @@ impl HistoryViewBotMenuButtonViewControls {
             text: "Menu".to_string(),
             is_small: false,
             is_active: false,
+            mode: BotMenuButtonMode::Hidden,
             width_px: 80.0,
             emoji_id: None,
             bot_id: 0,
@@ -33,6 +45,7 @@ impl HistoryViewBotMenuButtonViewControls {
             menu_url: String::new(),
             accent_color: 0x2481cc,
             pending_launch: None,
+            pending_toggle_commands: false,
         }
     }
 
@@ -49,6 +62,9 @@ impl HistoryViewBotMenuButtonViewControls {
 
     pub fn set_active(&mut self, active: bool) {
         self.is_active = active;
+        if !active {
+            self.mode = BotMenuButtonMode::Hidden;
+        }
     }
 
     /// Binds this control to a concrete bot's WebApp menu entry (`[☰ 打开小程序 / Open App]`).
@@ -63,8 +79,31 @@ impl HistoryViewBotMenuButtonViewControls {
         self.bot_username = bot_username.into();
         self.menu_url = menu_url.into();
         self.is_active = !self.menu_url.trim().is_empty();
+        self.mode = if self.is_active {
+            BotMenuButtonMode::WebApp
+        } else {
+            BotMenuButtonMode::Hidden
+        };
+        self.pending_toggle_commands = false;
         let label = text.into();
         self.refresh(if label.trim().is_empty() { "Open App".to_string() } else { label }, false);
+    }
+
+    /// Binds this control to toggle the bot's slash-commands popup (`[☰ Menu / 菜单]`).
+    pub fn set_commands_menu(
+        &mut self,
+        bot_id: u64,
+        bot_username: impl Into<String>,
+        text: impl Into<String>,
+    ) {
+        self.bot_id = bot_id;
+        self.bot_username = bot_username.into();
+        self.menu_url.clear();
+        self.is_active = true;
+        self.mode = BotMenuButtonMode::Commands;
+        self.pending_launch = None;
+        let label = text.into();
+        self.refresh(if label.trim().is_empty() { "Menu".to_string() } else { label }, false);
     }
 
     pub fn clear_bot_menu(&mut self) {
@@ -72,11 +111,17 @@ impl HistoryViewBotMenuButtonViewControls {
         self.bot_username.clear();
         self.menu_url.clear();
         self.is_active = false;
+        self.mode = BotMenuButtonMode::Hidden;
         self.pending_launch = None;
+        self.pending_toggle_commands = false;
     }
 
     pub fn take_launch(&mut self) -> Option<(u64, String, String, String)> {
         self.pending_launch.take()
+    }
+
+    pub fn take_toggle_commands(&mut self) -> bool {
+        std::mem::take(&mut self.pending_toggle_commands)
     }
 }
 
@@ -98,6 +143,7 @@ impl Render for HistoryViewBotMenuButtonViewControls {
         let buser = self.bot_username.clone();
         let btitle = self.text.clone();
         let burl = self.menu_url.clone();
+        let mode = self.mode;
 
         let mut inner = div()
             .flex()
@@ -135,7 +181,10 @@ impl Render for HistoryViewBotMenuButtonViewControls {
             .hover(move |s| s.bg(soft_hover))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _w, cx| {
                 cx.stop_propagation();
-                if !burl.trim().is_empty() || !buser.trim().is_empty() {
+                if mode == BotMenuButtonMode::Commands {
+                    this.pending_toggle_commands = true;
+                    cx.notify();
+                } else if !burl.trim().is_empty() || !buser.trim().is_empty() {
                     this.pending_launch = Some((bid, buser.clone(), btitle.clone(), burl.clone()));
                     cx.notify();
                 }

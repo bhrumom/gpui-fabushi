@@ -110,10 +110,45 @@ fn is_emoji_only_sticker_query(s: &str) -> bool {
 impl CanonicalComposer {
     pub fn sync_autocomplete(&mut self) {
         let cur = self.ime_machine.cursor_index;
-        let text = self.ime_machine.text();
-        if let Some((trigger, token, _)) = detect_autocomplete_trigger(text, cur) {
+        let text = self.ime_machine.text().to_string();
+        if !self.is_compose_isolated {
+            if let Some((bot, q)) =
+                crate::views::composer::editor_state::parse_inline_bot_query_prefix(&text)
+            {
+                self.bot_ac_visible = false;
+                self.bot_ac_matches.clear();
+                self.bot_ac_pinned_by_button = false;
+                self.hermes_ac_visible = false;
+                self.hermes_ac_matches.clear();
+                self.hermes_ac_pinned_by_button = false;
+                self.dollar_ac_visible = false;
+                self.dollar_ac_matches.clear();
+                self.context_ref_hint_open = false;
+                self.autocomplete.hide();
+                let changed = self
+                    .inline_bot_query_active
+                    .as_ref()
+                    .map_or(true, |(b, prev_q)| !b.eq_ignore_ascii_case(&bot) || prev_q != &q);
+                if changed {
+                    self.inline_bot_query_active = Some((bot.clone(), q.clone()));
+                    self.inline_bot_loading = true;
+                    self.inline_bot_selected = 0;
+                    self.pending_inline_bot_fetch = Some((bot, q, None));
+                }
+                self.sync_bot_menu_compact_state(None);
+                return;
+            }
+        }
+        if self.inline_bot_query_active.is_some() {
+            self.clear_inline_bot_state();
+        }
+        if let Some((trigger, token, _)) = detect_autocomplete_trigger(&text, cur) {
             if trigger == '/' {
                 let q = token.trim_start_matches('/').to_ascii_lowercase();
+                let (cmd_q, bot_q) = q
+                    .split_once('@')
+                    .map(|(c, b)| (c, Some(b)))
+                    .unwrap_or((q.as_str(), None));
                 self.bot_ac_pinned_by_button = false;
                 self.hermes_ac_pinned_by_button = false;
                 if !self.bot_slash_commands.is_empty() {
@@ -121,10 +156,20 @@ impl CanonicalComposer {
                     let mut substr = Vec::new();
                     for cmd in &self.bot_slash_commands {
                         let clean = cmd.command.trim().trim_start_matches('/').to_ascii_lowercase();
-                        if q.is_empty() || clean.starts_with(&q) {
+                        let bot_uname = cmd
+                            .bot_username
+                            .trim()
+                            .trim_start_matches('@')
+                            .to_ascii_lowercase();
+                        if let Some(bq) = bot_q {
+                            if !bq.is_empty() && !bot_uname.starts_with(bq) && !bot_uname.contains(bq) {
+                                continue;
+                            }
+                        }
+                        if cmd_q.is_empty() || clean.starts_with(cmd_q) {
                             prefix.push(cmd.clone());
-                        } else if clean.contains(&q)
-                            || cmd.description.to_ascii_lowercase().contains(&q)
+                        } else if clean.contains(cmd_q)
+                            || cmd.description.to_ascii_lowercase().contains(cmd_q)
                         {
                             substr.push(cmd.clone());
                         }
@@ -328,7 +373,12 @@ impl CanonicalComposer {
         self.ime_machine.on_ime_cancel();
         if let Some(cmd) = self.bot_ac_matches.get(idx).cloned() {
             let clean = cmd.command.trim().trim_start_matches('/');
-            let insert = format!("/{clean} ");
+            let bot_clean = cmd.bot_username.trim().trim_start_matches('@');
+            let insert = if self.append_bot_username_on_slash && !bot_clean.is_empty() {
+                format!("/{clean}@{bot_clean} ")
+            } else {
+                format!("/{clean} ")
+            };
             let cur = self.ime_machine.cursor_index;
             let text = self.ime_machine.text().to_string();
             if matches!(detect_autocomplete_trigger(&text, cur), Some(('/', _, _))) {
@@ -341,6 +391,17 @@ impl CanonicalComposer {
             self.bot_ac_selected = 0;
             self.bot_ac_pinned_by_button = false;
             self.sync_bot_menu_compact_state(None);
+        }
+    }
+
+    pub fn select_inline_bot_result_index(&mut self, idx: usize) {
+        if let (Some((bot, query)), Some(item)) = (
+            self.inline_bot_query_active.clone(),
+            self.inline_bot_results.get(idx).cloned(),
+        ) {
+            let qid = self.inline_bot_query_id.clone();
+            self.pending_inline_bot_choose = Some((bot, qid, query, item));
+            self.clear_inline_bot_state();
         }
     }
 
@@ -360,6 +421,33 @@ impl CanonicalComposer {
     pub fn handle_hermes_autocomplete_nav(&mut self, key: &str, is_shift: bool) -> bool {
         if self.ime_machine.is_composing() && key != "escape" {
             return false;
+        }
+        if self.inline_bot_query_active.is_some() {
+            let len = self.inline_bot_results.len();
+            match key {
+                "up" if len > 0 => {
+                    self.inline_bot_selected = if self.inline_bot_selected == 0 {
+                        len.saturating_sub(1)
+                    } else {
+                        self.inline_bot_selected - 1
+                    };
+                    return true;
+                }
+                "down" if len > 0 => {
+                    self.inline_bot_selected = (self.inline_bot_selected + 1) % len;
+                    return true;
+                }
+                "enter" if !is_shift && len > 0 => {
+                    let idx = self.inline_bot_selected.min(len.saturating_sub(1));
+                    self.select_inline_bot_result_index(idx);
+                    return true;
+                }
+                "escape" => {
+                    self.clear_inline_bot_state();
+                    return true;
+                }
+                _ => {}
+            }
         }
         if self.dollar_ac_visible && !self.dollar_ac_matches.is_empty() {
             let len = self.dollar_ac_matches.len();
@@ -1315,6 +1403,9 @@ impl CanonicalComposer {
         } else {
             None
         };
+        if let Some((ref bot_uname, ref query_str)) = self.inline_bot_query_active {
+            return Some(self.render_inline_bot_results_popup(bot_uname, query_str, cx));
+        }
         if self.dollar_ac_visible && !self.dollar_ac_matches.is_empty() {
             let pal = self.palette;
             let is_apple = pal.is_apple_style();
@@ -1471,7 +1562,13 @@ impl CanonicalComposer {
                     .gap(px(2.0))
                     .children(visible_rows.into_iter().map(|(idx, cmd)| {
                         let is_sel = idx == sel;
-                        let cmd_label = format!("/{}", cmd.command.trim().trim_start_matches('/'));
+                        let clean_cmd = cmd.command.trim().trim_start_matches('/');
+                        let bot_clean = cmd.bot_username.trim().trim_start_matches('@');
+                        let cmd_label = if self.append_bot_username_on_slash && !bot_clean.is_empty() {
+                            format!("/{clean_cmd}@{bot_clean}")
+                        } else {
+                            format!("/{clean_cmd}")
+                        };
                         let avatar_col = if cmd.avatar_color != 0 {
                             cmd.avatar_color
                         } else {

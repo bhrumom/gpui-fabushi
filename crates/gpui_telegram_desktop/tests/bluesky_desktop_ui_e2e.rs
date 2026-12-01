@@ -1,7 +1,7 @@
-//! Bluesky Desktop UI Contract & Probe E2E Suite (`bluesky-desktop-ui-v1`, `BSKY-F21`..`BSKY-F25`).
+//! Bluesky Desktop UI Contract & Probe E2E Suite (`bluesky-desktop-ui-v1`, `BSKY-F21`..`BSKY-F30`).
 //!
 //! ZERO `Application::headless().run(...)` calls — fast, deterministic, X11-free live state & layout execution.
-//! Extended by Milestone M6 via `bluesky_ui_probe::m6_secondary`.
+//! Covers M5 Core (`bluesky_ui_probe::m5_core`) and M6 Secondary Screens (`bluesky_ui_probe::m6_screens`).
 
 mod bluesky_ui_probe;
 
@@ -17,27 +17,51 @@ use gpui_telegram_desktop::views::app_shell::openbot_shell_layout::{
 use gpui_telegram_desktop::views::community::composer_modal::validate_composer_link_url;
 use gpui_telegram_desktop::views::community::shared_widgets::compute_community_hub_layout;
 use gpui_telegram_desktop::views::community::{
-    alf_blues_legacy_audit, bsky_composer_can_act_as_bot, bsky_composer_can_add_image,
-    bsky_composer_grapheme_count, bsky_composer_thread_numbering, bsky_composer_validate_publish,
-    bsky_detect_first_link_url, bsky_image_grid_layout, bsky_interact_blocked_error,
-    bsky_placeholder_label, bsky_post_exceeds_max_lines, bsky_post_menu_items,
-    bsky_pwi_allows_embed_and_copy, bsky_repost_combined_count, bsky_resolve_quote_embed_safe,
-    bsky_slice_richtext_segments, bsky_thread_can_non_author_reply, bsky_thread_nested_indent_px,
-    bsky_thread_show_quotes_count, evaluate_bsky_content_hider, format_bsky_badge_count,
-    format_exact_timestamp, BlueskyBreakpoint, BlueskyFontScale, BlueskyLayoutSpec, BlueskyPalette,
-    BlueskyThemeMode, BlueskyThemeVariant, BskyEmbedView, BskyPostLabel, BskyRecordPlaceholderKind,
-    BskyRecordQuoteEmbed, BskyRichTextSegmentKind, BskyThreadgateConfig, BskyThreadgateMode,
-    CommunityWorkspaceState, ComposerMediaDraft, BSKY_ANCHOR_FONT_PX, BSKY_BLOCKED_USER_TOAST,
-    BSKY_BUTTERFLY_SIZE_PX, BSKY_COMPOSE_CTA_TEXT, BSKY_COMPOSE_MINIMAL_PX,
-    BSKY_COMPOSE_PROMPT_AVI_PX, BSKY_COMPOSER_MAX_ALT_TEXT, BSKY_COMPOSER_MAX_DRAFT_GRAPHEMES,
+    alf_blues_legacy_audit, apply_bsky_mark_all_seen, bsky_can_toggle_adult_content,
+    bsky_composer_can_act_as_bot, bsky_composer_can_add_image, bsky_composer_grapheme_count,
+    bsky_composer_thread_numbering, bsky_composer_validate_publish, bsky_detect_first_link_url,
+    bsky_image_grid_layout, bsky_interact_blocked_error, bsky_placeholder_label,
+    bsky_post_exceeds_max_lines, bsky_post_menu_items, bsky_pwi_allows_embed_and_copy,
+    bsky_repost_combined_count, bsky_resolve_quote_embed_safe, bsky_slice_richtext_segments,
+    bsky_thread_can_non_author_reply, bsky_thread_nested_indent_px, bsky_thread_show_quotes_count,
+    build_bot_studio_identity_summary, build_bsky_bookmark_views, build_chat_with_bot_action,
+    compose_advanced_search_query, compute_bsky_profile_visibility, default_bsky_feeds_directory,
+    default_bsky_starter_packs, evaluate_bsky_content_hider, feeds_directory_has_ai_bot_feeds,
+    format_bsky_badge_count, format_bsky_handle_or_invalid_badge, format_exact_timestamp,
+    group_bsky_notifications, has_post_only_search_filters, ozone_role_can_takedown,
+    remove_bsky_not_found_bookmark, resolve_bsky_profile_kind, resolve_bsky_profile_tabs,
+    resolve_bsky_search_tabs, trigger_bsky_notifications_refresh_pill, try_subscribe_bsky_labeler,
+    validate_bsky_custom_feed_registration, validate_bsky_profile_edit_limits,
+    validate_bsky_report_reason, validate_ozone_label_value, validate_ozone_mod_event_for_role,
+    verify_cjk_ime_preedit_cleared_on_input_switch, verify_cmd_shift_c_toggle_contract,
+    verify_community_shell_bridge_methods, verify_escape_cascade_order,
+    verify_logout_workspace_teardown_contract, BlueskyBreakpoint, BlueskyFontScale,
+    BlueskyLayoutSpec, BlueskyPalette, BlueskyThemeMode, BlueskyThemeVariant,
+    BskyAdvancedSearchFilters, BskyAtprotoAccountState, BskyBookmarkEntryView,
+    BskyCustomFeedRegistrationDraft, BskyEmbedView, BskyGroupedNotificationRow, BskyListPurpose,
+    BskyNotificationGroupKind, BskyOzoneConsoleState, BskyPostLabel, BskyProfileHeaderGeometry,
+    BskyProfileKind, BskyRecordPlaceholderKind, BskyRecordQuoteEmbed, BskyReportCategory,
+    BskyRichTextSegmentKind, BskySavedFeedRow, BskySavedFeedsEditorState,
+    BskyStarterPackWizardState, BskyStarterPackWizardStep, BskyThreadgateConfig,
+    BskyThreadgateMode, BskyUserModerationPrefsState, CommunityWorkspaceAction,
+    CommunityWorkspaceState, ComposerMediaDraft, OzoneModEventKind, OzoneQueueTab, OzoneTeamRole,
+    BSKY_ANCHOR_FONT_PX, BSKY_BLOCKED_USER_TOAST, BSKY_BUTTERFLY_SIZE_PX,
+    BSKY_COMPOSE_CTA_TEXT, BSKY_COMPOSE_MINIMAL_PX, BSKY_COMPOSE_PROMPT_AVI_PX,
+    BSKY_COMPOSER_MAX_ALT_TEXT, BSKY_COMPOSER_MAX_DRAFT_GRAPHEMES,
     BSKY_COMPOSER_MAX_GALLERY_IMAGES, BSKY_COMPOSER_MAX_GRAPHEMES, BSKY_COMPOSER_OVER_300_PIE_HEX,
-    BSKY_DELETED_ANCHOR_TOMBSTONE, BSKY_LEFT_NAV_ITEMS_COUNT, BSKY_LINEAR_AVI_PX,
-    BSKY_LOAD_LATEST_BTN_PX, BSKY_MAX_POST_LINES, BSKY_POST_AVATAR_PX, BSKY_POST_MENU_ITEM_COUNT,
-    BSKY_PROFILE_CARD_AVATAR_PX, BSKY_REPLY_DISABLED_OPACITY, BSKY_RIGHT_NAV_TRENDING_MAX,
-    BSKY_SELF_LABEL_VALUES, BSKY_TAB_ACTIVE_UNDERLINE_PX, BSKY_TAB_BAR_WIDTH_PX,
-    BSKY_THREADGATE_RULE_NAMES, BSKY_THREAD_LINE_PX, BSKY_TREE_AVI_PX, BSKY_TREE_INDENT_PX,
+    BSKY_CONTENT_FILTER_LABELS, BSKY_DELETED_ANCHOR_TOMBSTONE, BSKY_EXPLORE_SECTIONS,
+    BSKY_INVALID_HANDLE_BADGE, BSKY_LABELER_SUB_CAP, BSKY_LEFT_NAV_ITEMS_COUNT,
+    BSKY_LINEAR_AVI_PX, BSKY_LOAD_LATEST_BTN_PX, BSKY_MAX_BIO_G, BSKY_MAX_DISPLAY_NAME_G,
+    BSKY_MAX_POST_LINES, BSKY_MAX_PRONOUNS_G, BSKY_MODERATION_LABELER_CAP, BSKY_NOTIF_TABS,
+    BSKY_POST_AVATAR_PX, BSKY_POST_MENU_ITEM_COUNT, BSKY_PROFILE_CARD_AVATAR_PX,
+    BSKY_REPLY_DISABLED_OPACITY, BSKY_REPORT_CATEGORIES_COUNT, BSKY_REPORT_MAX_REASON_G,
+    BSKY_RIGHT_NAV_TRENDING_MAX, BSKY_SAVED_FEEDS_ROW_HEIGHT_PX, BSKY_SEARCH_TABS,
+    BSKY_SELF_LABEL_VALUES, BSKY_STARTER_PACK_DEFAULT_SIZE, BSKY_STARTER_PACK_MAX_SIZE,
+    BSKY_TAB_ACTIVE_UNDERLINE_PX, BSKY_TAB_BAR_WIDTH_PX, BSKY_THREADGATE_RULE_NAMES,
+    BSKY_THREAD_LINE_PX, BSKY_TREE_AVI_PX, BSKY_TREE_INDENT_PX,
 };
 use gpui_telegram_desktop::views::shell::ActiveWorkspacePanel;
+use gpui_telegram_proto::community_contracts::{ActorKind, CommunityNotificationKind};
 use serde_json::Value;
 
 #[test]
@@ -60,6 +84,11 @@ fn emit_bluesky_ui_probe_json() {
         "post_card",
         "post_thread",
         "composer",
+        "profile",
+        "search_notifications",
+        "feeds_lists_packs_bookmarks",
+        "moderation_ozone",
+        "settings_bot_studio_compat",
         "scenarios",
     ] {
         assert!(
@@ -371,4 +400,393 @@ fn bsky_f25_composer_graphemes_facets_gates_and_bot_tools() {
     owned.insert("bot_owned".to_string());
     assert!(bsky_composer_can_act_as_bot("bot_owned", &owned));
     assert!(!bsky_composer_can_act_as_bot("bot_foreign", &owned));
+}
+
+#[test]
+fn bsky_f26_profile_standard_labeler_and_ai_bot_tabs() {
+    let geom = BskyProfileHeaderGeometry::desktop_default();
+    assert_eq!(geom.banner_height_px, 150.0);
+    assert_eq!(geom.avatar_px, 90.0);
+    assert_eq!(geom.avatar_frame_px, 94.0);
+    assert_eq!(geom.avatar_top_px, 104.0);
+    assert_eq!(geom.avatar_left_px, 10.0);
+    assert_eq!(geom.labeler_avatar_radius_px, 12.0);
+    assert_eq!(geom.live_ring_hex, "#E91646");
+
+    let human = bluesky_ui_probe::m6_screens::make_m6_actor(
+        "u:1001",
+        "alice.bsky.social",
+        "Alice",
+        ActorKind::Human,
+        Some(1001),
+    );
+    let labeler = bluesky_ui_probe::m6_screens::make_m6_actor(
+        "did:web:ozone.ombhrum.com",
+        "ozone.ombhrum.com",
+        "Ozone Mod",
+        ActorKind::Human,
+        None,
+    );
+    let bot = bluesky_ui_probe::m6_screens::make_m6_actor(
+        "b:42001",
+        "ferris-bot.bsky.social",
+        "Ferris AI Bot",
+        ActorKind::Bot,
+        Some(42001),
+    );
+
+    assert_eq!(resolve_bsky_profile_kind(&human, false), BskyProfileKind::Standard);
+    assert_eq!(resolve_bsky_profile_kind(&labeler, true), BskyProfileKind::Labeler);
+    assert_eq!(resolve_bsky_profile_kind(&bot, false), BskyProfileKind::AiBot);
+
+    let std_tabs = resolve_bsky_profile_tabs(BskyProfileKind::Standard);
+    for tab in ["Posts", "Replies", "Media", "Videos", "Likes", "Feeds", "Starter Packs", "Lists"] {
+        assert!(std_tabs.contains(&tab), "missing standard profile tab `{tab}`");
+    }
+    let lbl_tabs = resolve_bsky_profile_tabs(BskyProfileKind::Labeler);
+    assert_eq!(lbl_tabs[0], "Labels");
+    assert!(lbl_tabs.contains(&"Lists"));
+    let bot_tabs = resolve_bsky_profile_tabs(BskyProfileKind::AiBot);
+    assert!(bot_tabs.contains(&"Bot Capabilities & Creations"));
+
+    assert_eq!(
+        build_chat_with_bot_action(&bot),
+        Some(CommunityWorkspaceAction::OpenDmWithActor { linked_user_id: 42001 })
+    );
+
+    // 20-labeler cap + 21st CantSubscribePrompt error
+    let mut subs = Vec::new();
+    for idx in 1..=BSKY_LABELER_SUB_CAP {
+        assert!(try_subscribe_bsky_labeler(&mut subs, &format!("did:plc:lbl{idx:018}")).is_ok());
+    }
+    assert_eq!(subs.len(), 20);
+    let err_21 = try_subscribe_bsky_labeler(&mut subs, "did:plc:lbl000000000000000021")
+        .expect_err("21st labeler must be rejected");
+    assert!(err_21.contains("Can't subscribe"));
+
+    // Exact invalid handle badge (U+26A0, no FE0F, no space)
+    assert_eq!(BSKY_INVALID_HANDLE_BADGE, "\u{26A0}Invalid Handle");
+    assert_eq!(format_bsky_handle_or_invalid_badge("handle.invalid"), "\u{26A0}Invalid Handle");
+    assert_eq!(format_bsky_handle_or_invalid_badge("alice.bsky.social"), "@alice.bsky.social");
+
+    // Blocked profile hides bio & tabs
+    let vis_blocked = compute_bsky_profile_visibility(true);
+    assert!(!vis_blocked.show_bio && !vis_blocked.show_tabs && vis_blocked.show_unblock_prompt);
+    let vis_normal = compute_bsky_profile_visibility(false);
+    assert!(vis_normal.show_bio && vis_normal.show_tabs && !vis_normal.show_unblock_prompt);
+
+    // UAX #29 grapheme boundaries: 64 / 256 / 20
+    assert_eq!((BSKY_MAX_DISPLAY_NAME_G, BSKY_MAX_BIO_G, BSKY_MAX_PRONOUNS_G), (64, 256, 20));
+    assert!(validate_bsky_profile_edit_limits(&"a".repeat(64), &"b".repeat(256), &"p".repeat(20)).is_ok());
+    assert!(validate_bsky_profile_edit_limits(&"a".repeat(65), "bio", "they/them").is_err());
+    assert!(validate_bsky_profile_edit_limits("Alice", &"b".repeat(257), "they/them").is_err());
+    assert!(validate_bsky_profile_edit_limits("Alice", "bio", &"p".repeat(21)).is_err());
+}
+
+#[test]
+fn bsky_f27_search_advanced_collapse_and_grouped_notifications() {
+    assert_eq!(
+        BSKY_EXPLORE_SECTIONS,
+        ["trends", "videos", "suggested_accounts", "starter_packs", "featured_ai_bots"]
+    );
+    assert_eq!(
+        BSKY_SEARCH_TABS,
+        ["Top", "Latest", "People", "AI Bots", "Feeds", "Starter Packs"]
+    );
+
+    let default_f = BskyAdvancedSearchFilters::default();
+    assert!(!has_post_only_search_filters(&default_f));
+    assert_eq!(resolve_bsky_search_tabs(&default_f), BSKY_SEARCH_TABS.to_vec());
+
+    // Post-only filter collapses strictly to ["Top", "Latest"]
+    let post_only = BskyAdvancedSearchFilters {
+        from_handle: "alice.bsky.social".to_string(),
+        has_media: true,
+        ..Default::default()
+    };
+    assert!(has_post_only_search_filters(&post_only));
+    assert_eq!(resolve_bsky_search_tabs(&post_only), vec!["Top", "Latest"]);
+    let composed = compose_advanced_search_query("rust", &post_only);
+    assert!(composed.contains("from:@alice.bsky.social") && composed.contains("has:media"));
+
+    // lang: alone preserves all 6 tabs
+    let lang_only = BskyAdvancedSearchFilters {
+        lang: "en".to_string(),
+        ..Default::default()
+    };
+    assert!(!has_post_only_search_filters(&lang_only));
+    assert_eq!(resolve_bsky_search_tabs(&lang_only), BSKY_SEARCH_TABS.to_vec());
+
+    // Grouped Likes, Reposts, Follows vs Individual Reply
+    let notifs = vec![
+        bluesky_ui_probe::m6_screens::make_m6_notif("n1", "u:2", "bob.bsky.social", "Bob", ActorKind::Human, CommunityNotificationKind::Like, Some("p1"), 1001),
+        bluesky_ui_probe::m6_screens::make_m6_notif("n2", "u:3", "carol.bsky.social", "Carol", ActorKind::Human, CommunityNotificationKind::Like, Some("p1"), 1002),
+        bluesky_ui_probe::m6_screens::make_m6_notif("n3", "u:2", "bob.bsky.social", "Bob", ActorKind::Human, CommunityNotificationKind::Repost, Some("p1"), 1003),
+        bluesky_ui_probe::m6_screens::make_m6_notif("n4", "b:9", "ferris.bsky.social", "Ferris", ActorKind::Bot, CommunityNotificationKind::Repost, Some("p1"), 1004),
+        bluesky_ui_probe::m6_screens::make_m6_notif("n5", "u:4", "dave.bsky.social", "Dave", ActorKind::Human, CommunityNotificationKind::Follow, None, 1005),
+        bluesky_ui_probe::m6_screens::make_m6_notif("n6", "u:5", "eve.bsky.social", "Eve", ActorKind::Human, CommunityNotificationKind::Follow, None, 1006),
+        bluesky_ui_probe::m6_screens::make_m6_notif("n7", "b:9", "ferris.bsky.social", "Ferris", ActorKind::Bot, CommunityNotificationKind::Reply, Some("p1"), 1007),
+    ];
+    let grouped = group_bsky_notifications(&notifs);
+    assert_eq!(grouped.len(), 4);
+    assert!(grouped.iter().any(|r| matches!(r, BskyGroupedNotificationRow::Grouped { kind: BskyNotificationGroupKind::Like, count: 2, .. })));
+    assert!(grouped.iter().any(|r| matches!(r, BskyGroupedNotificationRow::Grouped { kind: BskyNotificationGroupKind::Repost, count: 2, .. })));
+    assert!(grouped.iter().any(|r| matches!(r, BskyGroupedNotificationRow::Grouped { kind: BskyNotificationGroupKind::Follow, count: 2, .. })));
+    assert!(grouped.iter().any(|r| matches!(r, BskyGroupedNotificationRow::Individual(n) if n.kind == CommunityNotificationKind::Reply)));
+
+    // RefreshPill reload + markAllSeen clearing badge to integer 0
+    let mut st = CommunityWorkspaceState::default();
+    st.bsky_notif_refresh_pill_visible = true;
+    assert!(trigger_bsky_notifications_refresh_pill(&mut st));
+    assert!(!st.bsky_notif_refresh_pill_visible);
+    assert_eq!(st.bsky_notif_reload_count, 1);
+
+    st.notifications = notifs;
+    st.unread_notifications = 7;
+    let (badge, action) = apply_bsky_mark_all_seen(&mut st);
+    assert_eq!(badge, 0);
+    assert_eq!(action, CommunityWorkspaceAction::UnreadCountChanged(0));
+    assert_eq!(st.unread_notifications, 0);
+    assert!(BSKY_NOTIF_TABS.len() >= 2);
+}
+
+#[test]
+fn bsky_f28_feeds_saved_lists_starter_packs_and_bookmarks() {
+    let dir = default_bsky_feeds_directory();
+    assert!(feeds_directory_has_ai_bot_feeds(&dir));
+    assert!(!default_bsky_starter_packs().is_empty());
+
+    let valid_draft = BskyCustomFeedRegistrationDraft {
+        service_did: "did:web:feeds.ombhrum.com".to_string(),
+        rkey: "bot-showcase".to_string(),
+        display_name: "Bot Showcase".to_string(),
+        description: "AI Bots feed".to_string(),
+        accepts_interactions: true,
+    };
+    assert_eq!(
+        validate_bsky_custom_feed_registration(&valid_draft).unwrap(),
+        "at://did:web:feeds.ombhrum.com/app.bsky.feed.generator/bot-showcase"
+    );
+    assert!(validate_bsky_custom_feed_registration(&BskyCustomFeedRegistrationDraft {
+        service_did: "bad-did".to_string(),
+        ..valid_draft.clone()
+    })
+    .is_err());
+    assert!(validate_bsky_custom_feed_registration(&BskyCustomFeedRegistrationDraft {
+        display_name: String::new(),
+        ..valid_draft
+    })
+    .is_err());
+
+    // SavedFeeds 68px row height, reorder dirty-save, and InvalidFeedsNotice save lock
+    assert_eq!(BSKY_SAVED_FEEDS_ROW_HEIGHT_PX, 68.0);
+    let mut editor = BskySavedFeedsEditorState::default_seeded();
+    assert!(!editor.is_dirty && !editor.can_save());
+    assert!(editor.move_down(0));
+    assert!(editor.is_dirty && editor.can_save());
+    editor.mark_saved();
+    assert!(!editor.is_dirty && !editor.can_save());
+
+    editor.rows.push(BskySavedFeedRow {
+        id: "invalid".to_string(),
+        uri: "at://did:plc:gone/app.bsky.feed.generator/deleted".to_string(),
+        display_name: "Deleted Feed".to_string(),
+        pinned: true,
+        is_valid: false,
+    });
+    editor.is_dirty = true;
+    assert!(editor.has_invalid_feeds_notice());
+    assert!(!editor.can_save());
+
+    // List purposes
+    let purposes = BskyListPurpose::all_lexicon_ids();
+    assert!(purposes.iter().any(|p| p.ends_with("#curatelist")));
+    assert!(purposes.iter().any(|p| p.ends_with("#modlist")));
+    assert!(purposes.iter().any(|p| p.ends_with("#referencelist")));
+
+    // 3-step Starter Pack Wizard (150 default, 500 max, <=3 feeds)
+    assert_eq!(BskyStarterPackWizardStep::ALL.len(), 3);
+    assert_eq!(BSKY_STARTER_PACK_DEFAULT_SIZE, 150);
+    assert_eq!(BSKY_STARTER_PACK_MAX_SIZE, 500);
+    let mut wiz = BskyStarterPackWizardState::default();
+    assert_eq!(wiz.target_size, 150);
+    assert!(wiz.set_target_size(500).is_ok());
+    assert!(wiz.set_target_size(501).is_err());
+    wiz.name = "Rust Citizens".to_string();
+    assert!(wiz.next_step().is_ok());
+    wiz.selected_member_dids.push("did:web:bots.ombhrum.com".to_string());
+    assert!(wiz.next_step().is_ok());
+    assert!(wiz.add_feed("at://did:web:a/app.bsky.feed.generator/1".to_string()).is_ok());
+    assert!(wiz.add_feed("at://did:web:a/app.bsky.feed.generator/2".to_string()).is_ok());
+    assert!(wiz.add_feed("at://did:web:a/app.bsky.feed.generator/3".to_string()).is_ok());
+    assert!(wiz.add_feed("at://did:web:a/app.bsky.feed.generator/4".to_string()).is_err());
+    assert!(wiz.validate_complete().is_ok());
+
+    // BookmarkNotFound graceful delete without panic
+    let mut st = CommunityWorkspaceState::default();
+    let tomb_uri = "at://did:plc:alice/app.bsky.feed.post/gone".to_string();
+    st.bsky_bookmark_tombstones.push((tomb_uri.clone(), "gone".to_string(), 1000));
+    let deleted_item = bluesky_ui_probe::m6_screens::make_m6_deleted_feed_item("gone2");
+    let views = build_bsky_bookmark_views(&[deleted_item], &st.bsky_bookmark_tombstones);
+    assert_eq!(views.len(), 2);
+    assert!(views.iter().all(|v| matches!(v, BskyBookmarkEntryView::NotFound { .. })));
+    assert!(remove_bsky_not_found_bookmark(&mut st, &tomb_uri));
+    assert!(!remove_bsky_not_found_bookmark(&mut st, &tomb_uri));
+}
+
+#[test]
+fn bsky_f29_moderation_report_dialog_and_ozone_console() {
+    assert_eq!(BSKY_MODERATION_LABELER_CAP, 20);
+    assert_eq!(
+        BSKY_CONTENT_FILTER_LABELS,
+        ["porn", "sexual", "graphic-media", "nudity"]
+    );
+    assert_eq!(BSKY_REPORT_CATEGORIES_COUNT, 8);
+    assert_eq!(BSKY_REPORT_MAX_REASON_G, 2000);
+
+    // User Moderation Settings: 20-cap labelers, <18 adult toggle lock, Muted Words CRUD
+    let mut prefs = BskyUserModerationPrefsState::default();
+    let initial = prefs.subscribed_labelers.len();
+    for idx in initial..BSKY_MODERATION_LABELER_CAP {
+        assert!(prefs
+            .subscribe_labeler(format!("did:plc:modlbl{idx:017}"))
+            .is_ok());
+    }
+    assert_eq!(prefs.subscribed_labelers.len(), 20);
+    assert!(prefs
+        .subscribe_labeler("did:plc:modlbloverflow00001".to_string())
+        .is_err());
+
+    assert!(!bsky_can_toggle_adult_content(Some(16)));
+    assert!(bsky_can_toggle_adult_content(Some(18)));
+    prefs.set_user_age_years(Some(16));
+    assert!(!prefs.set_adult_content_enabled(true));
+    assert!(!prefs.adult_content_enabled);
+
+    let mw_id = prefs
+        .add_muted_word("spoiler", false, "7 days", true)
+        .expect("create muted word");
+    assert!(prefs.update_muted_word(&mw_id, "spoiler-v2", true, "Forever", false));
+    assert_eq!(prefs.muted_words[0].value, "spoiler-v2");
+    assert!(prefs.remove_muted_word(&mw_id));
+    assert!(prefs.muted_words.is_empty());
+
+    // 8-category ReportDialog incl. "Fake account or bot" & 2000-grapheme cap
+    assert_eq!(BskyReportCategory::ALL.len(), 8);
+    assert!(BskyReportCategory::includes_fake_bot());
+    assert_eq!(BskyReportCategory::FakeAccountOrBot.title(), "Fake account or bot");
+    assert!(validate_bsky_report_reason(&"x".repeat(2000)).is_ok());
+    assert!(validate_bsky_report_reason(&"x".repeat(2001)).is_err());
+
+    // Ozone Console: exact 5 queue tabs, 7 mod events, AI-Bot audit trail, RBAC triage guard, label syntax
+    let tabs: Vec<&str> = OzoneQueueTab::ALL.iter().map(|t| t.label()).collect();
+    assert_eq!(tabs, vec!["Open", "Escalated", "Queued", "Assigned", "Closed"]);
+    let events: Vec<&str> = OzoneModEventKind::ALL.iter().map(|e| e.slug()).collect();
+    assert_eq!(
+        events,
+        vec![
+            "label",
+            "negate",
+            "takedown",
+            "reverse_takedown",
+            "escalate",
+            "acknowledge",
+            "comment"
+        ]
+    );
+    assert!(validate_ozone_label_value("creation-approved").is_ok());
+    assert!(validate_ozone_label_value("Bad Label!").is_err());
+    assert!(validate_ozone_label_value(&"a".repeat(129)).is_err());
+
+    assert!(!ozone_role_can_takedown(OzoneTeamRole::Triage));
+    assert!(!ozone_role_can_takedown(OzoneTeamRole::Verifier));
+    assert!(ozone_role_can_takedown(OzoneTeamRole::Moderator));
+    assert!(ozone_role_can_takedown(OzoneTeamRole::Admin));
+    assert!(validate_ozone_mod_event_for_role(
+        OzoneTeamRole::Triage,
+        OzoneModEventKind::Takedown,
+        None
+    )
+    .is_err());
+
+    let mut ozone = BskyOzoneConsoleState::default();
+    assert!(ozone.has_ai_bot_audit_trail());
+    let subj = ozone.subjects[0].subject_uri.clone();
+    assert!(ozone
+        .emit_event(
+            OzoneTeamRole::Triage,
+            subj.clone(),
+            OzoneModEventKind::Takedown,
+            None,
+            "blocked".to_string()
+        )
+        .is_err());
+    assert!(ozone
+        .emit_event(
+            OzoneTeamRole::Moderator,
+            subj,
+            OzoneModEventKind::Label,
+            Some("spam".to_string()),
+            "confirmed".to_string()
+        )
+        .is_ok());
+}
+
+#[test]
+fn bsky_f30_atproto_settings_bot_studio_ime_escape_and_shell_bridge() {
+    let mut acct = BskyAtprotoAccountState::default();
+    assert!(acct.displays_did_handle_pds_relay());
+
+    // .car export trigger
+    let summary = acct.trigger_car_export().expect("trigger CAR export");
+    assert!(summary.contains("com.atproto.sync.getRepo"));
+    assert_eq!(acct.car_export_count, 1);
+
+    // App Password create + revoke
+    let pw = acct
+        .create_app_password("desktop-e2e", false)
+        .expect("create app password");
+    assert_eq!(pw.name, "desktop-e2e");
+    assert!(!pw.privileged);
+    assert_eq!(pw.secret_once.as_deref().map(str::len), Some(19));
+    assert!(acct.revoke_app_password("desktop-e2e"));
+    assert!(acct.app_passwords.is_empty());
+
+    // Official {val: "bot"} Automation Label toggle
+    let on = acct.toggle_automation_bot_label();
+    assert!(acct.automation_label_bot_enabled);
+    assert_eq!(on["values"][0]["val"], "bot");
+    let off = acct.toggle_automation_bot_label();
+    assert!(!acct.automation_label_bot_enabled);
+    assert_eq!(off["values"].as_array().map(Vec::len), Some(0));
+
+    // AI Bot Studio DID + Multikey + declaration lexicon + autonomy
+    let bot = bluesky_ui_probe::m6_screens::make_m6_actor(
+        "b:42001",
+        "ferris-bot.bsky.social",
+        "Ferris AI Bot",
+        ActorKind::Bot,
+        Some(42001),
+    );
+    let bot_id = build_bot_studio_identity_summary(&bot);
+    assert!(bot_id.did.starts_with("did:"));
+    assert!(!bot_id.signing_key_multikey.is_empty());
+    assert_eq!(bot_id.declaration_lexicon, "app.fabushi.bot.declaration");
+    assert_eq!(bot_id.autonomy_mode, bot.bot_autonomy_mode);
+
+    // 27 shell bridge methods, Cmd+Shift+C, 5-level Escape cascade, CJK IME, Logout teardown
+    assert_eq!(verify_community_shell_bridge_methods(), 27);
+    assert!(verify_cmd_shift_c_toggle_contract());
+    assert_eq!(
+        verify_escape_cascade_order(),
+        vec!["Popover", "Modal", "InputBlur", "RouteBack", "Chats"]
+    );
+    assert!(verify_cjk_ime_preedit_cleared_on_input_switch());
+    assert!(verify_logout_workspace_teardown_contract());
+
+    // Zero OpenBot legacy blue regressions & live filesystem zero #![allow(dead_code|unused)]
+    let td_dark = TdesktopThemePalette::build_openbot(TdesktopThemeMode::Night, 0x007CF7, 14, 18);
+    let hub = compute_community_hub_layout(&td_dark, 1440.0);
+    assert_eq!(hub.legacy_blue_pill_count, 0);
+    assert_eq!(bluesky_ui_probe::m6_screens::scan_desktop_allow_dead_code_count(), 0);
 }

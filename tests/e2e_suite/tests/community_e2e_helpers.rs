@@ -649,6 +649,16 @@ impl TestTelegramClient {
         Ok(human)
     }
 
+    /// Explicitly seeds the local offline SQLite fixture (`c/rust`, `seed_post_*`, `b:910001`)
+    /// for legacy E2E tests after production zero-fake-seed enforcement.
+    pub fn seed_starter_fixture(&self) {
+        let _ = self
+            .community()
+            .local_runtime()
+            .store()
+            .seed_if_empty(now_ms());
+    }
+
     pub async fn shutdown(mut self) {
         if let Some(c) = self.client.take() {
             c.disconnect_ws();
@@ -667,6 +677,49 @@ impl TestTelegramClient {
                 .expect("blocking drop of TelegramClient");
         }
         self.temp_dir.take()
+    }
+}
+
+/// Explicitly seeds the starter community fixture (`c/rust`, `seed_post_*`, `b:910001`) into an
+/// `EphemeralTestServer` SQLite DB + Tantivy search index for legacy E2E tests that expect starter
+/// communities/posts, without altering production zero-fake-seed server startup.
+pub fn seed_server_starter_fixture(server: &EphemeralTestServer) {
+    let state = server.state().expect("EphemeralTestServer AppState active");
+    let seeded = state
+        .db
+        .pool()
+        .with_transaction(|tx| gpui_telegram_community::store::seed_if_empty_tx(tx, now_ms()))
+        .expect("seed_server_starter_fixture SQLite transaction");
+    if seeded {
+        let posts_res = state.db.pool().with_reader(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT post_id FROM community_posts
+                     WHERE status = 'published' AND is_removed = 0
+                     ORDER BY created_at_ms DESC LIMIT 5000",
+                )
+                .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?;
+            let ids: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?;
+            let mut posts = Vec::with_capacity(ids.len());
+            for pid in ids {
+                if let Some(p) =
+                    gpui_telegram_community::store::ops::get_post_conn(conn, &pid, None)?
+                {
+                    posts.push(p);
+                }
+            }
+            Ok(posts)
+        });
+        if let Ok(posts) = posts_res {
+            for p in &posts {
+                let _ = state.community_search_indexer.index_post(p);
+            }
+            let _ = state.community_search_indexer.commit();
+        }
     }
 }
 
@@ -938,6 +991,13 @@ pub async fn open_offline_community_host(
         true,
     );
     host._dir = Some(dir);
+    // Production local DBs start empty (zero fake data); explicitly seed UI E2E fixture here.
+    let _ = host
+        .client
+        .community()
+        .local_runtime()
+        .store()
+        .seed_if_empty(now_ms());
     let cw = if mount_community {
         Some(host.open_community_and_wait(app).await)
     } else {

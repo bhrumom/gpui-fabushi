@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use community_e2e_helpers::{
     CommunityAuthMode, CommunityHttpDriver, TestTelegramClient, closed_local_url,
     define_community_gpui_harness, execute_bot_hermes_tool, now_ms, open_offline_community_host,
-    safe_temp_idx_dir, test_auth_response,
+    safe_temp_idx_dir, seed_server_starter_fixture, test_auth_response,
 };
 use e2e_suite::common::{EphemeralTestServer, connect_ws, recv_ws_frame_matching};
 use e2e_suite::gpui_browser_harness::pump_until;
@@ -1504,6 +1504,7 @@ async fn test_cm_t2_f08_03_unprivileged_mod_queue_and_ban_owner_forbidden() {
 #[tokio::test]
 async fn test_cm_t2_f08_04_duplicate_report_self_block_and_mute_idempotency() {
     let server = EphemeralTestServer::start().await.expect("start server");
+    seed_server_starter_fixture(&server);
     let driver = CommunityHttpDriver::new(server.base_url());
     let alice = driver.register_human("alice_t2_f08_04", "Pass1234!").await.unwrap();
     let bob = driver.register_human("bob_t2_f08_04", "Pass1234!").await.unwrap();
@@ -2512,6 +2513,7 @@ async fn test_cm_t2_f14_01_account_switch_same_tempdir_isolates_drafts_bookmarks
     let url = closed_local_url();
     let tc = TestTelegramClient::open(&url).unwrap();
     tc.bind_auth(7411, "alice_f14_01", "tok_alice_f14_01");
+    tc.seed_starter_fixture();
 
     let draft = tc
         .community()
@@ -2568,6 +2570,7 @@ async fn test_cm_t2_f14_02_mid_session_server_disconnect_falls_back_to_local_run
 
     drop(driver);
     server.stop().await;
+    tc.seed_starter_fixture();
 
     let offline_feed = tc.community().get_feed(&FeedRequestDto::default()).await.unwrap();
     assert_eq!(tc.community().runtime_mode(), CommunityRuntimeMode::LocalFallback);
@@ -2851,6 +2854,12 @@ async fn body_t2_f15_04(mut app: AsyncApp) {
         assert_eq!(s.apple_sidebar.read(cx).community_unread_count, 0);
     }).unwrap();
 
+    let _ = host
+        .client
+        .community()
+        .local_runtime()
+        .store()
+        .seed_if_empty(now_ms());
     let cw_bob = host.open_community_and_wait(&mut app).await;
     assert!(cw_bob.read_with(&app, |w, _| w.state.quick_post_body.is_empty()).unwrap(), "Bob must not inherit Alice draft");
 

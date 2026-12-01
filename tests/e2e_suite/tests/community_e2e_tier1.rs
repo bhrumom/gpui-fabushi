@@ -11,6 +11,7 @@ use community_e2e_helpers::{
     CommunityAuthMode, CommunityHttpDriver, Legacy404Server, TestTelegramClient,
     WebhookCaptureServer, closed_local_url, define_community_gpui_harness,
     execute_bot_hermes_tool, now_ms, open_offline_community_host, safe_temp_idx_dir,
+    seed_server_starter_fixture,
 };
 use e2e_suite::common::{EphemeralTestServer, connect_ws, recv_ws_frame_matching};
 use e2e_suite::gpui_browser_harness::pump_until;
@@ -648,6 +649,7 @@ async fn test_cm_t1_f03_05_versioned_markdown_wiki_create_edit_and_revisions() {
 #[tokio::test]
 async fn test_cm_t1_f04_01_publish_micro_article_and_link_posts_with_flair() {
     let server = EphemeralTestServer::start().await.expect("start server");
+    seed_server_starter_fixture(&server);
     let driver = CommunityHttpDriver::new(server.base_url());
     let alice = driver.register_human("alice_f04_01", "Pass1234!").await.unwrap();
     let auth = CommunityAuthMode::Human(alice.token.clone());
@@ -828,6 +830,7 @@ async fn test_cm_t1_f04_03_poll_single_and_multi_select_human_vs_bot_breakdown()
 #[tokio::test]
 async fn test_cm_t1_f04_04_repost_quote_and_crosspost_attribution_and_counters() {
     let server = EphemeralTestServer::start().await.expect("start server");
+    seed_server_starter_fixture(&server);
     let driver = CommunityHttpDriver::new(server.base_url());
     let alice = driver.register_human("alice_f04_04", "Pass1234!").await.unwrap();
     let bob = driver.register_human("bob_f04_04", "Pass1234!").await.unwrap();
@@ -1394,6 +1397,7 @@ fn test_cm_t1_f06_04_greedy_mmr_diversity_caps_and_bot_ratio_exploration() {
 #[tokio::test]
 async fn test_cm_t1_f06_05_signals_adapt_for_you_and_hide_dismissed_items() {
     let server = EphemeralTestServer::start().await.expect("start server");
+    seed_server_starter_fixture(&server);
     let driver = CommunityHttpDriver::new(server.base_url());
     let alice = driver.register_human("alice_f06_05", "Pass1234!").await.unwrap();
     let bob = driver.register_human("bob_f06_05", "Pass1234!").await.unwrap();
@@ -2389,6 +2393,7 @@ async fn test_cm_t1_f11_04_public_community_media_acl_allows_cross_user_read_and
 #[tokio::test]
 async fn test_cm_t1_f11_05_summon_bot_endpoint_persists_genuine_bot_comment() {
     let server = EphemeralTestServer::start().await.expect("start server");
+    seed_server_starter_fixture(&server);
     let driver = CommunityHttpDriver::new(server.base_url());
     let alice = driver.register_human("alice_f11_05", "Pass1234!").await.unwrap();
     let bot = driver.register_community_bot(&alice.token, "summon_f11_bot", "Summon Bot", "reactive").await.unwrap();
@@ -2426,6 +2431,7 @@ async fn test_cm_t1_f11_05_summon_bot_endpoint_persists_genuine_bot_comment() {
 #[tokio::test]
 async fn test_cm_t1_f12_01_bot_api_feed_post_comment_vote_both_route_shapes() {
     let server = EphemeralTestServer::start().await.expect("start server");
+    seed_server_starter_fixture(&server);
     let driver = CommunityHttpDriver::new(server.base_url());
     let alice = driver.register_human("alice_f12_01", "Pass1234!").await.unwrap();
     let b1 = driver.register_community_bot(&alice.token, "b1_f12_01_bot", "B1 Bot", "manual").await.unwrap();
@@ -2566,6 +2572,7 @@ async fn test_cm_t1_f12_04_set_webhook_delivers_live_post_with_secret_token() {
 #[tokio::test]
 async fn test_cm_t1_f12_05_hermes_agent_community_tools_write_persisted_bot_data() {
     let server = EphemeralTestServer::start().await.expect("start server");
+    seed_server_starter_fixture(&server);
     let driver = CommunityHttpDriver::new(server.base_url());
     let alice = driver.register_human("alice_f12_05", "Pass1234!").await.unwrap();
     let bot = driver.register_community_bot(&alice.token, "hermes_f12_bot", "Hermes Bot", "manual").await.unwrap();
@@ -2615,6 +2622,7 @@ async fn test_cm_t1_f12_05_hermes_agent_community_tools_write_persisted_bot_data
 #[tokio::test]
 async fn test_cm_t1_f13_01_post_created_emits_ws_community_event_frame() {
     let server = EphemeralTestServer::start().await.expect("start server");
+    seed_server_starter_fixture(&server);
     let driver = CommunityHttpDriver::new(server.base_url());
     let alice = driver.register_human("alice_f13_01", "Pass1234!").await.unwrap();
     let bob = driver.register_human("bob_f13_01", "Pass1234!").await.unwrap();
@@ -2794,6 +2802,7 @@ async fn test_cm_t1_f13_04_scheduler_closes_expired_poll_and_fans_out_ws() {
 #[tokio::test]
 async fn test_cm_t1_f13_05_scheduler_runs_bounded_autonomous_bot_turn_and_ws() {
     let server = EphemeralTestServer::start().await.expect("start server");
+    seed_server_starter_fixture(&server);
     let driver = CommunityHttpDriver::new(server.base_url());
     let alice = driver.register_human("alice_f13_05", "Pass1234!").await.unwrap();
     let bob = driver.register_human("bob_f13_05", "Pass1234!").await.unwrap();
@@ -2839,6 +2848,7 @@ async fn test_cm_t1_f13_05_scheduler_runs_bounded_autonomous_bot_turn_and_ws() {
 #[tokio::test]
 async fn test_cm_t1_f14_01_client_facade_online_feed_posts_comments_votes_and_act_as() {
     let server = EphemeralTestServer::start().await.expect("start server");
+    seed_server_starter_fixture(&server);
     let driver = CommunityHttpDriver::new(server.base_url());
     let tc = TestTelegramClient::open(&server.base_url()).unwrap();
     let _alice = tc.register_and_bind(&driver, "alice_f14_01", "Pass1234!").await.unwrap();
@@ -2946,6 +2956,7 @@ async fn test_cm_t1_f14_03_client_unreachable_server_falls_back_to_local_sqlite(
     let url = closed_local_url();
     let tc = TestTelegramClient::open(&url).unwrap();
     tc.bind_auth(7403, "offline_alice_03", "tok_offline_03");
+    tc.seed_starter_fixture();
 
     let feed = tc.community().get_feed(&FeedRequestDto::default()).await.unwrap();
     assert_eq!(tc.community().runtime_mode(), CommunityRuntimeMode::LocalFallback);
@@ -2977,6 +2988,7 @@ async fn test_cm_t1_f14_04_client_legacy_404_server_falls_back_to_local_runtime(
 
     let tc = TestTelegramClient::open(&legacy.base_url()).unwrap();
     tc.bind_auth(7404, "legacy_alice_04", "tok_legacy_04");
+    tc.seed_starter_fixture();
 
     let feed = tc.community().get_feed(&FeedRequestDto::default()).await.unwrap();
     assert_eq!(tc.community().runtime_mode(), CommunityRuntimeMode::LocalFallback);
@@ -2996,6 +3008,7 @@ async fn test_cm_t1_f14_05_offline_local_bot_summon_persists_across_reopen() {
     let url = closed_local_url();
     let tc1 = TestTelegramClient::open(&url).unwrap();
     tc1.bind_auth(7405, "reopen_alice_05", "tok_reopen_05");
+    tc1.seed_starter_fixture();
 
     let created = tc1
         .community()

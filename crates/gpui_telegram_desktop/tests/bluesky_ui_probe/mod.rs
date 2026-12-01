@@ -1,17 +1,11 @@
-//! Modular `bluesky-desktop-ui-v1` Desktop UI Probe Builder (`M5` Core + `M6` Extension Hook).
+//! Modular `bluesky-desktop-ui-v1` Desktop UI Probe Builder (`M5` Core + `M6` Secondary Screens).
 //!
 //! ZERO `Application::headless().run(...)` calls! Every field is computed live from
 //! `gpui_telegram_desktop::views::community::*`, `openbot_shell_layout::*`, and `atproto_core::richtext::*`
 //! inside `std::panic::catch_unwind` to count live panics and verify byte-for-byte dual-run replay determinism.
-//!
-//! ## M6 Extension Guide
-//! To plug in `BSKY-F26`..`BSKY-F30` secondary screens in Milestone M6:
-//! 1. Create `tests/bluesky_ui_probe/m6_secondary.rs` exporting
-//!    `pub fn populate_m6_secondary(sections: &mut Map<String, Value>, scenarios: &mut Map<String, Value>, panics: &mut u64)`.
-//! 2. Uncomment `pub mod m6_secondary;` below and invoke `m6_secondary::populate_m6_secondary(&mut root, &mut scenarios, &mut panics);`
-//!    right after `m5_core::populate_m5_core(...)` inside `build_probe_single_pass()`.
 
 pub mod m5_core;
+pub mod m6_screens;
 
 use serde_json::{json, Map, Value};
 
@@ -23,7 +17,7 @@ pub fn build_probe_single_pass() -> Value {
     let mut panics: u64 = 0;
 
     m5_core::populate_m5_core(&mut root, &mut scenarios, &mut panics);
-    // M6 hook: call `m6_secondary::populate_m6_secondary(&mut root, &mut scenarios, &mut panics);` here.
+    m6_screens::populate_m6_sections(&mut root, &mut panics);
 
     let mut envelope = Map::new();
     envelope.insert("schema_version".to_string(), json!(1));

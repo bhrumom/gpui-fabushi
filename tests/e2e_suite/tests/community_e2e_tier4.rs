@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use community_e2e_helpers::{
     CommunityAuthMode, CommunityHttpDriver, HeadlessCommunityHost, Legacy404Server,
     TestTelegramClient, WebhookCaptureServer, define_community_gpui_harness,
-    execute_bot_hermes_tool, now_ms, open_shell_for_community,
+    execute_bot_hermes_tool, now_ms, open_shell_for_community, seed_server_starter_fixture,
 };
 use e2e_suite::browser_e2e_fixtures::LatencyBudget;
 use e2e_suite::common::{EphemeralTestServer, connect_ws, recv_ws_frame_matching};
@@ -734,6 +734,7 @@ async fn body_t4_03(mut app: AsyncApp) {
     let rt = new_t4_tokio_rt();
     let (mut server, mut capture) = rt.block_on(async {
         let srv = EphemeralTestServer::start().await.expect("start live server");
+        seed_server_starter_fixture(&srv);
         let cap = WebhookCaptureServer::start().await.expect("start WebhookCaptureServer");
         (srv, cap)
     });
@@ -956,6 +957,7 @@ fn test_cm_t4_04_rich_content_media_acl_cjk_ime_and_telegram_bridges() {
 async fn body_t4_04(mut app: AsyncApp) {
     let rt = new_t4_tokio_rt();
     let mut server = rt.block_on(EphemeralTestServer::start()).expect("start live server");
+    seed_server_starter_fixture(&server);
     let base_url = server.base_url();
     let driver = CommunityHttpDriver::new(&base_url);
 
@@ -1371,6 +1373,7 @@ async fn test_cm_t4_05_community_governance_automod_bot_mod_wiki_and_audit() {
 #[tokio::test]
 async fn test_cm_t4_06_dual_online_offline_resilience_legacy_404_and_account_isolation() {
     let mut server = EphemeralTestServer::start().await.expect("start live server");
+    seed_server_starter_fixture(&server);
     let driver = CommunityHttpDriver::new(server.base_url());
     let tc1 = TestTelegramClient::open(&server.base_url()).expect("open TestTelegramClient");
     let alice = tc1.register_and_bind(&driver, "alice_t4_06", "Pass1234!").await.unwrap();
@@ -1430,6 +1433,7 @@ async fn test_cm_t4_06_dual_online_offline_resilience_legacy_404_and_account_iso
     tc1.client().disconnect_ws();
     drop(driver);
     server.stop().await;
+    tc1.seed_starter_fixture();
 
     let offline_feed = tc1.community().get_feed(&FeedRequestDto::default()).await.unwrap();
     assert_eq!(tc1.community().runtime_mode(), CommunityRuntimeMode::LocalFallback);
@@ -1514,6 +1518,7 @@ async fn test_cm_t4_06_dual_online_offline_resilience_legacy_404_and_account_iso
     let saved_b = tc2.community().get_feed(&FeedRequestDto { tab: FeedTab::Saved, limit: 20, ..Default::default() }).await.unwrap();
     assert!(saved_b.items.is_empty(), "Alice bookmarks must not leak to Bob");
 
+    tc2.seed_starter_fixture();
     let bob_off = tc2.community().create_post(&CreatePostRequest {
         community_slug: Some("rust".into()), body: "Bob isolated offline post T4-06".into(), ..Default::default()
     }).await.unwrap();
@@ -1535,6 +1540,7 @@ async fn test_cm_t4_06_dual_online_offline_resilience_legacy_404_and_account_iso
 #[tokio::test]
 async fn test_cm_t4_07_realtime_5s_scheduler_scheduled_publish_poll_expiry_bot_turns_restart() {
     let mut server = EphemeralTestServer::start().await.expect("start live server");
+    seed_server_starter_fixture(&server);
     let driver = CommunityHttpDriver::new(server.base_url());
 
     let alice = driver.register_human("alice_t4_07", "Pass1234!").await.unwrap();

@@ -10,7 +10,7 @@ use std::time::Duration;
 use community_e2e_helpers::{
     CommunityAuthMode, CommunityHttpDriver, Legacy404Server, TestTelegramClient,
     WebhookCaptureServer, closed_local_url, define_community_gpui_harness,
-    execute_bot_hermes_tool, now_ms, open_offline_community_host,
+    execute_bot_hermes_tool, now_ms, open_offline_community_host, seed_server_starter_fixture,
 };
 use e2e_suite::common::{EphemeralTestServer, connect_ws, recv_ws_frame_matching};
 use e2e_suite::gpui_browser_harness::pump_until;
@@ -744,6 +744,7 @@ async fn test_cm_t3_09_f06_f02_actor_filter_and_algo_preset_human_vs_bot_composi
 #[tokio::test]
 async fn test_cm_t3_10_f06_f07_trending_velocity_boost_and_recommender_explanation() {
     let server = EphemeralTestServer::start().await.expect("start server");
+    seed_server_starter_fixture(&server);
     let driver = CommunityHttpDriver::new(server.base_url());
     let alice = driver.register_human("alice_t3_10", "Pass1234!").await.unwrap();
     let bob = driver.register_human("bob_t3_10", "Pass1234!").await.unwrap();
@@ -1094,6 +1095,7 @@ async fn test_cm_t3_15_f12_f13_bot_api_write_ws_fanout_and_authenticated_webhook
 #[tokio::test]
 async fn test_cm_t3_16_f12_f10_hermes_agent_tools_sqlite_and_tantivy_search() {
     let server = EphemeralTestServer::start().await.expect("start server");
+    seed_server_starter_fixture(&server);
     let driver = CommunityHttpDriver::new(server.base_url());
     let alice = driver.register_human("alice_t3_16", "Pass1234!").await.unwrap();
     let bot = driver.register_community_bot(&alice.token, "hermes_t3_16_bot", "Hermes T3 16", "manual").await.unwrap();
@@ -1243,6 +1245,7 @@ async fn test_cm_t3_17_f13_f04_scheduler_publishes_scheduled_post_closes_poll_an
 #[tokio::test]
 async fn test_cm_t3_18_f14_f11_client_online_sync_server_stop_offline_fallback_and_reopen() {
     let mut server = EphemeralTestServer::start().await.expect("start server");
+    seed_server_starter_fixture(&server);
     let driver = CommunityHttpDriver::new(server.base_url());
     let tc = TestTelegramClient::open(&server.base_url()).unwrap();
     let alice = tc.register_and_bind(&driver, "alice_t3_18", "Pass1234!").await.unwrap();
@@ -1257,6 +1260,7 @@ async fn test_cm_t3_18_f14_f11_client_online_sync_server_stop_offline_fallback_a
     // Stop server cleanly mid-session
     drop(driver);
     server.stop().await;
+    tc.seed_starter_fixture();
 
     // Automatic offline fallback on same client
     let offline_feed = tc.community().get_feed(&FeedRequestDto::default()).await.unwrap();
@@ -1342,6 +1346,7 @@ async fn test_cm_t3_20_f14_f02_legacy_404_fallback_and_account_switch_isolation(
     let legacy = Legacy404Server::start().await.expect("start Legacy404Server");
     let tc = TestTelegramClient::open(&legacy.base_url()).unwrap();
     tc.bind_auth(93201, "alice_t3_20", "tok_alice_t3_20");
+    tc.seed_starter_fixture();
 
     let feed = tc.community().get_feed(&FeedRequestDto::default()).await.unwrap();
     assert_eq!(tc.community().runtime_mode(), CommunityRuntimeMode::LocalFallback);

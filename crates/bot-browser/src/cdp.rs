@@ -46,6 +46,13 @@ pub trait CdpTransport: Send + Sync {
     fn cef_surface_target(&self) -> Option<(Arc<crate::engine::CefEngineHost>, u64)> {
         None
     }
+
+    /// Returns `true` when this transport is backed by a tab that is still attached to the user's
+    /// desktop browser workspace, currently visible/focused, or recently interacted with by a
+    /// human within `idle_ttl` — preventing background idle reapers from destroying live tabs.
+    fn is_pinned_or_user_active(&self, _idle_ttl: Duration) -> bool {
+        false
+    }
 }
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;

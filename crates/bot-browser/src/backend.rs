@@ -2436,5 +2436,260 @@ mod native_viewport_tests {
             "resizing tab to 360pt MUST emit responsive SetZoom (~0.82)"
         );
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cef_host_respawn_tab_reload_escalation_and_ui_viewport_protection() {
+        use crate::engine::protocol::{ContextKind, CursorKind, EngineMsg, HostMsg, TabSnapshot};
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sock_path = tmp.path().join("mock-cef-respawn.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock unix socket");
+
+        let received_msgs: Arc<Mutex<Vec<HostMsg>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_for_server = Arc::clone(&received_msgs);
+
+        let server_thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            let reader_stream = stream.try_clone().expect("clone stream");
+            let mut reader = BufReader::new(reader_stream);
+            let mut send_engine = |msg: EngineMsg| {
+                let mut line = serde_json::to_string(&msg).expect("serialize EngineMsg");
+                line.push('\n');
+                let _ = stream.write_all(line.as_bytes());
+                let _ = stream.flush();
+            };
+
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    line.clear();
+                    continue;
+                }
+                if let Ok(msg) = serde_json::from_str::<HostMsg>(trimmed) {
+                    recorded_for_server.lock().unwrap().push(msg.clone());
+                    match msg {
+                        HostMsg::Hello { .. } => {
+                            send_engine(EngineMsg::Ready {
+                                chromium_major: 156,
+                                pid: 99998,
+                                downloads: true,
+                                policy: true,
+                                prompts: true,
+                                popups: true,
+                                find: true,
+                                context_menu: true,
+                                partitions: true,
+                                remote_proxy: false,
+                                agent_tools: true,
+                                preview: false,
+                                permission_sync: true,
+                                preview_credit: false,
+                                frame_authority: true,
+                                extensions: false,
+                                cookies: true,
+                                agent_files: true,
+                                passkeys: true,
+                                trace_isolation: true,
+                                menu_extras: true,
+                                tab_lifecycle: true,
+                                tab_hibernation: true,
+                                host_clipboard: true,
+                                x11_clipboard: false,
+                            });
+                        }
+                        HostMsg::OpenTab { tab_id, url, .. } => {
+                            let is_crash_url = url.contains("simulate-crash");
+                            send_engine(EngineMsg::TabUpdate {
+                                tab: TabSnapshot {
+                                    tab_id,
+                                    url,
+                                    title: "Recovered Tab".to_string(),
+                                    loading: false,
+                                    audible: false,
+                                    can_go_back: false,
+                                    can_go_forward: false,
+                                    zoom: 1.0,
+                                    cursor: CursorKind::Default,
+                                    load_error: is_crash_url.then(|| "page_crashed".to_string()),
+                                    favicon: None,
+                                    context: ContextKind::Default,
+                                    preview: None,
+                                    agent_driven: false,
+                                    document: 1,
+                                },
+                            });
+                        }
+                        HostMsg::CloseTab { tab_id } => {
+                            send_engine(EngineMsg::TabClosed { tab_id });
+                        }
+                        HostMsg::CdpCall {
+                            tab_id,
+                            request_id,
+                            ..
+                        } => {
+                            send_engine(EngineMsg::CdpResponse {
+                                tab_id,
+                                request_id,
+                                ok: true,
+                                result: json!({ "result": { "type": "string", "value": "ok" } }),
+                            });
+                        }
+                        HostMsg::Shutdown => break,
+                        _ => {}
+                    }
+                }
+                line.clear();
+            }
+        });
+
+        let host = CefEngineHost::new(tmp.path());
+        host.connect_to_existing_socket(&sock_path)
+            .expect("connect to mock CEF socket");
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !host.status().is_ready() && std::time::Instant::now() < ready_deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(host.status().is_ready(), "mock engine must reach Ready");
+
+        // 1. Report authoritative desktop pane bounds via `resize_from_ui`.
+        let tab_a = host.open_tab("https://mp.weixin.qq.com/article", false, false);
+        host.resize_from_ui(tab_a, 440.0, 820.0, 2.0, false);
+        assert_eq!(host.ui_viewport(), Some(((440.0, 820.0), 2.0)));
+
+        // 2. Subsequent agent/user tab opens directly at `ui_viewport` (440x820 @ 2x), eliminating
+        //    the "opens as 1280x800 floating window -> snaps to adaptive" flash.
+        let tab_b = host.open_tab("https://example.com/desktop", false, true);
+        host.set_tab_ui_attached(tab_b, true);
+        let tab_b_state = host.tab(tab_b).expect("tab_b state");
+        assert_eq!(tab_b_state.viewport_pt, (440.0, 820.0));
+        assert_eq!(tab_b_state.scale, 2.0);
+
+        // 3. `Emulation.setDeviceMetricsOverride(1280, 800)` on a UI-attached desktop tab must NOT
+        //    shrink/letterbox the pane back into a floating window.
+        let transport_b = Arc::new(CefEngineCdpTransport::new(Arc::clone(&host), tab_b));
+        let _ = transport_b
+            .send_command(
+                "Emulation.setDeviceMetricsOverride",
+                json!({ "width": 1280, "height": 800, "deviceScaleFactor": 1.0, "mobile": false }),
+            )
+            .await
+            .expect("device metrics override should succeed as guarded no-op");
+        assert_eq!(
+            host.tab(tab_b).unwrap().viewport_pt,
+            (440.0, 820.0),
+            "UI-attached desktop tab viewport must not be overwritten to 1280x800"
+        );
+
+        // 4. `respawn_tab(tab_a, None)` swaps `tab_a`'s TabSurfaceFrame on the same `tab_id`
+        //    without touching sibling `tab_b`.
+        let surface_a_before = host.tab_surface(tab_a).expect("surface_a before");
+        let surface_b_before = host.tab_surface(tab_b).expect("surface_b before");
+        assert!(host.respawn_tab(tab_a, None));
+        let surface_a_after = host.tab_surface(tab_a).expect("surface_a after");
+        let surface_b_after = host.tab_surface(tab_b).expect("surface_b after");
+        assert!(
+            !Arc::ptr_eq(&surface_a_before, &surface_a_after),
+            "respawn_tab must allocate a fresh TabSurfaceFrame"
+        );
+        assert!(
+            Arc::ptr_eq(&surface_b_before, &surface_b_after),
+            "respawn_tab must not disturb sibling tabs"
+        );
+
+        // 5. `reload` on a crashed tab automatically escalates to `respawn_tab`.
+        assert!(host.respawn_tab(tab_a, Some("https://example.com/simulate-crash")));
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert_eq!(
+            host.tab(tab_a).and_then(|t| t.load_error),
+            Some("page_crashed".to_string())
+        );
+        let surface_a_crashed = host.tab_surface(tab_a).expect("crashed surface");
+        host.reload(tab_a, false);
+        let surface_a_rescued = host.tab_surface(tab_a).expect("rescued surface");
+        assert!(
+            !Arc::ptr_eq(&surface_a_crashed, &surface_a_rescued),
+            "reload on crashed tab must escalate to respawn_tab"
+        );
+
+        // 6. Repeated stalled reload with zero new frames also escalates to `respawn_tab`.
+        assert!(host.respawn_tab(tab_a, Some("https://example.com/healthy")));
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let surface_a_pre_reload = host.tab_surface(tab_a).expect("pre-reload surface");
+        host.reload(tab_a, false); // 1st reload records (Instant::now(), frame_count=0)
+        assert!(
+            Arc::ptr_eq(&surface_a_pre_reload, &host.tab_surface(tab_a).unwrap()),
+            "first normal reload on healthy tab sends native Reload without respawn"
+        );
+        host.reload(tab_a, false); // 2nd reload with zero frames delivered -> escalates to respawn!
+        assert!(
+            !Arc::ptr_eq(&surface_a_pre_reload, &host.tab_surface(tab_a).unwrap()),
+            "repeated reload with zero frames must auto-escalate to respawn_tab"
+        );
+
+        // 7. Unexpectedly closed tab is transparently resurrected by `reload` AND `CefEngineCdpTransport`.
+        host.close_tab(tab_a);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!host.is_tab_alive(tab_a));
+        host.reload(tab_a, false);
+        assert!(
+            host.is_tab_alive(tab_a),
+            "reload on unexpectedly closed tab must resurrect it via respawn_tab"
+        );
+        assert_eq!(host.tab(tab_a).unwrap().url, "https://example.com/healthy");
+
+        host.close_tab(tab_a);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!host.is_tab_alive(tab_a));
+        let transport_a = CefEngineCdpTransport::new(Arc::clone(&host), tab_a);
+        let _ = transport_a
+            .send_command("Runtime.evaluate", json!({ "expression": "'ok'" }))
+            .await
+            .expect("CDP command on closed tab must resurrect and succeed");
+        assert!(
+            host.is_tab_alive(tab_a),
+            "CefEngineCdpTransport must resurrect closed tab transparently"
+        );
+
+        // 8. `cef_tab_recover(..., "restart_tab")` respawns cleanly.
+        let surface_before_recover = host.tab_surface(tab_a).unwrap();
+        let msg = crate::engine::backend_bridge::cef_tab_recover(&host, tab_a, "restart_tab")
+            .await
+            .expect("restart_tab recovery must succeed");
+        assert!(msg.contains("Respawned browser tab"), "got: {msg}");
+        assert!(!Arc::ptr_eq(
+            &surface_before_recover,
+            &host.tab_surface(tab_a).unwrap()
+        ));
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        host.shutdown();
+        let _ = server_thread.join();
+
+        let msgs = received_msgs.lock().unwrap();
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                HostMsg::OpenTab { tab_id, width_pt, height_pt, scale, .. }
+                    if *tab_id == tab_b
+                        && (*width_pt - 440.0).abs() < 0.5
+                        && (*height_pt - 820.0).abs() < 0.5
+                        && (*scale - 2.0).abs() < 0.05
+            )),
+            "tab_b must open directly at ui_viewport (440x820 @ 2x)"
+        );
+        assert!(
+            !msgs.iter().any(|m| matches!(
+                m,
+                HostMsg::Resize { tab_id, width_pt, .. }
+                    if *tab_id == tab_b && (*width_pt - 1280.0).abs() < 1.0
+            )),
+            "Emulation.setDeviceMetricsOverride(1280, 800) must NOT emit a 1280px Resize on UI-attached tab_b"
+        );
+    }
 }
+
 

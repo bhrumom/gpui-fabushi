@@ -100,11 +100,52 @@ pub fn map_point_cef_surface(
     bounds: Bounds<Pixels>,
     device: Option<&Device>,
 ) -> (f32, f32) {
+    map_point_cef_surface_with_frame(point, bounds, device, None, None)
+}
+
+/// Maps a GPUI window-space pointer position inside `bounds` into CEF page CSS coordinates,
+/// accounting for both centered OpenCode device emulation AND transient `ObjectFit::Contain`
+/// letterboxing whenever a frame's pixel aspect ratio differs from `bounds`.
+pub fn map_point_cef_surface_with_frame(
+    point: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    device: Option<&Device>,
+    frame_pixel_size: Option<(u32, u32)>,
+    tab_viewport_pt: Option<(f32, f32)>,
+) -> (f32, f32) {
     let ox = f32::from(bounds.origin.x);
     let oy = f32::from(bounds.origin.y);
     let bw = f32::from(bounds.size.width).max(1.0);
     let bh = f32::from(bounds.size.height).max(1.0);
-    let (x_off, y_off, draw_w, draw_h, css_w, css_h) = compute_surface_draw_rect(bw, bh, device);
+    let (x_off, y_off, draw_w, draw_h, css_w, css_h) = if device.is_some() {
+        compute_surface_draw_rect(bw, bh, device)
+    } else {
+        let (css_w, css_h) = tab_viewport_pt
+            .filter(|(w, h)| w.is_finite() && h.is_finite() && *w >= 1.0 && *h >= 1.0)
+            .unwrap_or((bw, bh));
+        if let Some((fw, fh)) = frame_pixel_size.filter(|(w, h)| *w > 0 && *h > 0) {
+            let frame_aspect = fw as f32 / fh as f32;
+            let bounds_aspect = bw / bh;
+            let aspect_matches =
+                ((frame_aspect - bounds_aspect).abs() / bounds_aspect.max(0.01)) <= 0.06;
+            if !aspect_matches {
+                // Match GPUI's `ObjectFit::Contain` centering so clicks still land on target even
+                // during a 1-frame resize transition.
+                let (draw_w, draw_h) = if frame_aspect > bounds_aspect {
+                    (bw, (bw / frame_aspect).max(1.0))
+                } else {
+                    ((bh * frame_aspect).max(1.0), bh)
+                };
+                let x_off = ((bw - draw_w) * 0.5).max(0.0);
+                let y_off = ((bh - draw_h) * 0.5).max(0.0);
+                (x_off, y_off, draw_w, draw_h, css_w, css_h)
+            } else {
+                (0.0, 0.0, bw, bh, css_w, css_h)
+            }
+        } else {
+            (0.0, 0.0, bw, bh, css_w, css_h)
+        }
+    };
     let local_x = f32::from(point.x) - ox - x_off;
     let local_y = f32::from(point.y) - oy - y_off;
     let nx = if local_x.is_finite() {
@@ -118,6 +159,14 @@ pub fn map_point_cef_surface(
         0.0
     };
     (nx * css_w, ny * css_h)
+}
+
+fn pointer_btn_bit(btn: PointerBtn) -> u8 {
+    match btn {
+        PointerBtn::Primary => 1 << 0,
+        PointerBtn::Middle => 1 << 1,
+        PointerBtn::Secondary => 1 << 2,
+    }
 }
 
 fn gpui_modifiers_to_cef_bits(m: Modifiers) -> u8 {
@@ -210,6 +259,9 @@ pub struct CefEngineSurface {
     rendered_generation: u64,
     viewport_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     last_sent_viewport: (u32, u32, u32),
+    last_scale_factor: f32,
+    last_aspect_repair_at: Option<Instant>,
+    pressed_buttons_mask: u8,
     last_engine_ready: bool,
     interactive_enabled: bool,
     focus_handle: FocusHandle,
@@ -255,6 +307,9 @@ impl CefEngineSurface {
             rendered_generation: 0,
             viewport_bounds: Arc::new(Mutex::new(None)),
             last_sent_viewport: (0, 0, 0),
+            last_scale_factor: 2.0,
+            last_aspect_repair_at: None,
+            pressed_buttons_mask: 0,
             last_engine_ready: initial_ready,
             interactive_enabled: true,
             focus_handle: cx.focus_handle(),
@@ -342,19 +397,38 @@ impl CefEngineSurface {
 
     pub fn set_tab_id(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         if self.tab_id == tab_id {
-            self.sync_latest_frame(cx);
+            if self.sync_latest_frame(cx) {
+                cx.notify();
+            }
             return;
         }
         self.tab_id = tab_id;
         self.surface_frame = self.host.tab_surface(tab_id);
         self.rendered_generation = 0;
         self.last_sent_viewport = (0, 0, 0);
+        self.last_aspect_repair_at = None;
+        self.pressed_buttons_mask = 0;
         if let Some(prev) = self.rendered_frame.take() {
             if Arc::strong_count(&prev) <= 1 {
                 cx.drop_image(prev, None);
             }
         }
         self.frame_pixel_size = None;
+        // Proactively push our known desktop pane size to the newly selected tab BEFORE first
+        // paint so tab opens/switches never flash a wide `1280x800` letterboxed window.
+        if let Some(bounds) = *self.viewport_bounds.lock() {
+            let raw_w = f32::from(bounds.size.width);
+            let raw_h = f32::from(bounds.size.height);
+            if raw_w.is_finite() && raw_h.is_finite() && raw_w >= 120.0 && raw_h >= 120.0 {
+                let w = raw_w.round().max(120.0) as u32;
+                let h = raw_h.round().max(120.0) as u32;
+                let scale = self.last_scale_factor.clamp(1.0, 4.0);
+                let scale_q = (scale * 100.0).round() as u32;
+                self.last_sent_viewport = (w, h, scale_q);
+                self.host
+                    .resize_from_ui(tab_id, w as f32, h as f32, scale, false);
+            }
+        }
         self.sync_latest_frame(cx);
         cx.notify();
     }
@@ -370,8 +444,15 @@ impl CefEngineSurface {
         cx.notify();
     }
 
+    pub fn is_interactive_enabled(&self) -> bool {
+        self.interactive_enabled
+    }
+
     pub fn set_interactive_enabled(&mut self, enabled: bool) {
         self.interactive_enabled = enabled;
+        if !enabled {
+            self.pressed_buttons_mask = 0;
+        }
     }
 
     pub fn set_palette(
@@ -404,8 +485,21 @@ impl CefEngineSurface {
     }
 
     pub fn sync_latest_frame(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.surface_frame.is_none() {
-            self.surface_frame = self.host.tab_surface(self.tab_id);
+        let host_sf = self.host.tab_surface(self.tab_id);
+        match (&self.surface_frame, &host_sf) {
+            (Some(cur), Some(latest)) if Arc::ptr_eq(cur, latest) => {}
+            (_, Some(latest)) => {
+                // Tab surface was newly created or replaced by `respawn_tab` on the exact same
+                // `tab_id`: rebind immediately and reset generation so the first new frame renders.
+                self.surface_frame = Some(Arc::clone(latest));
+                self.rendered_generation = 0;
+                self.last_aspect_repair_at = None;
+            }
+            (Some(_), None) => {
+                self.surface_frame = None;
+                return false;
+            }
+            (None, None) => return false,
         }
         let Some(ref sf) = self.surface_frame else {
             return false;
@@ -456,19 +550,52 @@ impl CefEngineSurface {
             return;
         }
         *self.viewport_bounds.lock() = Some(bounds);
+        let clamped_scale = scale.clamp(1.0, 4.0);
+        self.last_scale_factor = clamped_scale;
         let is_ready = self.host.status().is_ready();
         if is_ready && !self.last_engine_ready {
             self.last_sent_viewport = (0, 0, 0);
+            self.last_aspect_repair_at = None;
         }
         self.last_engine_ready = is_ready;
 
         let w = raw_w.round().max(120.0) as u32;
         let h = raw_h.round().max(120.0) as u32;
-        let scale_q = (scale.clamp(1.0, 4.0) * 100.0).round() as u32;
+        let scale_q = (clamped_scale * 100.0).round() as u32;
         if (w, h, scale_q) != self.last_sent_viewport {
             self.last_sent_viewport = (w, h, scale_q);
+            self.last_aspect_repair_at = None;
             self.host
-                .resize(self.tab_id, w as f32, h as f32, scale.clamp(1.0, 4.0));
+                .resize_from_ui(self.tab_id, w as f32, h as f32, clamped_scale, false);
+        } else if is_ready {
+            // Self-heal if a programmatic resize or dropped post-resize Mach frame left the
+            // rendered image stuck at a mismatched aspect ratio (floating letterboxed window).
+            let tab_snap = self.host.tab(self.tab_id);
+            let is_plain_adaptive = tab_snap.as_ref().is_some_and(|t| t.device.is_none());
+            if is_plain_adaptive {
+                let aspect_drifted =
+                    self.rendered_frame.is_some() && !self.frame_matches_bounds_aspect(bounds);
+                let vp_drifted = tab_snap.as_ref().is_some_and(|t| {
+                    (t.viewport_pt.0 - w as f32).abs() > 2.0
+                        || (t.viewport_pt.1 - h as f32).abs() > 2.0
+                });
+                let missing_frame_kick =
+                    self.rendered_frame.is_none() && tab_snap.as_ref().is_some_and(|t| !t.loading);
+                let min_interval = if aspect_drifted || vp_drifted {
+                    Duration::from_millis(350)
+                } else {
+                    Duration::from_millis(1200)
+                };
+                if (aspect_drifted || vp_drifted || missing_frame_kick)
+                    && self
+                        .last_aspect_repair_at
+                        .is_none_or(|at| at.elapsed() >= min_interval)
+                {
+                    self.last_aspect_repair_at = Some(Instant::now());
+                    self.host
+                        .resize_from_ui(self.tab_id, w as f32, h as f32, clamped_scale, true);
+                }
+            }
         }
     }
 
@@ -1069,12 +1196,15 @@ impl Render for CefEngineSurface {
         let dev_for_wheel = device;
 
         let health_report = self.host.tab_health(self.tab_id);
+        let tab_missing = tab_snap.is_none() && status.is_ready();
+        let tab_viewport_pt = tab_snap.as_ref().map(|t| t.viewport_pt);
         let active_dialog = tab_snap
             .as_ref()
             .and_then(|t| t.prompts.dialog.open())
             .cloned();
         let load_error_text = tab_snap.as_ref().and_then(|t| t.load_error.clone());
-        let show_crash_overlay = load_error_text.is_some()
+        let show_crash_overlay = tab_missing
+            || load_error_text.is_some()
             || matches!(
                 health_report.state,
                 BrowserHealthState::RendererCrashed | BrowserHealthState::EngineHung
@@ -1219,26 +1349,34 @@ impl Render for CefEngineSurface {
             let host_reload = Arc::clone(&self.host);
             let host_restart = Arc::clone(&self.host);
             let tab_id = self.tab_id;
-            let headline = match health_report.state {
-                BrowserHealthState::RendererCrashed => {
-                    if is_zh {
-                        "浏览器页面渲染进程意外中断"
-                    } else {
-                        "Browser page renderer crashed"
-                    }
+            let headline = if tab_missing {
+                if is_zh {
+                    "此标签页连接已断开"
+                } else {
+                    "This browser tab was disconnected"
                 }
-                BrowserHealthState::EngineHung => {
-                    if is_zh {
-                        "内置浏览器引擎无响应"
-                    } else {
-                        "Built-in browser engine unresponsive"
+            } else {
+                match health_report.state {
+                    BrowserHealthState::RendererCrashed => {
+                        if is_zh {
+                            "浏览器页面渲染进程意外中断"
+                        } else {
+                            "Browser page renderer crashed"
+                        }
                     }
-                }
-                _ => {
-                    if is_zh {
-                        "页面加载出现问题"
-                    } else {
-                        "Page failed to load"
+                    BrowserHealthState::EngineHung => {
+                        if is_zh {
+                            "内置浏览器引擎无响应"
+                        } else {
+                            "Built-in browser engine unresponsive"
+                        }
+                    }
+                    _ => {
+                        if is_zh {
+                            "页面加载出现问题"
+                        } else {
+                            "Page failed to load"
+                        }
                     }
                 }
             };
@@ -1310,7 +1448,9 @@ impl Render for CefEngineSurface {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(0xffffff))
                                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    host_reload.reload(tab_id, true);
+                                    if !host_reload.respawn_tab(tab_id, None) {
+                                        host_reload.reload(tab_id, true);
+                                    }
                                     cx.stop_propagation();
                                 })
                                 .child(if is_zh { "重新加载" } else { "Reload" }),
@@ -1367,7 +1507,9 @@ impl Render for CefEngineSurface {
                 .cursor_pointer()
                 .hover(|s| s.bg(ob.bg_control_hover()))
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    host_reload.reload(tab_id, false);
+                    if !host_reload.respawn_tab(tab_id, None) {
+                        host_reload.reload(tab_id, true);
+                    }
                     cx.stop_propagation();
                 })
                 .child(openbot_browser_icon(
@@ -1381,9 +1523,9 @@ impl Render for CefEngineSurface {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(ob.text_primary())
                         .child(if is_zh {
-                            "页面加载缓慢 · 重新加载"
+                            "页面加载缓慢 · 重建刷新"
                         } else {
-                            "Page slow · Reload"
+                            "Page slow · Recreate tab"
                         }),
                 )
                 .into_any_element()
@@ -1407,8 +1549,26 @@ impl Render for CefEngineSurface {
                 let Some(bounds) = *this.viewport_bounds.lock() else {
                     return;
                 };
-                let (x, y) = map_point_cef_surface(ev.position, bounds, dev_for_move.as_ref());
+                let (x, y) = map_point_cef_surface_with_frame(
+                    ev.position,
+                    bounds,
+                    dev_for_move.as_ref(),
+                    this.frame_pixel_size,
+                    tab_viewport_pt,
+                );
                 let mods = gpui_modifiers_to_cef_bits(ev.modifiers);
+                // Self-heal lost mouse-up events (e.g. dragging out of the narrow split pane or
+                // macOS NSOpenPanel stealing focus) so CEF's held_buttons never wedges a tab.
+                if ev.pressed_button.is_none() && this.pressed_buttons_mask != 0 {
+                    let stale = this.pressed_buttons_mask;
+                    this.pressed_buttons_mask = 0;
+                    for btn in [PointerBtn::Primary, PointerBtn::Middle, PointerBtn::Secondary] {
+                        if (stale & pointer_btn_bit(btn)) != 0 {
+                            this.host
+                                .send_mouse_button(this.tab_id, x, y, btn, true, 1, mods);
+                        }
+                    }
+                }
                 this.host.send_mouse_move(this.tab_id, x, y, mods, false);
             }))
             .on_any_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, window, _| {
@@ -1422,8 +1582,20 @@ impl Render for CefEngineSurface {
                 let Some(bounds) = *this.viewport_bounds.lock() else {
                     return;
                 };
-                let (x, y) = map_point_cef_surface(ev.position, bounds, dev_for_down.as_ref());
+                let (x, y) = map_point_cef_surface_with_frame(
+                    ev.position,
+                    bounds,
+                    dev_for_down.as_ref(),
+                    this.frame_pixel_size,
+                    tab_viewport_pt,
+                );
                 let mods = gpui_modifiers_to_cef_bits(ev.modifiers);
+                let bit = pointer_btn_bit(btn);
+                if (this.pressed_buttons_mask & bit) != 0 {
+                    this.host
+                        .send_mouse_button(this.tab_id, x, y, btn, true, 1, mods);
+                }
+                this.pressed_buttons_mask |= bit;
                 this.host.send_mouse_button(
                     this.tab_id,
                     x,
@@ -1439,11 +1611,18 @@ impl Render for CefEngineSurface {
                 cx.listener({
                     let dev = dev_for_up.clone();
                     move |this, ev: &MouseUpEvent, _, _| {
+                        this.pressed_buttons_mask &= !pointer_btn_bit(PointerBtn::Primary);
                         if !this.interactive_enabled {
                             return;
                         }
                         if let Some(bounds) = *this.viewport_bounds.lock() {
-                            let (x, y) = map_point_cef_surface(ev.position, bounds, dev.as_ref());
+                            let (x, y) = map_point_cef_surface_with_frame(
+                                ev.position,
+                                bounds,
+                                dev.as_ref(),
+                                this.frame_pixel_size,
+                                tab_viewport_pt,
+                            );
                             let mods = gpui_modifiers_to_cef_bits(ev.modifiers);
                             this.host.send_mouse_button(
                                 this.tab_id,
@@ -1463,11 +1642,18 @@ impl Render for CefEngineSurface {
                 cx.listener({
                     let dev = dev_for_up.clone();
                     move |this, ev: &MouseUpEvent, _, _| {
+                        this.pressed_buttons_mask &= !pointer_btn_bit(PointerBtn::Secondary);
                         if !this.interactive_enabled {
                             return;
                         }
                         if let Some(bounds) = *this.viewport_bounds.lock() {
-                            let (x, y) = map_point_cef_surface(ev.position, bounds, dev.as_ref());
+                            let (x, y) = map_point_cef_surface_with_frame(
+                                ev.position,
+                                bounds,
+                                dev.as_ref(),
+                                this.frame_pixel_size,
+                                tab_viewport_pt,
+                            );
                             let mods = gpui_modifiers_to_cef_bits(ev.modifiers);
                             this.host.send_mouse_button(
                                 this.tab_id,
@@ -1485,12 +1671,18 @@ impl Render for CefEngineSurface {
             .on_mouse_up(
                 MouseButton::Middle,
                 cx.listener(move |this, ev: &MouseUpEvent, _, _| {
+                    this.pressed_buttons_mask &= !pointer_btn_bit(PointerBtn::Middle);
                     if !this.interactive_enabled {
                         return;
                     }
                     if let Some(bounds) = *this.viewport_bounds.lock() {
-                        let (x, y) =
-                            map_point_cef_surface(ev.position, bounds, dev_for_up.as_ref());
+                        let (x, y) = map_point_cef_surface_with_frame(
+                            ev.position,
+                            bounds,
+                            dev_for_up.as_ref(),
+                            this.frame_pixel_size,
+                            tab_viewport_pt,
+                        );
                         let mods = gpui_modifiers_to_cef_bits(ev.modifiers);
                         this.host.send_mouse_button(
                             this.tab_id,
@@ -1511,7 +1703,13 @@ impl Render for CefEngineSurface {
                 let Some(bounds) = *this.viewport_bounds.lock() else {
                     return;
                 };
-                let (x, y) = map_point_cef_surface(ev.position, bounds, dev_for_wheel.as_ref());
+                let (x, y) = map_point_cef_surface_with_frame(
+                    ev.position,
+                    bounds,
+                    dev_for_wheel.as_ref(),
+                    this.frame_pixel_size,
+                    tab_viewport_pt,
+                );
                 let (dx, dy) = match ev.delta {
                     ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
                     ScrollDelta::Lines(l) => (l.x * 40.0, l.y * 40.0),

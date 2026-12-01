@@ -4664,7 +4664,25 @@ impl BrowserWorkspace {
             if let Some(tid) = self.active_cef_tab_id() {
                 self.is_loading = true;
                 self.last_error = None;
-                self.cef_host.reload(tid, true);
+                let fallback_url = self
+                    .session
+                    .active_tab()
+                    .map(|t| t.url.clone())
+                    .filter(|u| !u.trim().is_empty() && !u.eq_ignore_ascii_case("about:blank"))
+                    .or_else(|| {
+                        (!self.current_url.trim().is_empty()
+                            && !self.current_url.eq_ignore_ascii_case("about:blank"))
+                        .then(|| self.current_url.clone())
+                    });
+                if !self.cef_host.respawn_tab(tid, fallback_url.as_deref()) {
+                    self.cef_host.reload(tid, true);
+                }
+                if let Some(ref surface) = self.cef_surface {
+                    surface.update(cx, |s, scx| {
+                        s.set_tab_id(tid, scx);
+                        s.sync_latest_frame(scx);
+                    });
+                }
                 cx.notify();
                 return;
             }

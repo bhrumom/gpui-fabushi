@@ -389,6 +389,137 @@ impl EngineManager {
         let _ = self.out_tx.send(EngineMsg::TabClosed { tab_id });
     }
 
+    /// Ensures `tab_id` is both unfrozen and awake/visible whenever the user clicks, scrolls,
+    /// types, navigates, or reloads it (prevents `LifecycleMode::Explicit` hidden tabs from
+    /// silently dropping 100% of frames).
+    pub(super) fn ensure_tab_awake_for_interaction(&mut self, tab_id: u64) {
+        self.ensure_tab_unfrozen(tab_id);
+        if self.tabs.contains_key(&tab_id) && self.visible_tabs.insert(tab_id) {
+            self.sync_tab_visibility();
+        }
+    }
+
+    /// Cancels any held context-menu callback and clears stuck pointer button bits on `tab_id`
+    /// (protects against orphaned side-panel menus and lost mouse-up after OS file dialogs).
+    pub(super) fn reset_tab_interaction_state(&mut self, tab_id: u64) {
+        if let Some(t) = self.tabs.get_mut(&tab_id) {
+            t.menu.cancel_all();
+            t.held_buttons = 0;
+        }
+    }
+
+    pub(super) fn handle_resize_tab(&mut self, tab_id: u64, width_pt: f32, height_pt: f32, scale: f32) {
+        let mut changed = false;
+        let mut awake = false;
+        if let Some(t) = self.tabs.get_mut(&tab_id) {
+            t.menu.cancel_all();
+            t.held_buttons = 0;
+            {
+                let mut v = t.view_state.lock().unwrap();
+                let d = (v.width_pt - width_pt).abs() > 0.5
+                    || (v.height_pt - height_pt).abs() > 0.5
+                    || (v.scale - scale).abs() > 0.01;
+                if d {
+                    v.width_pt = width_pt.max(1.0);
+                    v.height_pt = height_pt.max(1.0);
+                    v.scale = scale.max(1.0);
+                }
+                changed = d;
+            }
+            awake = t.render_mode.is_awake();
+            if changed {
+                t.host.notify_move_or_resize_started();
+                t.host.notify_screen_info_changed();
+                t.host.was_resized();
+            } else if awake {
+                // Force a fresh OSR frame even when `view_state` already matched so a host
+                // corrective resize can always recover from a dropped post-resize frame.
+                t.host.was_resized();
+                t.host.invalidate(PaintElementType::default());
+            }
+        }
+        if changed {
+            self.on_tab_resize_extensions(tab_id, width_pt, height_pt);
+            if awake {
+                if let Some(t) = self.tabs.get(&tab_id) {
+                    t.host.invalidate(PaintElementType::default());
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn handle_mouse_button_event(
+        &mut self,
+        tab_id: u64,
+        x: f32,
+        y: f32,
+        button: crate::wire::PointerBtn,
+        up: bool,
+        clicks: u32,
+        mods: u8,
+    ) {
+        use cef::{MouseButtonType, MouseEvent, sys};
+        use crate::handlers::{cef_mods, event_flag};
+        use crate::wire::PointerBtn;
+
+        // The person's press takes the tab back before the click reaches the page, so a
+        // file picker this click opens is theirs (official `policy.ts:121-125`).
+        if !up {
+            self.focused_tab = Some(tab_id);
+            self.ensure_tab_awake_for_interaction(tab_id);
+            self.set_user_reclaimed(tab_id, true);
+        }
+        if let Some(t) = self.tabs.get_mut(&tab_id) {
+            let make_btn = || -> MouseButtonType {
+                match button {
+                    PointerBtn::Secondary => sys::cef_mouse_button_type_t::MBT_RIGHT.into(),
+                    PointerBtn::Middle => sys::cef_mouse_button_type_t::MBT_MIDDLE.into(),
+                    PointerBtn::Primary => sys::cef_mouse_button_type_t::MBT_LEFT.into(),
+                }
+            };
+            let flag: u32 = match button {
+                PointerBtn::Secondary => {
+                    event_flag(sys::cef_event_flags_t::EVENTFLAG_RIGHT_MOUSE_BUTTON)
+                }
+                PointerBtn::Middle => {
+                    event_flag(sys::cef_event_flags_t::EVENTFLAG_MIDDLE_MOUSE_BUTTON)
+                }
+                PointerBtn::Primary => {
+                    event_flag(sys::cef_event_flags_t::EVENTFLAG_LEFT_MOUSE_BUTTON)
+                }
+            };
+            if up {
+                t.held_buttons &= !flag;
+            } else {
+                if button != PointerBtn::Secondary {
+                    t.menu.cancel_all();
+                }
+                // If a previous mouse-up was lost (e.g. macOS NSOpenPanel or out-of-pane drag),
+                // release the stale button state cleanly before pressing again.
+                if (t.held_buttons & flag) != 0 {
+                    t.held_buttons &= !flag;
+                    let release_ev = MouseEvent {
+                        x: x.round() as i32,
+                        y: y.round() as i32,
+                        modifiers: cef_mods(mods) | t.held_buttons,
+                    };
+                    t.host.send_mouse_click_event(Some(&release_ev), make_btn(), 1, 1);
+                }
+                t.held_buttons |= flag;
+                t.host.set_focus(1);
+                t.prompts.popup_credit.store(true, Ordering::Release);
+                t.prompts.menu_suppressed.store(false, Ordering::Release);
+            }
+            let ev = MouseEvent {
+                x: x.round() as i32,
+                y: y.round() as i32,
+                modifiers: cef_mods(mods) | t.held_buttons,
+            };
+            t.host.send_mouse_click_event(Some(&ev), make_btn(), i32::from(up), clicks as i32);
+        }
+    }
+
     pub(super) fn handle_focus_tab(&mut self, tab_id: u64) {
         let was_visible = self
             .tabs
@@ -397,9 +528,15 @@ impl EngineManager {
         self.focused_tab = Some(tab_id);
         if self.lifecycle_mode == LifecycleMode::Legacy {
             self.visible_tabs.clear();
+        }
+        if self.tabs.contains_key(&tab_id) {
             self.visible_tabs.insert(tab_id);
         }
-        for (&id, t) in &self.tabs {
+        for (&id, t) in &mut self.tabs {
+            if id != tab_id {
+                t.menu.cancel_all();
+                t.held_buttons = 0;
+            }
             t.host.set_focus(i32::from(id == tab_id));
         }
         self.sync_tab_visibility();
@@ -437,8 +574,8 @@ impl EngineManager {
             self.focused_tab = Some(tab_id);
             if self.lifecycle_mode == LifecycleMode::Legacy {
                 self.visible_tabs.clear();
-                self.visible_tabs.insert(tab_id);
             }
+            self.visible_tabs.insert(tab_id);
             for (&id, existing) in &self.tabs {
                 if !existing.is_popup {
                     existing.host.set_focus(i32::from(id == tab_id));

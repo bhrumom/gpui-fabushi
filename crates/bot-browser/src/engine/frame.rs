@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -62,6 +62,8 @@ pub struct TabSurfaceFrame {
     generation: AtomicU64,
     frame_count: AtomicU64,
     last_frame_at: Mutex<Option<Instant>>,
+    /// Epoch milliseconds of the most recent direct human interaction on this tab (lock-free).
+    last_user_activity_ms: AtomicI64,
     waker: Mutex<Option<FrameWaker>>,
 }
 
@@ -87,8 +89,25 @@ impl TabSurfaceFrame {
             generation: AtomicU64::new(0),
             frame_count: AtomicU64::new(0),
             last_frame_at: Mutex::new(None),
+            last_user_activity_ms: AtomicI64::new(0),
             waker: Mutex::new(None),
         }
+    }
+
+    /// Lock-free recording of direct human interaction (click/scroll/key/navigation/reload).
+    pub fn touch_user_activity(&self) {
+        self.last_user_activity_ms
+            .store(chrono::Utc::now().timestamp_millis(), Ordering::Release);
+    }
+
+    /// Milliseconds elapsed since the last direct human interaction, or `None` if never interacted.
+    pub fn last_user_activity_age_ms(&self) -> Option<u64> {
+        let ts = self.last_user_activity_ms.load(Ordering::Acquire);
+        if ts <= 0 {
+            return None;
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        Some(now.saturating_sub(ts).max(0) as u64)
     }
 
     pub fn set_waker(&self, waker: FrameWaker) {

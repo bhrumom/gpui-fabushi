@@ -1,5 +1,50 @@
 [
   {
+    "version": "2.1.21",
+    "date": "2026-12-01",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.21",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "从根本上彻底修复内置浏览器单个标签页在操作一段时间后卡死、点击刷新也毫无反应（但其他标签页正常）的多重耦合根因：消除 180 秒后台空闲会话回收器误杀正在浏览或人工接管中的标签页（新增接管期引用计数锁、桌面端 UI 标签页挂载保护与直接人工键鼠活跃时间追踪），并支持断连标签页自动无感复活。",
+            "内置 CEF 156 浏览器侧车引擎升级至 `ENGINE_REVISION = 3`：修复 macOS 下 Mach `IOSurface` 帧发送超时丢帧后永不重绘导致画面冻结的缺陷（超时由 4ms 放宽至 16ms 并增加丢帧自动 `invalidate` 补绘）；修复右键/双指触发未渲染上下文菜单回调永久阻塞单标签页渲染与输入、以及系统文件选择框或拖出面板丢失 `mouse_up` 导致 `held_buttons` 卡死的缺陷；修复 `LifecycleMode::Explicit` 下聚焦/点击/滚动/刷新未唤醒隐藏标签页及 `agent_driven` 标签页拒绝执行 `Reload` 的问题。",
+            "彻底修复打开网页先以独立小窗口（`1280×800`）呈现再切回自适应，以及操作中途页面再次缩回浮窗并伴随点击偏移的问题：将桌面端实测视口（`ui_viewport`）与无头脚本默认视口分离，新标签页、弹窗及重建标签页直接以当前分栏尺寸创建；阻止 `Emulation.setDeviceMetricsOverride` 与程序化 `set_viewport` 覆写桌面活跃标签页尺寸；为渲染帧宽高比漂移或丢帧增加自动修复与 `ObjectFit::Contain` 精确坐标映射。",
+            "彻底修复多标签页间 AI 控制态与输入锁串扰：人工接管（`TakeoverRequested`）与控制模式变更同步解锁原生 CEF 表面交互；新建或切换至普通用户标签页时自动隔离后台 Bot 会话的控制锁与加载态，不再错误禁用其他标签页输入或导致顶部刷新/停止图标与点击行为不同步。"
+          ]
+        },
+        {
+          "type": "added",
+          "items": [
+            "新增单标签页独立进程级重建机制（`CefEngineHost::respawn_tab`）：在不影响其他任何标签页的前提下，在同一 `tab_id` 上以全新渲染进程重建卡死/崩溃/断连标签页，并自动绑定新帧表面；刷新按钮在检测到崩溃、加载停滞或连续无新帧刷新时自动升级为独立重建，同时支持 `Shift+点击刷新` 与页面菜单中的「强制重建刷新」。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed the interlocking root causes behind individual built-in browser tabs freezing after extended use with even Refresh becoming unresponsive (while sibling tabs continued working): stopped the 180s idle session reaper from silently closing open UI tabs or active takeover sessions via ref-counted session pinning, desktop UI tab-attachment tracking, and lock-free human interaction timestamps, with transparent resurrection if a tab unexpectedly closes.",
+            "Upgraded the bundled CEF 156 browser engine to `ENGINE_REVISION = 3`: fixed dropped final macOS Mach `IOSurface` frames leaving tabs visually frozen (raised send timeout from 4ms to 16ms and added automatic `invalidate` repaint retry on dropped frames); fixed orphaned context-menu callbacks blocking single-tab painting/input and stuck `held_buttons` after OS file pickers or out-of-pane drags; fixed `LifecycleMode::Explicit` focus/click/wheel/key/reload failing to wake hidden tabs and `extensions.rs` refusing `Reload` on `agent_driven` tabs.",
+            "Fixed webpages flashing as a small centered floating window (`1280×800`) on open before snapping to adaptive layout, and reverting back to a letterboxed floating window with offset clicks mid-session: separated authoritative desktop `ui_viewport` from headless fallback sizing so new/popup/respawned tabs launch directly at pane dimensions, guarded UI-attached desktop tabs against `Emulation.setDeviceMetricsOverride` and programmatic `set_viewport` overwrites, and added aspect-drift self-healing plus exact `ObjectFit::Contain` pointer mapping.",
+            "Fixed cross-tab automation control-mode lockouts: `TakeoverRequested` and `ControlModeChanged` now sync `CefEngineSurface` interactivity, switching to or opening regular user tabs detaches stale background bot locks, and the side-panel Reload/Stop toolbar icon now tracks real Chromium tab loading state."
+          ]
+        },
+        {
+          "type": "added",
+          "items": [
+            "Added single-tab renderer respawn (`CefEngineHost::respawn_tab`) to cleanly recreate a wedged, crashed, or disconnected tab in a fresh renderer process on the exact same `tab_id` without disturbing sibling tabs; normal Reload now auto-escalates to respawn on crashed or stalled tabs, alongside `Shift+Click Reload` and a new \"Hard reload tab\" action in the page menu."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.20",
     "date": "2026-12-01",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.20",

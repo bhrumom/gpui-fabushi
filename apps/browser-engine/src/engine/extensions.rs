@@ -498,6 +498,7 @@ impl EngineManager {
             null_out.clone(),
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
             #[cfg(windows)]
             None,
             #[cfg(target_os = "linux")]
@@ -957,6 +958,7 @@ impl EngineManager {
             | M::Navigate { .. }
             | M::Back { .. }
             | M::Forward { .. }
+            | M::Reload { .. }
             | M::CloseTab { .. }
             | M::FocusTab { .. }
             | M::SetTabUnthrottled { .. }
@@ -998,7 +1000,6 @@ impl EngineManager {
             | M::SiteCookies { tab_id, request_id }
             | M::ClearSite { tab_id, request_id }
             | M::ClearSiteCache { tab_id, request_id } => (*tab_id, Some(*request_id), false, false),
-            M::Reload { tab_id, .. } => (*tab_id, None, false, false),
             M::Find { tab_id, .. } => (*tab_id, None, true, false),
             M::SetInspect { tab_id, enabled: true }
             | M::HighlightNode { tab_id, backend_node_id: Some(_) } => (*tab_id, None, false, false),

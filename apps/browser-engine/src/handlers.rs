@@ -35,7 +35,7 @@ mod mach_tx {
     const MACH_MSG_PORT_DESCRIPTOR: u8 = 0;
     const MACH_SEND_MSG: i32 = 0x0000_0001;
     const MACH_SEND_TIMEOUT: i32 = 0x0000_0010;
-    const MACH_SEND_TIMEOUT_MS: u32 = 4;
+    const MACH_SEND_TIMEOUT_MS: u32 = 16;
     const TASK_BOOTSTRAP_PORT: i32 = 4;
 
     unsafe extern "C" {
@@ -222,6 +222,7 @@ wrap_render_handler! {
         out_tx: Output,
         frame_seq: Arc<AtomicU64>,
         awake: Arc<AtomicBool>,
+        dropped_frame: Arc<AtomicBool>,
         frames: FrameRing,
         failures: Failures,
     }
@@ -269,17 +270,20 @@ wrap_render_handler! {
             #[cfg(target_os = "macos")]
             {
                 let port = self.mach_port.load(Ordering::Relaxed);
-                unsafe {
-                    let _ = mach_tx::send_surface(
+                let sent = unsafe {
+                    mach_tx::send_surface(
                         port,
                         self.tab_id,
                         id,
                         info.extra.coded_size.width as u32,
                         info.extra.coded_size.height as u32,
                         info.shared_texture_io_surface,
-                    );
-                }
+                    )
+                };
+                self.dropped_frame.store(!sent && port != 0, Ordering::Release);
             }
+            #[cfg(not(target_os = "macos"))]
+            let _ = &self.dropped_frame;
             #[cfg(windows)]
             if let Some(ring) = &self.frames {
                 let handle = windows::Win32::Foundation::HANDLE(info.shared_texture_handle);

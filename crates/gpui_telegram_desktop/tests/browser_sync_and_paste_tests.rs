@@ -532,6 +532,9 @@ fn dispatch_headless_target(target: &str) -> ! {
                         "test_codex_smart_search_browser_fit_and_takeover_preview_e2e" => {
                             body_codex_smart_search_browser_fit_and_takeover_preview_e2e(cx);
                         }
+                        "test_v2121_cef_respawn_rebind_and_tab_interactivity_isolation_e2e" => {
+                            body_v2121_cef_respawn_rebind_and_tab_interactivity_isolation_e2e(cx);
+                        }
                         other => panic!("unknown headless sync/paste test target: {other}"),
                     }
                 }));
@@ -1327,4 +1330,223 @@ fn body_codex_smart_search_browser_fit_and_takeover_preview_e2e(cx: &mut App) {
     }
     let _ = bot_tid;
 }
+
+// ============================================================================
+// 6. v2.1.21 Single-Tab Freeze Root-Cause & Adaptive Viewport Regression Tests
+// ============================================================================
+
+#[test]
+fn test_map_point_cef_surface_with_frame_letterboxed_and_adaptive() {
+    use gpui::{bounds, point, px, size};
+    use gpui_telegram_desktop::views::browser::map_point_cef_surface_with_frame;
+
+    let pane = bounds(point(px(100.0), px(50.0)), size(px(440.0), px(800.0)));
+
+    // 1. Matching adaptive aspect ratio (880x1600 @ 2x inside 440x800 pane) maps 1:1 to CSS pts.
+    let (cx, cy) = map_point_cef_surface_with_frame(
+        point(px(320.0), px(450.0)),
+        pane,
+        None,
+        Some((880, 1600)),
+        Some((440.0, 800.0)),
+    );
+    assert!((cx - 220.0).abs() < 0.5, "expected x=220, got {cx}");
+    assert!((cy - 400.0).abs() < 0.5, "expected y=400, got {cy}");
+
+    // 2. Transient letterboxed 1280x800 frame (aspect 1.6) inside 440x800 pane (aspect 0.55):
+    //    ObjectFit::Contain draws 440x275 centered vertically at y_off = 262.5 (window y = 312.5..587.5).
+    let (top_x, top_y) = map_point_cef_surface_with_frame(
+        point(px(320.0), px(312.5)),
+        pane,
+        None,
+        Some((1280, 800)),
+        Some((1280.0, 800.0)),
+    );
+    assert!((top_x - 640.0).abs() < 1.0, "expected x=640, got {top_x}");
+    assert!(top_y.abs() < 1.0, "top edge of letterboxed frame must map to y=0, got {top_y}");
+
+    let (mid_x, mid_y) = map_point_cef_surface_with_frame(
+        point(px(320.0), px(450.0)),
+        pane,
+        None,
+        Some((1280, 800)),
+        Some((1280.0, 800.0)),
+    );
+    assert!((mid_x - 640.0).abs() < 1.0, "expected x=640, got {mid_x}");
+    assert!((mid_y - 400.0).abs() < 1.0, "center of letterboxed frame must map to y=400, got {mid_y}");
+
+    let (bot_x, bot_y) = map_point_cef_surface_with_frame(
+        point(px(540.0), px(587.5)),
+        pane,
+        None,
+        Some((1280, 800)),
+        Some((1280.0, 800.0)),
+    );
+    assert!((bot_x - 1280.0).abs() < 1.0, "expected x=1280, got {bot_x}");
+    assert!((bot_y - 800.0).abs() < 1.0, "bottom edge of letterboxed frame must map to y=800, got {bot_y}");
+}
+
+#[test]
+fn test_v2121_cef_respawn_rebind_and_tab_interactivity_isolation_e2e() {
+    run_headless_subprocess("test_v2121_cef_respawn_rebind_and_tab_interactivity_isolation_e2e");
+}
+
+fn body_v2121_cef_respawn_rebind_and_tab_interactivity_isolation_e2e(cx: &mut App) {
+    use bot_browser::engine::CefEngineBackend;
+    use bot_browser::BrowserControlMode;
+
+    let mut cfg = ClientConfig::default();
+    cfg.server_url = "http://127.0.0.1:9".to_string();
+    let client = Arc::new(TelegramClient::new(cfg));
+    let _rt = client.runtime().enter();
+
+    let shell: Entity<AppShell> = cx.new(|cx| {
+        let mut s = AppShell::new_with_client(client.clone(), cx);
+        s.is_authenticated = true;
+        s
+    });
+
+    // Open side-panel Browser pane so CefEngineSurface is visible & active.
+    shell.update(cx, |s, scx| {
+        s.open_unified_side_panel_pane(SidePanelPaneKind::Browser, scx);
+    });
+
+    let bot_sid = "bot_browser_chat_42_v2121".to_string();
+    let (shared_host, bot_tid, session) = shell.update(cx, |s, _| {
+        let host = s.ensure_cef_host();
+        let tid = host.open_tab("https://mp.weixin.qq.com/cgi-bin/home", false, true);
+        let backend: Arc<dyn BrowserSessionBackend> =
+            Arc::new(CefEngineBackend::new(Arc::clone(&host), tid));
+        let sess = s
+            .bot_browser
+            .browser_registry
+            .register_active_backend(bot_sid.clone(), backend);
+        (host, tid, sess)
+    });
+
+    // 1. Attach live bot session in AiControlling -> cef_surface must lock input & mark UI-attached.
+    session.control_gate().start_ai("Reading draft");
+    let bw_ent = shell.read(cx).browser_workspace().cloned().unwrap();
+    let backend_for_attach: Arc<dyn BrowserSessionBackend> =
+        Arc::new(CefEngineBackend::new(Arc::clone(&shared_host), bot_tid));
+    bw_ent.update(cx, |bw, wcx| {
+        bw.attach_live_bot_session(
+            bot_sid.clone(),
+            backend_for_attach,
+            session.clone(),
+            Some("https://mp.weixin.qq.com/cgi-bin/home".to_string()),
+            Some("微信公众平台".to_string()),
+            None,
+            Some(BrowserControlMode::AiControlling {
+                active_step: 1,
+                status_text: "Reading draft".to_string(),
+            }),
+            wcx,
+        );
+    });
+    assert!(
+        shared_host.is_tab_ui_attached(bot_tid),
+        "attached bot CEF tab must be marked UI-attached to prevent 180s idle reap"
+    );
+    {
+        let surf = bw_ent.read(cx).cef_surface().unwrap().read(cx);
+        assert!(
+            !surf.is_interactive_enabled(),
+            "AiControlling mode must lock pointer/key input on CefEngineSurface"
+        );
+    }
+
+    // 2. TakeoverRequested via AppShell must immediately unlock CefEngineSurface interactivity.
+    session.control_gate().request_takeover("请扫码登录");
+    shell.update(cx, |s, scx| {
+        s.apply_browser_automation_event(
+            BrowserAutomationEvent::TakeoverRequested {
+                session_id: bot_sid.clone(),
+                reason: "请扫码登录".to_string(),
+                paused_at_step: 2,
+            },
+            scx,
+        );
+    });
+    {
+        let surf = bw_ent.read(cx).cef_surface().unwrap().read(cx);
+        assert!(
+            surf.is_interactive_enabled(),
+            "TakeoverRequested must unlock CefEngineSurface so user can interact immediately"
+        );
+    }
+
+    // 3. Re-entering AiControlling locks bot tab, then opening a regular user tab MUST clear
+    //    stale bot control_mode and unlock CefEngineSurface on the user tab (cross-tab isolation).
+    session.control_gate().start_ai("Publishing");
+    shell.update(cx, |s, scx| {
+        s.apply_browser_automation_event(
+            BrowserAutomationEvent::ControlModeChanged {
+                session_id: bot_sid.clone(),
+                mode: BrowserControlMode::AiControlling {
+                    active_step: 3,
+                    status_text: "Publishing".to_string(),
+                },
+            },
+            scx,
+        );
+    });
+    assert!(
+        !bw_ent.read(cx).cef_surface().unwrap().read(cx).is_interactive_enabled(),
+        "bot tab should be locked again during AiControlling"
+    );
+
+    let user_tab_id = bw_ent.update(cx, |bw, wcx| {
+        bw.open_new_tab(Some("https://example.com/user-tab"), None, false, None, wcx)
+            .expect("open user tab")
+    });
+    {
+        let bw = bw_ent.read(cx);
+        assert_eq!(
+            bw.control_mode(),
+            BrowserControlMode::Idle,
+            "opening a regular user tab must detach stale bot control_mode"
+        );
+        assert!(
+            bw.cef_surface().unwrap().read(cx).is_interactive_enabled(),
+            "regular user tab must remain fully interactive even while background bot session is active"
+        );
+    }
+
+    // 4. `CefEngineSurface::sync_latest_frame` MUST detect a replaced `TabSurfaceFrame` after
+    //    `respawn_tab` on the exact same `tab_id` even when generation restarts at 1!
+    let surf_ent = bw_ent.read(cx).cef_surface().cloned().unwrap();
+    let user_cef_tid = surf_ent.read(cx).tab_id();
+    shared_host
+        .tab_surface(user_cef_tid)
+        .expect("initial user surface")
+        .push_bgra(1, 8, 8, vec![0x11; 8 * 8 * 4]);
+    let updated_initial = surf_ent.update(cx, |s, scx| s.sync_latest_frame(scx));
+    assert!(updated_initial, "initial BGRA frame must render");
+    assert_eq!(surf_ent.read(cx).frame_generation(), 1);
+
+    assert!(shared_host.respawn_tab(user_cef_tid, None));
+    shared_host
+        .tab_surface(user_cef_tid)
+        .expect("respawned user surface")
+        .push_bgra(1, 12, 12, vec![0x99; 12 * 12 * 4]);
+    let updated_after_respawn = surf_ent.update(cx, |s, scx| s.sync_latest_frame(scx));
+    assert!(
+        updated_after_respawn,
+        "sync_latest_frame must detect Arc::ptr_eq change after respawn_tab even when generation==1"
+    );
+    assert_eq!(surf_ent.read(cx).frame_pixel_size(), Some((12, 12)));
+
+    // 5. Switching back to bot tab whose CEF tab was closed resurrects it cleanly via reload/activate.
+    shared_host.close_tab(bot_tid);
+    assert!(!shared_host.is_tab_alive(bot_tid));
+    let activated = bw_ent.update(cx, |bw, wcx| bw.activate_tab(&bot_sid, wcx));
+    assert!(activated);
+    assert!(
+        shared_host.is_tab_alive(bot_tid),
+        "activating a tab whose underlying CEF tab was closed must auto-resurrect it"
+    );
+    let _ = user_tab_id;
+}
+
 

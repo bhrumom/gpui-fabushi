@@ -1733,13 +1733,12 @@ impl BrowserWorkspace {
                 self.control_mode = BrowserControlMode::WaitingForTakeover {
                     reason: reason.clone(),
                 };
-                let interactive = self.is_cdp_surface_visible();
+                self.sync_cdp_surface_interactivity(cx);
                 if let Some(ref surface) = self.cdp_surface {
                     if self.active_engine == BrowserEngineKind::RustCdp && self.cdp_nav_in_flight {
                         self.pending_cdp_refresh = true;
                     }
                     surface.update(cx, |s, scx| {
-                        s.set_interactive_enabled(interactive);
                         s.refresh_frame(scx);
                     });
                 }
@@ -1753,8 +1752,7 @@ impl BrowserWorkspace {
             }
             BrowserAutomationEvent::ControlModeChanged { mode, .. } => {
                 self.control_mode = mode.clone();
-                let interactive = !matches!(mode, BrowserControlMode::AiControlling { .. })
-                    && self.is_cdp_surface_visible();
+                self.sync_cdp_surface_interactivity(cx);
                 if let Some(ref surface) = self.cdp_surface {
                     if !matches!(mode, BrowserControlMode::AiControlling { .. })
                         && self.cdp_nav_in_flight
@@ -1762,7 +1760,6 @@ impl BrowserWorkspace {
                         self.pending_cdp_refresh = true;
                     }
                     surface.update(cx, |s, scx| {
-                        s.set_interactive_enabled(interactive);
                         if !matches!(mode, BrowserControlMode::AiControlling { .. }) {
                             s.refresh_frame(scx);
                         }
@@ -2097,6 +2094,10 @@ impl BrowserWorkspace {
         if let Some(cef_tid) = shared_cef_tab {
             self.active_engine = BrowserEngineKind::CefEngine;
             self.tab_cef_ids.insert(trimmed_sid.clone(), cef_tid);
+            if !self.cef_host.is_tab_alive(cef_tid) {
+                let _ = self.cef_host.respawn_tab(cef_tid, target_url.as_deref());
+            }
+            self.cef_host.set_tab_ui_attached(cef_tid, true);
             self.cef_host.focus_tab(cef_tid);
             if let Some(ref surface) = self.cef_surface {
                 surface.update(cx, |s, scx| s.set_tab_id(cef_tid, scx));
@@ -2179,6 +2180,17 @@ impl BrowserWorkspace {
             self.page_title = t.clone();
         }
 
+        // For live native CEF tabs, reflect the real Chromium document loading state rather than
+        // forcing `tab.loading = AiControlling` (which desynchronized the side-panel Stop/Reload
+        // toolbar icon from the click handler).
+        let effective_tab_loading = if let Some(cef_tid) = shared_cef_tab {
+            let live_loading = self.cef_host.tab(cef_tid).is_some_and(|t| t.loading);
+            self.is_loading = live_loading;
+            live_loading
+        } else {
+            matches!(self.control_mode, BrowserControlMode::AiControlling { .. })
+        };
+
         let decoded_frame = frame_png
             .as_deref()
             .filter(|b| !b.is_empty())
@@ -2197,7 +2209,9 @@ impl BrowserWorkspace {
             } else if let Some(ref surface) = self.cef_surface {
                 let img_for_surf = Arc::clone(&render_img);
                 surface.update(cx, |s, scx| {
-                    s.set_fallback_preview(Some(img_for_surf), scx);
+                    if s.rendered_image().is_none() {
+                        s.set_fallback_preview(Some(img_for_surf), scx);
+                    }
                 });
             }
             let now_ms = Utc::now().timestamp_millis().max(0) as u64;
@@ -2208,7 +2222,7 @@ impl BrowserWorkspace {
                 if let Some(ref t) = target_title {
                     tab.title = t.clone();
                 }
-                tab.loading = matches!(self.control_mode, BrowserControlMode::AiControlling { .. });
+                tab.loading = effective_tab_loading;
                 tab.user_control = matches!(self.control_mode, BrowserControlMode::UserTakeover { .. });
                 tab.preview.image = Some(render_img);
                 tab.preview.width = w;
@@ -2223,7 +2237,7 @@ impl BrowserWorkspace {
             if let Some(ref t) = target_title {
                 tab.title = t.clone();
             }
-            tab.loading = matches!(self.control_mode, BrowserControlMode::AiControlling { .. });
+            tab.loading = effective_tab_loading;
             tab.user_control = matches!(self.control_mode, BrowserControlMode::UserTakeover { .. });
             if shared_cef_tab.is_some() {
                 let cached = tab.preview.image.clone();
@@ -2261,12 +2275,19 @@ impl BrowserWorkspace {
         cx: &mut Context<Self>,
     ) -> u64 {
         let tid = if let Some(&existing) = self.tab_cef_ids.get(tab_key) {
+            if !self.cef_host.is_tab_alive(existing) {
+                let url_opt = (!initial_url.trim().is_empty()
+                    && !initial_url.eq_ignore_ascii_case("about:blank"))
+                .then_some(initial_url);
+                let _ = self.cef_host.respawn_tab(existing, url_opt);
+            }
             existing
         } else {
             let created = self.cef_host.open_tab(initial_url, false, false);
             self.tab_cef_ids.insert(tab_key.to_string(), created);
             created
         };
+        self.cef_host.set_tab_ui_attached(tid, true);
         let cached_preview = self
             .session
             .tab_by_id(tab_key)
@@ -2813,7 +2834,27 @@ impl BrowserWorkspace {
             if let Some(tid) = self.active_cef_tab_id() {
                 self.is_loading = true;
                 self.last_error = None;
-                self.cef_host.reload(tid, false);
+                let fallback_url = self
+                    .session
+                    .active_tab()
+                    .map(|t| t.url.clone())
+                    .filter(|u| !u.trim().is_empty() && !u.eq_ignore_ascii_case("about:blank"))
+                    .or_else(|| {
+                        (!self.current_url.trim().is_empty()
+                            && !self.current_url.eq_ignore_ascii_case("about:blank"))
+                        .then(|| self.current_url.clone())
+                    });
+                if !self.cef_host.is_tab_alive(tid) {
+                    let _ = self.cef_host.respawn_tab(tid, fallback_url.as_deref());
+                } else {
+                    self.cef_host.reload(tid, false);
+                }
+                if let Some(ref surface) = self.cef_surface {
+                    surface.update(cx, |s, scx| {
+                        s.set_tab_id(tid, scx);
+                        s.sync_latest_frame(scx);
+                    });
+                }
             }
             cx.notify();
             return;
@@ -2905,6 +2946,7 @@ impl BrowserWorkspace {
         if let Some(tab) = self.session.active_tab_mut() {
             tab.user_control = false;
         }
+        self.sync_cdp_surface_interactivity(cx);
         self.recorder.push_log(
             BrowserLogLevel::Info,
             "Control returned to AI",
@@ -3173,18 +3215,34 @@ impl BrowserWorkspace {
             .tab_by_id(&tab_id)
             .map(|t| t.title.clone())
             .unwrap_or_default();
+        // A user-opened or popup tab is independent of any background bot automation session:
+        // stop stale bot events from locking out input or showing bogus Resume/Stop buttons here.
+        self.event_listener_generation = self.event_listener_generation.wrapping_add(1);
+        self.automation_session = None;
+        self.control_mode = BrowserControlMode::Idle;
+        self.active_session_id = tab_id.clone();
         self.url_input = resolved_url.clone();
         self.current_url = resolved_url.clone();
         self.page_title = resolved_title;
         self.can_go_back = false;
         self.can_go_forward = false;
-        if self.active_engine == BrowserEngineKind::CefEngine {
+        self.sync_cdp_surface_interactivity(cx);
+        let opened_directly_in_cef = if self.active_engine == BrowserEngineKind::CefEngine {
+            let existed = self.tab_cef_ids.contains_key(&tab_id);
             let _ = self.ensure_cef_tab_for_key(&tab_id, &resolved_url, cx);
-        }
+            !existed
+        } else {
+            false
+        };
         if focus_address {
             self.set_active_input(ActiveBrowserInput::AddressBar, window, cx);
         }
-        self.navigate(&resolved_url, cx);
+        if !opened_directly_in_cef {
+            self.navigate(&resolved_url, cx);
+        } else {
+            self.is_loading = !resolved_url.eq_ignore_ascii_case("about:blank");
+            self.last_error = None;
+        }
         cx.emit(BrowserWorkspaceEvent::TabsUpdated);
         cx.notify();
         Ok(tab_id)
@@ -3214,6 +3272,13 @@ impl BrowserWorkspace {
             );
             return true;
         }
+        // Switching to a regular user tab: detach any prior bot tab's automation listener and
+        // restore full user interactivity so other tabs are never locked by a background bot run.
+        self.event_listener_generation = self.event_listener_generation.wrapping_add(1);
+        self.automation_session = None;
+        self.control_mode = BrowserControlMode::Idle;
+        self.active_session_id = tab_id.to_string();
+        self.sync_cdp_surface_interactivity(cx);
         if let Some(tab) = self.session.tab_by_id(tab_id).cloned() {
             self.url_input = tab.url.clone();
             self.current_url = tab.url.clone();
@@ -3321,6 +3386,7 @@ impl BrowserWorkspace {
         // Drop GPU images and close CEF engine tabs for closing tabs
         for id in tab_ids {
             if let Some(cef_tid) = self.tab_cef_ids.remove(id) {
+                self.cef_host.set_tab_ui_attached(cef_tid, false);
                 self.cef_host.close_tab(cef_tid);
             }
             if let Some(tab) = self.session.tab_by_id_mut(id) {
@@ -3334,12 +3400,16 @@ impl BrowserWorkspace {
             return 0;
         }
         if self.session.tabs.is_empty() {
+            self.event_listener_generation = self.event_listener_generation.wrapping_add(1);
+            self.automation_session = None;
+            self.control_mode = BrowserControlMode::Idle;
             self.current_url.clear();
             self.url_input.clear();
             self.page_title.clear();
             self.can_go_back = false;
             self.can_go_forward = false;
             self.is_loading = false;
+            self.sync_cdp_surface_interactivity(cx);
             cx.emit(BrowserWorkspaceEvent::TabsUpdated);
             cx.emit(BrowserWorkspaceEvent::BackToChat {
                 open_browser_side_panel: true,
@@ -3349,18 +3419,8 @@ impl BrowserWorkspace {
         }
         if self.session.active_tab_id != prev_active {
             if let Some(next_id) = self.session.active_tab_id.clone() {
-                if let Some(tab) = self.session.tab_by_id(&next_id).cloned() {
-                    self.url_input = tab.url.clone();
-                    self.current_url = tab.url.clone();
-                    self.page_title = tab.title.clone();
-                    self.can_go_back = tab.can_go_back;
-                    self.can_go_forward = tab.can_go_forward;
-                    if self.active_engine == BrowserEngineKind::CefEngine {
-                        let _ = self.ensure_cef_tab_for_key(&next_id, &tab.url, cx);
-                    } else if !tab.url.is_empty() {
-                        self.navigate(&tab.url, cx);
-                    }
-                }
+                let _ = self.activate_tab(&next_id, cx);
+                return closed;
             }
         }
         cx.emit(BrowserWorkspaceEvent::TabsUpdated);

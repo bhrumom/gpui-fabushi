@@ -10177,12 +10177,11 @@ impl AppShell {
                     .unwrap_or(false)
                     || can_fwd
                     || active_tab.is_some_and(|t| t.can_go_forward);
-                let effective_is_loading = cef_tab_snap
-                    .as_ref()
-                    .map(|t| t.loading)
-                    .unwrap_or(false)
-                    || is_loading
-                    || active_tab.is_some_and(|t| t.loading);
+                let effective_is_loading = if let Some(ref ct) = cef_tab_snap {
+                    ct.loading
+                } else {
+                    is_loading || active_tab.is_some_and(|t| t.loading)
+                };
                 let effective_url = cef_tab_snap
                     .as_ref()
                     .map(|t| t.url.as_str())
@@ -10290,18 +10289,29 @@ impl AppShell {
                         )
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
+                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
                                 this.bot_fusion.side_panel.browser_page_menu_open = false;
+                                let force_recreate = ev.modifiers.shift;
                                 if let Some(ref bw) = this.browser_workspace {
                                     bw.update(cx, |w, wcx| {
-                                        if w.is_loading
-                                            || w.active_cef_tab_state()
-                                                .is_some_and(|t| t.loading)
-                                        {
-                                            w.stop_loading(wcx);
+                                        if force_recreate {
+                                            w.hard_reload(wcx);
                                         } else {
-                                            w.reload(wcx);
+                                            let currently_loading =
+                                                if let Some(ct) = w.active_cef_tab_state() {
+                                                    ct.loading
+                                                } else {
+                                                    w.is_loading
+                                                        || w.session
+                                                            .active_tab()
+                                                            .is_some_and(|t| t.loading)
+                                                };
+                                            if currently_loading {
+                                                w.stop_loading(wcx);
+                                            } else {
+                                                w.reload(wcx);
+                                            }
                                         }
                                     });
                                 }
@@ -10689,6 +10699,41 @@ impl AppShell {
                                     "新建浏览器标签页"
                                 } else {
                                     "New browser tab"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("openbot-sp-br-menu-hard-reload")
+                                .cursor_pointer()
+                                .h(px(30.0))
+                                .px(px(8.0))
+                                .rounded(px(6.0))
+                                .hover(|s| s.bg(ob.hover()))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .text_size(px(12.5))
+                                .text_color(ob.text_primary())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.bot_fusion.side_panel.browser_page_menu_open = false;
+                                        if let Some(ref bw) = this.browser_workspace {
+                                            bw.update(cx, |w, wcx| w.hard_reload(wcx));
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(crate::views::browser::openbot_browser_icon(
+                                    crate::views::browser::OpenBotBrowserIcon::Reload,
+                                    13.0,
+                                    ob.text_muted(),
+                                ))
+                                .child(if is_zh {
+                                    "强制重建刷新"
+                                } else {
+                                    "Hard reload tab"
                                 }),
                         );
 

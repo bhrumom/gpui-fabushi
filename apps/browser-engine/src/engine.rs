@@ -6,20 +6,20 @@ use std::sync::{Arc, Mutex};
 
 use cef::{
     Browser, BrowserHost, CefString, ImplBrowser, ImplBrowserHost, ImplFrame,
-    MouseButtonType, MouseEvent, PaintElementType, Registration, RequestContext, WindowInfo, sys,
+    MouseEvent, PaintElementType, Registration, RequestContext, WindowInfo, sys,
 };
 use serde_json::{Value, json};
 
 pub use crate::cef_runtime::CefRuntime;
 use crate::handlers::{
     CdpPending, FrameRing, PendingClear, TabCdpObserver, TabDisplayHandler, TabExtPolicy,
-    TabLoadHandler, TabRenderHandler, TabRequestHandler, ViewRectState, cef_mods, event_flag,
+    TabLoadHandler, TabRenderHandler, TabRequestHandler, ViewRectState, cef_mods,
 };
 use crate::keys::send_key;
 use crate::preview::{PreviewGrant, PreviewRegistry};
 use crate::tab_client::SidecarTabClient;
 use crate::wire::{
-    CursorKind, EngineMsg, HostMsg, PointerBtn, PreviewSpec, TabSnapshot,
+    CursorKind, EngineMsg, HostMsg, PreviewSpec, TabSnapshot,
 };
 
 /// Opaque page background (ARGB) for pages that specify none. macOS uses Rune's dark base.
@@ -64,6 +64,8 @@ pub(crate) struct ManagedTab {
     held_buttons: u32,
     pub(crate) render_mode: lifecycle::TabRenderMode,
     pub(crate) awake: Arc<AtomicBool>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) dropped_frame: Arc<AtomicBool>,
     /// Linux: whether it's currently visible in a desktop pane, to reopen it so on transport reset.
     #[cfg(target_os = "linux")]
     shown: bool,
@@ -409,7 +411,8 @@ impl EngineManager {
                     } else {
                         match self.contexts.gate_navigation(tab_id, &url) {
                             Ok(true) => {
-                                self.ensure_tab_unfrozen(tab_id);
+                                self.ensure_tab_awake_for_interaction(tab_id);
+                                self.reset_tab_interaction_state(tab_id);
                                 if self.gate_remote_sign_in_nav(tab_id, &url) {
                                     self.mark_tab_waiting_sign_in(tab_id);
                                 } else if let Some(t) = self.tabs.get(&tab_id) {
@@ -443,7 +446,8 @@ impl EngineManager {
                 }
             }
             HostMsg::Back { tab_id } => {
-                self.ensure_tab_unfrozen(tab_id);
+                self.ensure_tab_awake_for_interaction(tab_id);
+                self.reset_tab_interaction_state(tab_id);
                 self.cancel_tab_sign_in_gate(tab_id, false);
                 if let Some(t) = self.tabs.get(&tab_id) {
                     if self.contexts.is_tab_ready(tab_id) {
@@ -454,7 +458,8 @@ impl EngineManager {
                 }
             }
             HostMsg::Forward { tab_id } => {
-                self.ensure_tab_unfrozen(tab_id);
+                self.ensure_tab_awake_for_interaction(tab_id);
+                self.reset_tab_interaction_state(tab_id);
                 self.cancel_tab_sign_in_gate(tab_id, false);
                 if let Some(t) = self.tabs.get(&tab_id) {
                     if self.contexts.is_tab_ready(tab_id) {
@@ -465,12 +470,14 @@ impl EngineManager {
                 }
             }
             HostMsg::Reload { tab_id, ignore_cache } => {
-                self.ensure_tab_unfrozen(tab_id);
+                self.ensure_tab_awake_for_interaction(tab_id);
+                self.reset_tab_interaction_state(tab_id);
                 // A reload while waiting on the initial sign-in copy lets the held URL satisfy it (`navigation-turn.ts:51`).
                 if self.cookies.is_tab_gated(tab_id) { return true; }
                 if let Some(t) = self.tabs.get(&tab_id) {
                     if self.contexts.is_tab_ready(tab_id) {
                         if ignore_cache { t.browser.reload_ignore_cache(); } else { t.browser.reload(); }
+                        t.host.invalidate(PaintElementType::default());
                     } else if self.contexts.is_tab_suspended(tab_id) {
                         let _ = self.out_tx.send(EngineMsg::Refused { tab_id, reason: "browser.proxy.required".to_owned() });
                     }
@@ -509,29 +516,13 @@ impl EngineManager {
                 }
             }
             HostMsg::Resize { tab_id, width_pt, height_pt, scale } => {
-                if let Some(t) = self.tabs.get(&tab_id) {
-                    let changed = {
-                        let mut v = t.view_state.lock().unwrap();
-                        let d = (v.width_pt - width_pt).abs() > 0.5
-                            || (v.height_pt - height_pt).abs() > 0.5
-                            || (v.scale - scale).abs() > 0.01;
-                        if d {
-                            v.width_pt = width_pt.max(1.0);
-                            v.height_pt = height_pt.max(1.0);
-                            v.scale = scale.max(1.0);
-                        }
-                        d
-                    };
-                    if changed {
-                        t.host.notify_move_or_resize_started();
-                        t.host.notify_screen_info_changed();
-                        t.host.was_resized();
-                        self.on_tab_resize_extensions(tab_id, width_pt, height_pt);
-                    }
-                }
+                self.handle_resize_tab(tab_id, width_pt, height_pt, scale);
             }
             HostMsg::MouseMove { tab_id, x, y, mods, leave } => {
-                if let Some(t) = self.tabs.get(&tab_id) {
+                if let Some(t) = self.tabs.get_mut(&tab_id) {
+                    if leave {
+                        t.held_buttons = 0;
+                    }
                     let ev = MouseEvent {
                         x: x.round() as i32,
                         y: y.round() as i32,
@@ -541,44 +532,10 @@ impl EngineManager {
                 }
             }
             HostMsg::MouseButton { tab_id, x, y, button, up, clicks, mods } => {
-                // The person's press takes the tab back before the click reaches the page, so a
-                // file picker this click opens is theirs (official `policy.ts:121-125`).
-                if !up {
-                    self.focused_tab = Some(tab_id);
-                    self.set_user_reclaimed(tab_id, true);
-                }
-                if let Some(t) = self.tabs.get_mut(&tab_id) {
-                    let (btn, flag): (MouseButtonType, u32) = match button {
-                        PointerBtn::Secondary => (
-                            sys::cef_mouse_button_type_t::MBT_RIGHT.into(),
-                            event_flag(sys::cef_event_flags_t::EVENTFLAG_RIGHT_MOUSE_BUTTON),
-                        ),
-                        PointerBtn::Middle => (
-                            sys::cef_mouse_button_type_t::MBT_MIDDLE.into(),
-                            event_flag(sys::cef_event_flags_t::EVENTFLAG_MIDDLE_MOUSE_BUTTON),
-                        ),
-                        PointerBtn::Primary => (
-                            sys::cef_mouse_button_type_t::MBT_LEFT.into(),
-                            event_flag(sys::cef_event_flags_t::EVENTFLAG_LEFT_MOUSE_BUTTON),
-                        ),
-                    };
-                    if up {
-                        t.held_buttons &= !flag;
-                    } else {
-                        t.held_buttons |= flag;
-                        t.host.set_focus(1);
-                        t.prompts.popup_credit.store(true, Ordering::Release);
-                        t.prompts.menu_suppressed.store(false, Ordering::Release);
-                    }
-                    let ev = MouseEvent {
-                        x: x.round() as i32,
-                        y: y.round() as i32,
-                        modifiers: cef_mods(mods) | t.held_buttons,
-                    };
-                    t.host.send_mouse_click_event(Some(&ev), btn, i32::from(up), clicks as i32);
-                }
+                self.handle_mouse_button_event(tab_id, x, y, button, up, clicks, mods);
             }
             HostMsg::Wheel { tab_id, x, y, dx, dy, mods } => {
+                self.ensure_tab_awake_for_interaction(tab_id);
                 if let Some(t) = self.tabs.get(&tab_id) {
                     let ev = MouseEvent {
                         x: x.round() as i32,
@@ -591,10 +548,14 @@ impl EngineManager {
             }
             HostMsg::Key { tab_id, down, text, named, mods } => {
                 if down {
+                    self.ensure_tab_awake_for_interaction(tab_id);
                     self.set_user_reclaimed(tab_id, true);
                 }
                 if let Some(t) = self.tabs.get(&tab_id) {
                     if down {
+                        if named.as_deref() == Some("Escape") {
+                            t.menu.cancel_all();
+                        }
                         t.prompts.popup_credit.store(true, Ordering::Release);
                         t.prompts.menu_suppressed.store(false, Ordering::Release);
                     }
@@ -960,6 +921,7 @@ impl EngineManager {
     ) {
         // Cleanly release any prior browser/grant/context on duplicate `tab_id` before opening.
         if let Some(prev) = self.tabs.remove(&tab_id) {
+            prev.awake.store(false, Ordering::Release);
             self.permissions.on_tab_closed(tab_id);
             self.release_preview(tab_id, prev.preview.as_ref());
             prev.menu.cancel_all();
@@ -1156,6 +1118,7 @@ impl EngineManager {
         #[cfg(target_os = "macos")]
         let shared_texture = true;
         let awake = Arc::new(AtomicBool::new(true));
+        let dropped_frame = Arc::new(AtomicBool::new(false));
         let render = TabRenderHandler::new(
             tab_id,
             view_state.clone(),
@@ -1163,6 +1126,7 @@ impl EngineManager {
             self.out_tx.clone(),
             Arc::new(AtomicU64::new(0)),
             awake.clone(),
+            dropped_frame.clone(),
             frames.clone(),
             #[cfg(target_os = "linux")]
             self.events.clone(),
@@ -1437,6 +1401,7 @@ impl EngineManager {
                 held_buttons: 0,
                 render_mode: lifecycle::TabRenderMode::AwakeBackground,
                 awake,
+                dropped_frame,
                 #[cfg(target_os = "linux")]
                 shown: focused,
                 #[cfg(any(windows, target_os = "linux"))]

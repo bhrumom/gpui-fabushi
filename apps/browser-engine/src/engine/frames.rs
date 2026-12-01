@@ -1,11 +1,11 @@
 //! Frame-pacing and Linux dmabuf recovery helpers for `EngineManager` (moved verbatim from
 //! `engine.rs` to keep `engine.rs` below the 1,500-line guardrail).
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::atomic::Ordering;
 
 use cef::ImplBrowserHost;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use cef::PaintElementType;
 
 use super::EngineManager;
@@ -25,13 +25,20 @@ impl EngineManager {
     pub fn waits_for_texture(&self) -> bool {
         #[cfg(windows)]
         return self.tabs.values().any(|t| t.frames.as_ref().is_some_and(|ring| ring.lock().unwrap().dropped));
+        #[cfg(target_os = "macos")]
+        return self.mach_port.load(Ordering::Acquire) != 0
+            && self
+                .tabs
+                .values()
+                .any(|t| t.render_mode.is_awake() && t.dropped_frame.load(Ordering::Acquire));
         // Linux: the app's read repaints the tab (`HostMsg::FrameRead`); nothing waits on a timer.
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         false
     }
 
-    /// Windows: repaints each tab that dropped a frame while the app had every one unread,
-    /// once it has read one.
+    /// Repaints each tab whose last GPU frame was dropped under back-pressure (Windows D3D11
+    /// ring or macOS Mach IOSurface send timeout) so no tab ever stays visually frozen on a
+    /// superseded or stale-aspect frame.
     pub fn poll_frames(&mut self) {
         crate::input_fps::relax(std::time::Instant::now());
         #[cfg(windows)]
@@ -41,6 +48,14 @@ impl EngineManager {
             if ring.dropped && ring.has_free() {
                 ring.dropped = false;
                 t.host.invalidate(PaintElementType::default());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if self.mach_port.load(Ordering::Acquire) != 0 {
+            for t in self.tabs.values() {
+                if t.render_mode.is_awake() && t.dropped_frame.swap(false, Ordering::AcqRel) {
+                    t.host.invalidate(PaintElementType::default());
+                }
             }
         }
     }

@@ -181,6 +181,9 @@ fn cdp_json_to_wire_cookie(v: &Value) -> Option<WireCookie> {
 #[async_trait]
 impl CdpTransport for CefEngineCdpTransport {
     async fn send_command(&self, method: &str, mut params: Value) -> Result<Value, BotBrowserError> {
+        if method != "Browser.close" && !self.host.is_tab_alive(self.tab_id) {
+            let _ = self.host.respawn_tab(self.tab_id, None);
+        }
         match method {
             // Native CEF navigation: `apps/browser-engine` routes navigation through `HostMsg::Navigate`
             // (enforcing `browser_policy::refusal`) rather than DevTools `Page.navigate`.
@@ -243,6 +246,11 @@ impl CdpTransport for CefEngineCdpTransport {
             }
             // CEF engine natively manages viewport, locale, user-agent, and non-headless defaults.
             "Emulation.setDeviceMetricsOverride" => {
+                // When a live desktop pane (`CefEngineSurface`) owns this tab, never let an agent
+                // `1280x800` override shrink/letterbox the adaptive split pane back into a window.
+                if self.host.ui_viewport().is_some() && self.host.is_tab_ui_attached(self.tab_id) {
+                    return Ok(json!({}));
+                }
                 let width = params
                     .get("width")
                     .and_then(Value::as_f64)
@@ -388,6 +396,11 @@ impl CdpTransport for CefEngineCdpTransport {
 
     fn cef_surface_target(&self) -> Option<(Arc<CefEngineHost>, u64)> {
         Some((Arc::clone(&self.host), self.tab_id))
+    }
+
+    fn is_pinned_or_user_active(&self, idle_ttl: Duration) -> bool {
+        self.host
+            .is_tab_protected_from_idle_reap(self.tab_id, idle_ttl)
     }
 }
 
@@ -773,6 +786,9 @@ impl BrowserSessionBackend for CefEngineBackend {
         height: u32,
         device_scale_factor: f64,
     ) -> Result<bool, BotBrowserError> {
+        if self.host.ui_viewport().is_some() && self.host.is_tab_ui_attached(self.tab_id) {
+            return Ok(true);
+        }
         let dpr = if device_scale_factor.is_finite() {
             device_scale_factor.clamp(1.0, 4.0) as f32
         } else {
@@ -871,13 +887,34 @@ pub(crate) async fn cef_tab_recover(
                 .tab(tab_id)
                 .map(|t| t.url)
                 .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("about:blank"));
-            host.stop(tab_id);
-            if let Some(url) = cur_url {
-                let _ = host.navigate(tab_id, &url, false);
-                Ok(format!("Stopped and re-navigated browser tab to {url}."))
+            if host.respawn_tab(tab_id, cur_url.as_deref()) {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                while Instant::now() < deadline {
+                    if host.tab(tab_id).is_none_or(|t| !t.loading) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
+                let report = cef_tab_health_report(host, tab_id).await;
+                Ok(format!(
+                    "Respawned browser tab in a fresh renderer process{}; state is now {} ({})",
+                    cur_url
+                        .as_deref()
+                        .map(|u| format!(" at {u}"))
+                        .unwrap_or_default(),
+                    report.state.as_str(),
+                    report.summary
+                ))
             } else {
-                host.reload(tab_id, true);
-                Ok("Stopped and hard-reloaded browser tab.".to_owned())
+                host.stop(tab_id);
+                if let Some(url) = cur_url {
+                    let _ = host.navigate(tab_id, &url, false);
+                    Ok(format!("Stopped and re-navigated browser tab to {url}."))
+                } else {
+                    host.reload(tab_id, true);
+                    Ok("Stopped and hard-reloaded browser tab.".to_owned())
+                }
             }
         }
         "restart_engine" => {
@@ -978,9 +1015,15 @@ impl SessionTransportFactory for CefEngineSessionFactory {
         // Ensure agent-driven tabs stay awake and render live frames under `LifecycleMode::Explicit`
         // even if the side panel is closed or showing another tab.
         host.set_tab_unthrottled(tab_id, true);
-        if let Some(tab) = host.tab(tab_id) {
-            if tab.viewport_pt.0 < 440.0 || tab.viewport_pt.1 < 300.0 {
-                host.resize(tab_id, 1280.0, 800.0, tab.scale.max(1.0));
+        // Only apply a desktop-width fallback when no live desktop UI pane has reported its
+        // viewport yet (e.g. headless background automation). When the split pane is open,
+        // `open_tab` already sized the tab to `ui_viewport`, avoiding the "window -> adaptive"
+        // flash and preventing `last_viewport` from being poisoned to `1280x800`.
+        if host.ui_viewport().is_none() {
+            if let Some(tab) = host.tab(tab_id) {
+                if tab.viewport_pt.0 < 440.0 || tab.viewport_pt.1 < 300.0 {
+                    host.resize(tab_id, 1280.0, 800.0, tab.scale.max(1.0));
+                }
             }
         }
         self.session_tabs

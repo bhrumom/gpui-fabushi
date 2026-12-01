@@ -139,6 +139,9 @@ pub struct CefTabState {
     pub recent_diagnostics: Vec<String>,
     /// Last `(url, title)` written to SQLite history to prevent cursor-hover disk-write storms.
     pub last_recorded_history: Option<(String, String)>,
+    /// Last user/agent reload attempt `(timestamp, surface_frame_count)` for automatic
+    /// hung-renderer escalation to single-tab respawn when consecutive reloads produce zero frames.
+    pub last_reload_attempt: Option<(Instant, u64)>,
 }
 
 impl CefTabState {
@@ -193,7 +196,15 @@ struct InnerState {
     focused_tab: Option<u64>,
     /// User's currently viewed browser tab so opening background agent tabs never hides/freezes it.
     user_visible_tab: Option<u64>,
+    /// Tabs currently attached to the desktop `BrowserWorkspace` tab strip (exempt from idle reap).
+    ui_attached_tabs: BTreeSet<u64>,
+    /// Last known `(url, agent_driven)` of closed tabs so accidental/unexpected closes can resurrect.
+    last_known_tab_urls: HashMap<u64, (String, bool)>,
     unthrottled_tabs: BTreeSet<u64>,
+    /// Authoritative viewport `(width_pt, height_pt, scale)` reported by the desktop UI surface
+    /// (`CefEngineSurface`). Kept separate from programmatic/headless `last_viewport` so bot
+    /// `1280x800` fallbacks never poison newly opened desktop tabs into flashing as a window.
+    ui_viewport: Option<((f32, f32), f32)>,
     last_viewport: ((f32, f32), f32),
     dark_mode: bool,
     share_sign_ins: bool,
@@ -214,6 +225,15 @@ struct InnerState {
 }
 
 impl InnerState {
+    fn remember_tab_snapshot(&mut self, tab_id: u64, url: String, agent_driven: bool) {
+        if self.last_known_tab_urls.len() >= 64 && !self.last_known_tab_urls.contains_key(&tab_id) {
+            if let Some(&oldest_key) = self.last_known_tab_urls.keys().next() {
+                self.last_known_tab_urls.remove(&oldest_key);
+            }
+        }
+        self.last_known_tab_urls.insert(tab_id, (url, agent_driven));
+    }
+
     fn resolve_installed(&self) -> Option<InstalledEngine> {
         locate_installed_engine_in_root(&self.engine_root).or_else(|| {
             let legacy = engine_root_dir(&self.data_dir);
@@ -333,7 +353,10 @@ impl CefEngineHost {
                 tabs: Vec::new(),
                 focused_tab: None,
                 user_visible_tab: None,
+                ui_attached_tabs: BTreeSet::new(),
+                last_known_tab_urls: HashMap::new(),
                 unthrottled_tabs: BTreeSet::new(),
+                ui_viewport: None,
                 last_viewport: ((1280.0, 800.0), 2.0),
                 dark_mode: true,
                 share_sign_ins: false,
@@ -1454,8 +1477,16 @@ impl CefEngineHost {
             let opens = std::mem::take(&mut guard.pending_opens);
             let mut msgs = Vec::with_capacity(opens.len().saturating_mul(2) + 4);
             let mut opened_agent_tabs: Vec<u64> = Vec::new();
+            let ui_vp = guard.ui_viewport;
             for (tab_id, url) in opens {
                 if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    if tab.device.is_none() {
+                        if let Some(((uw, uh), usc)) = ui_vp {
+                            tab.viewport_pt = (uw, uh);
+                            tab.scale = usc;
+                            tab.responsive_zoom = compute_responsive_narrow_zoom(uw);
+                        }
+                    }
                     tab.has_engine_tab = true;
                     tab.sent_viewport_pt = Some((tab.viewport_pt.0, tab.viewport_pt.1, tab.scale));
                     let is_agent = tab.prompts.agent_driven;
@@ -1698,6 +1729,11 @@ impl CefEngineHost {
                     );
                 }
                 EngineMsg::TabClosed { tab_id } => {
+                    if let Some(prev) = guard.tabs.iter().find(|t| t.id == tab_id) {
+                        let url = prev.url.clone();
+                        let agent = prev.prompts.agent_driven;
+                        guard.remember_tab_snapshot(tab_id, url, agent);
+                    }
                     guard.tabs.retain(|t| t.id != tab_id);
                     if guard.user_visible_tab == Some(tab_id) {
                         guard.user_visible_tab = guard.tabs.last().map(|t| t.id);
@@ -1770,6 +1806,8 @@ impl CefEngineHost {
                     let token = self.next_notice_token.fetch_add(1, Ordering::Relaxed);
                     if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
                         let origin = tab.url.clone();
+                        tab.loading = false;
+                        tab.loading_since = None;
                         tab.prompts.refusal = Some(RefusalNotice::new(
                             token,
                             reason,
@@ -1783,6 +1821,8 @@ impl CefEngineHost {
                     let token = self.next_notice_token.fetch_add(1, Ordering::Relaxed);
                     if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
                         let origin = tab.url.clone();
+                        tab.loading = false;
+                        tab.loading_since = None;
                         tab.prompts.refusal = Some(RefusalNotice::new(
                             token,
                             "browser.address.web",
@@ -2009,6 +2049,21 @@ impl CefEngineHost {
                     }
                     should_wake = false;
                 }
+                EngineMsg::ControlledPermissionRefused { tab_id, url } => {
+                    if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.loading = false;
+                        tab.loading_since = None;
+                        tab.recent_diagnostics.push(format!(
+                            "[warn] controlled_permission_refused: {}",
+                            url.as_deref().unwrap_or(&tab.url)
+                        ));
+                        if tab.recent_diagnostics.len() > 12 {
+                            let excess = tab.recent_diagnostics.len() - 12;
+                            tab.recent_diagnostics.drain(0..excess);
+                        }
+                    }
+                    should_wake = true;
+                }
                 _ => {
                     should_wake = false;
                 }
@@ -2077,6 +2132,7 @@ impl CefEngineHost {
                 tab.loading_since = Some(Instant::now());
             } else if !snap.loading {
                 tab.loading_since = None;
+                tab.last_reload_attempt = None;
             }
             tab.audible = snap.audible;
             tab.can_go_back = snap.can_go_back;
@@ -2147,7 +2203,7 @@ impl CefEngineHost {
             if let Ok(mut map) = self.surfaces.lock() {
                 map.insert(tab_id, Arc::clone(&surface));
             }
-            let ((w, h), sc) = guard.last_viewport;
+            let ((w, h), sc) = guard.ui_viewport.unwrap_or(guard.last_viewport);
             let mut prompts = TabPromptState::default();
             prompts.agent_driven = agent_driven;
             if let Some(ref code) = refusal {
@@ -2202,6 +2258,7 @@ impl CefEngineHost {
                 loading_since: initial_loading.then(Instant::now),
                 recent_diagnostics: Vec::new(),
                 last_recorded_history: None,
+                last_reload_attempt: None,
             };
             let eff_zoom = new_tab.effective_zoom();
             if connected {
@@ -2210,6 +2267,7 @@ impl CefEngineHost {
             guard.tabs.push(new_tab);
             let should_focus = !agent_driven || guard.user_visible_tab.is_none();
             if !agent_driven {
+                guard.ui_attached_tabs.insert(tab_id);
                 guard.user_visible_tab = Some(tab_id);
                 guard.focused_tab = Some(tab_id);
             } else {
@@ -2295,8 +2353,14 @@ impl CefEngineHost {
     pub fn close_tab(&self, tab_id: u64) {
         let (was_unthrottled, next_focused, visible_ids) = {
             if let Ok(mut guard) = self.inner.lock() {
+                if let Some(prev) = guard.tabs.iter().find(|t| t.id == tab_id) {
+                    let url = prev.url.clone();
+                    let agent = prev.prompts.agent_driven;
+                    guard.remember_tab_snapshot(tab_id, url, agent);
+                }
                 guard.tabs.retain(|t| t.id != tab_id);
                 guard.pending_opens.retain(|(id, _)| *id != tab_id);
+                guard.ui_attached_tabs.remove(&tab_id);
                 let was_unthrottled = guard.unthrottled_tabs.remove(&tab_id);
                 if guard.focused_tab == Some(tab_id) {
                     guard.focused_tab = guard.tabs.last().map(|t| t.id);
@@ -2331,6 +2395,291 @@ impl CefEngineHost {
         self.wake();
     }
 
+    /// Marks whether `tab_id` is currently open in the desktop `BrowserWorkspace` tab strip so
+    /// background idle-session reapers never destroy a live tab the user still has open.
+    pub fn set_tab_ui_attached(&self, tab_id: u64, attached: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if attached {
+                guard.ui_attached_tabs.insert(tab_id);
+            } else {
+                guard.ui_attached_tabs.remove(&tab_id);
+            }
+        }
+    }
+
+    /// Returns `true` if `tab_id` is attached to the desktop UI or currently visible in the pane.
+    pub fn is_tab_ui_attached(&self, tab_id: u64) -> bool {
+        self.inner.lock().ok().is_some_and(|g| {
+            g.ui_attached_tabs.contains(&tab_id) || g.user_visible_tab == Some(tab_id)
+        })
+    }
+
+    /// Returns the authoritative desktop pane viewport `((width_pt, height_pt), scale)` if
+    /// `CefEngineSurface` has measured and reported its layout bounds.
+    pub fn ui_viewport(&self) -> Option<((f32, f32), f32)> {
+        self.inner.lock().ok().and_then(|g| g.ui_viewport)
+    }
+
+    /// Returns `true` if `tab_id` currently exists in the host's live tab table.
+    pub fn is_tab_alive(&self, tab_id: u64) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|g| g.tabs.iter().any(|t| t.id == tab_id))
+    }
+
+    /// Lock-free recording of direct human interaction on `tab_id`.
+    pub fn touch_tab_user_activity(&self, tab_id: u64) {
+        if let Ok(map) = self.surfaces.lock() {
+            if let Some(sf) = map.get(&tab_id) {
+                sf.touch_user_activity();
+            }
+        }
+    }
+
+    /// Returns `true` if `tab_id` must NOT be silently reaped by `BotBrowserOrchestrator`'s idle
+    /// session reaper (e.g. attached to `BrowserWorkspace`, currently visible/focused, loading,
+    /// showing a blocking dialog, or interacted with by the user within `idle_ttl`).
+    pub fn is_tab_protected_from_idle_reap(&self, tab_id: u64, idle_ttl: Duration) -> bool {
+        let Ok(guard) = self.inner.lock() else {
+            return true;
+        };
+        if guard.ui_attached_tabs.contains(&tab_id)
+            || guard.user_visible_tab == Some(tab_id)
+            || guard.focused_tab == Some(tab_id)
+        {
+            return true;
+        }
+        if let Some(tab) = guard.tabs.iter().find(|t| t.id == tab_id) {
+            if tab.loading || tab.prompts.dialog.open().is_some() {
+                return true;
+            }
+            let ttl_ms = idle_ttl.as_millis().min(u64::MAX as u128) as u64;
+            if tab
+                .surface
+                .last_user_activity_age_ms()
+                .is_some_and(|age_ms| age_ms < ttl_ms)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Cleanly respawns a single CEF browser tab in a fresh renderer process on the EXACT same
+    /// `tab_id` (leaving all other tabs completely untouched). Works both for rescuing a hung,
+    /// crashed, or stalled tab AND for resurrecting a tab that was unexpectedly closed.
+    pub fn respawn_tab(&self, tab_id: u64, url_override: Option<&str>) -> bool {
+        let surface = Arc::new(TabSurfaceFrame::new());
+        surface.touch_user_activity();
+        let (
+            connected,
+            target_url,
+            width_pt,
+            height_pt,
+            scale,
+            eff_zoom,
+            agent_driven,
+            was_unthrottled,
+            should_focus,
+            visible_ids,
+        ) = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return false;
+            };
+            if let Some(ref waker) = guard.waker {
+                surface.set_waker(waker.clone());
+            }
+            let existing = guard.tabs.iter().find(|t| t.id == tab_id).cloned();
+            let remembered = guard.last_known_tab_urls.get(&tab_id).cloned();
+            let raw_url = url_override
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    existing
+                        .as_ref()
+                        .map(|t| t.url.clone())
+                        .filter(|u| !u.trim().is_empty())
+                })
+                .or_else(|| {
+                    remembered
+                        .as_ref()
+                        .map(|(u, _)| u.clone())
+                        .filter(|u| !u.trim().is_empty())
+                });
+            let raw_url = match raw_url {
+                Some(u) => u,
+                None if existing.is_some() => "about:blank".to_owned(),
+                None => return false,
+            };
+            let target_url = if raw_url.eq_ignore_ascii_case("about:blank") {
+                "about:blank".to_owned()
+            } else {
+                browser_policy::with_scheme(&raw_url)
+            };
+            let agent_driven = existing
+                .as_ref()
+                .map(|t| t.prompts.agent_driven)
+                .or_else(|| remembered.as_ref().map(|(_, a)| *a))
+                .unwrap_or(false);
+            let ((w, h), sc) = guard
+                .ui_viewport
+                .or_else(|| existing.as_ref().map(|t| (t.viewport_pt, t.scale)))
+                .unwrap_or(guard.last_viewport);
+            let saved_zoom = existing
+                .as_ref()
+                .map(|t| t.zoom)
+                .unwrap_or_else(|| guard.site_zoom.get(&target_url));
+            let responsive_zoom = compute_responsive_narrow_zoom(w);
+            let connected = guard.conn.is_some();
+            let engine_unavailable = matches!(
+                guard.status,
+                EngineStatus::NotInstalled
+                    | EngineStatus::Unsupported
+                    | EngineStatus::Paused(_)
+                    | EngineStatus::Failed(_)
+            );
+            let initial_loading = !target_url.eq_ignore_ascii_case("about:blank") && !engine_unavailable;
+            let mut prompts = TabPromptState::default();
+            prompts.agent_driven = agent_driven;
+            let was_unthrottled = guard.unthrottled_tabs.contains(&tab_id) || agent_driven;
+            if was_unthrottled {
+                guard.unthrottled_tabs.insert(tab_id);
+            }
+            let mut new_tab = CefTabState {
+                id: tab_id,
+                url: target_url.clone(),
+                title: existing
+                    .as_ref()
+                    .map(|t| t.title.clone())
+                    .unwrap_or_default(),
+                loading: initial_loading,
+                audible: false,
+                can_go_back: false,
+                can_go_forward: false,
+                zoom: saved_zoom,
+                cursor: CursorKind::Default,
+                load_error: None,
+                favicon: existing.as_ref().and_then(|t| t.favicon.clone()),
+                context: ContextKind::Default,
+                inspecting: false,
+                picked_element: None,
+                device: existing.as_ref().and_then(|t| t.device.clone()),
+                viewport_pt: (w, h),
+                scale: sc,
+                find: FindState::default(),
+                site_info: SiteInfoState::default(),
+                prompts,
+                context_menu: None,
+                downloads: existing
+                    .as_ref()
+                    .map(|t| t.downloads.clone())
+                    .unwrap_or_default(),
+                residency: TabResidency::Active,
+                surface: Arc::clone(&surface),
+                has_engine_tab: connected,
+                sent_viewport_pt: connected.then_some((w, h, sc)),
+                responsive_zoom,
+                applied_zoom: 1.0,
+                loading_since: initial_loading.then(Instant::now),
+                recent_diagnostics: Vec::new(),
+                last_recorded_history: None,
+                last_reload_attempt: None,
+            };
+            let eff_zoom = new_tab.effective_zoom();
+            if connected {
+                new_tab.applied_zoom = eff_zoom;
+            }
+            if let Some(slot) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                *slot = new_tab;
+            } else {
+                guard.tabs.push(new_tab);
+            }
+            guard.pending_opens.retain(|(id, _)| *id != tab_id);
+            if !connected {
+                guard.pending_opens.push((tab_id, target_url.clone()));
+            }
+            let should_focus = guard.user_visible_tab == Some(tab_id)
+                || guard.focused_tab == Some(tab_id)
+                || guard.user_visible_tab.is_none();
+            if should_focus {
+                guard.user_visible_tab = Some(tab_id);
+                guard.focused_tab = Some(tab_id);
+            }
+            let mut visible_ids = guard.compute_visible_tab_ids();
+            if connected && !visible_ids.contains(&tab_id) {
+                visible_ids.push(tab_id);
+            }
+            (
+                connected,
+                target_url,
+                w,
+                h,
+                sc,
+                eff_zoom,
+                agent_driven,
+                was_unthrottled,
+                should_focus,
+                visible_ids,
+            )
+        };
+
+        if let Ok(mut map) = self.surfaces.lock() {
+            map.insert(tab_id, Arc::clone(&surface));
+        }
+
+        if connected {
+            // `EngineManager::open_tab` atomically tears down any existing wedged browser on
+            // `tab_id` (without emitting `TabClosed`) and creates a fresh renderer process on the
+            // same `tab_id`.
+            self.send(HostMsg::OpenTab {
+                tab_id,
+                url: target_url,
+                width_pt,
+                height_pt,
+                scale,
+                focused: should_focus,
+                file_roots: Vec::new(),
+                context: ContextKind::Default,
+                preview: None,
+                agent_driven,
+                isolated: false,
+                allow_extension_pages: false,
+                is_popup: false,
+                ext_open_request_id: None,
+            });
+            if agent_driven {
+                self.send(HostMsg::SetAgentDriven {
+                    tab_id,
+                    agent_driven: true,
+                });
+            }
+            if was_unthrottled {
+                self.send(HostMsg::SetTabUnthrottled {
+                    tab_id,
+                    active: true,
+                });
+            }
+            if !visible_ids.is_empty() {
+                self.send(HostMsg::SetVisibleTabs {
+                    tab_ids: visible_ids,
+                });
+            }
+            if should_focus {
+                self.send(HostMsg::FocusTab { tab_id });
+            }
+            if (eff_zoom - 1.0).abs() > 0.005 {
+                self.send(HostMsg::SetZoom {
+                    tab_id,
+                    factor: eff_zoom,
+                });
+            }
+        }
+        self.wake();
+        true
+    }
+
     /// Keeps a tab's CEF renderer awake and painting in the background (e.g. for agent automation
     /// tabs so screenshots and live previews render even before the browser side panel is opened).
     pub fn set_tab_unthrottled(&self, tab_id: u64, active: bool) {
@@ -2346,16 +2695,20 @@ impl CefEngineHost {
     }
 
     pub fn focus_tab(&self, tab_id: u64) {
+        self.touch_tab_user_activity(tab_id);
         let mut resend_resize: Option<(f32, f32, f32)> = None;
         let mut resend_zoom: Option<f64> = None;
         let mut visible_ids: Vec<u64> = vec![tab_id];
+        let mut tab_missing_with_history = false;
         if let Ok(mut guard) = self.inner.lock() {
             guard.user_visible_tab = Some(tab_id);
             guard.focused_tab = Some(tab_id);
             let now = Instant::now();
             let connected = guard.conn.is_some();
+            let mut found = false;
             for tab in &mut guard.tabs {
                 if tab.id == tab_id {
+                    found = true;
                     step_residency(&mut tab.residency, ResidencyEvent::BecameAwake);
                     let desired_vp = (tab.viewport_pt.0, tab.viewport_pt.1, tab.scale);
                     if connected && tab.sent_viewport_pt != Some(desired_vp) {
@@ -2371,10 +2724,17 @@ impl CefEngineHost {
                     step_residency(&mut tab.residency, ResidencyEvent::BecameHidden { now });
                 }
             }
+            if !found && guard.last_known_tab_urls.contains_key(&tab_id) {
+                tab_missing_with_history = true;
+            }
             let computed = guard.compute_visible_tab_ids();
             if !computed.is_empty() {
                 visible_ids = computed;
             }
+        }
+        if tab_missing_with_history {
+            let _ = self.respawn_tab(tab_id, None);
+            return;
         }
         // Always mark the tab visible before focusing so `LifecycleMode::Explicit` wakes the tab
         // and triggers an immediate compositor repaint.
@@ -2408,6 +2768,7 @@ impl CefEngineHost {
     }
 
     pub fn navigate(&self, tab_id: u64, raw_url: &str, from_address: bool) -> Result<String, String> {
+        self.touch_tab_user_activity(tab_id);
         let search_engine = self.search_engine();
         let candidate = if from_address {
             resolve_address_with_search_engine(raw_url, search_engine)
@@ -2431,18 +2792,66 @@ impl CefEngineHost {
             self.wake();
             return Err(refusal.code().to_owned());
         }
+        let mut cancel_menu_id: Option<u64> = None;
+        let mut dismiss_dialogs: Vec<(u64, bool, String)> = Vec::new();
+        let mut needs_respawn = false;
+        let mut visible_ids: Vec<u64> = Vec::new();
         if let Ok(mut guard) = self.inner.lock() {
+            let is_connected = guard.conn.is_some();
             if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
                 let will_load = !candidate.eq_ignore_ascii_case("about:blank");
                 tab.url = candidate.clone();
                 tab.loading = will_load;
                 tab.loading_since = will_load.then(Instant::now);
                 tab.load_error = None;
+                tab.last_reload_attempt = None;
                 tab.prompts.refusal = None;
+                if let Some(menu) = tab.context_menu.take() {
+                    cancel_menu_id = Some(menu.id);
+                }
+                if let Some(dlg_id) = tab.prompts.dialog.open().map(|d| d.id) {
+                    dismiss_dialogs = tab.prompts.dialog.answer(
+                        dlg_id,
+                        true,
+                        String::new(),
+                        false,
+                        Instant::now(),
+                    );
+                }
+                if !tab.has_engine_tab && is_connected {
+                    needs_respawn = true;
+                }
+            } else {
+                needs_respawn = true;
             }
             if let Some(entry) = guard.pending_opens.iter_mut().find(|(id, _)| *id == tab_id) {
                 entry.1 = candidate.clone();
             }
+            visible_ids = guard.compute_visible_tab_ids();
+        }
+        if needs_respawn {
+            let _ = self.respawn_tab(tab_id, Some(&candidate));
+            return Ok(candidate);
+        }
+        if let Some(menu_id) = cancel_menu_id {
+            self.send(HostMsg::ContextMenuAction {
+                tab_id,
+                id: menu_id,
+                action: None,
+            });
+        }
+        for (did, acc, reply) in dismiss_dialogs {
+            self.send(HostMsg::AnswerDialog {
+                tab_id,
+                id: did,
+                accept: acc,
+                text: reply,
+            });
+        }
+        if visible_ids.contains(&tab_id) {
+            self.send(HostMsg::SetVisibleTabs {
+                tab_ids: visible_ids,
+            });
         }
         self.send(HostMsg::Navigate {
             tab_id,
@@ -2453,20 +2862,95 @@ impl CefEngineHost {
     }
 
     pub fn back(&self, tab_id: u64) {
+        self.touch_tab_user_activity(tab_id);
         self.send(HostMsg::Back { tab_id });
     }
 
     pub fn forward(&self, tab_id: u64) {
+        self.touch_tab_user_activity(tab_id);
         self.send(HostMsg::Forward { tab_id });
     }
 
     pub fn reload(&self, tab_id: u64, ignore_cache: bool) {
+        self.touch_tab_user_activity(tab_id);
+        let mut cancel_menu_id: Option<u64> = None;
+        let mut dismiss_dialogs: Vec<(u64, bool, String)> = Vec::new();
+        let mut should_respawn = false;
+        let mut visible_ids: Vec<u64> = Vec::new();
         if let Ok(mut guard) = self.inner.lock() {
+            let is_connected = guard.conn.is_some();
             if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
-                tab.load_error = None;
-                tab.loading = true;
-                tab.loading_since = Some(Instant::now());
+                let frame_count = tab.surface.frame_count();
+                let frame_age_ms = tab.surface.last_frame_age_ms();
+                let crash_error = tab.load_error.as_deref().is_some_and(|e| {
+                    let low = e.to_ascii_lowercase();
+                    low.contains("page_crashed")
+                        || low.contains("crashed")
+                        || low.contains("terminated")
+                });
+                let stalled_loading = tab.loading
+                    && tab
+                        .loading_since
+                        .is_some_and(|s| s.elapsed() >= Duration::from_secs(6))
+                    && (frame_count == 0 || frame_age_ms.unwrap_or(u64::MAX) >= 4_000);
+                let repeated_stalled_reload = tab
+                    .last_reload_attempt
+                    .is_some_and(|(at, prev_frames)| {
+                        at.elapsed() <= Duration::from_secs(12) && frame_count == prev_frames
+                    });
+                if (!tab.has_engine_tab && is_connected)
+                    || crash_error
+                    || stalled_loading
+                    || repeated_stalled_reload
+                {
+                    should_respawn = true;
+                } else {
+                    tab.load_error = None;
+                    tab.loading = true;
+                    tab.loading_since = Some(Instant::now());
+                    tab.last_reload_attempt = Some((Instant::now(), frame_count));
+                    if let Some(menu) = tab.context_menu.take() {
+                        cancel_menu_id = Some(menu.id);
+                    }
+                    if let Some(dlg_id) = tab.prompts.dialog.open().map(|d| d.id) {
+                        dismiss_dialogs = tab.prompts.dialog.answer(
+                            dlg_id,
+                            true,
+                            String::new(),
+                            false,
+                            Instant::now(),
+                        );
+                    }
+                }
+            } else {
+                // Tab was unexpectedly closed (e.g. engine crash/reaper) — resurrect cleanly.
+                should_respawn = true;
             }
+            visible_ids = guard.compute_visible_tab_ids();
+        }
+        if should_respawn {
+            let _ = self.respawn_tab(tab_id, None);
+            return;
+        }
+        if let Some(menu_id) = cancel_menu_id {
+            self.send(HostMsg::ContextMenuAction {
+                tab_id,
+                id: menu_id,
+                action: None,
+            });
+        }
+        for (did, acc, reply) in dismiss_dialogs {
+            self.send(HostMsg::AnswerDialog {
+                tab_id,
+                id: did,
+                accept: acc,
+                text: reply,
+            });
+        }
+        if visible_ids.contains(&tab_id) {
+            self.send(HostMsg::SetVisibleTabs {
+                tab_ids: visible_ids,
+            });
         }
         self.send(HostMsg::Reload {
             tab_id,
@@ -2476,6 +2960,7 @@ impl CefEngineHost {
     }
 
     pub fn stop(&self, tab_id: u64) {
+        self.touch_tab_user_activity(tab_id);
         if let Ok(mut guard) = self.inner.lock() {
             if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
                 tab.loading = false;
@@ -2527,22 +3012,59 @@ impl CefEngineHost {
     }
 
     pub fn resize(&self, tab_id: u64, width_pt: f32, height_pt: f32, scale: f32) {
+        self.resize_inner(tab_id, width_pt, height_pt, scale, false, false);
+    }
+
+    /// Resizes `tab_id` from the authoritative desktop GPUI surface (`CefEngineSurface`).
+    /// Updates `ui_viewport` so all newly opened / popup / respawned desktop tabs launch directly
+    /// at the real split-pane size without flashing as a `1280x800` floating window. When
+    /// `force == true`, bypasses `sent_viewport_pt` deduplication and re-sends `SetVisibleTabs` +
+    /// `Resize` to repair a drifted or dropped-frame viewport.
+    pub fn resize_from_ui(
+        &self,
+        tab_id: u64,
+        width_pt: f32,
+        height_pt: f32,
+        scale: f32,
+        force: bool,
+    ) {
+        self.resize_inner(tab_id, width_pt, height_pt, scale, true, force);
+    }
+
+    fn resize_inner(
+        &self,
+        tab_id: u64,
+        width_pt: f32,
+        height_pt: f32,
+        scale: f32,
+        from_ui: bool,
+        force: bool,
+    ) {
         let w = width_pt.max(1.0);
         let h = height_pt.max(1.0);
         let s = scale.clamp(1.0, 4.0);
-        let (should_send_resize, new_wire_zoom) = {
+        let (should_send_resize, new_wire_zoom, wake_visible_ids) = {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
             };
+            if from_ui {
+                guard.ui_viewport = Some(((w, h), s));
+            }
             guard.last_viewport = ((w, h), s);
             let connected = guard.conn.is_some();
+            let visible_ids = if force && connected {
+                guard.compute_visible_tab_ids()
+            } else {
+                Vec::new()
+            };
             if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
                 tab.viewport_pt = (w, h);
                 tab.scale = s;
                 tab.responsive_zoom = compute_responsive_narrow_zoom(w);
-                let sent_matches = tab.sent_viewport_pt.is_some_and(|(sw, sh, ss)| {
-                    (sw - w).abs() <= 0.5 && (sh - h).abs() <= 0.5 && (ss - s).abs() <= 0.01
-                });
+                let sent_matches = !force
+                    && tab.sent_viewport_pt.is_some_and(|(sw, sh, ss)| {
+                        (sw - w).abs() <= 0.5 && (sh - h).abs() <= 0.5 && (ss - s).abs() <= 0.01
+                    });
                 let send_resize = connected && !sent_matches;
                 if send_resize {
                     tab.sent_viewport_pt = Some((w, h, s));
@@ -2554,11 +3076,16 @@ impl CefEngineHost {
                 } else {
                     None
                 };
-                (send_resize, zoom_update)
+                (send_resize, zoom_update, visible_ids)
             } else {
-                (false, None)
+                (false, None, Vec::new())
             }
         };
+        if force && wake_visible_ids.contains(&tab_id) {
+            self.send(HostMsg::SetVisibleTabs {
+                tab_ids: wake_visible_ids,
+            });
+        }
         if should_send_resize {
             if !self.send(HostMsg::Resize {
                 tab_id,
@@ -2609,6 +3136,9 @@ impl CefEngineHost {
     }
 
     pub fn send_mouse_move(&self, tab_id: u64, x: f32, y: f32, mods: u8, leave: bool) {
+        if !leave {
+            self.touch_tab_user_activity(tab_id);
+        }
         self.send(HostMsg::MouseMove {
             tab_id,
             x,
@@ -2616,6 +3146,23 @@ impl CefEngineHost {
             mods,
             leave,
         });
+    }
+
+    fn cancel_orphaned_context_menu(&self, tab_id: u64) {
+        let orphaned_menu_id = self.inner.lock().ok().and_then(|mut g| {
+            g.tabs
+                .iter_mut()
+                .find(|t| t.id == tab_id)
+                .and_then(|t| t.context_menu.take())
+                .map(|m| m.id)
+        });
+        if let Some(menu_id) = orphaned_menu_id {
+            self.send(HostMsg::ContextMenuAction {
+                tab_id,
+                id: menu_id,
+                action: None,
+            });
+        }
     }
 
     pub fn send_mouse_button(
@@ -2628,6 +3175,10 @@ impl CefEngineHost {
         clicks: u32,
         mods: u8,
     ) {
+        self.touch_tab_user_activity(tab_id);
+        if !up && button != PointerBtn::Secondary {
+            self.cancel_orphaned_context_menu(tab_id);
+        }
         self.send(HostMsg::MouseButton {
             tab_id,
             x,
@@ -2640,6 +3191,7 @@ impl CefEngineHost {
     }
 
     pub fn send_wheel(&self, tab_id: u64, x: f32, y: f32, dx: f32, dy: f32, mods: u8) {
+        self.touch_tab_user_activity(tab_id);
         self.send(HostMsg::Wheel {
             tab_id,
             x,
@@ -2658,6 +3210,10 @@ impl CefEngineHost {
         named: Option<String>,
         mods: u8,
     ) {
+        self.touch_tab_user_activity(tab_id);
+        if down && named.as_deref() == Some("Escape") {
+            self.cancel_orphaned_context_menu(tab_id);
+        }
         self.send(HostMsg::Key {
             tab_id,
             down,
@@ -2668,6 +3224,7 @@ impl CefEngineHost {
     }
 
     pub fn send_ime(&self, tab_id: u64, commit: Option<String>, preedit: Option<String>) {
+        self.touch_tab_user_activity(tab_id);
         self.send(HostMsg::Ime {
             tab_id,
             commit,
@@ -2676,10 +3233,12 @@ impl CefEngineHost {
     }
 
     pub fn copy_selection(&self, tab_id: u64, cut: bool) {
+        self.touch_tab_user_activity(tab_id);
         self.send(HostMsg::CopySelection { tab_id, cut });
     }
 
     pub fn paste_text(&self, tab_id: u64, text: String) {
+        self.touch_tab_user_activity(tab_id);
         self.send(HostMsg::PasteText { tab_id, text });
     }
 

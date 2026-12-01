@@ -360,6 +360,8 @@ pub struct BotBrowserOrchestrator {
     transport_factory: Arc<dyn SessionTransportFactory>,
     sessions: Arc<Mutex<HashMap<String, SessionState>>>,
     cards: Arc<RwLock<HashMap<String, ActiveCardEntry>>>,
+    /// Ref-counted session pins (e.g. active human takeover waits) exempt from idle reaping.
+    pinned_sessions: Arc<RwLock<HashMap<String, usize>>>,
     reaper_running: Arc<std::sync::atomic::AtomicBool>,
     event_tx: broadcast::Sender<BotBrowserEvent>,
     wakeup_tx: broadcast::Sender<TaskWakeup>,
@@ -404,9 +406,29 @@ impl BotBrowserOrchestrator {
             transport_factory,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             cards: Arc::new(RwLock::new(HashMap::new())),
+            pinned_sessions: Arc::new(RwLock::new(HashMap::new())),
             reaper_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             event_tx,
             wakeup_tx,
+        }
+    }
+
+    /// Pins `session_id` (ref-counted) so the background idle reaper will not close it while
+    /// awaiting human takeover or interactive confirmation.
+    pub fn pin_session(&self, session_id: &str) {
+        let mut guard = self.pinned_sessions.write();
+        *guard.entry(session_id.to_string()).or_insert(0) += 1;
+    }
+
+    /// Releases one pin acquired via [`Self::pin_session`].
+    pub fn unpin_session(&self, session_id: &str) {
+        let mut guard = self.pinned_sessions.write();
+        if let Some(count) = guard.get_mut(session_id) {
+            if *count <= 1 {
+                guard.remove(session_id);
+            } else {
+                *count -= 1;
+            }
         }
     }
 
@@ -472,6 +494,7 @@ impl BotBrowserOrchestrator {
         }
         let sessions_weak = Arc::downgrade(&self.sessions);
         let cards_weak = Arc::downgrade(&self.cards);
+        let pinned_weak = Arc::downgrade(&self.pinned_sessions);
         let factory = Arc::clone(&self.transport_factory);
         let running = Arc::clone(&self.reaper_running);
         let check_interval = (idle_ttl / 4).clamp(Duration::from_millis(50), Duration::from_secs(30));
@@ -479,15 +502,18 @@ impl BotBrowserOrchestrator {
         handle.spawn(async move {
             loop {
                 tokio::time::sleep(check_interval).await;
-                let (Some(sessions_arc), Some(cards_arc)) =
-                    (sessions_weak.upgrade(), cards_weak.upgrade())
-                else {
+                let (Some(sessions_arc), Some(cards_arc), Some(pinned_arc)) = (
+                    sessions_weak.upgrade(),
+                    cards_weak.upgrade(),
+                    pinned_weak.upgrade(),
+                ) else {
                     running.store(false, std::sync::atomic::Ordering::Release);
                     break;
                 };
                 let _ = Self::reap_idle_sessions_inner(
                     &sessions_arc,
                     &cards_arc,
+                    &pinned_arc,
                     &factory,
                     idle_ttl,
                 )
@@ -517,6 +543,7 @@ impl BotBrowserOrchestrator {
     async fn reap_idle_sessions_inner(
         sessions_arc: &Mutex<HashMap<String, SessionState>>,
         cards_arc: &RwLock<HashMap<String, ActiveCardEntry>>,
+        pinned_arc: &RwLock<HashMap<String, usize>>,
         factory: &Arc<dyn SessionTransportFactory>,
         idle_ttl: Duration,
     ) -> Vec<String> {
@@ -528,6 +555,12 @@ impl BotBrowserOrchestrator {
             .filter(|entry| entry.payload.status() == AssistCardStatus::AwaitingUser)
             .map(|entry| entry.payload.session_id().to_string())
             .collect();
+        let pinned_ids: std::collections::HashSet<String> = pinned_arc
+            .read()
+            .iter()
+            .filter(|(_, count)| **count > 0)
+            .map(|(sid, _)| sid.clone())
+            .collect();
 
         let expired: Vec<(String, SessionState)> = {
             let mut guard = sessions_arc.lock().await;
@@ -535,7 +568,9 @@ impl BotBrowserOrchestrator {
                 .iter()
                 .filter(|(sid, state)| {
                     !active_awaiting.contains(*sid)
+                        && !pinned_ids.contains(*sid)
                         && !state.bridge.is_atomic_fill_active()
+                        && !state.bridge.transport().is_pinned_or_user_active(idle_ttl)
                         && now_ms.saturating_sub(state.bridge.last_activity_ms()) >= ttl_ms
                 })
                 .map(|(sid, _)| sid.clone())
@@ -559,10 +594,17 @@ impl BotBrowserOrchestrator {
         closed_ids
     }
 
-    /// Reaps any browser sessions idle for at least `idle_ttl` with no active user-assist card.
+    /// Reaps any browser sessions idle for at least `idle_ttl` with no active user-assist card,
+    /// no active takeover pin, and no live UI-attached/user-active browser tab.
     pub async fn reap_idle_sessions(&self, idle_ttl: Duration) -> Vec<String> {
-        Self::reap_idle_sessions_inner(&self.sessions, &self.cards, &self.transport_factory, idle_ttl)
-            .await
+        Self::reap_idle_sessions_inner(
+            &self.sessions,
+            &self.cards,
+            &self.pinned_sessions,
+            &self.transport_factory,
+            idle_ttl,
+        )
+        .await
     }
 
     /// Returns currently open browser session IDs.

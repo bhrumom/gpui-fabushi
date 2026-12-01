@@ -2070,6 +2070,23 @@ async fn tool_browser_request_takeover(args: Value, ctx: &HermesToolContext) -> 
     )
     .await;
 
+    struct TakeoverPinGuard {
+        orch: Arc<bot_browser::orchestrator::BotBrowserOrchestrator>,
+        sid: String,
+    }
+    impl Drop for TakeoverPinGuard {
+        fn drop(&mut self) {
+            self.orch.unpin_session(&self.sid);
+        }
+    }
+    let _takeover_pin_guard = resolve_orchestrator_for_session(ctx, sess).map(|orch| {
+        orch.pin_session(&sid);
+        TakeoverPinGuard {
+            orch,
+            sid: sid.clone(),
+        }
+    });
+
     let start = Instant::now();
     match sess
         .request_takeover_and_wait(reason, wait_for_finish, record_checkpoint)

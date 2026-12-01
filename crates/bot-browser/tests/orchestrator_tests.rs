@@ -1052,4 +1052,129 @@ async fn test_idle_session_reaper_closes_stale_sessions_protects_awaiting_user_a
     assert!(orch.active_session_ids().await.is_empty());
 }
 
+struct TestCefTabFactory {
+    host: Arc<bot_browser::engine::CefEngineHost>,
+    tabs: SyncMutex<std::collections::HashMap<String, u64>>,
+}
+
+impl TestCefTabFactory {
+    fn new(host: Arc<bot_browser::engine::CefEngineHost>) -> Self {
+        Self {
+            host,
+            tabs: SyncMutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn tab_id_for(&self, session_id: &str) -> Option<u64> {
+        self.tabs.lock().get(session_id).copied()
+    }
+}
+
+#[async_trait]
+impl SessionTransportFactory for TestCefTabFactory {
+    async fn create_transport(
+        &self,
+        session_id: &str,
+        _data_dir: &Path,
+        _origin_hint: Option<&NormalizedOrigin>,
+        _event_tx: &broadcast::Sender<BotBrowserEvent>,
+    ) -> Result<Arc<dyn CdpTransport>, BotBrowserError> {
+        let tid = self.host.open_tab("about:blank", false, true);
+        self.tabs.lock().insert(session_id.to_owned(), tid);
+        Ok(Arc::new(bot_browser::engine::CefEngineCdpTransport::new(
+            Arc::clone(&self.host),
+            tid,
+        )))
+    }
+
+    async fn close_transport(
+        &self,
+        session_id: &str,
+        _transport: Arc<dyn CdpTransport>,
+    ) -> Result<(), BotBrowserError> {
+        if let Some(tid) = self.tabs.lock().remove(session_id) {
+            self.host.close_tab(tid);
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_idle_reaper_protects_pinned_sessions_and_ui_attached_or_active_cef_tabs() {
+    let dir = TempDir::new().unwrap();
+    let host = bot_browser::engine::CefEngineHost::new(dir.path());
+    let factory = Arc::new(TestCefTabFactory::new(Arc::clone(&host)));
+    let key_store = MemoryMasterKeyStore::new();
+    let vault = Arc::new(
+        CredentialVault::open(dir.path().join("vault.db"), &key_store).expect("open vault"),
+    );
+    let mut cfg = OrchestratorConfig::new(dir.path());
+    cfg.idle_session_ttl = Duration::from_millis(250);
+    let orch = Arc::new(BotBrowserOrchestrator::with_transport_factory(
+        cfg,
+        vault,
+        factory.clone(),
+    ));
+
+    let _b_pinned = orch.ensure_session_bridge("sess_pinned", None).await.unwrap();
+    let _b_ui = orch.ensure_session_bridge("sess_ui_attached", None).await.unwrap();
+    let _b_active = orch.ensure_session_bridge("sess_user_active", None).await.unwrap();
+    let _b_idle = orch.ensure_session_bridge("sess_truly_idle", None).await.unwrap();
+
+    // Move focus/visibility to a separate user tab so none of the 4 bot sessions are
+    // implicitly protected by `focused_tab` / `user_visible_tab`.
+    let _other_user_tab = host.open_tab("about:blank", false, false);
+
+    let tid_pinned = factory.tab_id_for("sess_pinned").unwrap();
+    let tid_ui = factory.tab_id_for("sess_ui_attached").unwrap();
+    let tid_active = factory.tab_id_for("sess_user_active").unwrap();
+    let tid_idle = factory.tab_id_for("sess_truly_idle").unwrap();
+
+    // 1. Ref-counted pin_session / unpin_session protects takeover sessions.
+    orch.pin_session("sess_pinned");
+    orch.pin_session("sess_pinned");
+    orch.unpin_session("sess_pinned"); // count = 1, still pinned
+
+    // 2. Desktop BrowserWorkspace attachment protects open UI tabs.
+    host.set_tab_ui_attached(tid_ui, true);
+
+    // 3. Simulate human clicking/scrolling on `tid_active` halfway through the TTL while no AI
+    //    CDP commands are sent — `orchestrator.last_used` expires (>250ms) but user activity stays
+    //    fresh (<250ms).
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    host.touch_tab_user_activity(tid_active);
+    tokio::time::sleep(Duration::from_millis(140)).await;
+
+    let _ = orch.reap_idle_sessions(Duration::from_millis(250)).await;
+
+    let remaining = orch.active_session_ids().await;
+    assert!(
+        remaining.contains(&"sess_pinned".to_string()) && host.is_tab_alive(tid_pinned),
+        "pinned takeover session must survive idle reaper; remaining={remaining:?}"
+    );
+    assert!(
+        remaining.contains(&"sess_ui_attached".to_string()) && host.is_tab_alive(tid_ui),
+        "UI-attached CEF tab must survive idle reaper; remaining={remaining:?}"
+    );
+    assert!(
+        remaining.contains(&"sess_user_active".to_string()) && host.is_tab_alive(tid_active),
+        "recently user-interacted CEF tab must survive idle reaper; remaining={remaining:?}"
+    );
+    assert!(
+        !remaining.contains(&"sess_truly_idle".to_string()) && !host.is_tab_alive(tid_idle),
+        "truly idle unattached unpinned session must still be reaped; remaining={remaining:?}"
+    );
+
+    // Final unpin allows sess_pinned to be reaped once idle.
+    orch.unpin_session("sess_pinned");
+    let _ = orch.reap_idle_sessions(Duration::from_millis(250)).await;
+    assert!(
+        !orch.active_session_ids().await.contains(&"sess_pinned".to_string()),
+        "unpinned idle session should reap once ref-count hits zero"
+    );
+
+    let _ = orch.close_all_sessions().await;
+}
+
+
 

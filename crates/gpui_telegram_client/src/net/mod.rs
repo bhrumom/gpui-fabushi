@@ -1,4 +1,5 @@
 pub mod api_acp;
+pub mod api_atproto;
 pub mod api_auth;
 pub mod api_automation_apps;
 pub mod api_chats;
@@ -32,6 +33,32 @@ pub use gpui_telegram_proto::creations::{
     GameLeaderboardResponse, PublicCatalogItemDto, ReviewDecision, ReviewDecisionRequest,
     SubmitGameScoreRequest, SubmitReviewRequest, SubmitReviewResponse, UpdateCreationRequest,
     UpsertCreationStateRequest, UserCreationDto, UserCreationStateDto, UserCreationStatesResponse,
+};
+pub use api_atproto::{
+    count_bsky_graphemes, decompress_jetstream_payload, extract_bsky_facets,
+    format_accept_labelers, format_jetstream_ws_url, image_proxy_url, resolve_atproto_base_url,
+    validate_atproto_proxy, validate_xrpc_header_value, validate_xrpc_nsid, AcceptLabelerSpec,
+    AtProtoApiError, AtProtoAuth, AtProtoClient, AtProtoRequestOptions, AtProtoSessionState,
+    BotDeclarationView, CreateDraftInput, CreateDraftOutput, DeleteDraftInput, DraftWithId,
+    GetAccountInviteCodesOutput, GetActorFeedsOutput, GetActorLikesOutput,
+    GetActorStarterPacksOutput, GetAuthorFeedOutput, GetBlocksOutput, GetBotDeclarationOutput,
+    GetFeedGeneratorOutput, GetFeedGeneratorsOutput, GetFeedOutput, GetFollowersOutput,
+    GetFollowsOutput, GetGroupedNotificationsOutput, GetKnownFollowersOutput,
+    GetLabelerServicesOutput, GetLikesOutput, GetListBlocksOutput, GetListFeedOutput,
+    GetListMutesOutput, GetListOutput, GetListsOutput, GetMutesOutput,
+    GetPopularFeedGeneratorsOutput, GetPostThreadOutput, GetPostsOutput, GetProfilesOutput,
+    GetQuotesOutput, GetRelationshipsOutput, GetRepostedByOutput, GetStarterPackOutput,
+    GetStarterPacksOutput, GetSuggestedFeedsOutput, GetSuggestedFollowsByActorOutput,
+    GetSuggestionsOutput, GetTaggedSuggestionsOutput, GetTimelineOutput, GetTrendingTopicsOutput,
+    JetstreamClient, JetstreamStream, JetstreamSubscribeOptions, LabelerServiceViewUnion, LikeView,
+    MuteActorInput, MuteActorListInput, MuteThreadInput, OzoneMetadataDto, OzoneModerationDetail,
+    OzoneQueryEventsParams, OzoneQueryStatusesParams, OzoneRecordViewDetail, OzoneRepoView,
+    OzoneRepoViewDetail, OzoneSearchReposOutput, ReserveSigningKeyInput, ReserveSigningKeyOutput,
+    SearchActorsOutput, SearchActorsTypeaheadOutput, SearchPostsOutput, SearchPostsParams,
+    SearchStarterPacksOutput, ServerDeleteAccountInput, TaggedSuggestion, UpdateDraftInput,
+    XrpcHealthOutput, XrpcResponse, DEFAULT_ATPROTO_BASE_URL, HEADER_ATPROTO_ACCEPT_LABELERS,
+    HEADER_ATPROTO_CONTENT_LABELERS, HEADER_ATPROTO_PROXY, HEADER_ATPROTO_REPO_REV,
+    HEADER_SOCKET_ENCODING, MAX_ACCEPT_LABELERS, MAX_JETSTREAM_DECOMPRESSED_BYTES,
 };
 pub use api_community::{
     CommunityApiError, CommunityAuth, RegisterBotActorResult, COMMUNITY_ACTOR_HEADER,

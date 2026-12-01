@@ -3638,8 +3638,14 @@ version = "2.1.22"
 dependencies = [
  "aes",
  "argon2",
+ "atproto_core",
+ "atproto_pds",
+ "atproto_relay",
  "axum",
  "base64 0.22.1",
+ "bsky_appview",
+ "bsky_feedgen",
+ "bsky_ozone",
  "chacha20poly1305",
  "chrono",
  "cipher",
@@ -3677,6 +3683,7 @@ dependencies = [
  "x25519-dalek",
  "zeroize",
  "zip",
+ "zstd",
 ]
 
 [[package]]

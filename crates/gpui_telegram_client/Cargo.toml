@@ -9,6 +9,8 @@ gpui_telegram_core = { workspace = true }
 gpui_telegram_proto = { workspace = true }
 orca_core = { workspace = true }
 gpui_telegram_community = { workspace = true, features = ["sqlite"] }
+atproto_core = { workspace = true }
+zstd = { workspace = true }
 gpui_telegram_media = { workspace = true }
 fabushi_remote_engine = { workspace = true }
 serde = { workspace = true }
@@ -48,3 +50,8 @@ mahayana-host-runtime = { path = "../../inherited/host" }
 
 [dev-dependencies]
 axum = { workspace = true }
+atproto_pds = { workspace = true }
+atproto_relay = { workspace = true }
+bsky_appview = { workspace = true }
+bsky_feedgen = { workspace = true }
+bsky_ozone = { workspace = true }

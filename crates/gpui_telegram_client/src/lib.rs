@@ -21,8 +21,8 @@ pub use cache::{CachedChatHistorySnapshot, CachedMediaEntry, LocalStore};
 pub use client::{ensure_rustls_crypto_provider, TelegramClient};
 pub use client_dispatch::ClientDomainEvent;
 pub use community_runtime::{
-    CommunityClientFacade, CommunityRuntimeMode, LocalCommunityRuntime, COMMUNITY_DB_FILENAME,
-    LOCAL_GUEST_ACTOR_ID, LOCAL_GUEST_USER_ID,
+    CommunityClientFacade, CommunityRuntimeMode, CreateBskyPostOptions, LocalCommunityRuntime,
+    COMMUNITY_DB_FILENAME, LOCAL_GUEST_ACTOR_ID, LOCAL_GUEST_USER_ID,
 };
 pub use config::{AccountScopeKey, ClientConfig, ConfigSource, StoredSession};
 pub use gpui_telegram_community::{TelegramBotSyncInput, TelegramHumanSyncInput};
@@ -88,6 +88,19 @@ pub use net::{
     ListAutomationAppsResponse, ListInstalledAutomationAppsResponse, PublishAutomationAppRequest,
     RecordAutomationRunRequest, RecordAutomationRunResponse, UninstallAutomationAppResponse,
     AUTOMATION_APP_SCHEMA_VERSION_V1, OrcaClient, OrcaClientError,
+    count_bsky_graphemes, decompress_jetstream_payload, extract_bsky_facets,
+    format_accept_labelers, format_jetstream_ws_url, image_proxy_url, resolve_atproto_base_url,
+    validate_atproto_proxy, validate_xrpc_header_value, validate_xrpc_nsid, AcceptLabelerSpec,
+    AtProtoApiError, AtProtoAuth, AtProtoClient, AtProtoRequestOptions, AtProtoSessionState,
+    BotDeclarationView, GetAuthorFeedOutput, GetBotDeclarationOutput, GetFeedOutput,
+    GetFollowersOutput, GetFollowsOutput, GetGroupedNotificationsOutput, GetLikesOutput,
+    GetListOutput, GetListsOutput, GetPostThreadOutput, GetPostsOutput, GetProfilesOutput,
+    GetQuotesOutput, GetRepostedByOutput, GetTimelineOutput, JetstreamClient, JetstreamStream,
+    JetstreamSubscribeOptions, OzoneMetadataDto, OzoneQueryEventsParams, OzoneQueryStatusesParams,
+    SearchActorsOutput, SearchActorsTypeaheadOutput, SearchPostsOutput, SearchPostsParams,
+    XrpcHealthOutput, XrpcResponse, DEFAULT_ATPROTO_BASE_URL, HEADER_ATPROTO_ACCEPT_LABELERS,
+    HEADER_ATPROTO_CONTENT_LABELERS, HEADER_ATPROTO_PROXY, HEADER_ATPROTO_REPO_REV,
+    HEADER_SOCKET_ENCODING, MAX_ACCEPT_LABELERS, MAX_JETSTREAM_DECOMPRESSED_BYTES,
 };
 pub use net::m2_dtos::*;
 pub use session_persistence::{

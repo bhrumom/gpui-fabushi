@@ -6,10 +6,15 @@
 //! unmounted HTTP `404` responses while preserving all genuine API errors (`400`, `401`, `403`,
 //! `409`, `410`, `422`, `429`, `5xx`, and live domain `404`s).
 
+mod bsky_facade_ops;
+mod bsky_local_store;
 mod facade_ops;
 mod local_bots;
 mod local_ops;
 
+pub use bsky_local_store::CreateBskyPostOptions;
+
+use crate::net::api_atproto::{AcceptLabelerSpec, AtProtoSessionState};
 use crate::net::api_community::CommunityApiError;
 use crate::net::{AuthResponse, HttpClient};
 use chrono::Utc;
@@ -48,8 +53,21 @@ CREATE TABLE IF NOT EXISTS community_client_meta (
 ) STRICT;
 "#;
 
-/// Strict child-before-parent reverse-FK wipe across all 23 V42 community tables + meta table.
+/// Strict child-before-parent reverse-FK wipe across all 23 V42 community tables,
+/// all 12 additive Bluesky/ATProto tables, and the client meta table.
 const ACCOUNT_SWITCH_WIPE_SQL: &str = r#"
+DELETE FROM bsky_ozone_events;
+DELETE FROM bsky_feed_generators;
+DELETE FROM bsky_labels;
+DELETE FROM bsky_notifications;
+DELETE FROM bsky_list_items;
+DELETE FROM bsky_lists;
+DELETE FROM bsky_drafts;
+DELETE FROM bsky_preferences;
+DELETE FROM bsky_interactions;
+DELETE FROM bsky_posts;
+DELETE FROM bsky_profiles;
+DELETE FROM bsky_sessions;
 DELETE FROM community_bot_cooldowns;
 DELETE FROM community_algo_prefs;
 DELETE FROM community_actor_affinities;
@@ -211,7 +229,9 @@ impl LocalCommunityRuntime {
     fn init_from_store(store: CommunityStore, db_path: Option<PathBuf>) -> Result<Self> {
         store.with_conn(|conn| {
             conn.execute_batch(META_TABLE_SQL)
-                .map_err(|e| TelegramError::Database(format!("create community_client_meta: {e}")))
+                .map_err(|e| TelegramError::Database(format!("create community_client_meta: {e}")))?;
+            conn.execute_batch(bsky_local_store::BSKY_LOCAL_SCHEMA_SQL)
+                .map_err(|e| TelegramError::Database(format!("create bsky_* local tables: {e}")))
         })?;
         store.purge_starter_seed_data()?;
 
@@ -469,8 +489,14 @@ pub(crate) struct CommunityClientInner {
     pub(crate) local: Arc<LocalCommunityRuntime>,
     pub(crate) mode: RwLock<CommunityRuntimeMode>,
     pub(crate) remote_community_verified: AtomicBool,
+    pub(crate) remote_atproto_verified: AtomicBool,
     pub(crate) force_local: AtomicBool,
     pub(crate) timeout_backoff_until: RwLock<Option<Instant>>,
+    pub(crate) atproto_base_url: RwLock<Option<String>>,
+    pub(crate) atproto_session: Arc<RwLock<Option<AtProtoSessionState>>>,
+    pub(crate) atproto_refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) accepted_labelers: RwLock<Vec<AcceptLabelerSpec>>,
+    pub(crate) last_repo_rev: RwLock<Option<String>>,
 }
 
 impl CommunityClientFacade {
@@ -492,8 +518,14 @@ impl CommunityClientFacade {
                 local,
                 mode: RwLock::new(CommunityRuntimeMode::Online),
                 remote_community_verified: AtomicBool::new(false),
+                remote_atproto_verified: AtomicBool::new(false),
                 force_local: AtomicBool::new(false),
                 timeout_backoff_until: RwLock::new(None),
+                atproto_base_url: RwLock::new(None),
+                atproto_session: Arc::new(RwLock::new(None)),
+                atproto_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+                accepted_labelers: RwLock::new(Vec::new()),
+                last_repo_rev: RwLock::new(None),
             }),
         }
     }
@@ -554,7 +586,13 @@ impl CommunityClientFacade {
         self.inner
             .remote_community_verified
             .store(false, Ordering::SeqCst);
+        self.inner
+            .remote_atproto_verified
+            .store(false, Ordering::SeqCst);
         *self.inner.timeout_backoff_until.write() = None;
+        *self.inner.atproto_session.write() = None;
+        *self.inner.last_repo_rev.write() = None;
+        self.inner.accepted_labelers.write().clear();
         *self.inner.mode.write() = if self.inner.force_local.load(Ordering::SeqCst) {
             CommunityRuntimeMode::LocalFallback
         } else {
@@ -570,6 +608,12 @@ impl CommunityClientFacade {
                 error = %err,
                 "Failed to bind local community account scope"
             );
+            return;
+        }
+        // Restore persisted ATProto session for same-account reopen (wiped automatically on account switch).
+        if let Ok(Some(saved_sess)) = self.inner.local.bsky_load_latest_session_local() {
+            *self.inner.last_repo_rev.write() = saved_sess.last_repo_rev.clone();
+            *self.inner.atproto_session.write() = Some(saved_sess);
         }
     }
 
@@ -578,7 +622,13 @@ impl CommunityClientFacade {
         self.inner
             .remote_community_verified
             .store(false, Ordering::SeqCst);
+        self.inner
+            .remote_atproto_verified
+            .store(false, Ordering::SeqCst);
         *self.inner.timeout_backoff_until.write() = None;
+        *self.inner.atproto_session.write() = None;
+        *self.inner.last_repo_rev.write() = None;
+        self.inner.accepted_labelers.write().clear();
         *self.inner.mode.write() = if self.inner.force_local.load(Ordering::SeqCst) {
             CommunityRuntimeMode::LocalFallback
         } else {

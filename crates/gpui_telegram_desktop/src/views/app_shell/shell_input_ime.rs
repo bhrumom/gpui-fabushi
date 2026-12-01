@@ -2046,8 +2046,7 @@ impl AppShell {
         if self.stage.read(cx).side_chats_popover_open {
             self.clear_all_ime_preedits(cx);
             self.stage.update(cx, |st, stcx| {
-                st.side_chats_popover_open = false;
-                st.side_chats_search_focused = false;
+                st.dismiss_side_chats_popover();
                 stcx.notify();
             });
             return true;
@@ -3126,8 +3125,7 @@ impl AppShell {
                                 .cloned()
                             {
                                 st.select_thread_with_messages(Some(tid));
-                                st.side_chats_popover_open = false;
-                                st.side_chats_search_focused = false;
+                                st.dismiss_side_chats_popover();
                             }
                             stcx.notify();
                         });

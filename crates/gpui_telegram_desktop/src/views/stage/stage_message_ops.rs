@@ -154,7 +154,7 @@ impl ConversationStage {
         self.is_anchored_to_bottom = true;
         self.is_loading_history = false;
         self.draft_side_chat = false;
-        self.side_chats_popover_open = false;
+        self.close_side_chats_popover();
         self.profile_popover_open = false;
         self.row_height_cache.measured_heights.clear();
         self.row_height_cache.rebuild_prefix_sums(&self.messages);

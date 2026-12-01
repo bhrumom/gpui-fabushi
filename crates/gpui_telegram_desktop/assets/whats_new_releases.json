@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.1.22",
+    "date": "2026-12-01",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.22",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "全面精简聊天顶部交互：移除左上角悬浮切换聊天按钮与下方冗余旁聊徽标，将话题切换入口无缝整合到居中头像下方的名称胶囊中（点击头像仍打开右侧浮动资料卡）。",
+            "支持鼠标悬浮或点击头像下方名称弹出居中话题切换悬浮框（悬浮自动展开并通过无缝过渡桥与防抖机制保持平滑交互，点击可固定展开或再次关闭，聚焦搜索自动固定不误关）。",
+            "切换至非主聊天话题时，头像下方名称自动更新为「名字/话题」格式（新建空白草稿话题显示「名字/新话题」，发送首条消息自动提炼标题后实时更新，切回主聊天恢复纯名称）。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "Streamlined the chat header: removed the floating top-left topic switcher button and redundant side-chat badge, integrating the topic switcher directly into the frosted name pill below the centered avatar (clicking the avatar continues to open the floating profile card).",
+            "Hovering over or clicking the name pill now opens the centered topic switcher popover directly underneath (hovering opens with a seamless hover bridge and grace close timer, clicking pins/toggles it open, and focusing search pins it so pointer movement never interrupts typing).",
+            "When switched to a non-main chat topic, the name pill automatically displays `name/topic` (or `name/New topic` for a blank draft side chat until the first message auto-titles it, returning to `name` in Main Chat)."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.21",
     "date": "2026-12-01",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.21",

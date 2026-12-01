@@ -50,7 +50,9 @@ use gpui_telegram_desktop::views::openbot::side_panel::{
 use gpui_telegram_desktop::views::remote_terminal_view::RemoteTerminalView;
 use gpui_telegram_desktop::views::shell::AppShell;
 use gpui_telegram_desktop::views::stage::stage_bars::{
-    OpenBotHeaderProps, TopBarUiAction, compute_openbot_header_layout,
+    OpenBotHeaderProps, TopBarUiAction, compute_muse_side_chats_popover_top_y,
+    compute_openbot_header_layout, format_muse_stage_name_pill_label,
+    resolve_muse_stage_active_topic_label,
 };
 use gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto;
 use openbot_contracts::avatar::BloubExpression;
@@ -2814,4 +2816,197 @@ fn body_v218_bot_avatar_legacy_server_shape_override_persistence_e2e(cx: &mut Ap
         );
     });
 }
+
+#[test]
+fn muse_name_pill_displays_name_or_name_slash_topic_and_anchors_popover() {
+    // Direct formatting checks
+    assert_eq!(
+        resolve_muse_stage_active_topic_label(None, false, "zh-CN"),
+        None
+    );
+    assert_eq!(
+        format_muse_stage_name_pill_label("微信公众号", None, false, "zh-CN"),
+        "微信公众号"
+    );
+    assert_eq!(
+        format_muse_stage_name_pill_label("微信公众号", Some("排版方案"), false, "zh-CN"),
+        "微信公众号/排版方案"
+    );
+    assert_eq!(
+        format_muse_stage_name_pill_label("微信公众号", None, true, "zh-CN"),
+        "微信公众号/新话题"
+    );
+    assert_eq!(
+        format_muse_stage_name_pill_label("Muse", None, true, "en"),
+        "Muse/New topic"
+    );
+    assert_eq!(
+        format_muse_stage_name_pill_label("微信公众号", Some("   "), false, "zh-CN"),
+        "微信公众号"
+    );
+
+    // End-to-end ConversationStage topic lifecycle reflected in the name pill
+    let mut stage = ConversationStage::new();
+    stage.lang_id = "zh-CN".to_string();
+    stage.set_chat(42, "微信公众号", "online", "微", 0x7C3AED);
+    stage.add_message(sample_text_msg(1, true, "主聊天消息"));
+    assert_eq!(
+        format_muse_stage_name_pill_label(
+            &stage.chat_title,
+            stage.active_thread_label(),
+            stage.draft_side_chat,
+            &stage.lang_id,
+        ),
+        "微信公众号"
+    );
+
+    // Clicking `+` starts a blank draft side chat -> name/新话题
+    stage.begin_draft_side_chat();
+    assert_eq!(
+        format_muse_stage_name_pill_label(
+            &stage.chat_title,
+            stage.active_thread_label(),
+            stage.draft_side_chat,
+            &stage.lang_id,
+        ),
+        "微信公众号/新话题"
+    );
+
+    // First outgoing message materializes and auto-titles the topic -> name/topic
+    stage.add_message(sample_text_msg(2, true, "莲华藏世界排版"));
+    let topic_tid = stage.active_thread_id.clone().expect("materialized topic id");
+    assert_eq!(
+        format_muse_stage_name_pill_label(
+            &stage.chat_title,
+            stage.active_thread_label(),
+            stage.draft_side_chat,
+            &stage.lang_id,
+        ),
+        "微信公众号/莲华藏世界排版"
+    );
+
+    // Switching back to Main Chat restores plain chat name
+    stage.apply_topbar_action(TopBarUiAction::SelectThread(None));
+    assert_eq!(
+        format_muse_stage_name_pill_label(
+            &stage.chat_title,
+            stage.active_thread_label(),
+            stage.draft_side_chat,
+            &stage.lang_id,
+        ),
+        "微信公众号"
+    );
+
+    // Switching back to the side-chat topic restores name/topic
+    stage.apply_topbar_action(TopBarUiAction::SelectThread(Some(topic_tid.clone())));
+    assert_eq!(
+        format_muse_stage_name_pill_label(
+            &stage.chat_title,
+            stage.active_thread_label(),
+            stage.draft_side_chat,
+            &stage.lang_id,
+        ),
+        "微信公众号/莲华藏世界排版"
+    );
+
+    // Deleting the active side-chat topic returns to Main Chat with plain name
+    stage.remove_thread_tab(&topic_tid);
+    assert_eq!(
+        format_muse_stage_name_pill_label(
+            &stage.chat_title,
+            stage.active_thread_label(),
+            stage.draft_side_chat,
+            &stage.lang_id,
+        ),
+        "微信公众号"
+    );
+
+    // Centered popover vertical anchor right under the name pill (zero hover gap)
+    assert!((compute_muse_side_chats_popover_top_y(true, false, false, false) - 78.0).abs() < 0.01);
+    assert!((compute_muse_side_chats_popover_top_y(false, false, false, false) - 74.0).abs() < 0.01);
+    assert!((compute_muse_side_chats_popover_top_y(false, true, false, false) - 72.0).abs() < 0.01);
+    assert!((compute_muse_side_chats_popover_top_y(true, false, true, false) - 94.0).abs() < 0.01);
+    assert!((compute_muse_side_chats_popover_top_y(true, false, false, true) - 116.0).abs() < 0.01);
+}
+
+#[test]
+fn muse_name_pill_hover_and_click_topic_switcher_state_machine() {
+    let mut stage = ConversationStage::new();
+    stage.set_chat(99, "微信公众号", "online", "微", 0x7C3AED);
+    let tid = stage.append_and_focus_thread_tab("话题A");
+    stage.select_thread_with_messages(None);
+    stage.side_chats_suppress_hover_until = None;
+
+    // 1. Hovering the name pill opens the topic switcher in unpinned hover mode
+    stage.apply_topbar_action(TopBarUiAction::HoverSideChatsTrigger(true));
+    assert!(stage.side_chats_popover_open);
+    assert!(!stage.side_chats_pinned_open);
+    assert!(stage.side_chats_trigger_hovered);
+    assert!(!stage.should_schedule_side_chats_hover_close());
+
+    // 2. Moving pointer down from name pill into popover card keeps it open seamlessly
+    stage.apply_topbar_action(TopBarUiAction::HoverSideChatsTrigger(false));
+    assert!(stage.should_schedule_side_chats_hover_close());
+    stage.apply_topbar_action(TopBarUiAction::HoverSideChatsPopover(true));
+    assert!(!stage.should_schedule_side_chats_hover_close());
+    assert!(stage.side_chats_popover_open);
+
+    // 3. Leaving popover card without pinning makes it eligible for grace auto-close
+    stage.apply_topbar_action(TopBarUiAction::HoverSideChatsPopover(false));
+    assert!(stage.should_schedule_side_chats_hover_close());
+
+    // 4. Re-entering name pill and clicking it PINS the popover open instead of immediately closing it
+    stage.apply_topbar_action(TopBarUiAction::HoverSideChatsTrigger(true));
+    assert!(!stage.should_schedule_side_chats_hover_close());
+    stage.apply_topbar_action(TopBarUiAction::ToggleSideChatsPopover);
+    assert!(stage.side_chats_popover_open);
+    assert!(stage.side_chats_pinned_open);
+
+    // Leaving trigger while pinned does NOT schedule hover auto-close
+    stage.apply_topbar_action(TopBarUiAction::HoverSideChatsTrigger(false));
+    assert!(!stage.should_schedule_side_chats_hover_close());
+
+    // 5. Clicking again while already pinned dismisses it and enforces brief hover cooldown
+    stage.apply_topbar_action(TopBarUiAction::ToggleSideChatsPopover);
+    assert!(!stage.side_chats_popover_open);
+    assert!(!stage.side_chats_pinned_open);
+    stage.apply_topbar_action(TopBarUiAction::HoverSideChatsTrigger(true));
+    assert!(
+        !stage.side_chats_popover_open,
+        "immediate hover jitter right after explicit click-close must not bounce popover back open"
+    );
+
+    // 6. Clicking name pill directly (even during hover cooldown) opens & pins it cleanly
+    stage.apply_topbar_action(TopBarUiAction::ToggleSideChatsPopover);
+    assert!(stage.side_chats_popover_open);
+    assert!(stage.side_chats_pinned_open);
+
+    // 7. Selecting a topic switches thread and closes the popover
+    stage.apply_topbar_action(TopBarUiAction::SelectThread(Some(tid)));
+    assert!(!stage.side_chats_popover_open);
+    assert!(!stage.side_chats_pinned_open);
+    assert_eq!(stage.active_thread_label(), Some("话题A"));
+
+    // 8. Focusing search inside a hover-opened popover pins it open so mouse movement won't close mid-typing
+    stage.side_chats_suppress_hover_until = None;
+    stage.apply_topbar_action(TopBarUiAction::HoverSideChatsTrigger(true));
+    assert!(stage.side_chats_popover_open && !stage.side_chats_pinned_open);
+    stage.apply_topbar_action(TopBarUiAction::FocusSideChatsSearch);
+    assert!(stage.side_chats_search_focused);
+    assert!(stage.side_chats_pinned_open);
+    stage.apply_topbar_action(TopBarUiAction::HoverSideChatsTrigger(false));
+    assert!(!stage.should_schedule_side_chats_hover_close());
+
+    // 9. Clicking the avatar opens profile card, closes topic switcher, and suppresses topic hover while profile is open
+    stage.apply_topbar_action(TopBarUiAction::ToggleProfilePopover);
+    assert!(stage.profile_popover_open);
+    assert!(!stage.side_chats_popover_open);
+    stage.side_chats_suppress_hover_until = None;
+    stage.apply_topbar_action(TopBarUiAction::HoverSideChatsTrigger(true));
+    assert!(
+        !stage.side_chats_popover_open,
+        "hovering name trigger must not open topic switcher while profile card is open"
+    );
+}
+
 

@@ -4772,7 +4772,7 @@ impl AppShell {
             self.stage.update(cx, |st, scx| {
                 st.profile_popover_open = true;
                 st.profile_avatar_transition_hidden = true;
-                st.side_chats_popover_open = false;
+                st.close_side_chats_popover();
                 st.model_picker_open = false;
                 st.pinned_popover_open = false;
                 st.more_menu_open = false;

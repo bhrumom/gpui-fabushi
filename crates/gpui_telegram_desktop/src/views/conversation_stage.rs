@@ -20,7 +20,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const STAGE_TOAST_BANNER_DURATION_MS: u64 = 2_000;
 
@@ -60,12 +60,13 @@ use crate::views::stage::stage_bubble::{
 };
 use crate::views::stage::stage_context_menu::ReactionOverlayMode;
 use crate::views::stage::stage_bars::{
-    compute_chat_search_bar_layout, render_muse_apple_stage_header,
-    render_openbot_conversation_header, render_openbot_model_picker_popover,
-    render_openbot_pinned_messages_popover, render_pinned_banner_46px,
-    render_scroll_to_bottom_fab, render_side_chats_popover, render_stage_more_menu_overlay,
-    render_stage_search_bar, render_stage_top_bar_with_group, ChatSearchBarLayout,
-    MuseStageHeaderProps, OpenBotHeaderProps, OpenBotModelPickerPopoverProps, TopBarUiAction,
+    compute_chat_search_bar_layout, compute_muse_side_chats_popover_top_y,
+    render_muse_apple_stage_header, render_openbot_conversation_header,
+    render_openbot_model_picker_popover, render_openbot_pinned_messages_popover,
+    render_pinned_banner_46px, render_scroll_to_bottom_fab, render_side_chats_popover,
+    render_stage_more_menu_overlay, render_stage_search_bar, render_stage_top_bar_with_group,
+    ChatSearchBarLayout, MuseStageHeaderProps, OpenBotHeaderProps,
+    OpenBotModelPickerPopoverProps, TopBarUiAction,
 };
 use crate::views::stage::wallpaper::{
     render_empty_history_placeholder, render_empty_no_chat_pill, render_loading_history_skeleton,
@@ -802,6 +803,11 @@ pub struct ConversationStage {
     pub direct_dm_draft: String,
     // Muse / Apple Messages floating side-chats popover, profile card & per-thread isolation
     pub side_chats_popover_open: bool,
+    pub side_chats_pinned_open: bool,
+    pub side_chats_trigger_hovered: bool,
+    pub side_chats_popover_hovered: bool,
+    pub side_chats_hover_close_gen: u64,
+    pub side_chats_suppress_hover_until: Option<Instant>,
     pub side_chats_collapsed: bool,
     pub side_chats_search_query: String,
     pub side_chats_search_focused: bool,
@@ -994,6 +1000,11 @@ impl ConversationStage {
             direct_dm: DirectDmState::default(),
             direct_dm_draft: String::new(),
             side_chats_popover_open: false,
+            side_chats_pinned_open: false,
+            side_chats_trigger_hovered: false,
+            side_chats_popover_hovered: false,
+            side_chats_hover_close_gen: 0,
+            side_chats_suppress_hover_until: None,
             side_chats_collapsed: false,
             side_chats_search_query: String::new(),
             side_chats_search_focused: false,
@@ -1006,6 +1017,34 @@ impl ConversationStage {
         };
         stage.row_height_cache.rebuild_prefix_sums(&stage.messages);
         stage
+    }
+
+    /// Closes the topic-switcher popover and resets its hover/pin tracking state cleanly.
+    pub fn close_side_chats_popover(&mut self) {
+        self.side_chats_popover_open = false;
+        self.side_chats_pinned_open = false;
+        self.side_chats_search_focused = false;
+        self.side_chats_trigger_hovered = false;
+        self.side_chats_popover_hovered = false;
+        self.side_chats_hover_close_gen = self.side_chats_hover_close_gen.wrapping_add(1);
+    }
+
+    /// Dismisses the topic-switcher popover due to an explicit user action (close button,
+    /// Escape, outside click, topic selection) with a brief hover cooldown so a stationary
+    /// pointer over the name pill does not immediately bounce it back open.
+    pub fn dismiss_side_chats_popover(&mut self) {
+        self.close_side_chats_popover();
+        self.side_chats_suppress_hover_until = Some(Instant::now() + Duration::from_millis(280));
+    }
+
+    /// Returns `true` when the topic-switcher popover is open solely from hover and neither
+    /// the name pill trigger nor the popover card is hovered (eligible for grace auto-close).
+    pub fn should_schedule_side_chats_hover_close(&self) -> bool {
+        self.side_chats_popover_open
+            && !self.side_chats_pinned_open
+            && !self.side_chats_search_focused
+            && !self.side_chats_trigger_hovered
+            && !self.side_chats_popover_hovered
     }
 
     /// Synchronizes live human 1:1 DM composer input into [`DirectDmState`] (`UI-F10-06`).
@@ -1075,8 +1114,7 @@ impl ConversationStage {
         self.unread_incoming_count = 0;
         self.unread_anchor_msg_id = None;
         self.thread_tab_menu_id = None;
-        self.side_chats_popover_open = false;
-        self.side_chats_search_focused = false;
+        self.dismiss_side_chats_popover();
         self.row_height_cache.mark_dirty();
         self.scroll_to_bottom();
     }
@@ -1180,8 +1218,7 @@ impl ConversationStage {
         }
         self.select_thread_with_messages(Some(tid.clone()));
         self.thread_tab_menu_id = None;
-        self.side_chats_popover_open = false;
-        self.side_chats_search_focused = false;
+        self.dismiss_side_chats_popover();
         tid
     }
 
@@ -2198,8 +2235,7 @@ impl ConversationStage {
             closed = true;
         }
         if self.side_chats_popover_open {
-            self.side_chats_popover_open = false;
-            self.side_chats_search_focused = false;
+            self.close_side_chats_popover();
             closed = true;
         }
         if self.profile_popover_open {
@@ -2329,10 +2365,10 @@ impl ConversationStage {
         self.thread_tabs.clear();
         self.thread_tab_seq = 0;
         self.thread_tab_menu_id = None;
-        self.side_chats_popover_open = false;
+        self.close_side_chats_popover();
+        self.side_chats_suppress_hover_until = None;
         self.side_chats_collapsed = false;
         self.side_chats_search_query.clear();
-        self.side_chats_search_focused = false;
         self.profile_popover_open = false;
         self.profile_avatar_transition_hidden = false;
         self.compact_floating_overlay = false;
@@ -2549,9 +2585,9 @@ impl ConversationStage {
                 .max()
                 .unwrap_or(0);
             self.thread_tab_menu_id = None;
-            self.side_chats_popover_open = false;
+            self.close_side_chats_popover();
+            self.side_chats_suppress_hover_until = None;
             self.side_chats_search_query.clear();
-            self.side_chats_search_focused = false;
             self.profile_popover_open = false;
             self.expanded_error_msg_ids.clear();
             self.expanded_steps_msg_ids.clear();
@@ -2602,8 +2638,7 @@ impl ConversationStage {
         self.context_popover_open = false;
         self.context_breakdown_expanded = false;
         self.context_usage = self.context_usage_by_chat.get(&chat_id).cloned();
-        self.side_chats_popover_open = false;
-        self.side_chats_search_focused = false;
+        self.close_side_chats_popover();
         self.profile_popover_open = false;
         self.profile_avatar_transition_hidden = false;
         self.scroll_rail_hovered = false;
@@ -3777,6 +3812,10 @@ impl Render for ConversationStage {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             let mut changed = false;
+                            if this.side_chats_popover_open {
+                                this.dismiss_side_chats_popover();
+                                changed = true;
+                            }
                             if this.reaction_picker_msg_id.is_some() {
                                 this.reaction_picker_msg_id = None;
                                 changed = true;
@@ -4312,12 +4351,11 @@ impl Render for ConversationStage {
                         bot_activity_state: &self.bot_activity_state,
                         bot_activity_label: self.bot_activity_detail.as_deref(),
                         active_thread_label,
-                        side_chats_count: self.thread_tabs.len(),
+                        draft_side_chat: self.draft_side_chat,
                         side_chats_open: self.side_chats_popover_open,
                         profile_popover_open: self.profile_popover_open,
                         hide_center_avatar: self.profile_popover_open
                             || self.profile_avatar_transition_hidden,
-                        show_side_chats_btn: true,
                     };
                     el.child(render_muse_apple_stage_header(
                         &muse_props,
@@ -4499,7 +4537,23 @@ impl Render for ConversationStage {
             }
         }
 
-        if is_apple && self.side_chats_popover_open && has_active_chat {
+        if is_apple
+            && self.side_chats_popover_open
+            && has_active_chat
+            && !self.compact_floating_overlay
+        {
+            let is_bot = self.is_bot_chat || self.active_fabushi_bot.is_some();
+            let is_thinking = !self.bot_activity_state.trim().is_empty()
+                && !self.bot_activity_state.eq_ignore_ascii_case("idle");
+            let has_inline_header = !self.external_header_hosted
+                && show_top_chrome
+                && !(self.select_mode_active || !self.selected_message_ids.is_empty());
+            let top_y = compute_muse_side_chats_popover_top_y(
+                is_bot,
+                is_group_chat,
+                is_thinking,
+                has_inline_header,
+            );
             root = root.child(render_side_chats_popover(
                 self.active_thread_id.as_deref(),
                 self.draft_side_chat,
@@ -4507,6 +4561,8 @@ impl Render for ConversationStage {
                 self.side_chats_collapsed,
                 &self.side_chats_search_query,
                 self.side_chats_search_focused,
+                self.side_chats_pinned_open,
+                top_y,
                 &self.palette,
                 &self.lang_id,
                 cx,

@@ -1,6 +1,6 @@
 //! Theme, jump/search navigation, keyboard, top-bar, bubble, rich-text, context-menu, and overlay handlers for `ConversationStage`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::*;
 
@@ -20,6 +20,7 @@ use crate::views::stage::stage_context_menu::{
 };
 
 pub const K_REACTION_HOVER_GRACE_MS: u64 = 180;
+pub const K_SIDE_CHATS_HOVER_GRACE_MS: u64 = 240;
 
 impl ConversationStage {
     pub fn apply_theme(&mut self, palette: TdesktopThemePalette, lang_id: impl Into<String>) {
@@ -207,6 +208,8 @@ impl ConversationStage {
                 self.hover_grace_generation = self.hover_grace_generation.wrapping_add(1);
             } else if self.thread_tab_menu_id.is_some() {
                 self.thread_tab_menu_id = None;
+            } else if self.side_chats_popover_open {
+                self.dismiss_side_chats_popover();
             } else if self.pinned_popover_open {
                 self.pinned_popover_open = false;
             } else if self.model_picker_open {
@@ -476,8 +479,7 @@ impl ConversationStage {
                 self.more_menu_open = false;
                 self.pinned_popover_open = false;
                 self.model_picker_open = false;
-                self.side_chats_popover_open = false;
-                self.side_chats_search_focused = false;
+                self.dismiss_side_chats_popover();
                 self.profile_popover_open = false;
                 self.thread_tab_menu_id = None;
                 self.pending_stage_action =
@@ -487,8 +489,7 @@ impl ConversationStage {
                 self.select_thread_with_messages(thread_id);
                 self.pinned_popover_open = false;
                 self.model_picker_open = false;
-                self.side_chats_popover_open = false;
-                self.side_chats_search_focused = false;
+                self.dismiss_side_chats_popover();
                 self.thread_tab_menu_id = None;
             }
             TopBarUiAction::DeleteThread(thread_id) => {
@@ -746,37 +747,82 @@ impl ConversationStage {
                 self.pending_pin_toggle = Some((msg_id, false));
             }
             TopBarUiAction::ToggleSideChatsPopover => {
-                self.more_menu_open = false;
-                self.pinned_popover_open = false;
-                self.model_picker_open = false;
-                self.context_popover_open = false;
-                self.profile_popover_open = false;
-                self.side_chats_popover_open = !self.side_chats_popover_open;
+                self.side_chats_suppress_hover_until = None;
                 if !self.side_chats_popover_open {
-                    self.side_chats_search_focused = false;
+                    self.more_menu_open = false;
+                    self.pinned_popover_open = false;
+                    self.model_picker_open = false;
+                    self.context_popover_open = false;
+                    self.profile_popover_open = false;
+                    self.side_chats_popover_open = true;
+                    self.side_chats_pinned_open = true;
+                    self.side_chats_hover_close_gen =
+                        self.side_chats_hover_close_gen.wrapping_add(1);
+                } else if !self.side_chats_pinned_open {
+                    // Opened via hover right before clicking: pin it open instead of immediately closing.
+                    self.side_chats_pinned_open = true;
+                    self.side_chats_hover_close_gen =
+                        self.side_chats_hover_close_gen.wrapping_add(1);
+                } else {
+                    self.dismiss_side_chats_popover();
                 }
             }
             TopBarUiAction::DismissSideChatsPopover => {
-                self.side_chats_popover_open = false;
-                self.side_chats_search_focused = false;
+                self.dismiss_side_chats_popover();
+            }
+            TopBarUiAction::HoverSideChatsTrigger(hovered) => {
+                if hovered {
+                    if self.profile_popover_open {
+                        return;
+                    }
+                    if self
+                        .side_chats_suppress_hover_until
+                        .is_some_and(|until| Instant::now() < until)
+                    {
+                        return;
+                    }
+                    self.side_chats_trigger_hovered = true;
+                    self.side_chats_hover_close_gen =
+                        self.side_chats_hover_close_gen.wrapping_add(1);
+                    if !self.side_chats_popover_open {
+                        self.more_menu_open = false;
+                        self.pinned_popover_open = false;
+                        self.model_picker_open = false;
+                        self.context_popover_open = false;
+                        self.profile_popover_open = false;
+                        self.side_chats_popover_open = true;
+                        self.side_chats_pinned_open = false;
+                    }
+                } else {
+                    self.side_chats_trigger_hovered = false;
+                    self.side_chats_hover_close_gen =
+                        self.side_chats_hover_close_gen.wrapping_add(1);
+                }
+            }
+            TopBarUiAction::HoverSideChatsPopover(hovered) => {
+                self.side_chats_popover_hovered = hovered;
+                self.side_chats_hover_close_gen = self.side_chats_hover_close_gen.wrapping_add(1);
             }
             TopBarUiAction::ToggleSideChatsSection => {
                 self.side_chats_collapsed = !self.side_chats_collapsed;
             }
             TopBarUiAction::FocusSideChatsSearch => {
                 self.side_chats_search_focused = true;
+                self.side_chats_pinned_open = true;
+                self.side_chats_hover_close_gen = self.side_chats_hover_close_gen.wrapping_add(1);
             }
             TopBarUiAction::ClearSideChatsSearch => {
                 self.side_chats_search_query.clear();
                 self.side_chats_search_focused = true;
+                self.side_chats_pinned_open = true;
+                self.side_chats_hover_close_gen = self.side_chats_hover_close_gen.wrapping_add(1);
             }
             TopBarUiAction::ToggleProfilePopover => {
                 self.more_menu_open = false;
                 self.pinned_popover_open = false;
                 self.model_picker_open = false;
                 self.context_popover_open = false;
-                self.side_chats_popover_open = false;
-                self.side_chats_search_focused = false;
+                self.close_side_chats_popover();
                 self.profile_popover_open = !self.profile_popover_open;
                 self.pending_stage_action = Some(
                     crate::views::conversation_stage::StageAction::ToggleProfilePopover(
@@ -797,8 +843,7 @@ impl ConversationStage {
                 self.model_picker_open = false;
                 self.model_picker.search_focused = false;
                 self.model_picker.effort_menu_open = false;
-                self.side_chats_popover_open = false;
-                self.side_chats_search_focused = false;
+                self.close_side_chats_popover();
                 self.profile_popover_open = false;
                 self.context_popover_open = !self.context_popover_open;
                 if self.context_popover_open {
@@ -855,7 +900,29 @@ impl ConversationStage {
             cx.notify();
             return;
         }
+        let is_side_chats_hover_leave = matches!(
+            action,
+            TopBarUiAction::HoverSideChatsTrigger(false)
+                | TopBarUiAction::HoverSideChatsPopover(false)
+        );
         self.apply_topbar_action(action);
+        if is_side_chats_hover_leave && self.should_schedule_side_chats_hover_close() {
+            let close_gen = self.side_chats_hover_close_gen;
+            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                app.background_executor()
+                    .timer(Duration::from_millis(K_SIDE_CHATS_HOVER_GRACE_MS))
+                    .await;
+                let _ = weak.update(app, |this, cx| {
+                    if this.side_chats_hover_close_gen == close_gen
+                        && this.should_schedule_side_chats_hover_close()
+                    {
+                        this.close_side_chats_popover();
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         cx.notify();
     }
 

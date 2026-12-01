@@ -461,6 +461,121 @@ impl TantivyIndexer {
         Ok(hits)
     }
 
+    /// Searches messages scoped strictly to `allowed_chat_ids` with optional text query,
+    /// `sender_id`, `media_type`, and `[from_date, to_date]` millisecond range filters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_hits_filtered(
+        &self,
+        query: Option<&str>,
+        allowed_chat_ids: &[i64],
+        sender_id: Option<&str>,
+        media_type: Option<&str>,
+        from_date: Option<i64>,
+        to_date: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        if allowed_chat_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let searcher = self.reader.searcher();
+        let chat_clauses: Vec<(Occur, Box<dyn Query>)> = allowed_chat_ids
+            .iter()
+            .map(|cid| {
+                let term = Term::from_field_text(self.fields.f_chat_id, &cid.to_string());
+                (
+                    Occur::Should,
+                    Box::new(TermQuery::new(term, IndexRecordOption::Basic)) as Box<dyn Query>,
+                )
+            })
+            .collect();
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> =
+            vec![(Occur::Must, Box::new(BooleanQuery::new(chat_clauses)))];
+
+        let mut snippet_gen: Option<SnippetGenerator> = None;
+        if let Some(q_raw) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            let query_parser = QueryParser::for_index(&self.index, vec![self.fields.f_body]);
+            let parsed_query = query_parser
+                .parse_query(q_raw)
+                .map_err(|e| TelegramError::Validation(format!("Invalid search query: {e}")))?;
+            if let Ok(mut sg) = SnippetGenerator::create(&searcher, &*parsed_query, self.fields.f_body) {
+                sg.set_max_num_chars(160);
+                snippet_gen = Some(sg);
+            }
+            clauses.push((Occur::Must, parsed_query));
+        }
+
+        if let Some(sid) = sender_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let term = Term::from_field_text(self.fields.f_sender_id, sid);
+            clauses.push((Occur::Must, Box::new(TermQuery::new(term, IndexRecordOption::Basic))));
+        }
+
+        if let Some(mt) = media_type.map(str::trim).filter(|s| !s.is_empty()) {
+            let term = Term::from_field_text(self.fields.f_media_type, &mt.to_ascii_lowercase());
+            clauses.push((Occur::Must, Box::new(TermQuery::new(term, IndexRecordOption::Basic))));
+        }
+
+        if from_date.is_some() || to_date.is_some() {
+            let lower = from_date.unwrap_or(i64::MIN);
+            let upper = to_date.unwrap_or(i64::MAX);
+            let upper_exclusive = if upper == i64::MAX { upper } else { upper.saturating_add(1) };
+            let range = RangeQuery::new_i64("date".to_string(), lower..upper_exclusive);
+            clauses.push((Occur::Must, Box::new(range)));
+        }
+
+        let boolean_query = BooleanQuery::new(clauses);
+        let top_docs = searcher
+            .search(&boolean_query, &TopDocs::with_limit(limit.clamp(1, 200)))
+            .map_err(|e| TelegramError::Internal(format!("Search execution failed: {e}")))?;
+
+        let mut hits = Vec::with_capacity(top_docs.len());
+        for (score, doc_addr) in top_docs {
+            let doc: TantivyDocument = searcher
+                .doc(doc_addr)
+                .map_err(|e| TelegramError::Internal(format!("Doc retrieval failed: {e}")))?;
+            let message_id = doc
+                .get_first(self.fields.f_message_id)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let chat_id = doc
+                .get_first(self.fields.f_chat_id)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let sender_id = doc
+                .get_first(self.fields.f_sender_id)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let date = doc
+                .get_first(self.fields.f_date)
+                .and_then(|v| v.as_i64())
+                .unwrap_or_default();
+            let snippet_html = if let Some(ref sg) = snippet_gen {
+                sg.snippet_from_doc(&doc)
+                    .to_html()
+                    .replace("<b>", "<mark>")
+                    .replace("</b>", "</mark>")
+            } else {
+                doc.get_first(self.fields.f_body)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .chars()
+                    .take(160)
+                    .collect()
+            };
+            hits.push(SearchHit {
+                message_id,
+                chat_id,
+                sender_id,
+                date,
+                snippet_html,
+                score,
+            });
+        }
+        Ok(hits)
+    }
+
     /// Legacy / simplified search interface for backward compatibility.
     pub fn search(&self, query: &str, chat_id: Option<&str>) -> Result<Vec<SearchDocument>> {
         let mut params = SearchQueryParams::new(query);

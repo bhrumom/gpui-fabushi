@@ -9,18 +9,18 @@ use axum::{
 };
 use chrono::Utc;
 use gpui_telegram_core::types::{ChatId, MsgId, PeerId, UserId};
-use gpui_telegram_proto::contracts::{UpdateProfileRequest, UserPrivacySettingsDto};
+use gpui_telegram_proto::contracts::UpdateProfileRequest;
 use gpui_telegram_proto::message::{MessageContent, MessageItem};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-fn get_user_profile_response(state: &AppState, user_id: UserId) -> Response {
+fn get_user_profile_response(state: &AppState, user_id: UserId, viewer: Option<UserId>) -> Response {
     match state.db.get_user(user_id) {
-        Ok(Some(u)) => (StatusCode::OK, Json(user_record_to_profile(state, &u))).into_response(),
+        Ok(Some(u)) => (StatusCode::OK, Json(crate::routes::user_record_to_profile_for_viewer(state, &u, viewer))).into_response(),
         Ok(None) => {
             if let Some(u) = crate::server::sync_mem_user_to_db(state, user_id) {
-                (StatusCode::OK, Json(user_record_to_profile(state, &u))).into_response()
+                (StatusCode::OK, Json(crate::routes::user_record_to_profile_for_viewer(state, &u, viewer))).into_response()
             } else {
                 err_resp(StatusCode::NOT_FOUND, "not_found", "User not found")
             }
@@ -54,11 +54,11 @@ pub async fn get_me_profile(
 }
 
 pub async fn get_user_by_id(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(user_id): Path<u64>,
 ) -> Response {
-    get_user_profile_response(&state, UserId(user_id))
+    get_user_profile_response(&state, UserId(user_id), Some(auth.user_id))
 }
 
 pub async fn update_me_profile(
@@ -134,13 +134,24 @@ pub async fn update_me_profile(
 }
 
 pub async fn resolve_peer(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     if let Some(phone) = params.get("phone").map(|s| s.trim()).filter(|s| !s.is_empty()) {
         if let Ok(Some(u)) = state.db.get_user_by_phone(phone) {
-            return (StatusCode::OK, Json(json!({ "kind": "user", "user": user_record_to_profile(&state, &u) }))).into_response();
+            if !crate::routes::privacy::evaluate_privacy_rule(
+                &state.db,
+                u.user_id,
+                auth.user_id,
+                crate::routes::privacy::PrivacyCategory::PhoneDiscovery,
+            ) {
+                return err_resp(StatusCode::NOT_FOUND, "peer_not_found", "No user or chat matches that identifier");
+            }
+            return (
+                StatusCode::OK,
+                Json(json!({ "kind": "user", "user": crate::routes::user_record_to_profile_for_viewer(&state, &u, Some(auth.user_id)) })),
+            ).into_response();
         }
     }
     let raw_uname = params.get("username").map(|s| s.trim().trim_start_matches('@')).unwrap_or("");
@@ -173,11 +184,17 @@ pub async fn resolve_peer(
         }
     }
     if let Ok(Some(u)) = state.db.get_user_by_username(uname) {
-        return (StatusCode::OK, Json(json!({ "kind": "user", "user": user_record_to_profile(&state, &u) }))).into_response();
+        return (
+            StatusCode::OK,
+            Json(json!({ "kind": "user", "user": crate::routes::user_record_to_profile_for_viewer(&state, &u, Some(auth.user_id)) })),
+        ).into_response();
     }
     if let Ok(Some(bot)) = state.db.get_bot_by_username(uname) {
         if let Ok(Some(u)) = state.db.get_user(UserId(bot.bot_user_id as u64)) {
-            return (StatusCode::OK, Json(json!({ "kind": "user", "user": user_record_to_profile(&state, &u) }))).into_response();
+            return (
+                StatusCode::OK,
+                Json(json!({ "kind": "user", "user": crate::routes::user_record_to_profile_for_viewer(&state, &u, Some(auth.user_id)) })),
+            ).into_response();
         }
     }
     if let Ok(Some(c)) = state.db.get_chat_by_username(uname) {
@@ -772,18 +789,22 @@ pub async fn get_my_settings(
     auth: AuthBearer,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    match state.db.get_user_privacy_settings(auth.user_id) {
-        Ok(s) => (StatusCode::OK, Json(s)).into_response(),
-        Err(e) => map_telegram_err(e),
-    }
+    let settings = crate::routes::privacy::get_extended_privacy(&state.db, auth.user_id);
+    (StatusCode::OK, Json(settings)).into_response()
 }
 
 pub async fn put_my_settings(
     auth: AuthBearer,
     State(state): State<Arc<AppState>>,
-    Json(req): Json<UserPrivacySettingsDto>,
+    body: axum::body::Bytes,
 ) -> Response {
-    match state.db.save_user_privacy_settings(auth.user_id, &req) {
+    let patch = match crate::routes::parse_json_object(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut settings = crate::routes::privacy::get_extended_privacy(&state.db, auth.user_id);
+    crate::routes::privacy::merge_privacy_patch(&mut settings, &patch);
+    match crate::routes::privacy::save_extended_privacy(&state.db, auth.user_id, &settings) {
         Ok(saved) => (StatusCode::OK, Json(saved)).into_response(),
         Err(e) => map_telegram_err(e),
     }

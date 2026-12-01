@@ -108,17 +108,14 @@ impl ServerDatabase {
     }
 
     pub fn vote_poll_atomic(&self, poll_id: i64, user_id: UserId, option_ids: &[u8]) -> Result<(ChatId, MsgId, u64, PollCard)> {
-        if option_ids.is_empty() {
-            return Err(TelegramError::Validation("option_ids cannot be empty".into()));
-        }
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
-            let row: Option<(i64, i64, String, i64, i64, i64, Option<i64>, Option<String>, i64, Option<i64>, Option<i64>)> = tx.query_row(
-                "SELECT chat_id, message_id, question, is_anonymous, multiple_choice, is_quiz, correct_option_id, solution, is_closed, close_period, close_date FROM polls WHERE poll_id = ?1",
+            let row: Option<(i64, i64, String, i64, i64, i64, Option<i64>, Option<String>, i64, Option<i64>, Option<i64>, i64)> = tx.query_row(
+                "SELECT chat_id, message_id, question, is_anonymous, multiple_choice, is_quiz, correct_option_id, solution, is_closed, close_period, close_date, COALESCE(revoting_disabled, 0) FROM polls WHERE poll_id = ?1",
                 params![poll_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?)),
             ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
-            let (cid, mid, question, is_anon, mult, is_quiz, correct_opt, solution, is_closed, close_period, close_date) =
+            let (cid, mid, question, is_anon, mult, is_quiz, correct_opt, solution, is_closed, close_period, close_date, revoting_disabled) =
                 row.ok_or_else(|| TelegramError::NotFound("Poll not found".into()))?;
             if is_closed != 0 { return Err(TelegramError::Validation("Poll is closed".into())); }
             if mult == 0 && option_ids.len() > 1 {
@@ -131,12 +128,12 @@ impl ServerDatabase {
                     .map_err(|e| TelegramError::Database(e.to_string()))?;
                 rs.collect::<std::result::Result<Vec<_>, _>>().map_err(|e| TelegramError::Database(e.to_string()))?
             };
-            if is_quiz != 0 && !existing_votes.is_empty() {
-                return Err(TelegramError::Validation("Quiz votes cannot be changed".into()));
+            if (is_quiz != 0 || revoting_disabled != 0) && !existing_votes.is_empty() {
+                return Err(TelegramError::PermissionDenied("Vote cannot be changed or retracted on this poll".into()));
             }
             tx.execute("DELETE FROM poll_votes WHERE poll_id = ?1 AND user_id = ?2", params![poll_id, user_id.0 as i64])
                 .map_err(|e| TelegramError::Database(e.to_string()))?;
-            let retracting = is_quiz == 0 && mult == 0 && existing_votes == option_ids;
+            let retracting = option_ids.is_empty() || (is_quiz == 0 && mult == 0 && existing_votes == option_ids);
             if !retracting {
                 for &oid in option_ids {
                     let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM poll_options WHERE poll_id = ?1 AND option_id = ?2)",
@@ -165,15 +162,31 @@ impl ServerDatabase {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_poll_card_conn(conn: &rusqlite::Connection, poll_id: i64, viewer: UserId, question: String, is_anonymous: bool, multiple: bool, is_quiz: bool, correct_option_id: Option<u8>, solution: Option<String>, is_closed: bool, close_period: Option<u32>, close_date: Option<i64>) -> Result<PollCard> {
+        let (hide_until_close, sol_entities_raw): (bool, String) = conn
+            .query_row(
+                "SELECT COALESCE(hide_results_until_close, 0), COALESCE(solution_entities_json, '[]') FROM polls WHERE poll_id = ?1",
+                params![poll_id],
+                |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| TelegramError::Database(e.to_string()))?
+            .unwrap_or((false, "[]".into()));
+        let hide_counts = hide_until_close && !is_closed;
         let mut stmt = conn.prepare(
             "SELECT po.option_id, po.text, po.vote_count, EXISTS(SELECT 1 FROM poll_votes pv WHERE pv.poll_id = po.poll_id AND pv.option_id = po.option_id AND pv.user_id = ?2) FROM poll_options po WHERE po.poll_id = ?1 ORDER BY po.option_id ASC"
         ).map_err(|e| TelegramError::Database(e.to_string()))?;
         let rows = stmt.query_map(params![poll_id, viewer.0 as i64], |r| Ok(PollOption {
-            option_id: r.get::<_, i64>(0)? as u8, text: r.get(1)?, vote_count: r.get::<_, i64>(2)? as u32,
+            option_id: r.get::<_, i64>(0)? as u8, text: r.get(1)?,
+            vote_count: if hide_counts { 0 } else { r.get::<_, i64>(2)? as u32 },
             is_chosen: r.get::<_, i64>(3)? != 0, percentage: 0.0,
         })).map_err(|e| TelegramError::Database(e.to_string()))?;
         let options = rows.collect::<std::result::Result<Vec<_>, _>>().map_err(|e| TelegramError::Database(e.to_string()))?;
         let reveal = !is_quiz || options.iter().any(|o| o.is_chosen) || is_closed;
+        let solution_entities = if reveal {
+            serde_json::from_str(&sol_entities_raw).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mut card = PollCard {
             id: poll_id.to_string(), poll_id: poll_id as u64, question,
             answers: options.iter().map(PollAnswer::from).collect(),
@@ -181,7 +194,7 @@ impl ServerDatabase {
             allows_multiple_answers: multiple, is_quiz,
             correct_option_id: if reveal { correct_option_id } else { None },
             solution: if reveal { solution } else { None },
-            solution_entities: Vec::new(), close_period, close_date,
+            solution_entities, close_period, close_date,
         };
         card.recalculate_percentages();
         Ok(card)
@@ -203,13 +216,20 @@ impl ServerDatabase {
                 params![chat_id.0, reader_id.0 as i64, topic_id], |r| Ok((r.get(0)?, r.get(1)?)),
             ).map_err(|e| TelegramError::Database(e.to_string()))?;
             let unread: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM messages WHERE chat_id = ?1 AND deleted_at_ms IS NULL AND sender_id != ?2 AND message_id > ?3 AND (?4 = 0 OR topic_id = ?4)",
+                "SELECT COUNT(*) FROM messages m
+                 WHERE m.chat_id = ?1 AND m.deleted_at_ms IS NULL AND m.sender_id != ?2 AND m.message_id > ?3
+                   AND (?4 = 0 OR m.topic_id = ?4)
+                   AND NOT EXISTS(SELECT 1 FROM message_hidden_for_user h WHERE h.user_id = ?2 AND h.chat_id = m.chat_id AND h.message_id = m.message_id)",
                 params![chat_id.0, reader_id.0 as i64, inbox_max, topic_id], |r| r.get(0),
             ).map_err(|e| TelegramError::Database(e.to_string()))?;
             tx.execute(
                 "UPDATE read_states SET unread_count = ?1, updated_at_ms = ?2 WHERE chat_id = ?3 AND user_id = ?4 AND topic_id = ?5",
                 params![unread, now_ms, chat_id.0, reader_id.0 as i64, topic_id],
             ).map_err(|e| TelegramError::Database(e.to_string()))?;
+            let _ = tx.execute(
+                "UPDATE user_chat_settings SET marked_unread = 0, updated_at_ms = ?1 WHERE user_id = ?2 AND chat_id = ?3",
+                params![now_ms, reader_id.0 as i64, chat_id.0],
+            );
             let mut st = tx.prepare("SELECT DISTINCT sender_id FROM messages WHERE chat_id = ?1 AND message_id <= ?2 AND sender_id != ?3")
                 .map_err(|e| TelegramError::Database(e.to_string()))?;
             let senders: Vec<UserId> = st.query_map(params![chat_id.0, inbox_max, reader_id.0 as i64], |r| Ok(UserId(r.get::<_, i64>(0)? as u64)))

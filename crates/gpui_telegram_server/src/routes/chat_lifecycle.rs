@@ -240,7 +240,7 @@ pub async fn chats_list_clean(auth: AuthBearer, State(state): State<Arc<AppState
         let rs = state.db.get_read_state(c.chat_id, auth.user_id, TopicId(0)).ok().flatten();
         let draft = state.db.get_draft(auth.user_id, c.chat_id, 0).ok().flatten();
         let latest_msg = if c.last_message_id.0 > 0 {
-            state.db.list_messages_with_topic(c.chat_id, None, None, 1).ok().and_then(|mut l| l.pop()).and_then(|rec| {
+            state.db.list_messages_with_topic_for_user(c.chat_id, None, None, 1, Some(auth.user_id)).ok().and_then(|mut l| l.pop()).and_then(|rec| {
                 crate::messaging::pipeline::MessagePipeline::record_to_item(&rec).ok().map(|item| extract_message_content_text(&item.content))
             }).filter(|s| !s.is_empty())
         } else { None };
@@ -254,6 +254,11 @@ pub async fn chats_list_clean(auth: AuthBearer, State(state): State<Arc<AppState
             .and_then(|u| state.db.is_user_blocked(auth.user_id, u.user_id).ok())
             .unwrap_or(false);
         let ttl_seconds = state.db.get_chat_ttl(c.chat_id).unwrap_or(0);
+        let marked_unread = state.db.get_chat_marked_unread(auth.user_id, c.chat_id).unwrap_or(false);
+        let rs_unread = rs.as_ref().map(|r| r.unread_count).unwrap_or(0);
+        let effective_unread = if marked_unread { rs_unread.max(1) } else { rs_unread };
+        let no_forwards = (c.flags & gpui_telegram_core::types::ChatFlags::BIT_NO_FORWARDS) != 0;
+        let default_banned_rights = state.db.get_chat_default_banned_rights(c.chat_id).unwrap_or(0);
         let mut obj = Map::new();
         obj.insert("chat_id".into(), json!(c.chat_id.0));
         obj.insert("id".into(), json!(c.chat_id.0));
@@ -277,15 +282,21 @@ pub async fn chats_list_clean(auth: AuthBearer, State(state): State<Arc<AppState
         obj.insert("lead_user_id".into(), json!(lead_user_id));
         obj.insert("is_blocked".into(), json!(is_blocked));
         obj.insert("message_ttl_seconds".into(), json!(ttl_seconds));
+        obj.insert("slowmode_seconds".into(), json!(c.slowmode_seconds));
+        obj.insert("linked_chat_id".into(), json!(c.linked_chat_id.map(|lc| lc.0)));
+        obj.insert("no_forwards".into(), json!(no_forwards));
+        obj.insert("has_protected_content".into(), json!(no_forwards));
+        obj.insert("default_banned_rights".into(), json!(default_banned_rights));
         obj.insert("is_forum".into(), json!(c.is_forum));
         obj.insert("is_archived".into(), json!(is_archived));
         obj.insert("is_pinned".into(), json!(is_pinned));
         obj.insert("is_muted".into(), json!(is_muted));
         obj.insert("mute_until_ms".into(), json!(mute_until_ms));
+        obj.insert("marked_unread".into(), json!(marked_unread));
         obj.insert("pts".into(), json!(c.pts));
         obj.insert("last_message_id".into(), json!(c.last_message_id.0));
         obj.insert("last_message_date_ms".into(), json!(c.last_message_date_ms));
-        obj.insert("unread_count".into(), json!(rs.as_ref().map(|r| r.unread_count).unwrap_or(0)));
+        obj.insert("unread_count".into(), json!(effective_unread));
         obj.insert("read_inbox_max_id".into(), json!(rs.as_ref().map(|r| r.inbox_max_id.0).unwrap_or(0)));
         obj.insert("read_outbox_max_id".into(), json!(rs.as_ref().map(|r| r.outbox_max_id.0).unwrap_or(0)));
         obj.insert("member_count".into(), json!(members.len()));
@@ -424,6 +435,26 @@ pub async fn chats_create_strict(auth: AuthBearer, State(state): State<Arc<AppSt
         }
     }
 
+    if matches!(chat_type, 1 | 2 | 3) {
+        for &target_uid in &member_ids {
+            let is_bot = state.db.get_user(target_uid).ok().flatten().is_some_and(|u| u.is_bot);
+            if !is_bot
+                && !crate::routes::privacy::evaluate_privacy_rule(
+                    &state.db,
+                    target_uid,
+                    auth.user_id,
+                    crate::routes::privacy::PrivacyCategory::Groups,
+                )
+            {
+                return err_resp(
+                    StatusCode::FORBIDDEN,
+                    "privacy_restricted",
+                    "Target user's privacy settings forbid adding them to groups or channels",
+                );
+            }
+        }
+    }
+
     let can_auto_title_group = matches!(chat_type, 1 | 2) && !member_ids.is_empty();
     let title = match payload.get("title") {
         Some(Value::String(s)) => {
@@ -518,7 +549,7 @@ pub async fn chats_create_strict(auth: AuthBearer, State(state): State<Arc<AppSt
     let mut members_to_insert = Vec::with_capacity(1 + member_ids.len());
     members_to_insert.push(ChatMemberRecord {
         chat_id, user_id: auth.user_id, role: "owner".into(), permissions_bitmask: 0xFFFF,
-        admin_title: None, admin_rights: 0xFFFF, banned_rights: 0, until_date_ms: None, joined_at_ms: now_ms, invited_by: None, updated_at_ms: now_ms,
+        admin_title: None, admin_rights: crate::messaging::permissions::ADMIN_RIGHTS_ALL_20, banned_rights: 0, until_date_ms: None, joined_at_ms: now_ms, invited_by: None, updated_at_ms: now_ms,
     });
     for &m in &member_ids {
         let is_lead = effective_lead_uid == Some(m);
@@ -582,24 +613,58 @@ pub(crate) fn chat_detail_json(state: &AppState, user_id: UserId, chat: &ChatRec
         .and_then(|u| state.db.is_user_blocked(user_id, u.user_id).ok())
         .unwrap_or(false);
     let ttl_seconds = state.db.get_chat_ttl(chat.chat_id).unwrap_or(0);
-    json!({
-        "chat_id": chat.chat_id.0, "id": chat.chat_id.0, "title": chat.title, "about": chat.about, "username": exposed_chat_username(chat),
-        "chat_type": chat.chat_type, "kind": chat_kind_str(chat.chat_type, is_bot), "creator_id": chat.creator_id.0,
-        "is_forum": chat.is_forum, "photo_file_id": chat.photo_file_id, "members_count": members_count, "member_count": members_count,
-        "is_group": matches!(chat.chat_type, 1 | 2), "is_channel": chat.chat_type == 3, "is_bot": is_bot,
-        "peer_user_id": peer_user_id, "peer_username": peer_username, "peer_display_name": peer_display_name,
-        "peer_phone": peer_phone, "peer_bio": peer_bio,
-        "peer_agent_id": peer_agent_id, "peer_avatar_shape": peer_avatar_shape, "peer_avatar_color": peer_avatar_color,
-        "lead_user_id": lead_user_id,
-        "is_blocked": is_blocked, "message_ttl_seconds": ttl_seconds,
-        "is_archived": is_archived, "is_pinned": is_pinned, "is_muted": is_muted, "mute_until_ms": mute_until_ms,
-        "pts": chat.pts, "last_message_id": chat.last_message_id.0, "last_message_date_ms": chat.last_message_date_ms,
-        "unread_count": rs.as_ref().map(|r| r.unread_count).unwrap_or(0),
-        "read_inbox_max_id": rs.as_ref().map(|r| r.inbox_max_id.0).unwrap_or(0),
-        "read_outbox_max_id": rs.as_ref().map(|r| r.outbox_max_id.0).unwrap_or(0),
-        "pinned_message_id": chat.pinned_message_id.map(|m| m.0), "draft": draft,
-        "created_at_ms": chat.created_at_ms,
-    })
+    let marked_unread = state.db.get_chat_marked_unread(user_id, chat.chat_id).unwrap_or(false);
+    let rs_unread = rs.as_ref().map(|r| r.unread_count).unwrap_or(0);
+    let effective_unread = if marked_unread { rs_unread.max(1) } else { rs_unread };
+    let no_forwards = (chat.flags & gpui_telegram_core::types::ChatFlags::BIT_NO_FORWARDS) != 0;
+    let default_banned_rights = state.db.get_chat_default_banned_rights(chat.chat_id).unwrap_or(0);
+    let mut obj = Map::new();
+    obj.insert("chat_id".into(), json!(chat.chat_id.0));
+    obj.insert("id".into(), json!(chat.chat_id.0));
+    obj.insert("title".into(), json!(chat.title));
+    obj.insert("about".into(), json!(chat.about));
+    obj.insert("username".into(), json!(exposed_chat_username(chat)));
+    obj.insert("chat_type".into(), json!(chat.chat_type));
+    obj.insert("kind".into(), json!(chat_kind_str(chat.chat_type, is_bot)));
+    obj.insert("creator_id".into(), json!(chat.creator_id.0));
+    obj.insert("is_forum".into(), json!(chat.is_forum));
+    obj.insert("photo_file_id".into(), json!(chat.photo_file_id));
+    obj.insert("members_count".into(), json!(members_count));
+    obj.insert("member_count".into(), json!(members_count));
+    obj.insert("is_group".into(), json!(matches!(chat.chat_type, 1 | 2)));
+    obj.insert("is_channel".into(), json!(chat.chat_type == 3));
+    obj.insert("is_bot".into(), json!(is_bot));
+    obj.insert("peer_user_id".into(), json!(peer_user_id));
+    obj.insert("peer_username".into(), json!(peer_username));
+    obj.insert("peer_display_name".into(), json!(peer_display_name));
+    obj.insert("peer_phone".into(), json!(peer_phone));
+    obj.insert("peer_bio".into(), json!(peer_bio));
+    obj.insert("peer_agent_id".into(), json!(peer_agent_id));
+    obj.insert("peer_avatar_shape".into(), json!(peer_avatar_shape));
+    obj.insert("peer_avatar_color".into(), json!(peer_avatar_color));
+    obj.insert("lead_user_id".into(), json!(lead_user_id));
+    obj.insert("is_blocked".into(), json!(is_blocked));
+    obj.insert("message_ttl_seconds".into(), json!(ttl_seconds));
+    obj.insert("slowmode_seconds".into(), json!(chat.slowmode_seconds));
+    obj.insert("linked_chat_id".into(), json!(chat.linked_chat_id.map(|lc| lc.0)));
+    obj.insert("no_forwards".into(), json!(no_forwards));
+    obj.insert("has_protected_content".into(), json!(no_forwards));
+    obj.insert("default_banned_rights".into(), json!(default_banned_rights));
+    obj.insert("is_archived".into(), json!(is_archived));
+    obj.insert("is_pinned".into(), json!(is_pinned));
+    obj.insert("is_muted".into(), json!(is_muted));
+    obj.insert("mute_until_ms".into(), json!(mute_until_ms));
+    obj.insert("marked_unread".into(), json!(marked_unread));
+    obj.insert("pts".into(), json!(chat.pts));
+    obj.insert("last_message_id".into(), json!(chat.last_message_id.0));
+    obj.insert("last_message_date_ms".into(), json!(chat.last_message_date_ms));
+    obj.insert("unread_count".into(), json!(effective_unread));
+    obj.insert("read_inbox_max_id".into(), json!(rs.as_ref().map(|r| r.inbox_max_id.0).unwrap_or(0)));
+    obj.insert("read_outbox_max_id".into(), json!(rs.as_ref().map(|r| r.outbox_max_id.0).unwrap_or(0)));
+    obj.insert("pinned_message_id".into(), json!(chat.pinned_message_id.map(|m| m.0)));
+    obj.insert("draft".into(), json!(draft));
+    obj.insert("created_at_ms".into(), json!(chat.created_at_ms));
+    Value::Object(obj)
 }
 
 pub async fn chats_get_scoped(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(chat_id): Path<i64>) -> Response {

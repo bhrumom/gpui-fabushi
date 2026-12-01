@@ -99,6 +99,8 @@ pub struct GatewayHub {
     session_revoked_handler: Arc<RwLock<Option<Arc<dyn Fn(u64, &str) + Send + Sync>>>>,
     /// Optional callback invoked after a plaintext WsClientFrame::SendMessage commits new PTS
     message_sent_handler: Arc<RwLock<Option<WsMessageSentHandler>>>,
+    /// Optional callback invoked when a user establishes an active WS connection (for send_when_online)
+    on_user_online_handler: Arc<RwLock<Option<Arc<dyn Fn(UserId) + Send + Sync>>>>,
     /// Shared liveness token for clean background task shutdown
     liveness: Arc<()>,
 }
@@ -124,6 +126,7 @@ struct WeakGatewayHub {
     ws_guard: std::sync::Weak<WsTaskGuard>,
     session_revoked_handler: std::sync::Weak<RwLock<Option<Arc<dyn Fn(u64, &str) + Send + Sync>>>>,
     message_sent_handler: std::sync::Weak<RwLock<Option<WsMessageSentHandler>>>,
+    on_user_online_handler: std::sync::Weak<RwLock<Option<Arc<dyn Fn(UserId) + Send + Sync>>>>,
     liveness: std::sync::Weak<()>,
 }
 
@@ -150,6 +153,7 @@ impl WeakGatewayHub {
             ws_guard: self.ws_guard.upgrade()?,
             session_revoked_handler: self.session_revoked_handler.upgrade()?,
             message_sent_handler: self.message_sent_handler.upgrade()?,
+            on_user_online_handler: self.on_user_online_handler.upgrade()?,
             liveness: self.liveness.upgrade()?,
         })
     }
@@ -198,6 +202,7 @@ impl Default for GatewayHub {
             ws_guard,
             session_revoked_handler: Arc::new(RwLock::new(None)),
             message_sent_handler: Arc::new(RwLock::new(None)),
+            on_user_online_handler: Arc::new(RwLock::new(None)),
             liveness: Arc::new(()),
         }
     }
@@ -263,6 +268,16 @@ impl GatewayHub {
 
     pub fn set_message_sent_handler(&self, handler: WsMessageSentHandler) {
         *self.message_sent_handler.write() = Some(handler);
+    }
+
+    pub fn set_on_user_online_handler(&self, handler: Arc<dyn Fn(UserId) + Send + Sync>) {
+        *self.on_user_online_handler.write() = Some(handler);
+    }
+
+    pub fn notify_user_online(&self, user_id: UserId) {
+        if let Some(handler) = self.on_user_online_handler.read().clone() {
+            handler(user_id);
+        }
     }
 
     pub fn set_event_bus(&self, bus: Arc<dyn crate::bus::CrossNodeEventBus>) {
@@ -375,6 +390,9 @@ impl GatewayHub {
 
         let old_msg_sent = self.message_sent_handler.write().take();
         drop(old_msg_sent);
+
+        let old_online = self.on_user_online_handler.write().take();
+        drop(old_online);
     }
 
     fn downgrade(&self) -> WeakGatewayHub {
@@ -399,6 +417,7 @@ impl GatewayHub {
             ws_guard: Arc::downgrade(&self.ws_guard),
             session_revoked_handler: Arc::downgrade(&self.session_revoked_handler),
             message_sent_handler: Arc::downgrade(&self.message_sent_handler),
+            on_user_online_handler: Arc::downgrade(&self.on_user_online_handler),
             liveness: Arc::downgrade(&self.liveness),
         }
     }
@@ -930,45 +949,116 @@ impl GatewayHub {
         db: &crate::db::ServerDatabase,
         chat_id: ChatId,
         user_id: UserId,
-    ) -> Result<(), (u16, &'static str, Option<&'static str>)> {
+        topic_id: Option<gpui_telegram_core::types::TopicId>,
+        content: &MessageContent,
+        check_slowmode_flag: bool,
+    ) -> Result<(), (u16, String, Option<String>)> {
         let chat = match db.get_chat(chat_id) {
             Ok(Some(chat)) => chat,
-            Ok(None) => return Err((404, "Chat not found", None)),
-            Err(_) => return Err((500, "Database error", None)),
+            Ok(None) => return Err((404, "Chat not found".into(), None)),
+            Err(_) => return Err((500, "Database error".into(), None)),
         };
 
         let member_opt = match db.get_chat_member(chat_id, user_id) {
             Ok(m) => m,
-            Err(_) => return Err((500, "Database error", None)),
+            Err(_) => return Err((500, "Database error".into(), None)),
         };
 
-        if chat.creator_id != user_id {
+        let is_creator = chat.creator_id == user_id;
+        if !is_creator {
             match member_opt {
                 Some(ref m) if !crate::db::ServerDatabase::is_inactive_member_role(&m.role) => {}
-                _ => return Err((403, "Not a member of this chat", None)),
+                _ => return Err((403, "Not a member of this chat".into(), None)),
             }
         }
+        let is_admin = is_creator
+            || member_opt
+                .as_ref()
+                .is_some_and(|m| crate::db::ServerDatabase::is_admin_member_role(&m.role));
 
-        if let Some(ref m) = member_opt {
-            if m.role.trim().eq_ignore_ascii_case("restricted") && (m.banned_rights & 1) != 0 {
-                return Err((403, "User is restricted from sending messages", None));
-            }
+        if let Err(msg) = crate::messaging::permissions::check_channel_post_allowed(
+            &chat,
+            user_id,
+            member_opt.as_ref(),
+            is_admin,
+        ) {
+            return Err((403, msg.into(), None));
+        }
+        if let Err(msg) =
+            crate::messaging::permissions::check_forum_topic_post_allowed(db, chat_id, topic_id, is_admin)
+        {
+            return Err((403, msg.into(), Some("topic_closed".into())));
+        }
+
+        let now_ms = Utc::now().timestamp_millis();
+        let restrictions = crate::messaging::permissions::effective_member_restrictions(
+            db,
+            &chat,
+            member_opt.as_ref(),
+            is_admin,
+            now_ms,
+        );
+        if let Err(msg) = crate::messaging::permissions::check_content_restrictions(restrictions, content) {
+            return Err((403, msg.into(), None));
         }
 
         if matches!(chat.chat_type, 0 | 4) {
             if let Ok(members) = db.get_chat_members(chat_id) {
                 for peer_uid in members {
-                    if peer_uid != user_id
-                        && (db.is_user_blocked(peer_uid, user_id).unwrap_or(false)
-                            || db.is_user_blocked(user_id, peer_uid).unwrap_or(false))
-                    {
-                        return Err((
-                            403,
-                            "Cannot send messages in a blocked direct chat",
-                            Some("user_is_blocked"),
-                        ));
+                    if peer_uid != user_id {
+                        if db.is_user_blocked(peer_uid, user_id).unwrap_or(false)
+                            || db.is_user_blocked(user_id, peer_uid).unwrap_or(false)
+                        {
+                            return Err((
+                                403,
+                                "Cannot send messages in a blocked direct chat".into(),
+                                Some("user_is_blocked".into()),
+                            ));
+                        }
+                        if chat.chat_type == 0
+                            && !db.get_user(peer_uid).ok().flatten().is_some_and(|u| u.is_bot)
+                        {
+                            if !crate::routes::privacy::evaluate_privacy_rule(
+                                db,
+                                peer_uid,
+                                user_id,
+                                crate::routes::privacy::PrivacyCategory::Messages,
+                            ) {
+                                return Err((
+                                    403,
+                                    "Recipient's privacy settings forbid direct messages".into(),
+                                    Some("privacy_restricted".into()),
+                                ));
+                            }
+                            if matches!(content, MessageContent::Voice(_) | MessageContent::VideoNote(_))
+                                && !crate::routes::privacy::evaluate_privacy_rule(
+                                    db,
+                                    peer_uid,
+                                    user_id,
+                                    crate::routes::privacy::PrivacyCategory::VoiceMessages,
+                                )
+                            {
+                                return Err((
+                                    403,
+                                    "Recipient's privacy settings forbid voice/video messages".into(),
+                                    Some("privacy_restricted".into()),
+                                ));
+                            }
+                        }
                     }
                 }
+            }
+        }
+
+        if check_slowmode_flag {
+            if let Err(retry_after) =
+                crate::messaging::permissions::check_slowmode(db, &chat, user_id, is_admin, now_ms)
+            {
+                return Err((
+                    429,
+                    format!("Slow mode active; wait {retry_after}s"),
+                    Some(format!("slowmode_wait:{retry_after}")),
+                ));
             }
         }
 
@@ -988,28 +1078,26 @@ impl GatewayHub {
     }
 
     pub fn broadcast_user_status(&self, user_id: UserId, is_online: bool) {
-        let peers: HashSet<UserId> = if let Some(ref db) = *self.db.read() {
-            let mut set = HashSet::new();
-            if let Ok(chats) = db.list_user_chats(user_id) {
-                for chat in chats {
-                    if let Ok(members) = db.get_chat_members(chat.chat_id) {
-                        for m in members {
-                            if m != user_id {
-                                set.insert(m);
-                            }
+        let Some(db) = self.db.read().clone() else {
+            return;
+        };
+        let mut peers = HashSet::new();
+        if let Ok(chats) = db.list_user_chats(user_id) {
+            for chat in chats {
+                if let Ok(members) = db.get_chat_members(chat.chat_id) {
+                    for m in members {
+                        if m != user_id {
+                            peers.insert(m);
                         }
                     }
                 }
             }
-            set
-        } else {
-            return;
-        };
+        }
         if peers.is_empty() {
             return;
         }
         let now = Utc::now();
-        let status = if is_online {
+        let exact_status = if is_online {
             UserStatus::Online {
                 expires_at: now + chrono::Duration::minutes(5),
             }
@@ -1018,9 +1106,16 @@ impl GatewayHub {
                 was_online: Some(now),
             }
         };
-        let frame = WsServerFrame::Update(UpdateEvent::UserStatusChanged { user_id, status });
+        let exact_frame = WsServerFrame::Update(UpdateEvent::UserStatusChanged { user_id, status: exact_status });
+        let hidden_frame = WsServerFrame::Update(UpdateEvent::UserStatusChanged { user_id, status: UserStatus::Recently });
         for peer in peers {
-            self.broadcast_to_user(peer, frame.clone());
+            let can_see = crate::routes::privacy::evaluate_privacy_rule(
+                &db,
+                user_id,
+                peer,
+                crate::routes::privacy::PrivacyCategory::LastSeen,
+            );
+            self.broadcast_to_user(peer, if can_see { exact_frame.clone() } else { hidden_frame.clone() });
         }
     }
 
@@ -1029,22 +1124,16 @@ impl GatewayHub {
             return;
         }
         if let Some(ref indexer) = *self.search_indexer.read() {
-            let text = match content {
-                MessageContent::Text { text, .. } => text.clone(),
-                MessageContent::Photo { caption, .. }
-                | MessageContent::Video { caption, .. } => caption.clone().unwrap_or_default(),
-                MessageContent::Document { file_name, .. } => file_name.clone(),
-                MessageContent::Poll(p) => p.question.clone(),
-                _ => String::new(),
-            };
-            if !text.is_empty() {
+            let text = crate::server::extract_message_content_text(content);
+            let media_type = crate::messaging::permissions::content_media_type(content).map(str::to_string);
+            if !text.is_empty() || media_type.is_some() {
                 indexer.index_message_nonblocking(crate::search::schema::SearchDocument::new(
                     msg_id.to_string(),
                     chat_id.0.to_string(),
                     sender_id.0.to_string(),
                     date_ms,
                     text,
-                    None,
+                    media_type,
                 ));
                 indexer.commit_nonblocking();
             }
@@ -1091,8 +1180,9 @@ impl GatewayHub {
                         return;
                     }
                 }
-                if let Some(pipeline) = maybe_pipeline {
-                    match pipeline.pts_engine().get_difference(&req) {
+                if let Some(ref db) = maybe_db {
+                    let diff_svc = crate::sync::diff::SyncDifferenceService::new(db.clone());
+                    match diff_svc.get_difference_for_user(&req, user_id) {
                         Ok(resp) => {
                             let _ = reply_tx.send(WsServerFrame::SyncDiff(resp));
                         }
@@ -1116,7 +1206,7 @@ impl GatewayHub {
                     let _ = reply_tx.send(WsServerFrame::SyncDiff(resp));
                 }
             }
-            WsClientFrame::SendMessage(req) => {
+            WsClientFrame::SendMessage(mut req) => {
                 if let MessageContent::Encrypted(ref env) = req.content {
                     if env.sender_user_id != user_id.0 {
                         let _ = reply_tx.send(WsServerFrame::Error {
@@ -1127,18 +1217,109 @@ impl GatewayHub {
                         return;
                     }
                 }
+                if let MessageContent::HtmlWidget(ref w) = req.content {
+                    let clean_url: String = w.widget_url.chars().filter(|c| !c.is_control()).collect();
+                    let lower = clean_url.trim().to_ascii_lowercase();
+                    if w.widget_id.trim().is_empty()
+                        || lower.is_empty()
+                        || lower.starts_with("javascript:")
+                        || lower.starts_with("data:")
+                        || lower.starts_with("file:")
+                        || lower.starts_with("vbscript:")
+                    {
+                        let _ = reply_tx.send(WsServerFrame::Error {
+                            code: 400,
+                            message: "HtmlWidget requires valid widget_id and safe widget_url".into(),
+                            details: None,
+                        });
+                        return;
+                    }
+                }
+                if let MessageContent::Dice(ref mut d) = req.content {
+                    d.value = crate::messaging::permissions::roll_server_dice_value(&d.emoji);
+                }
+
                 let maybe_pipeline = self.pipeline.read().clone();
                 let maybe_db = self.resolve_db(maybe_pipeline.as_ref());
 
                 if let Some(ref db) = maybe_db {
-                    if let Err((code, message, details)) =
-                        Self::check_send_permitted_in_db(db, req.chat_id, user_id)
-                    {
-                        let _ = reply_tx.send(WsServerFrame::Error {
-                            code,
-                            message: message.into(),
-                            details: details.map(str::to_string),
-                        });
+                    if let Err((code, message, details)) = Self::check_send_permitted_in_db(
+                        db,
+                        req.chat_id,
+                        user_id,
+                        req.topic_id,
+                        &req.content,
+                        req.scheduled_at_ms.is_none(),
+                    ) {
+                        let _ = reply_tx.send(WsServerFrame::Error { code, message, details });
+                        return;
+                    }
+                    if let Some(gid) = req.grouped_id {
+                        if db.count_messages_in_album(req.chat_id, gid).unwrap_or(0) >= 10 {
+                            let _ = reply_tx.send(WsServerFrame::Error {
+                                code: 400,
+                                message: "Albums cannot exceed 10 media items".into(),
+                                details: Some("album_limit_exceeded".into()),
+                            });
+                            return;
+                        }
+                    }
+                    if let Some(sched_ts) = req.scheduled_at_ms {
+                        let now_ms = Utc::now().timestamp_millis();
+                        if sched_ts <= now_ms || sched_ts > now_ms + 365 * 86_400_000 {
+                            let _ = reply_tx.send(WsServerFrame::Error {
+                                code: 400,
+                                message: "scheduled_at_ms must be in the future (<= 365 days)".into(),
+                                details: Some("invalid_schedule_time".into()),
+                            });
+                            return;
+                        }
+                        if db.count_pending_scheduled_messages(req.chat_id).unwrap_or(0) >= 100 {
+                            let _ = reply_tx.send(WsServerFrame::Error {
+                                code: 400,
+                                message: "Maximum 100 pending scheduled messages per chat reached".into(),
+                                details: Some("schedule_limit_exceeded".into()),
+                            });
+                            return;
+                        }
+                        let new_sched = crate::db::im_parity_store::NewScheduledMessage {
+                            chat_id: req.chat_id,
+                            sender_id: user_id,
+                            topic_id: req.topic_id.map(|t| t.0),
+                            content_json: serde_json::to_string(&req.content).unwrap_or_else(|_| "{}".into()),
+                            entities_json: "[]".into(),
+                            reply_to_msg_id: req.reply_to.map(|m| m.0),
+                            reply_to_chat_id: None,
+                            quote_text: None,
+                            quote_entities_json: None,
+                            silent: req.silent,
+                            reply_markup_json: req.reply_markup.as_ref().and_then(|rm| serde_json::to_string(rm).ok()),
+                            inline_keyboard_json: req.inline_keyboard.as_ref().and_then(|k| serde_json::to_string(k).ok()),
+                            grouped_id: req.grouped_id,
+                            media_spoiler: req.media_spoiler,
+                            invert_caption: req.invert_caption,
+                            ttl_seconds: req.ttl_seconds,
+                            scheduled_at_ms: sched_ts,
+                            send_when_online: false,
+                            schedule_repeat_period: None,
+                        };
+                        match db.enqueue_scheduled_message(&new_sched) {
+                            Ok(rec) => {
+                                let _ = reply_tx.send(WsServerFrame::Ack {
+                                    correlation_id: 0,
+                                    client_nonce: req.client_nonce,
+                                    message_id: rec.scheduled_id,
+                                    pts: 0,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = reply_tx.send(WsServerFrame::Error {
+                                    code: 500,
+                                    message: format!("Failed to schedule message: {e}"),
+                                    details: None,
+                                });
+                            }
+                        }
                         return;
                     }
                 }
@@ -1180,8 +1361,8 @@ impl GatewayHub {
                             };
                             if let Some(ref db) = maybe_db {
                                 let kb_json = req.inline_keyboard.as_ref().and_then(|k| serde_json::to_string(k).ok());
-                                if kb_json.is_some() || req.scheduled_at_ms.is_some() {
-                                    let _ = db.save_message_extras(req.chat_id, MsgId(msg_id), kb_json.as_deref(), req.scheduled_at_ms);
+                                if kb_json.is_some() {
+                                    let _ = db.save_message_extras(req.chat_id, MsgId(msg_id), kb_json.as_deref(), None);
                                 }
                             }
                             self.index_ws_message(req.chat_id, msg_id, user_id, date_ms, &req.content);
@@ -1267,6 +1448,7 @@ impl GatewayHub {
                 }
                 let maybe_pipeline = self.pipeline.read().clone();
                 let maybe_db = self.resolve_db(maybe_pipeline.as_ref());
+                let mut prev_content_snapshot: Option<(UserId, String)> = None;
                 if let Some(ref db) = maybe_db {
                     if let Err(code) = Self::is_member_in_db(db, req.chat_id, user_id) {
                         let _ = reply_tx.send(WsServerFrame::Error { code, message: "Not authorized for chat".into(), details: None });
@@ -1278,6 +1460,7 @@ impl GatewayHub {
                                 let _ = reply_tx.send(WsServerFrame::Error { code: 403, message: "Cannot edit another user's message".into(), details: None });
                                 return;
                             }
+                            prev_content_snapshot = Some((rec.sender_id, rec.content_json));
                         }
                         Ok(_) => {
                             let _ = reply_tx.send(WsServerFrame::Error { code: 404, message: "Message not found".into(), details: None });
@@ -1294,6 +1477,15 @@ impl GatewayHub {
                         Ok(pts_update) => {
                             self.index_ws_message(req.chat_id, req.message_id.0, user_id, pts_update.timestamp_ms, &req.content);
                             self.broadcast_to_chat_and_members(req.chat_id, Some(user_id), WsServerFrame::PtsPush(pts_update));
+                            if let (Some(db), Some((orig_sender, before_raw))) = (&maybe_db, prev_content_snapshot) {
+                                let before_v: serde_json::Value = serde_json::from_str(&before_raw).unwrap_or(serde_json::Value::Null);
+                                let after_v = serde_json::to_value(&req.content).unwrap_or(serde_json::Value::Null);
+                                crate::messaging::permissions::record_admin_log_event(
+                                    db, self, req.chat_id, user_id, "message_edited",
+                                    Some(orig_sender), Some(MsgId(req.message_id.0)),
+                                    Some(&before_v), Some(&after_v),
+                                );
+                            }
                         }
                         Err(e) => {
                             let _ = reply_tx.send(WsServerFrame::Error { code: 500, message: e.to_string(), details: None });
@@ -1324,20 +1516,37 @@ impl GatewayHub {
             WsClientFrame::DeleteMessages(req) => {
                 let maybe_pipeline = self.pipeline.read().clone();
                 let maybe_db = self.resolve_db(maybe_pipeline.as_ref());
+                let mut delete_snapshots: Vec<(UserId, MsgId, String)> = Vec::new();
                 if let Some(ref db) = maybe_db {
                     if let Err(code) = Self::is_member_in_db(db, req.chat_id, user_id) {
                         let _ = reply_tx.send(WsServerFrame::Error { code, message: "Not authorized for chat".into(), details: None });
                         return;
                     }
-                    let is_admin = Self::is_admin_in_db(db, req.chat_id, user_id);
-                    if !is_admin {
-                        for mid in &req.message_ids {
-                            if let Ok(Some(rec)) = db.get_message(req.chat_id, MsgId(mid.0)) {
-                                if rec.sender_id != user_id {
-                                    let _ = reply_tx.send(WsServerFrame::Error { code: 403, message: "Cannot delete another user's message".into(), details: None });
-                                    return;
-                                }
+                    if !req.for_everyone {
+                        let msg_ids: Vec<MsgId> = req.message_ids.iter().map(|m| MsgId(m.0)).collect();
+                        if let Err(e) = db.hide_messages_for_user(user_id, req.chat_id, &msg_ids, Utc::now().timestamp_millis()) {
+                            let _ = reply_tx.send(WsServerFrame::Error { code: 500, message: e.to_string(), details: None });
+                            return;
+                        }
+                        let tombstone = DeleteTombstone::new(PeerId::Chat(req.chat_id), req.message_ids, false);
+                        self.broadcast_to_user(user_id, WsServerFrame::Update(UpdateEvent::DeleteMessages(tombstone)));
+                        return;
+                    }
+                    let is_creator = db.get_chat(req.chat_id).ok().flatten().is_some_and(|c| c.creator_id == user_id);
+                    let admin_can_delete = is_creator
+                        || (Self::is_admin_in_db(db, req.chat_id, user_id)
+                            && db
+                                .get_chat_member(req.chat_id, user_id)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|m| (m.admin_rights & crate::messaging::permissions::ADMIN_RIGHTS_DELETE_MESSAGES) != 0));
+                    for mid in &req.message_ids {
+                        if let Ok(Some(rec)) = db.get_message(req.chat_id, MsgId(mid.0)) {
+                            if rec.sender_id != user_id && !admin_can_delete {
+                                let _ = reply_tx.send(WsServerFrame::Error { code: 403, message: "Cannot delete another user's message for everyone".into(), details: None });
+                                return;
                             }
+                            delete_snapshots.push((rec.sender_id, MsgId(mid.0), rec.content_json));
                         }
                     }
                 }
@@ -1354,11 +1563,20 @@ impl GatewayHub {
                         Ok(pts_update) => {
                             if let Some(ref indexer) = *self.search_indexer.read() {
                                 for mid in &req.message_ids {
-                                    indexer.delete_message_nonblocking(mid.0.to_string());
+                                    indexer.delete_chat_message_nonblocking(req.chat_id.0.to_string(), mid.0.to_string());
                                 }
                                 indexer.commit_nonblocking();
                             }
                             self.broadcast_to_chat_and_members(req.chat_id, Some(user_id), WsServerFrame::PtsPush(pts_update));
+                            if let Some(ref db) = maybe_db {
+                                for (orig_sender, mid, before_raw) in delete_snapshots {
+                                    let before_v: serde_json::Value = serde_json::from_str(&before_raw).unwrap_or(serde_json::Value::Null);
+                                    crate::messaging::permissions::record_admin_log_event(
+                                        db, self, req.chat_id, user_id, "message_deleted",
+                                        Some(orig_sender), Some(mid), Some(&before_v), None,
+                                    );
+                                }
+                            }
                             if removed_pinned {
                                 if let Some(ref db) = maybe_db {
                                     let pinned_ids = db.list_pinned_messages(req.chat_id).unwrap_or_default();
@@ -1451,7 +1669,7 @@ impl GatewayHub {
                 let chat_id = event.chat_id;
                 let maybe_pipeline = self.pipeline.read().clone();
                 if let Some(ref db) = self.resolve_db(maybe_pipeline.as_ref()) {
-                    if Self::check_send_permitted_in_db(db, chat_id, user_id).is_err() {
+                    if Self::check_send_permitted_in_db(db, chat_id, user_id, None, &MessageContent::plain_text(""), false).is_err() {
                         return;
                     }
                 }
@@ -1627,6 +1845,21 @@ impl GatewayHub {
                                                 code: 403,
                                                 message: "Cannot initiate a call with a blocked user".into(),
                                                 details: Some("user_is_blocked".into()),
+                                            });
+                                            return;
+                                        }
+                                        if !d.get_user(peer_uid).ok().flatten().is_some_and(|u| u.is_bot)
+                                            && !crate::routes::privacy::evaluate_privacy_rule(
+                                                d,
+                                                peer_uid,
+                                                user_id,
+                                                crate::routes::privacy::PrivacyCategory::Calls,
+                                            )
+                                        {
+                                            let _ = reply_tx.send(WsServerFrame::Error {
+                                                code: 403,
+                                                message: "Callee's privacy settings forbid incoming calls".into(),
+                                                details: Some("privacy_restricted".into()),
                                             });
                                             return;
                                         }
@@ -1859,6 +2092,7 @@ pub async fn handle_ws_socket_with_session_weak(
 
     hub.register_session(user_id, session_id.clone(), tx.clone());
     hub.broadcast_user_status(user_id, true);
+    hub.notify_user_online(user_id);
     let sig_task = if let Some(sh) = hub.signaling_hub() {
         let (sig_tx, mut sig_rx) = mpsc::channel::<SignalingFrame>(64);
         sh.register_client(user_id, sig_tx);
@@ -2090,6 +2324,9 @@ pub async fn handle_ws_socket_with_session_weak(
             }
         }
         if !hub.is_shutdown() && hub.user_connection_count(user_id) == 0 {
+            if let Some(ref db) = *hub.db.read() {
+                let _ = db.update_user_last_seen(user_id, Utc::now().timestamp_millis());
+            }
             hub.broadcast_user_status(user_id, false);
             if let Some(sh) = hub.signaling_hub() {
                 sh.unregister_client(user_id);

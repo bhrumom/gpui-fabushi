@@ -922,6 +922,18 @@ pub struct MessageRecord {
     pub reply_to_json: Option<String>,
     pub forward_info_json: Option<String>,
     pub reactions_json: Option<String>,
+    #[serde(default)]
+    pub grouped_id: Option<i64>,
+    #[serde(default)]
+    pub media_spoiler: bool,
+    #[serde(default)]
+    pub invert_caption: bool,
+    #[serde(default)]
+    pub ttl_seconds: Option<u32>,
+    #[serde(default)]
+    pub reply_markup_json: Option<String>,
+    #[serde(default)]
+    pub via_bot_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1011,8 +1023,12 @@ pub struct ChatMemberDetail {
     pub role: String,
     pub permissions_bitmask: u32,
     pub admin_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_title: Option<String>,
     pub admin_rights: u32,
     pub banned_rights: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_date_ms: Option<i64>,
     pub joined_at_ms: i64,
     #[serde(default)]
     pub is_bot: bool,

@@ -59,7 +59,14 @@ pub async fn invites_create(auth: AuthBearer, State(state): State<Arc<AppState>>
         request_needed,
         state.config.normalized_public_base_url(),
     ) {
-        Ok(inv) => (StatusCode::CREATED, Json(inv)).into_response(),
+        Ok(inv) => {
+            crate::messaging::permissions::record_admin_log_event(
+                &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
+                "invite_created", None, None, None,
+                Some(&json!({ "invite_id": inv.invite_id, "request_needed": inv.request_needed })),
+            );
+            (StatusCode::CREATED, Json(inv)).into_response()
+        }
         Err(e) => map_telegram_err(e),
     }
 }
@@ -68,7 +75,14 @@ pub async fn invites_revoke(auth: AuthBearer, State(state): State<Arc<AppState>>
     let (_chat, _m, is_admin) = match check_active_membership(&state, ChatId(chat_id), auth.user_id) { Ok(c) => c, Err(r) => return r };
     if !is_admin { return err_resp(StatusCode::FORBIDDEN, "forbidden", "Admin rights required to revoke invite links"); }
     match state.db.revoke_chat_invite(ChatId(chat_id), &invite_id) {
-        Ok(true) => (StatusCode::OK, Json(json!({ "revoked": true, "invite_id": invite_id }))).into_response(),
+        Ok(true) => {
+            crate::messaging::permissions::record_admin_log_event(
+                &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
+                "invite_revoked", None, None, None,
+                Some(&json!({ "invite_id": invite_id })),
+            );
+            (StatusCode::OK, Json(json!({ "revoked": true, "invite_id": invite_id }))).into_response()
+        }
         Ok(false) => err_resp(StatusCode::NOT_FOUND, "not_found", "Invite link not found"),
         Err(e) => map_telegram_err(e),
     }
@@ -80,10 +94,38 @@ pub async fn invites_join(auth: AuthBearer, State(state): State<Arc<AppState>>, 
         Some(c) => c,
         None => return err_resp(StatusCode::BAD_REQUEST, "invalid_invite", "code or link is required"),
     };
-    match state.db.join_chat_by_invite_code(auth.user_id, code) {
-        Ok(chat_id) => {
+    match state.db.join_chat_by_invite_code_outcome(auth.user_id, code) {
+        Ok(crate::db::chat_extras::InviteJoinOutcome::Joined(chat_id)) => {
             state.gateway_hub.subscribe_chat(chat_id.0, auth.user_id);
+            crate::messaging::permissions::record_admin_log_event(
+                &state.db, &state.gateway_hub, chat_id, auth.user_id,
+                "member_joined", Some(auth.user_id), None, None,
+                Some(&json!({ "via": "invite_link" })),
+            );
             (StatusCode::OK, Json(chat_detail_with_flag(&state, auth.user_id, chat_id, "joined"))).into_response()
+        }
+        Ok(crate::db::chat_extras::InviteJoinOutcome::PendingApproval { chat_id, invite_id, request_id }) => {
+            let ev = gpui_telegram_proto::ws::WsServerFrame::Update(UpdateEvent::JoinRequestUpdated {
+                chat_id,
+                user_id: auth.user_id,
+                status: "pending".into(),
+            });
+            if let Ok(admins) = state.db.list_chat_admin_user_ids(chat_id) {
+                for adm in admins {
+                    state.gateway_hub.broadcast_to_user(adm, ev.clone());
+                }
+            }
+            (
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "chat_id": chat_id.0,
+                    "invite_id": invite_id,
+                    "request_id": request_id,
+                    "status": "pending",
+                    "pending": true,
+                    "joined": false,
+                })),
+            ).into_response()
         }
         Err(e) => map_telegram_err(e),
     }
@@ -164,7 +206,7 @@ pub async fn chat_mute(auth: AuthBearer, State(state): State<Arc<AppState>>, Pat
 
 pub async fn pins_list(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(chat_id): Path<i64>) -> Response {
     if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) { return r; }
-    match state.db.list_pinned_message_dtos(ChatId(chat_id)) {
+    match state.db.list_pinned_message_dtos_for_user(ChatId(chat_id), Some(auth.user_id)) {
         Ok(pins) => {
             let ids: Vec<i64> = pins.iter().map(|p| p.message_id).collect();
             (StatusCode::OK, Json(json!({ "chat_id": chat_id, "pinned_message_ids": ids, "pins": pins }))).into_response()
@@ -191,6 +233,11 @@ pub async fn pins_pin(auth: AuthBearer, State(state): State<Arc<AppState>>, Path
             broadcast_chat_event(&state, ChatId(chat_id), UpdateEvent::PinnedMessagesChanged {
                 chat_id: ChatId(chat_id), pinned_ids: ids.iter().copied().map(MsgId).collect(),
             });
+            crate::messaging::permissions::record_admin_log_event(
+                &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
+                "message_pinned", None, Some(MsgId(msg_id)), None,
+                Some(&json!({ "message_id": msg_id })),
+            );
             (StatusCode::OK, Json(json!({ "chat_id": chat_id, "pinned_message_ids": ids }))).into_response()
         }
         Err(e) => map_telegram_err(e),
@@ -206,6 +253,11 @@ pub async fn pins_unpin(auth: AuthBearer, State(state): State<Arc<AppState>>, Pa
             broadcast_chat_event(&state, ChatId(chat_id), UpdateEvent::PinnedMessagesChanged {
                 chat_id: ChatId(chat_id), pinned_ids: ids.iter().copied().map(MsgId).collect(),
             });
+            crate::messaging::permissions::record_admin_log_event(
+                &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
+                "message_unpinned", None, msg_id, None,
+                Some(&json!({ "message_id": msg_id.map(|m| m.0) })),
+            );
             (StatusCode::OK, Json(json!({ "chat_id": chat_id, "pinned_message_ids": ids }))).into_response()
         }
         Err(e) => map_telegram_err(e),
@@ -220,6 +272,11 @@ pub async fn pins_unpin_path(auth: AuthBearer, State(state): State<Arc<AppState>
             broadcast_chat_event(&state, ChatId(chat_id), UpdateEvent::PinnedMessagesChanged {
                 chat_id: ChatId(chat_id), pinned_ids: ids.iter().copied().map(MsgId).collect(),
             });
+            crate::messaging::permissions::record_admin_log_event(
+                &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
+                "message_unpinned", None, Some(MsgId(message_id)), None,
+                Some(&json!({ "message_id": message_id })),
+            );
             (StatusCode::OK, Json(json!({ "chat_id": chat_id, "pinned_message_ids": ids }))).into_response()
         }
         Err(e) => map_telegram_err(e),
@@ -328,6 +385,11 @@ pub async fn chat_leave_or_delete(
                 }
                 let _ = state.search_indexer.delete_chat(chat_id.to_string()).await;
                 let _ = state.search_indexer.commit().await;
+            } else {
+                crate::messaging::permissions::record_admin_log_event(
+                    &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
+                    "member_left", Some(auth.user_id), None, None, None,
+                );
             }
             (
                 StatusCode::OK,
@@ -370,8 +432,15 @@ pub async fn chat_set_ttl(
         .and_then(|v| v.as_u64())
         .unwrap_or(0)
         .min(31_536_000) as u32;
+    let prev_ttl = state.db.get_chat_ttl(ChatId(chat_id)).unwrap_or(0);
     match state.db.set_chat_ttl(ChatId(chat_id), ttl_seconds) {
         Ok(saved_ttl) => {
+            crate::messaging::permissions::record_admin_log_event(
+                &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
+                "ttl_changed", None, None,
+                Some(&json!({ "ttl_seconds": prev_ttl })),
+                Some(&json!({ "ttl_seconds": saved_ttl })),
+            );
             if saved_ttl > 0 {
                 enforce_ttl_expiry(&state).await;
             }

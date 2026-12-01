@@ -18,6 +18,23 @@ impl SyncDifferenceService {
 
     /// Evaluates difference between client's requested PTS and current server journal state.
     pub fn get_difference(&self, req: &SyncGetDifferenceRequest) -> Result<SyncGetDifferenceResponse> {
+        self.get_difference_impl(req, None)
+    }
+
+    /// Evaluates difference filtered for `viewer_id`, excluding per-user hidden messages.
+    pub fn get_difference_for_user(
+        &self,
+        req: &SyncGetDifferenceRequest,
+        viewer_id: gpui_telegram_core::types::UserId,
+    ) -> Result<SyncGetDifferenceResponse> {
+        self.get_difference_impl(req, Some(viewer_id))
+    }
+
+    fn get_difference_impl(
+        &self,
+        req: &SyncGetDifferenceRequest,
+        viewer_id: Option<gpui_telegram_core::types::UserId>,
+    ) -> Result<SyncGetDifferenceResponse> {
         let current_pts = self.db.get_current_pts(req.chat_id)?;
 
         // Case 1: Client is fully caught up or ahead
@@ -90,10 +107,24 @@ impl SyncDifferenceService {
         let mut new_messages: Vec<MessageItem> = Vec::new();
         let mut other_updates: Vec<UpdateEvent> = Vec::new();
         let mut pts_updates: Vec<PtsUpdate> = Vec::new();
+        let mut last_seen_pts = req.pts;
 
         for (pts, pts_count, date_ms, payload_json) in raw_rows {
+            last_seen_pts = pts;
             let event: UpdateEvent = serde_json::from_str(&payload_json)
                 .map_err(|e| TelegramError::Serialization(e.to_string()))?;
+
+            if let Some(vid) = viewer_id {
+                let maybe_mid = match &event {
+                    UpdateEvent::NewMessage(msg) | UpdateEvent::EditMessage(msg) => Some(msg.id),
+                    _ => None,
+                };
+                if let Some(mid) = maybe_mid {
+                    if self.db.is_message_hidden_for_user(vid, req.chat_id, mid).unwrap_or(false) {
+                        continue;
+                    }
+                }
+            }
 
             match &event {
                 UpdateEvent::NewMessage(msg) => {
@@ -113,7 +144,7 @@ impl SyncDifferenceService {
             });
         }
 
-        let new_pts = pts_updates.last().map(|u| u.pts).unwrap_or(req.pts);
+        let new_pts = last_seen_pts;
         let has_more = new_pts < current_pts;
 
         Ok(SyncGetDifferenceResponse {

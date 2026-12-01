@@ -207,6 +207,21 @@ impl MessagePipeline {
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
 
+        let reply_markup: Option<gpui_telegram_proto::message::ReplyMarkup> = rec
+            .reply_markup_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        let inline_keyboard = match &reply_markup {
+            Some(gpui_telegram_proto::message::ReplyMarkup::InlineKeyboard(ikb)) => {
+                Some(ikb.inline_keyboard.clone())
+            }
+            _ => None,
+        };
+        let expires_at_ms = rec
+            .ttl_seconds
+            .filter(|&s| s > 0)
+            .map(|s| rec.date_ms + (s as i64) * 1000);
+
         Ok(MessageItem {
             id: rec.message_id,
             chat_id: rec.chat_id,
@@ -222,13 +237,13 @@ impl MessagePipeline {
             forward_info,
             reactions,
             client_nonce: rec.client_nonce,
-            inline_keyboard: None,
-            reply_markup: None,
-            grouped_id: None,
-            media_spoiler: false,
-            invert_caption: false,
-            ttl_seconds: None,
-            expires_at_ms: None,
+            inline_keyboard,
+            reply_markup,
+            grouped_id: rec.grouped_id,
+            media_spoiler: rec.media_spoiler,
+            invert_caption: rec.invert_caption,
+            ttl_seconds: rec.ttl_seconds,
+            expires_at_ms,
         })
     }
 }

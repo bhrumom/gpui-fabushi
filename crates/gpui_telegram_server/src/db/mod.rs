@@ -7,6 +7,7 @@ pub mod chat_extras;
 pub mod computer_store;
 pub mod creations_store;
 pub mod e2ee_store;
+pub mod im_parity_store;
 pub mod marketplace_store;
 pub mod mcp_oauth_store;
 pub mod migrations;
@@ -1015,8 +1016,10 @@ impl ServerDatabase {
                     chat_id, message_id, sender_id, to_peer_raw, topic_id,
                     reply_to_id, pts, date_ms, content_json, media_type,
                     flags_bitmask, client_nonce, edit_date_ms, deleted_at_ms,
-                    reply_to_json, forward_info_json, reactions_json
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                    reply_to_json, forward_info_json, reactions_json,
+                    grouped_id, media_spoiler, invert_caption, ttl_seconds,
+                    reply_markup_json, via_bot_id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
                 "#,
                 params![
                     msg.chat_id.0,
@@ -1036,6 +1039,12 @@ impl ServerDatabase {
                     msg.reply_to_json,
                     msg.forward_info_json,
                     msg.reactions_json,
+                    msg.grouped_id,
+                    msg.media_spoiler as i64,
+                    msg.invert_caption as i64,
+                    msg.ttl_seconds.map(|v| v as i64),
+                    msg.reply_markup_json,
+                    msg.via_bot_id,
                 ],
             )
             .map_db()?;
@@ -1101,43 +1110,17 @@ impl ServerDatabase {
 
     pub fn get_message(&self, chat_id: ChatId, message_id: MsgId) -> Result<Option<MessageRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    r#"
-                    SELECT chat_id, message_id, sender_id, to_peer_raw, topic_id,
-                           reply_to_id, pts, date_ms, content_json, media_type,
-                           flags_bitmask, client_nonce, edit_date_ms, deleted_at_ms,
-                           reply_to_json, forward_info_json, reactions_json
-                    FROM messages WHERE chat_id = ?1 AND message_id = ?2
-                    "#,
-                )
-                .map_db()?;
-
-            let mut rows = stmt.query(params![chat_id.0, message_id.0]).map_db()?;
-
-            if let Some(row) = rows.next().map_db()? {
-                Ok(Some(MessageRecord {
-                    chat_id: ChatId(row.get(0).map_db()?),
-                    message_id: MsgId(row.get(1).map_db()?),
-                    sender_id: UserId(row.get::<_, i64>(2).map_db()? as u64),
-                    to_peer_raw: row.get::<_, i64>(3).map_db()? as u64,
-                    topic_id: row.get::<_, Option<i64>>(4).map_db()?.map(TopicId),
-                    reply_to_id: row.get::<_, Option<i64>>(5).map_db()?.map(MsgId),
-                    pts: row.get::<_, i64>(6).map_db()? as u64,
-                    date_ms: row.get(7).map_db()?,
-                    content_json: row.get(8).map_db()?,
-                    media_type: row.get(9).map_db()?,
-                    flags_bitmask: row.get::<_, i64>(10).map_db()? as u32,
-                    client_nonce: row.get::<_, Option<i64>>(11).map_db()?.map(|n| n as u64),
-                    edit_date_ms: row.get(12).map_db()?,
-                    deleted_at_ms: row.get(13).map_db()?,
-                    reply_to_json: row.get(14).map_db()?,
-                    forward_info_json: row.get(15).map_db()?,
-                    reactions_json: row.get(16).map_db()?,
-                }))
-            } else {
-                Ok(None)
-            }
+            let sql = format!(
+                "SELECT {} FROM messages WHERE chat_id = ?1 AND message_id = ?2",
+                crate::db::im_parity_store::MESSAGE_SELECT_COLS
+            );
+            conn.query_row(
+                &sql,
+                params![chat_id.0, message_id.0],
+                crate::db::im_parity_store::map_message_record_row,
+            )
+            .optional()
+            .map_db()
         })
     }
 
@@ -1627,53 +1610,35 @@ impl ServerDatabase {
         offset_id: Option<i64>,
         limit: u32,
     ) -> Result<Vec<MessageRecord>> {
-        let fetch_limit = limit.clamp(1, 100);
+        self.list_messages_for_user(chat_id, offset_id, limit, None)
+    }
 
+    pub fn list_messages_for_user(
+        &self,
+        chat_id: ChatId,
+        offset_id: Option<i64>,
+        limit: u32,
+        viewer_id: Option<UserId>,
+    ) -> Result<Vec<MessageRecord>> {
+        let fetch_limit = limit.clamp(1, 5000);
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    r#"
-                    SELECT chat_id, message_id, sender_id, to_peer_raw, topic_id,
-                           reply_to_id, pts, date_ms, content_json, media_type,
-                           flags_bitmask, client_nonce, edit_date_ms, deleted_at_ms,
-                           reply_to_json, forward_info_json, reactions_json
-                    FROM messages
-                    WHERE chat_id = ?1
-                      AND (?2 IS NULL OR ?2 <= 0 OR message_id < ?2)
-                      AND deleted_at_ms IS NULL
-                    ORDER BY message_id DESC
-                    LIMIT ?3
-                    "#,
-                )
-                .map_db()?;
-
+            let sql = format!(
+                "SELECT {} FROM messages m
+                 WHERE m.chat_id = ?1
+                   AND (?2 IS NULL OR ?2 <= 0 OR m.message_id < ?2)
+                   AND m.deleted_at_ms IS NULL
+                   AND (?3 IS NULL OR NOT EXISTS(SELECT 1 FROM message_hidden_for_user h WHERE h.user_id = ?3 AND h.chat_id = m.chat_id AND h.message_id = m.message_id))
+                 ORDER BY m.message_id DESC
+                 LIMIT ?4",
+                crate::db::im_parity_store::MESSAGE_SELECT_COLS
+            );
+            let mut stmt = conn.prepare(&sql).map_db()?;
             let rows = stmt
                 .query_map(
-                    params![chat_id.0, offset_id, fetch_limit as i64],
-                    |row| {
-                        Ok(MessageRecord {
-                            chat_id: ChatId(row.get(0)?),
-                            message_id: MsgId(row.get(1)?),
-                            sender_id: UserId(row.get::<_, i64>(2)? as u64),
-                            to_peer_raw: row.get::<_, i64>(3)? as u64,
-                            topic_id: row.get::<_, Option<i64>>(4)?.map(TopicId),
-                            reply_to_id: row.get::<_, Option<i64>>(5)?.map(MsgId),
-                            pts: row.get::<_, i64>(6)? as u64,
-                            date_ms: row.get(7)?,
-                            content_json: row.get(8)?,
-                            media_type: row.get(9)?,
-                            flags_bitmask: row.get::<_, i64>(10)? as u32,
-                            client_nonce: row.get::<_, Option<i64>>(11)?.map(|n| n as u64),
-                            edit_date_ms: row.get(12)?,
-                            deleted_at_ms: row.get(13)?,
-                            reply_to_json: row.get(14)?,
-                            forward_info_json: row.get(15)?,
-                            reactions_json: row.get(16)?,
-                        })
-                    },
+                    params![chat_id.0, offset_id, viewer_id.map(|u| u.0 as i64), fetch_limit as i64],
+                    crate::db::im_parity_store::map_message_record_row,
                 )
                 .map_db()?;
-
             let mut items = Vec::new();
             for r in rows {
                 items.push(r.map_db()?);
@@ -2013,7 +1978,7 @@ impl ServerDatabase {
                     r#"
                     SELECT m.chat_id, m.user_id, u.username, u.first_name, u.last_name, u.profile_photo_file_id,
                            m.role, m.permissions_bitmask, m.admin_title, m.admin_rights, m.banned_rights, m.joined_at_ms,
-                           COALESCE(u.is_bot, 0), b.agent_id, b.avatar_shape, b.avatar_color
+                           COALESCE(u.is_bot, 0), b.agent_id, b.avatar_shape, b.avatar_color, m.until_date_ms
                     FROM chat_members m
                     LEFT JOIN users u ON u.user_id = m.user_id
                     LEFT JOIN bots_registry b ON b.bot_user_id = m.user_id
@@ -2031,6 +1996,7 @@ impl ServerDatabase {
                     let raw_agent_id: Option<String> = row.get(13)?;
                     let raw_shape: Option<String> = row.get(14)?;
                     let raw_color: Option<String> = row.get(15)?;
+                    let until_date_ms: Option<i64> = row.get(16)?;
                     let is_bot = is_bot_flag
                         || raw_agent_id.is_some()
                         || raw_shape.is_some()
@@ -2060,6 +2026,7 @@ impl ServerDatabase {
                     } else {
                         (None, None, None)
                     };
+                    let admin_title: Option<String> = row.get(8)?;
                     Ok(ChatMemberDetail {
                         chat_id: ChatId(row.get(0)?),
                         user_id: UserId(uid_i64 as u64),
@@ -2069,9 +2036,11 @@ impl ServerDatabase {
                         profile_photo_file_id: row.get(5)?,
                         role: row.get(6)?,
                         permissions_bitmask: row.get::<_, i64>(7)? as u32,
-                        admin_title: row.get(8)?,
+                        custom_title: admin_title.clone(),
+                        admin_title,
                         admin_rights: row.get::<_, i64>(9)? as u32,
                         banned_rights: row.get::<_, i64>(10)? as u32,
+                        until_date_ms,
                         joined_at_ms: row.get(11)?,
                         is_bot,
                         agent_id,
@@ -2313,59 +2282,43 @@ impl ServerDatabase {
         offset_id: Option<i64>,
         limit: u32,
     ) -> Result<Vec<MessageRecord>> {
+        self.list_messages_with_topic_for_user(chat_id, topic_id, offset_id, limit, None)
+    }
+
+    pub fn list_messages_with_topic_for_user(
+        &self,
+        chat_id: ChatId,
+        topic_id: Option<TopicId>,
+        offset_id: Option<i64>,
+        limit: u32,
+        viewer_id: Option<UserId>,
+    ) -> Result<Vec<MessageRecord>> {
         let fetch_limit = limit.clamp(1, 100);
-
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    r#"
-                    SELECT chat_id, message_id, sender_id, to_peer_raw, topic_id,
-                           reply_to_id, pts, date_ms, content_json, media_type,
-                           flags_bitmask, client_nonce, edit_date_ms, deleted_at_ms,
-                           reply_to_json, forward_info_json, reactions_json
-                    FROM messages
-                    WHERE chat_id = ?1
-                      AND (?2 IS NULL OR ?2 <= 0 OR message_id < ?2)
-                      AND (?3 IS NULL OR topic_id = ?3)
-                      AND deleted_at_ms IS NULL
-                    ORDER BY message_id DESC
-                    LIMIT ?4
-                    "#,
-                )
-                .map_db()?;
-
+            let sql = format!(
+                "SELECT {} FROM messages m
+                 WHERE m.chat_id = ?1
+                   AND (?2 IS NULL OR ?2 <= 0 OR m.message_id < ?2)
+                   AND (?3 IS NULL OR m.topic_id = ?3)
+                   AND m.deleted_at_ms IS NULL
+                   AND (?4 IS NULL OR NOT EXISTS(SELECT 1 FROM message_hidden_for_user h WHERE h.user_id = ?4 AND h.chat_id = m.chat_id AND h.message_id = m.message_id))
+                 ORDER BY m.message_id DESC
+                 LIMIT ?5",
+                crate::db::im_parity_store::MESSAGE_SELECT_COLS
+            );
+            let mut stmt = conn.prepare(&sql).map_db()?;
             let rows = stmt
                 .query_map(
                     params![
                         chat_id.0,
                         offset_id,
                         topic_id.map(|t| t.0),
+                        viewer_id.map(|u| u.0 as i64),
                         fetch_limit as i64,
                     ],
-                    |row| {
-                        Ok(MessageRecord {
-                            chat_id: ChatId(row.get(0)?),
-                            message_id: MsgId(row.get(1)?),
-                            sender_id: UserId(row.get::<_, i64>(2)? as u64),
-                            to_peer_raw: row.get::<_, i64>(3)? as u64,
-                            topic_id: row.get::<_, Option<i64>>(4)?.map(TopicId),
-                            reply_to_id: row.get::<_, Option<i64>>(5)?.map(MsgId),
-                            pts: row.get::<_, i64>(6)? as u64,
-                            date_ms: row.get(7)?,
-                            content_json: row.get(8)?,
-                            media_type: row.get(9)?,
-                            flags_bitmask: row.get::<_, i64>(10)? as u32,
-                            client_nonce: row.get::<_, Option<i64>>(11)?.map(|n| n as u64),
-                            edit_date_ms: row.get(12)?,
-                            deleted_at_ms: row.get(13)?,
-                            reply_to_json: row.get(14)?,
-                            forward_info_json: row.get(15)?,
-                            reactions_json: row.get(16)?,
-                        })
-                    },
+                    crate::db::im_parity_store::map_message_record_row,
                 )
                 .map_db()?;
-
             let mut items = Vec::new();
             for r in rows {
                 items.push(r.map_db()?);

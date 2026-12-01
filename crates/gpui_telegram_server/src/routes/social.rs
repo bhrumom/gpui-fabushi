@@ -21,10 +21,87 @@ pub async fn stickers_sets(auth: AuthBearer, State(state): State<Arc<AppState>>)
     }
 }
 
+pub async fn stickers_create_set(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
+    let short_name = payload.get("short_name").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+    if short_name.len() < 3
+        || short_name.len() > 64
+        || !short_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid_short_name", "short_name must be 3..=64 ASCII alphanumeric/underscore chars");
+    }
+    let title = payload.get("title").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+    if title.is_empty() || title.chars().count() > 64 {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid_title", "title must be 1..=64 characters");
+    }
+    let is_animated = payload.get("is_animated").and_then(|v| v.as_bool()).unwrap_or(false);
+    let is_video = payload.get("is_video").and_then(|v| v.as_bool()).unwrap_or(false);
+    let Some(arr) = payload.get("stickers").and_then(|v| v.as_array()) else {
+        return err_resp(StatusCode::BAD_REQUEST, "missing_stickers", "stickers array (1..=120) is required");
+    };
+    if arr.is_empty() || arr.len() > 120 {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid_stickers", "stickers must contain 1..=120 entries");
+    }
+    let mut parsed_stickers = Vec::with_capacity(arr.len());
+    for s in arr {
+        let emoji = s.get("emoji").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+        let file_id = s.get("file_id").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+        let lottie_json = s.get("lottie_json").and_then(|v| v.as_str()).map(str::to_string);
+        if emoji.is_empty() || (file_id.is_empty() && lottie_json.as_deref().unwrap_or("").trim().is_empty()) {
+            return err_resp(StatusCode::BAD_REQUEST, "invalid_sticker", "Each sticker requires emoji and file_id or lottie_json");
+        }
+        let mime_type = s
+            .get("mime_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or(if is_video { "video/webm" } else if is_animated { "application/x-tgsticker" } else { "image/webp" })
+            .to_string();
+        let width = s.get("width").and_then(|v| v.as_u64()).unwrap_or(512) as u32;
+        let height = s.get("height").and_then(|v| v.as_u64()).unwrap_or(512) as u32;
+        let eff_fid = if file_id.is_empty() { format!("lottie_{}", Uuid::new_v4().simple()) } else { file_id.to_string() };
+        parsed_stickers.push((emoji.to_string(), eff_fid, mime_type, width, height, lottie_json));
+    }
+    match state.db.create_sticker_set(auth.user_id, short_name, title, is_animated, is_video, &parsed_stickers) {
+        Ok(set) => (StatusCode::CREATED, Json(set)).into_response(),
+        Err(gpui_telegram_core::error::TelegramError::Validation(m)) if m.contains("already exists") => {
+            err_resp(StatusCode::CONFLICT, "short_name_taken", &m)
+        }
+        Err(e) => map_telegram_err(e),
+    }
+}
+
 pub async fn stickers_install(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(set_id): Path<String>, body: Bytes) -> Response {
-    let install = if body.is_empty() { true } else { serde_json::from_slice::<Value>(&body).ok().and_then(|v| v.get("install").and_then(|b| b.as_bool())).unwrap_or(true) };
+    let install = if body.is_empty() {
+        true
+    } else {
+        serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| v.get("install").or_else(|| v.get("installed")).and_then(|b| b.as_bool()))
+            .unwrap_or(true)
+    };
     match state.db.install_sticker_set(auth.user_id, &set_id, install) {
         Ok(ok) => (StatusCode::OK, Json(json!({ "set_id": set_id, "installed": install, "success": ok }))).into_response(),
+        Err(e) => map_telegram_err(e),
+    }
+}
+
+pub async fn gifs_create(_auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
+    let file_id = payload.get("file_id").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+    if file_id.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "missing_file_id", "file_id is required");
+    }
+    let title = payload.get("title").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("GIF");
+    let tags = match payload.get("tags") {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Array(arr)) => arr.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" "),
+        _ => String::new(),
+    };
+    let width = payload.get("width").and_then(|v| v.as_u64()).unwrap_or(320) as u32;
+    let height = payload.get("height").and_then(|v| v.as_u64()).unwrap_or(240) as u32;
+    let mime_type = payload.get("mime_type").and_then(|v| v.as_str()).unwrap_or("video/mp4");
+    let preview_file_id = payload.get("preview_file_id").and_then(|v| v.as_str());
+    match state.db.create_gif(title, &tags, file_id, width, height, mime_type, preview_file_id) {
+        Ok(gif) => (StatusCode::CREATED, Json(gif)).into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -281,6 +358,21 @@ pub async fn calls_invite(auth: AuthBearer, State(state): State<Arc<AppState>>, 
             StatusCode::FORBIDDEN,
             "user_is_blocked",
             "Cannot initiate a call with a blocked user",
+        );
+    }
+
+    if !target_user.is_bot
+        && !crate::routes::privacy::evaluate_privacy_rule(
+            &state.db,
+            target_user.user_id,
+            auth.user_id,
+            crate::routes::privacy::PrivacyCategory::Calls,
+        )
+    {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "privacy_restricted",
+            "Callee's privacy settings forbid incoming calls from this user",
         );
     }
 

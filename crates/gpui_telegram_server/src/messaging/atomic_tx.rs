@@ -47,26 +47,13 @@ pub fn commit_incoming_message_tx(
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
             if let Some((cid, mid, pts, ts)) = existing {
-                let rec = tx.query_row(
-                    r#"SELECT chat_id, message_id, sender_id, to_peer_raw, topic_id, reply_to_id,
-                              pts, date_ms, content_json, media_type, flags_bitmask, client_nonce,
-                              edit_date_ms, deleted_at_ms, reply_to_json, forward_info_json, reactions_json
-                       FROM messages WHERE chat_id = ?1 AND message_id = ?2"#,
-                    params![cid, mid],
-                    |r| Ok(MessageRecord {
-                        chat_id: ChatId(r.get(0)?), message_id: MsgId(r.get(1)?),
-                        sender_id: gpui_telegram_core::types::UserId(r.get::<_, i64>(2)? as u64),
-                        to_peer_raw: r.get::<_, i64>(3)? as u64,
-                        topic_id: r.get::<_, Option<i64>>(4)?.map(gpui_telegram_core::types::TopicId),
-                        reply_to_id: r.get::<_, Option<i64>>(5)?.map(MsgId),
-                        pts: r.get::<_, i64>(6)? as u64, date_ms: r.get(7)?,
-                        content_json: r.get(8)?, media_type: r.get(9)?,
-                        flags_bitmask: r.get::<_, i64>(10)? as u32,
-                        client_nonce: r.get::<_, Option<i64>>(11)?.map(|v| v as u64),
-                        edit_date_ms: r.get(12)?, deleted_at_ms: r.get(13)?,
-                        reply_to_json: r.get(14)?, forward_info_json: r.get(15)?, reactions_json: r.get(16)?,
-                    }),
-                ).map_err(|e| TelegramError::Database(e.to_string()))?;
+                let sql = format!(
+                    "SELECT {} FROM messages WHERE chat_id = ?1 AND message_id = ?2",
+                    crate::db::im_parity_store::MESSAGE_SELECT_COLS
+                );
+                let rec = tx
+                    .query_row(&sql, params![cid, mid], crate::db::im_parity_store::map_message_record_row)
+                    .map_err(|e| TelegramError::Database(e.to_string()))?;
                 let existing_item = record_to_item(&rec)?;
                 if check_conflict && !messages_equal_semantically(&existing_item, &msg) {
                     return Err(TelegramError::Validation("client_nonce conflict with different message payload".into()));
@@ -98,28 +85,8 @@ pub fn commit_incoming_message_tx(
         let reply_json = msg.reply_to.as_ref().and_then(|r| serde_json::to_string(r).ok());
         let fwd_json = msg.forward_info.as_ref().and_then(|f| serde_json::to_string(f).ok());
         let react_json = if msg.reactions.is_empty() { None } else { serde_json::to_string(&msg.reactions).ok() };
-        let media_type = match &msg.content {
-            MessageContent::Photo { .. } => Some("photo"),
-            MessageContent::Video { .. } => Some("video"),
-            MessageContent::Voice(_) => Some("voice"),
-            MessageContent::VideoNote(_) => Some("video_note"),
-            MessageContent::Document { .. } => Some("document"),
-            MessageContent::Poll(_) => Some("poll"),
-            MessageContent::Todo(_) => Some("todo"),
-            MessageContent::GenerativeCard(_) => Some("generative_card"),
-            MessageContent::Sticker(_) => Some("sticker"),
-            MessageContent::Animation(_) => Some("animation"),
-            MessageContent::Contact(_) => Some("contact"),
-            MessageContent::Location(_) => Some("location"),
-            MessageContent::LiveLocation(_) => Some("live_location"),
-            MessageContent::Venue(_) => Some("venue"),
-            MessageContent::WebPage(_) => Some("web_page"),
-            MessageContent::Dice(_) => Some("dice"),
-            MessageContent::Call(_) => Some("call"),
-            MessageContent::ServiceAction(_) => Some("service_action"),
-            MessageContent::HtmlWidget(_) => Some("html_widget"),
-            _ => None,
-        };
+        let reply_markup_json = msg.reply_markup.as_ref().and_then(|rm| serde_json::to_string(rm).ok());
+        let media_type = crate::messaging::permissions::content_media_type(&msg.content);
 
         let event = UpdateEvent::NewMessage(msg.clone());
         let pts = next_pts_in_tx(tx, msg.chat_id, &event, now_ms)?;
@@ -128,13 +95,16 @@ pub fn commit_incoming_message_tx(
             r#"INSERT INTO messages (
                 chat_id, message_id, sender_id, to_peer_raw, topic_id, reply_to_id,
                 pts, date_ms, content_json, media_type, flags_bitmask, client_nonce,
-                edit_date_ms, deleted_at_ms, reply_to_json, forward_info_json, reactions_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, ?13, ?14, ?15)"#,
+                edit_date_ms, deleted_at_ms, reply_to_json, forward_info_json, reactions_json,
+                grouped_id, media_spoiler, invert_caption, ttl_seconds, reply_markup_json, via_bot_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, NULL)"#,
             params![
                 msg.chat_id.0, msg.id.0, msg.sender_id.0 as i64, msg.to_peer.to_raw() as i64,
                 msg.topic_id.map(|t| t.0), msg.reply_to.as_ref().map(|r| r.reply_to_msg_id.0),
                 pts as i64, now_ms, content_json, media_type, msg.flags.to_bits() as i64,
                 msg.client_nonce.map(|n| n as i64), reply_json, fwd_json, react_json,
+                msg.grouped_id, msg.media_spoiler as i64, msg.invert_caption as i64,
+                msg.ttl_seconds.map(|v| v as i64), reply_markup_json,
             ],
         ).map_err(|e| TelegramError::Database(e.to_string()))?;
 
@@ -179,26 +149,14 @@ pub fn edit_message_tx(
     let now = chrono::Utc::now();
     let now_ms = now.timestamp_millis();
     db.pool().with_transaction(|tx| {
-        let rec = tx.query_row(
-            r#"SELECT chat_id, message_id, sender_id, to_peer_raw, topic_id, reply_to_id,
-                      pts, date_ms, content_json, media_type, flags_bitmask, client_nonce,
-                      edit_date_ms, deleted_at_ms, reply_to_json, forward_info_json, reactions_json
-               FROM messages WHERE chat_id = ?1 AND message_id = ?2 AND deleted_at_ms IS NULL"#,
-            params![chat_id.0, message_id.0],
-            |r| Ok(MessageRecord {
-                chat_id: ChatId(r.get(0)?), message_id: MsgId(r.get(1)?),
-                sender_id: gpui_telegram_core::types::UserId(r.get::<_, i64>(2)? as u64),
-                to_peer_raw: r.get::<_, i64>(3)? as u64,
-                topic_id: r.get::<_, Option<i64>>(4)?.map(gpui_telegram_core::types::TopicId),
-                reply_to_id: r.get::<_, Option<i64>>(5)?.map(MsgId),
-                pts: r.get::<_, i64>(6)? as u64, date_ms: r.get(7)?,
-                content_json: r.get(8)?, media_type: r.get(9)?,
-                flags_bitmask: r.get::<_, i64>(10)? as u32,
-                client_nonce: r.get::<_, Option<i64>>(11)?.map(|v| v as u64),
-                edit_date_ms: r.get(12)?, deleted_at_ms: r.get(13)?,
-                reply_to_json: r.get(14)?, forward_info_json: r.get(15)?, reactions_json: r.get(16)?,
-            }),
-        ).optional().map_err(|e| TelegramError::Database(e.to_string()))?
+        let sql = format!(
+            "SELECT {} FROM messages WHERE chat_id = ?1 AND message_id = ?2 AND deleted_at_ms IS NULL",
+            crate::db::im_parity_store::MESSAGE_SELECT_COLS
+        );
+        let rec = tx
+            .query_row(&sql, params![chat_id.0, message_id.0], crate::db::im_parity_store::map_message_record_row)
+            .optional()
+            .map_err(|e| TelegramError::Database(e.to_string()))?
             .ok_or_else(|| TelegramError::NotFound(format!("Message not found: {}:{}", chat_id, message_id)))?;
         let mut item = record_to_item(&rec)?;
         item.content = new_content.clone();

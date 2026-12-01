@@ -7,6 +7,18 @@ use gpui_telegram_proto::message::{MessageContent, MessageItem};
 use gpui_telegram_proto::sync::UpdateEvent;
 use rusqlite::{params, OptionalExtension};
 
+#[derive(Debug, Clone, Default)]
+pub struct PollExtendedOptions {
+    pub close_period: Option<u32>,
+    pub close_date: Option<i64>,
+    pub close_date_ms: Option<i64>,
+    pub shuffle_options: bool,
+    pub revoting_disabled: bool,
+    pub open_answers: bool,
+    pub hide_results_until_close: bool,
+    pub solution_entities: Vec<gpui_telegram_proto::message::MessageEntity>,
+}
+
 impl ServerDatabase {
     #[allow(clippy::too_many_arguments)]
     pub fn create_poll_atomic(
@@ -22,8 +34,38 @@ impl ServerDatabase {
         solution: Option<&str>,
         topic_id: Option<i64>,
     ) -> Result<(MsgId, u64, PollCard, MessageItem)> {
-        if option_texts.len() < 2 || option_texts.len() > 10 {
-            return Err(TelegramError::Validation("Polls require between 2 and 10 options".into()));
+        self.create_poll_atomic_extended(
+            chat_id,
+            creator_id,
+            question,
+            option_texts,
+            is_anonymous,
+            multiple_choice,
+            is_quiz,
+            correct_option_id,
+            solution,
+            topic_id,
+            &PollExtendedOptions::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_poll_atomic_extended(
+        &self,
+        chat_id: ChatId,
+        creator_id: UserId,
+        question: &str,
+        option_texts: &[String],
+        is_anonymous: bool,
+        multiple_choice: bool,
+        is_quiz: bool,
+        correct_option_id: Option<u8>,
+        solution: Option<&str>,
+        topic_id: Option<i64>,
+        ext: &PollExtendedOptions,
+    ) -> Result<(MsgId, u64, PollCard, MessageItem)> {
+        if option_texts.len() < 2 || option_texts.len() > 32 {
+            return Err(TelegramError::Validation("Polls require between 2 and 32 options".into()));
         }
         if is_quiz {
             match correct_option_id {
@@ -32,6 +74,13 @@ impl ServerDatabase {
             }
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
+        let effective_close_date_ms = ext
+            .close_date_ms
+            .or_else(|| ext.close_date.map(|s| if s > 10_000_000_000 { s } else { s * 1000 }))
+            .or_else(|| ext.close_period.filter(|&p| p > 0).map(|p| now_ms + (p as i64) * 1000));
+        let effective_close_date_secs = effective_close_date_ms.map(|ms| ms / 1000);
+        let solution_entities_json =
+            serde_json::to_string(&ext.solution_entities).unwrap_or_else(|_| "[]".into());
         self.pool.with_transaction(|tx| {
             let max_existing: i64 = tx.query_row("SELECT COALESCE(MAX(message_id), 0) FROM messages WHERE chat_id = ?1", params![chat_id.0], |r| r.get(0))
                 .map_err(|e| TelegramError::Database(e.to_string()))?;
@@ -47,9 +96,19 @@ impl ServerDatabase {
             ).map_err(|e| TelegramError::Database(e.to_string()))?;
 
             tx.execute(
-                r#"INSERT INTO polls (chat_id, message_id, creator_id, question, is_anonymous, multiple_choice, is_quiz, correct_option_id, solution, is_closed, close_period, close_date, created_at_ms)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, NULL, NULL, ?10)"#,
-                params![chat_id.0, msg_id_i64, creator_id.0 as i64, question, is_anonymous as i64, multiple_choice as i64, is_quiz as i64, correct_option_id.map(|v| v as i64), solution, now_ms],
+                r#"INSERT INTO polls (
+                    chat_id, message_id, creator_id, question, is_anonymous, multiple_choice, is_quiz,
+                    correct_option_id, solution, is_closed, close_period, close_date, created_at_ms,
+                    shuffle_options, revoting_disabled, open_answers, hide_results_until_close,
+                    close_date_ms, solution_entities_json
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"#,
+                params![
+                    chat_id.0, msg_id_i64, creator_id.0 as i64, question, is_anonymous as i64,
+                    multiple_choice as i64, is_quiz as i64, correct_option_id.map(|v| v as i64),
+                    solution, ext.close_period.map(|v| v as i64), effective_close_date_secs, now_ms,
+                    ext.shuffle_options as i64, ext.revoting_disabled as i64, ext.open_answers as i64,
+                    ext.hide_results_until_close as i64, effective_close_date_ms, solution_entities_json,
+                ],
             ).map_err(|e| TelegramError::Database(e.to_string()))?;
             let poll_id = tx.last_insert_rowid();
 
@@ -66,7 +125,8 @@ impl ServerDatabase {
                 allows_multiple_answers: multiple_choice, is_quiz,
                 correct_option_id: if is_quiz { None } else { correct_option_id },
                 solution: if is_quiz { None } else { solution.map(str::to_string) },
-                solution_entities: Vec::new(), close_period: None, close_date: None,
+                solution_entities: if is_quiz { Vec::new() } else { ext.solution_entities.clone() },
+                close_period: ext.close_period, close_date: effective_close_date_secs,
             };
             let content = MessageContent::Poll(card.clone());
             let mut item = MessageItem::new(MessageId(msg_id_i64), chat_id, creator_id, PeerId::Chat(chat_id), content.clone());
@@ -76,8 +136,12 @@ impl ServerDatabase {
             let pts = next_pts_in_tx(tx, chat_id, &ev, now_ms)?;
             let content_json = serde_json::to_string(&content).map_err(|e| TelegramError::Serialization(e.to_string()))?;
             tx.execute(
-                r#"INSERT INTO messages (chat_id, message_id, sender_id, to_peer_raw, topic_id, reply_to_id, pts, date_ms, content_json, media_type, flags_bitmask, client_nonce, edit_date_ms, deleted_at_ms, reply_to_json, forward_info_json, reactions_json)
-                   VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, 'poll', 0, NULL, NULL, NULL, NULL, NULL, NULL)"#,
+                r#"INSERT INTO messages (
+                    chat_id, message_id, sender_id, to_peer_raw, topic_id, reply_to_id, pts, date_ms,
+                    content_json, media_type, flags_bitmask, client_nonce, edit_date_ms, deleted_at_ms,
+                    reply_to_json, forward_info_json, reactions_json,
+                    grouped_id, media_spoiler, invert_caption, ttl_seconds, reply_markup_json, via_bot_id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, 'poll', 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, NULL)"#,
                 params![chat_id.0, msg_id_i64, creator_id.0 as i64, PeerId::Chat(chat_id).to_raw() as i64, topic_id, pts as i64, now_ms, content_json],
             ).map_err(|e| TelegramError::Database(e.to_string()))?;
             tx.execute("UPDATE chats SET last_message_id = MAX(last_message_id, ?1), last_message_date_ms = ?2, updated_at_ms = ?2 WHERE chat_id = ?3",
@@ -156,45 +220,51 @@ impl ServerDatabase {
         after_id: Option<i64>,
         limit: u32,
     ) -> Result<(Vec<MessageRecord>, bool)> {
+        self.list_messages_page_for_user(chat_id, topic_id, before_id, after_id, limit, None)
+    }
+
+    pub fn list_messages_page_for_user(
+        &self,
+        chat_id: ChatId,
+        topic_id: Option<TopicId>,
+        before_id: Option<i64>,
+        after_id: Option<i64>,
+        limit: u32,
+        viewer_id: Option<UserId>,
+    ) -> Result<(Vec<MessageRecord>, bool)> {
         let fetch_limit = limit.clamp(1, 100) as usize;
         let query_limit = (fetch_limit + 1) as i64;
         self.pool.with_reader(|conn| {
-            let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<MessageRecord> {
-                Ok(MessageRecord {
-                    chat_id: ChatId(row.get(0)?),
-                    message_id: MsgId(row.get(1)?),
-                    sender_id: UserId(row.get::<_, i64>(2)? as u64),
-                    to_peer_raw: row.get::<_, i64>(3)? as u64,
-                    topic_id: row.get::<_, Option<i64>>(4)?.map(TopicId),
-                    reply_to_id: row.get::<_, Option<i64>>(5)?.map(MsgId),
-                    pts: row.get::<_, i64>(6)? as u64,
-                    date_ms: row.get(7)?,
-                    content_json: row.get(8)?,
-                    media_type: row.get(9)?,
-                    flags_bitmask: row.get::<_, i64>(10)? as u32,
-                    client_nonce: row.get::<_, Option<i64>>(11)?.map(|n| n as u64),
-                    edit_date_ms: row.get(12)?,
-                    deleted_at_ms: row.get(13)?,
-                    reply_to_json: row.get(14)?,
-                    forward_info_json: row.get(15)?,
-                    reactions_json: row.get(16)?,
-                })
-            };
+            let cols = crate::db::im_parity_store::MESSAGE_SELECT_COLS;
             let mut rows_vec = if let Some(after) = after_id {
-                let mut stmt = conn.prepare(
-                    "SELECT chat_id, message_id, sender_id, to_peer_raw, topic_id, reply_to_id, pts, date_ms, content_json, media_type, flags_bitmask, client_nonce, edit_date_ms, deleted_at_ms, reply_to_json, forward_info_json, reactions_json
-                     FROM messages WHERE chat_id = ?1 AND message_id > ?2 AND (?3 IS NULL OR topic_id = ?3) AND deleted_at_ms IS NULL
-                     ORDER BY message_id ASC LIMIT ?4",
-                ).map_db()?;
-                let mapped = stmt.query_map(params![chat_id.0, after, topic_id.map(|t| t.0), query_limit], map_row).map_db()?;
+                let sql = format!(
+                    "SELECT {cols} FROM messages m
+                     WHERE m.chat_id = ?1 AND m.message_id > ?2 AND (?3 IS NULL OR m.topic_id = ?3) AND m.deleted_at_ms IS NULL
+                       AND (?4 IS NULL OR NOT EXISTS(SELECT 1 FROM message_hidden_for_user h WHERE h.user_id = ?4 AND h.chat_id = m.chat_id AND h.message_id = m.message_id))
+                     ORDER BY m.message_id ASC LIMIT ?5"
+                );
+                let mut stmt = conn.prepare(&sql).map_db()?;
+                let mapped = stmt
+                    .query_map(
+                        params![chat_id.0, after, topic_id.map(|t| t.0), viewer_id.map(|u| u.0 as i64), query_limit],
+                        crate::db::im_parity_store::map_message_record_row,
+                    )
+                    .map_db()?;
                 mapped.collect::<std::result::Result<Vec<_>, _>>().map_db()?
             } else {
-                let mut stmt = conn.prepare(
-                    "SELECT chat_id, message_id, sender_id, to_peer_raw, topic_id, reply_to_id, pts, date_ms, content_json, media_type, flags_bitmask, client_nonce, edit_date_ms, deleted_at_ms, reply_to_json, forward_info_json, reactions_json
-                     FROM messages WHERE chat_id = ?1 AND (?2 IS NULL OR message_id < ?2) AND (?3 IS NULL OR topic_id = ?3) AND deleted_at_ms IS NULL
-                     ORDER BY message_id DESC LIMIT ?4",
-                ).map_db()?;
-                let mapped = stmt.query_map(params![chat_id.0, before_id, topic_id.map(|t| t.0), query_limit], map_row).map_db()?;
+                let sql = format!(
+                    "SELECT {cols} FROM messages m
+                     WHERE m.chat_id = ?1 AND (?2 IS NULL OR m.message_id < ?2) AND (?3 IS NULL OR m.topic_id = ?3) AND m.deleted_at_ms IS NULL
+                       AND (?4 IS NULL OR NOT EXISTS(SELECT 1 FROM message_hidden_for_user h WHERE h.user_id = ?4 AND h.chat_id = m.chat_id AND h.message_id = m.message_id))
+                     ORDER BY m.message_id DESC LIMIT ?5"
+                );
+                let mut stmt = conn.prepare(&sql).map_db()?;
+                let mapped = stmt
+                    .query_map(
+                        params![chat_id.0, before_id, topic_id.map(|t| t.0), viewer_id.map(|u| u.0 as i64), query_limit],
+                        crate::db::im_parity_store::map_message_record_row,
+                    )
+                    .map_db()?;
                 mapped.collect::<std::result::Result<Vec<_>, _>>().map_db()?
             };
             let has_more = rows_vec.len() > fetch_limit;

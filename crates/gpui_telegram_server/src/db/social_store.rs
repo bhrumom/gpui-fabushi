@@ -93,8 +93,17 @@ impl ServerDatabase {
                 return Ok(true);
             }
             // Creations rule: any media (incl. chat uploads) referenced by a published public creation.
-            conn.query_row(
+            let in_creations: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM creation_public_assets WHERE media_id = ?1)",
+                params![media_id],
+                |r| r.get(0),
+            ).map_db()?;
+            if in_creations {
+                return Ok(true);
+            }
+            // Public stickers & GIFs catalog media are readable by authenticated users.
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM stickers WHERE file_id = ?1) OR EXISTS(SELECT 1 FROM gifs_catalog WHERE file_id = ?1)",
                 params![media_id],
                 |r| r.get(0),
             )
@@ -173,16 +182,125 @@ impl ServerDatabase {
         })
     }
 
+    pub fn create_sticker_set(
+        &self,
+        creator_id: UserId,
+        short_name: &str,
+        title: &str,
+        is_animated: bool,
+        is_video: bool,
+        stickers: &[(String, String, String, u32, u32, Option<String>)],
+    ) -> Result<StickerSetDto> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let set_id = format!("pack_{}", uuid::Uuid::new_v4().simple());
+        self.pool.with_transaction(|tx| {
+            let dup: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sticker_sets WHERE LOWER(short_name) = LOWER(?1))",
+                    params![short_name],
+                    |r| r.get(0),
+                )
+                .map_err(|e| TelegramError::Database(e.to_string()))?;
+            if dup {
+                return Err(TelegramError::Validation("Sticker set short_name already exists".into()));
+            }
+            tx.execute(
+                "INSERT INTO sticker_sets (set_id, short_name, title, is_animated, is_video, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![set_id, short_name, title, is_animated as i64, is_video as i64, now_ms],
+            )
+            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            let mut items = Vec::with_capacity(stickers.len());
+            for (idx, (emoji, file_id, mime_type, width, height, _lottie_json)) in stickers.iter().enumerate() {
+                let sticker_id = format!("stk_{}", uuid::Uuid::new_v4().simple());
+                tx.execute(
+                    "INSERT INTO stickers (sticker_id, set_id, emoji, mime_type, width, height, file_id, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![sticker_id, set_id, emoji, mime_type, *width as i64, *height as i64, file_id, idx as i64],
+                )
+                .map_err(|e| TelegramError::Database(e.to_string()))?;
+                items.push(StickerItemDto {
+                    id: sticker_id,
+                    set_id: set_id.clone(),
+                    emoji: emoji.clone(),
+                    mime_type: mime_type.clone(),
+                    width: *width,
+                    height: *height,
+                    file_id: Some(file_id.clone()),
+                    is_animated,
+                    is_video,
+                });
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO user_sticker_sets (user_id, set_id, installed_at_ms) VALUES (?1, ?2, ?3)",
+                params![creator_id.0 as i64, set_id, now_ms],
+            )
+            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            Ok(StickerSetDto {
+                set_id,
+                short_name: short_name.to_string(),
+                title: title.to_string(),
+                count: items.len() as u32,
+                is_installed: true,
+                stickers: items,
+            })
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_gif(
+        &self,
+        title: &str,
+        tags: &str,
+        file_id: &str,
+        width: u32,
+        height: u32,
+        mime_type: &str,
+        preview_file_id: Option<&str>,
+    ) -> Result<GifResultDto> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let gif_id = format!("gif_{}", uuid::Uuid::new_v4().simple());
+        let url = format!("/api/v1/media/{file_id}");
+        let preview_id = preview_file_id.filter(|s| !s.trim().is_empty()).unwrap_or(file_id);
+        let preview_url = format!("/api/v1/media/{preview_id}");
+        self.pool.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO gifs_catalog (gif_id, title, tags, width, height, mime_type, url, preview_url, created_at_ms, file_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![gif_id, title, tags, width as i64, height as i64, mime_type, url, preview_url, now_ms, file_id],
+            )
+            .map_db()?;
+            Ok(GifResultDto {
+                id: gif_id,
+                file_id: file_id.to_string(),
+                title: title.to_string(),
+                width,
+                height,
+                mime_type: mime_type.to_string(),
+                url,
+                preview_url,
+            })
+        })
+    }
+
     pub fn search_gifs(&self, query: &str, limit: usize) -> Result<Vec<GifResultDto>> {
         let q = format!("%{}%", query.trim().to_lowercase());
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare("SELECT gif_id, title, width, height, mime_type, url, preview_url FROM gifs_catalog WHERE lower(title) LIKE ?1 OR lower(tags) LIKE ?1 LIMIT ?2").map_db()?;
+            let mut stmt = conn.prepare("SELECT gif_id, title, width, height, mime_type, url, preview_url, file_id FROM gifs_catalog WHERE lower(title) LIKE ?1 OR lower(tags) LIKE ?1 ORDER BY created_at_ms DESC LIMIT ?2").map_db()?;
             let rows = stmt.query_map(params![q, limit as i64], |r| {
                 let id: String = r.get(0)?;
+                let stored_fid: Option<String> = r.get(7)?;
+                let url: String = r.get(5)?;
+                let file_id = stored_fid
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| url.strip_prefix("/api/v1/media/").map(str::to_string))
+                    .unwrap_or_else(|| id.clone());
                 Ok(GifResultDto {
-                    file_id: format!("builtin_{}", id), id, title: r.get(1)?,
-                    width: r.get::<_, i64>(2)? as u32, height: r.get::<_, i64>(3)? as u32,
-                    mime_type: r.get(4)?, url: r.get(5)?, preview_url: r.get(6)?,
+                    file_id,
+                    id,
+                    title: r.get(1)?,
+                    width: r.get::<_, i64>(2)? as u32,
+                    height: r.get::<_, i64>(3)? as u32,
+                    mime_type: r.get(4)?,
+                    url,
+                    preview_url: r.get(6)?,
                 })
             }).map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
@@ -281,7 +399,25 @@ impl ServerDatabase {
         })
     }
 
-    fn can_viewer_see_story_conn(
+    pub fn can_viewer_see_story(&self, story_id: &str, viewer: UserId) -> Result<bool> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.pool.with_reader(|conn| {
+            let row: Option<(i64, String)> = conn
+                .query_row(
+                    "SELECT user_id, privacy FROM stories WHERE story_id = ?1 AND expires_at_ms > ?2",
+                    params![story_id, now_ms],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_db()?;
+            let Some((author_raw, privacy_raw)) = row else {
+                return Ok(false);
+            };
+            Self::can_viewer_see_story_conn(conn, UserId(author_raw as u64), viewer, &privacy_raw)
+        })
+    }
+
+    pub(crate) fn can_viewer_see_story_conn(
         conn: &rusqlite::Connection,
         author: UserId,
         viewer: UserId,

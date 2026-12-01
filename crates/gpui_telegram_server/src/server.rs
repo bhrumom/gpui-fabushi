@@ -257,6 +257,7 @@ pub struct AppState {
     pub search_indexer: Arc<crate::search::tantivy_indexer::TantivyIndexer>,
     pub hybrid_memory: Arc<crate::search::hybrid_memory::HybridMemoryEngine>,
     pub signaling_hub: Arc<crate::webrtc::signaling_hub::SignalingHub>,
+    pub group_calls: Arc<RwLock<HashMap<ChatId, crate::routes::im_parity::GroupCallRoomState>>>,
     pub pairing_requests: Arc<RwLock<HashMap<String, (UserId, i64)>>>,
     pub passkey_challenges: Arc<RwLock<HashMap<String, i64>>>,
     pub alipay_upstream_attempts: Arc<RwLock<HashMap<String, String>>>,
@@ -785,6 +786,25 @@ impl AppState {
         gateway_hub.set_webmcp_broker(webmcp_broker.clone());
         gateway_hub.set_coding_agent_broker(coding_agent_broker.clone());
         {
+            let db_w = Arc::downgrade(&db);
+            let pipe_w = Arc::downgrade(&message_pipeline);
+            let hub_w = Arc::downgrade(&gateway_hub);
+            let idx_w = Arc::downgrade(&search_indexer);
+            gateway_hub.set_on_user_online_handler(Arc::new(move |online_uid| {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    let (db_w, pipe_w, hub_w, idx_w) = (db_w.clone(), pipe_w.clone(), hub_w.clone(), idx_w.clone());
+                    rt.spawn(async move {
+                        if let (Some(db), Some(pipe), Some(hub)) = (db_w.upgrade(), pipe_w.upgrade(), hub_w.upgrade()) {
+                            let idx = idx_w.upgrade();
+                            let _ = crate::messaging::workers::dispatch_send_when_online_for_user(
+                                &db, &pipe, &hub, idx.as_deref(), online_uid,
+                            ).await;
+                        }
+                    });
+                }
+            }));
+        }
+        {
             let state_weak_ws = self_weak.clone();
             gateway_hub.set_message_sent_handler(Arc::new(
                 move |chat_id, sender_id, msg_id, text_preview, reply_to, topic_id, date_ms| {
@@ -908,6 +928,17 @@ impl AppState {
                             }
                         }
                     }
+
+                    let idx_opt = search_weak.upgrade();
+                    let _ = crate::messaging::workers::dispatch_due_scheduled_messages(
+                        &db,
+                        &pipeline,
+                        &hub,
+                        idx_opt.as_deref(),
+                    )
+                    .await;
+                    let _ = crate::messaging::workers::auto_close_due_polls(&db, &hub).await;
+                    let _ = crate::messaging::workers::cleanup_expired_stories(&db).await;
 
                     for (bot_uid, engine, out) in fabushi_bots.run_all_due_cron_jobs().await {
                         if out.status == "completed" {
@@ -1099,6 +1130,7 @@ impl AppState {
             search_indexer,
             hybrid_memory,
             signaling_hub,
+            group_calls: Arc::new(RwLock::new(HashMap::new())),
             pairing_requests: Arc::new(RwLock::new(HashMap::new())),
             passkey_challenges: Arc::new(RwLock::new(HashMap::new())),
             alipay_upstream_attempts: Arc::new(RwLock::new(HashMap::new())),
@@ -1440,6 +1472,8 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
     Router::new()
         .merge(routes::community::router())
         .merge(routes::orca_router())
+        .merge(routes::im_parity::router())
+        .merge(routes::link_preview::router())
         // --- Public Routes ---
         .route("/health", get(health_check))
         .route("/ready", get(readiness_check))
@@ -1629,8 +1663,9 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         // --- Send-As Peers Route ---
         .route("/api/v1/chats/{chat_id}/send_as", get(routes::chat_extras::chat_send_as_list))
         // --- Stickers, GIFs, Stories, Calls, Search & Wallet ---
-        .route("/api/v1/stickers/sets", get(routes::social::stickers_sets))
+        .route("/api/v1/stickers/sets", get(routes::social::stickers_sets).post(routes::social::stickers_create_set))
         .route("/api/v1/stickers/sets/{set_id}/install", post(routes::social::stickers_install))
+        .route("/api/v1/gifs", post(routes::social::gifs_create))
         .route("/api/v1/gifs/search", get(routes::social::gifs_search))
         .route("/api/v1/stories", get(routes::social::stories_list).post(routes::social::stories_create))
         .route("/api/v1/stories/{story_id}/view", post(routes::social::stories_view))
@@ -6047,18 +6082,16 @@ pub(crate) fn extract_message_content_text(content: &MessageContent) -> String {
     }
 }
 
-// --- Chat Administrative Role & Permission Constants & Helpers ---
-pub const ADMIN_RIGHTS_CHANGE_INFO: u32 = 1 << 0;     // 0x0001
-pub const ADMIN_RIGHTS_POST_MESSAGES: u32 = 1 << 1;   // 0x0002
-pub const ADMIN_RIGHTS_EDIT_MESSAGES: u32 = 1 << 2;   // 0x0004
-pub const ADMIN_RIGHTS_DELETE_MESSAGES: u32 = 1 << 3; // 0x0008
-pub const ADMIN_RIGHTS_BAN_USERS: u32 = 1 << 4;       // 0x0010
-pub const ADMIN_RIGHTS_INVITE_USERS: u32 = 1 << 5;    // 0x0020
-pub const ADMIN_RIGHTS_PIN_MESSAGES: u32 = 1 << 7;    // 0x0080
-pub const ADMIN_RIGHTS_ADD_ADMINS: u32 = 1 << 9;      // 0x0200
-pub const ADMIN_RIGHTS_ANONYMOUS: u32 = 1 << 10;     // 0x0400
-pub const ADMIN_RIGHTS_MANAGE_CALL: u32 = 1 << 11;    // 0x0800
-pub const ADMIN_RIGHTS_MANAGE_TOPICS: u32 = 1 << 13;  // 0x2000
+// --- Chat Administrative Role & Permission Constants & Helpers (20 Upstream Telegram Flags) ---
+pub use crate::messaging::permissions::{
+    ADMIN_RIGHTS_ADD_ADMINS, ADMIN_RIGHTS_ALL_20, ADMIN_RIGHTS_ANONYMOUS, ADMIN_RIGHTS_BAN_USERS,
+    ADMIN_RIGHTS_CHANGE_INFO, ADMIN_RIGHTS_DELETE_MESSAGES, ADMIN_RIGHTS_DELETE_STORIES,
+    ADMIN_RIGHTS_EDIT_MESSAGES, ADMIN_RIGHTS_EDIT_STORIES, ADMIN_RIGHTS_INVITE_USERS,
+    ADMIN_RIGHTS_MANAGE_CALL, ADMIN_RIGHTS_MANAGE_DIRECT, ADMIN_RIGHTS_MANAGE_LINKED_PEERS,
+    ADMIN_RIGHTS_MANAGE_RANKS, ADMIN_RIGHTS_MANAGE_TOPICS, ADMIN_RIGHTS_MANAGE_WELCOME_MESSAGES,
+    ADMIN_RIGHTS_OTHER, ADMIN_RIGHTS_PIN_MESSAGES, ADMIN_RIGHTS_POST_MESSAGES,
+    ADMIN_RIGHTS_POST_STORIES, ADMIN_RIGHTS_PROCESS_JOIN_REQUESTS,
+};
 
 fn check_chat_membership(
     db: &crate::db::ServerDatabase,
@@ -6122,7 +6155,7 @@ async fn chats_update(
     Path(chat_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let (_chat, caller_member, is_creator, is_admin) = match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
+    let (prev_chat, caller_member, is_creator, is_admin) = match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
         Ok(ctx) => ctx,
         Err(resp) => return resp.into_response(),
     };
@@ -6145,10 +6178,106 @@ async fn chats_update(
     let about = payload.get("about").and_then(|v| v.as_str());
     let photo_file_id = payload.get("photo_file_id").and_then(|v| v.as_str());
     let is_forum = payload.get("is_forum").and_then(|v| v.as_bool());
+    let slowmode_seconds = payload
+        .get("slowmode_seconds")
+        .or_else(|| payload.get("slow_mode_seconds"))
+        .and_then(|v| v.as_u64())
+        .map(|s| s.min(3600) as u32);
+    let no_forwards = payload
+        .get("no_forwards")
+        .or_else(|| payload.get("has_protected_content"))
+        .and_then(|v| v.as_bool());
+    let default_banned_rights = payload
+        .get("default_banned_rights")
+        .and_then(crate::messaging::permissions::parse_banned_rights);
+    let linked_chat_id: Option<Option<ChatId>> = if let Some(lc_val) = payload.get("linked_chat_id") {
+        if lc_val.is_null() || lc_val.as_i64() == Some(0) {
+            Some(None)
+        } else if let Some(target_cid) = lc_val.as_i64().filter(|&id| id > 0) {
+            let Ok(Some(target_chat)) = state.db.get_chat(ChatId(target_cid)) else {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": "not_found", "message": "Linked discussion chat not found" })),
+                ).into_response();
+            };
+            if !matches!(target_chat.chat_type, 1 | 2) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "invalid_linked_chat", "message": "Linked discussion chat must be a group or supergroup" })),
+                ).into_response();
+            }
+            let target_is_admin = target_chat.creator_id == auth.user_id
+                || state
+                    .db
+                    .get_chat_member(ChatId(target_cid), auth.user_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|m| crate::db::ServerDatabase::is_admin_member_role(&m.role));
+            if !target_is_admin {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "forbidden", "message": "Caller must be admin in the linked discussion group" })),
+                ).into_response();
+            }
+            Some(Some(ChatId(target_cid)))
+        } else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid_linked_chat", "message": "linked_chat_id must be positive or null" })),
+            ).into_response();
+        }
+    } else {
+        None
+    };
 
-    match state.db.update_chat_info(ChatId(chat_id), title, about, photo_file_id, is_forum) {
+    match state.db.update_chat_extended_info(
+        ChatId(chat_id),
+        title,
+        about,
+        photo_file_id,
+        is_forum,
+        slowmode_seconds,
+        linked_chat_id,
+        no_forwards,
+        default_banned_rights,
+    ) {
         Ok(chat) => {
+            if let Some(sm) = slowmode_seconds {
+                crate::messaging::permissions::record_admin_log_event(
+                    &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
+                    "slowmode_changed", None, None,
+                    Some(&json!({ "slowmode_seconds": prev_chat.slowmode_seconds })),
+                    Some(&json!({ "slowmode_seconds": sm })),
+                );
+            }
+            if let Some(lc) = linked_chat_id {
+                crate::messaging::permissions::record_admin_log_event(
+                    &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
+                    "linked_chat_changed", None, None,
+                    Some(&json!({ "linked_chat_id": prev_chat.linked_chat_id.map(|c| c.0) })),
+                    Some(&json!({ "linked_chat_id": lc.map(|c| c.0) })),
+                );
+            }
+            if let Some(nf) = no_forwards {
+                let prev_nf = (prev_chat.flags & gpui_telegram_core::types::ChatFlags::BIT_NO_FORWARDS) != 0;
+                crate::messaging::permissions::record_admin_log_event(
+                    &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
+                    "no_forwards_changed", None, None,
+                    Some(&json!({ "no_forwards": prev_nf })),
+                    Some(&json!({ "no_forwards": nf })),
+                );
+            }
+            if title.is_some() || about.is_some() || photo_file_id.is_some() || is_forum.is_some() {
+                crate::messaging::permissions::record_admin_log_event(
+                    &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
+                    "chat_info_changed", None, None,
+                    Some(&json!({ "title": prev_chat.title, "about": prev_chat.about, "is_forum": prev_chat.is_forum })),
+                    Some(&json!({ "title": chat.title, "about": chat.about, "is_forum": chat.is_forum })),
+                );
+            }
             let member_count = state.db.get_chat_members(ChatId(chat_id)).map(|m| m.len()).unwrap_or(1);
+            let effective_no_forwards = (chat.flags & gpui_telegram_core::types::ChatFlags::BIT_NO_FORWARDS) != 0;
+            let eff_dbr = state.db.get_chat_default_banned_rights(ChatId(chat_id)).unwrap_or(0);
             (
                 StatusCode::OK,
                 Json(json!({
@@ -6159,6 +6288,11 @@ async fn chats_update(
                     "creator_id": chat.creator_id.0,
                     "is_forum": chat.is_forum,
                     "photo_file_id": chat.photo_file_id,
+                    "slowmode_seconds": chat.slowmode_seconds,
+                    "linked_chat_id": chat.linked_chat_id.map(|c| c.0),
+                    "no_forwards": effective_no_forwards,
+                    "has_protected_content": effective_no_forwards,
+                    "default_banned_rights": eff_dbr,
                     "members_count": member_count,
                     "is_group": chat.chat_type != 0,
                 })),
@@ -6276,6 +6410,27 @@ async fn chats_members_add(
         if uid == gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID as u64 {
             let _ = ensure_default_ai_bot(&state.db);
         }
+        let target_is_bot = state.db.get_user(UserId(uid)).ok().flatten().is_some_and(|u| u.is_bot);
+        if !target_is_bot
+            && uid != auth.user_id.0
+            && !crate::routes::privacy::evaluate_privacy_rule(
+                &state.db,
+                UserId(uid),
+                auth.user_id,
+                crate::routes::privacy::PrivacyCategory::Groups,
+            )
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "privacy_restricted",
+                    "message": "Target user's privacy settings forbid adding them to groups or channels"
+                })),
+            ).into_response();
+        }
+    }
+
+    for &uid in &user_ids {
         let member = crate::db::schema::ChatMemberRecord {
             chat_id: ChatId(chat_id),
             user_id: UserId(uid),
@@ -6291,6 +6446,11 @@ async fn chats_members_add(
         };
         if state.db.add_chat_member(&member).is_ok() {
             state.gateway_hub.subscribe_chat(chat_id, UserId(uid));
+            crate::messaging::permissions::record_admin_log_event(
+                &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
+                "member_joined", Some(UserId(uid)), None, None,
+                Some(&json!({ "invited_by": auth.user_id.0 })),
+            );
             if let Ok(pts_update) = state.pts_engine.append_update(
                 ChatId(chat_id),
                 gpui_telegram_proto::sync::UpdateEvent::ChatAction(
@@ -6370,10 +6530,29 @@ async fn chats_members_update(
     }
 
     let now_ms = chrono::Utc::now().timestamp_millis();
+    let parsed_banned_opt = payload
+        .get("banned_rights")
+        .or_else(|| payload.get("permissions"))
+        .and_then(crate::messaging::permissions::parse_banned_rights);
     let role: &'static str = match payload.get("role") {
         None | Some(Value::Null) => {
-            crate::db::ServerDatabase::normalize_member_role(&target_member.role)
-                .unwrap_or("member")
+            if let Some(mask) = parsed_banned_opt {
+                if (mask & crate::messaging::permissions::RESTRICT_VIEW_MESSAGES) != 0 {
+                    "banned"
+                } else if mask != 0 {
+                    "restricted"
+                } else if target_member.role.eq_ignore_ascii_case("restricted")
+                    || target_member.role.eq_ignore_ascii_case("banned")
+                {
+                    "member"
+                } else {
+                    crate::db::ServerDatabase::normalize_member_role(&target_member.role)
+                        .unwrap_or("member")
+                }
+            } else {
+                crate::db::ServerDatabase::normalize_member_role(&target_member.role)
+                    .unwrap_or("member")
+            }
         }
         Some(v) => {
             let Some(raw) = v.as_str() else {
@@ -6394,7 +6573,10 @@ async fn chats_members_update(
     let is_promoting_to_creator = matches!(role, "creator" | "owner");
     let is_promoting_to_admin = matches!(role, "admin" | "administrator");
 
-    if !is_creator && matches!(role, "kicked" | "banned") && (caller_member.admin_rights & ADMIN_RIGHTS_BAN_USERS) == 0 {
+    if !is_creator
+        && (matches!(role, "kicked" | "banned" | "restricted") || parsed_banned_opt.is_some())
+        && (caller_member.admin_rights & ADMIN_RIGHTS_BAN_USERS) == 0
+    {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "forbidden", "message": "Admin lacks ban_users permission" })),
@@ -6422,9 +6604,12 @@ async fn chats_members_update(
     } else {
         payload
             .get("admin_rights")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32)
-            .unwrap_or(if is_promoting_to_admin { 0x1F } else { target_member.admin_rights })
+            .and_then(crate::messaging::permissions::parse_admin_rights)
+            .unwrap_or(if is_promoting_to_admin {
+                if target_member.admin_rights != 0 { target_member.admin_rights } else { 0x1F }
+            } else {
+                ADMIN_RIGHTS_ALL_20
+            })
     };
 
     if !is_creator && (admin_rights & !caller_member.admin_rights) != 0 {
@@ -6434,11 +6619,39 @@ async fn chats_members_update(
         ).into_response();
     }
 
-    let admin_title = payload
-        .get("admin_title")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .or(target_member.admin_title);
+    let raw_custom_title = payload
+        .get("custom_title")
+        .or_else(|| payload.get("admin_title"))
+        .and_then(|v| v.as_str());
+    if let Some(ct) = raw_custom_title {
+        if ct.trim().chars().count() > 16 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid_custom_title", "message": "Admin custom_title must be <= 16 characters" })),
+            ).into_response();
+        }
+    }
+    let admin_title = raw_custom_title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| target_member.admin_title.clone());
+
+    let banned_rights = parsed_banned_opt.unwrap_or(if matches!(role, "member" | "admin" | "administrator" | "owner" | "creator") {
+        0
+    } else {
+        target_member.banned_rights
+    });
+    let until_date_ms = if payload.get("until_date_ms").is_some() || payload.get("until_date").is_some() {
+        payload
+            .get("until_date_ms")
+            .and_then(|v| v.as_i64())
+            .or_else(|| payload.get("until_date").and_then(|v| v.as_i64()).map(|s| if s > 10_000_000_000 { s } else { s * 1000 }))
+            .filter(|&u| u > 0)
+    } else if banned_rights == 0 {
+        None
+    } else {
+        target_member.until_date_ms
+    };
 
     let permissions_bitmask = payload
         .get("permissions_bitmask")
@@ -6446,15 +6659,23 @@ async fn chats_members_update(
         .map(|v| v as u32)
         .unwrap_or(target_member.permissions_bitmask);
 
+    let before_snap = json!({
+        "role": target_member.role,
+        "admin_rights": target_member.admin_rights,
+        "banned_rights": target_member.banned_rights,
+        "admin_title": target_member.admin_title,
+        "until_date_ms": target_member.until_date_ms,
+    });
+
     let member = crate::db::schema::ChatMemberRecord {
         chat_id: ChatId(chat_id),
         user_id: UserId(user_id),
         role: role.to_string(),
         permissions_bitmask,
-        admin_title,
+        admin_title: admin_title.clone(),
         admin_rights,
-        banned_rights: target_member.banned_rights,
-        until_date_ms: target_member.until_date_ms,
+        banned_rights,
+        until_date_ms,
         joined_at_ms: target_member.joined_at_ms,
         invited_by: target_member.invited_by,
         updated_at_ms: now_ms,
@@ -6494,9 +6715,39 @@ async fn chats_members_update(
             if crate::db::ServerDatabase::is_inactive_member_role(role) {
                 state.gateway_hub.unsubscribe_chat(chat_id, UserId(user_id));
             }
+            let log_action = if is_promoting_to_admin || is_promoting_to_creator {
+                "member_promoted"
+            } else if matches!(role, "kicked" | "banned") {
+                "member_banned"
+            } else if role == "restricted" {
+                "member_restricted"
+            } else {
+                "member_updated"
+            };
+            crate::messaging::permissions::record_admin_log_event(
+                &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
+                log_action, Some(UserId(user_id)), None,
+                Some(&before_snap),
+                Some(&json!({
+                    "role": role,
+                    "admin_rights": admin_rights,
+                    "banned_rights": banned_rights,
+                    "admin_title": admin_title,
+                    "until_date_ms": until_date_ms,
+                })),
+            );
             (
                 StatusCode::OK,
-                Json(json!({ "success": true, "role": role })),
+                Json(json!({
+                    "success": true,
+                    "role": role,
+                    "admin_rights": admin_rights,
+                    "admin_rights_detail": crate::messaging::permissions::admin_rights_to_json(admin_rights),
+                    "banned_rights": banned_rights,
+                    "custom_title": admin_title,
+                    "admin_title": admin_title,
+                    "until_date_ms": until_date_ms,
+                })),
             ).into_response()
         }
         Err(e) => (
@@ -6574,6 +6825,11 @@ async fn chats_members_delete(
     match state.db.remove_chat_member(ChatId(chat_id), UserId(user_id)) {
         Ok(_) => {
             state.gateway_hub.unsubscribe_chat(chat_id, UserId(user_id));
+            crate::messaging::permissions::record_admin_log_event(
+                &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
+                if is_self { "member_left" } else { "member_kicked" },
+                Some(UserId(user_id)), None, None, None,
+            );
             (
                 StatusCode::OK,
                 Json(json!({ "success": true })),
@@ -6677,19 +6933,40 @@ async fn chats_topics_create(
     };
 
     match state.db.create_forum_topic(&topic) {
-        Ok(_) => (
-            StatusCode::CREATED,
-            Json(json!({
-                "chat_id": chat_id,
-                "topic_id": topic_id.0,
-                "title": topic.title,
-                "icon_color": topic.icon_color,
-                "icon_emoji_id": topic.icon_emoji_id,
-                "creator_id": topic.creator_id.0,
-                "is_pinned": topic.is_pinned,
-                "is_closed": topic.is_closed,
-            })),
-        ).into_response(),
+        Ok(_) => {
+            let dto = gpui_telegram_proto::contracts::ForumTopicDto {
+                chat_id,
+                topic_id: topic_id.0,
+                title: topic.title.clone(),
+                icon_color: topic.icon_color,
+                icon_emoji_id: topic.icon_emoji_id.map(|v| v as i64),
+                creator_id: topic.creator_id.0,
+                is_pinned: topic.is_pinned,
+                is_closed: topic.is_closed,
+                is_hidden: topic.is_hidden,
+                last_message_id: None,
+                unread_count: 0,
+                created_at_ms: topic.created_at_ms,
+            };
+            crate::routes::broadcast_chat_event(
+                &state,
+                ChatId(chat_id),
+                gpui_telegram_proto::sync::UpdateEvent::ForumTopicChanged { chat_id: ChatId(chat_id), topic: dto },
+            );
+            (
+                StatusCode::CREATED,
+                Json(json!({
+                    "chat_id": chat_id,
+                    "topic_id": topic_id.0,
+                    "title": topic.title,
+                    "icon_color": topic.icon_color,
+                    "icon_emoji_id": topic.icon_emoji_id,
+                    "creator_id": topic.creator_id.0,
+                    "is_pinned": topic.is_pinned,
+                    "is_closed": topic.is_closed,
+                })),
+            ).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "database_error", "message": e.to_string() })),
@@ -6732,16 +7009,38 @@ async fn chats_topics_update(
         is_closed,
         is_hidden,
     ) {
-        Ok(t) => (
-            StatusCode::OK,
-            Json(json!({
-                "chat_id": chat_id,
-                "topic_id": topic_id,
-                "title": t.title,
-                "is_pinned": t.is_pinned,
-                "is_closed": t.is_closed,
-            })),
-        ).into_response(),
+        Ok(t) => {
+            let dto = gpui_telegram_proto::contracts::ForumTopicDto {
+                chat_id,
+                topic_id: t.topic_id.0,
+                title: t.title.clone(),
+                icon_color: t.icon_color,
+                icon_emoji_id: t.icon_emoji_id.map(|v| v as i64),
+                creator_id: t.creator_id.0,
+                is_pinned: t.is_pinned,
+                is_closed: t.is_closed,
+                is_hidden: t.is_hidden,
+                last_message_id: t.last_message_id.map(|m| m.0),
+                unread_count: t.unread_count,
+                created_at_ms: t.created_at_ms,
+            };
+            crate::routes::broadcast_chat_event(
+                &state,
+                ChatId(chat_id),
+                gpui_telegram_proto::sync::UpdateEvent::ForumTopicChanged { chat_id: ChatId(chat_id), topic: dto },
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "chat_id": chat_id,
+                    "topic_id": topic_id,
+                    "title": t.title,
+                    "is_pinned": t.is_pinned,
+                    "is_closed": t.is_closed,
+                    "is_hidden": t.is_hidden,
+                })),
+            ).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "database_error", "message": e.to_string() })),
@@ -6763,6 +7062,13 @@ async fn chats_topics_delete(
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "forbidden", "message": "Only administrators can delete forum topics" })),
+        ).into_response();
+    }
+
+    if topic_id == 1 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "cannot_delete_general_topic", "message": "General forum topic (topic_id=1) cannot be deleted" })),
         ).into_response();
     }
 

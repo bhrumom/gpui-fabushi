@@ -14,6 +14,8 @@ pub mod creator_bot;
 pub mod devices;
 pub mod e2ee;
 pub mod hermes;
+pub mod im_parity;
+pub mod link_preview;
 pub mod magpie_api;
 pub mod marketplace;
 pub mod mcp_oauth;
@@ -30,6 +32,7 @@ pub mod orca_rpc;
 pub mod orca_share_wake;
 pub mod orca_telegram_bridge;
 pub mod orca_webhooks;
+pub mod privacy;
 pub mod remote_assist;
 pub mod social;
 pub mod sync_polls;
@@ -147,29 +150,15 @@ pub async fn enforce_ttl_expiry(state: &AppState) {
 }
 
 pub fn user_record_to_profile(state: &AppState, u: &UserRecord) -> UserProfileDto {
-    let emoji_status = state.db.get_user_emoji_status(u.user_id).ok().flatten();
-    let online = state.gateway_hub.user_connection_count(u.user_id) > 0;
-    let is_premium = state
-        .db
-        .get_user_privacy_settings(u.user_id)
-        .map(|s| s.is_premium)
-        .unwrap_or(false);
-    UserProfileDto {
-        user_id: u.user_id.raw(),
-        username: u.username.clone(),
-        first_name: u.first_name.clone(),
-        last_name: u.last_name.clone(),
-        bio: u.bio.clone(),
-        phone: u.phone.clone(),
-        avatar_media_id: u.profile_photo_file_id.clone(),
-        photo_file_id: u.profile_photo_file_id.clone(),
-        emoji_status,
-        is_bot: u.is_bot,
-        is_verified: u.is_verified,
-        is_premium,
-        status: if online { "online".into() } else { "offline".into() },
-        last_seen_ms: Some(u.updated_at_ms),
-    }
+    crate::routes::privacy::redact_user_profile_for_viewer(state, u, None)
+}
+
+pub fn user_record_to_profile_for_viewer(
+    state: &AppState,
+    u: &UserRecord,
+    viewer: Option<UserId>,
+) -> UserProfileDto {
+    crate::routes::privacy::redact_user_profile_for_viewer(state, u, viewer)
 }
 
 pub fn issue_persistent_session(

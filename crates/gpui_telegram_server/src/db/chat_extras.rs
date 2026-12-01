@@ -8,6 +8,16 @@ use gpui_telegram_proto::contracts::{
 use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InviteJoinOutcome {
+    Joined(ChatId),
+    PendingApproval {
+        chat_id: ChatId,
+        invite_id: String,
+        request_id: i64,
+    },
+}
+
 impl ServerDatabase {
     pub fn upsert_contact(&self, owner: UserId, contact_id: UserId, first_name: &str, last_name: Option<&str>, phone: Option<&str>) -> Result<ContactDto> {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -196,15 +206,23 @@ impl ServerDatabase {
     }
 
     pub fn join_chat_by_invite_code(&self, user_id: UserId, code_or_link: &str) -> Result<ChatId> {
+        match self.join_chat_by_invite_code_outcome(user_id, code_or_link)? {
+            InviteJoinOutcome::Joined(cid) => Ok(cid),
+            InviteJoinOutcome::PendingApproval { chat_id, .. } => Ok(chat_id),
+        }
+    }
+
+    pub fn join_chat_by_invite_code_outcome(&self, user_id: UserId, code_or_link: &str) -> Result<InviteJoinOutcome> {
         let code = Self::extract_invite_code(code_or_link);
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
-            let row: Option<(String, i64, Option<i64>, i64, Option<i64>, i64)> = tx.query_row(
-                "SELECT invite_id, chat_id, usage_limit, usage_count, expire_date_ms, is_revoked FROM chat_invites WHERE code = ?1",
+            let row: Option<(String, i64, Option<i64>, i64, Option<i64>, i64, i64)> = tx.query_row(
+                "SELECT invite_id, chat_id, usage_limit, usage_count, expire_date_ms, is_revoked, request_needed FROM chat_invites WHERE code = ?1",
                 params![code],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
-            let (invite_id, cid, limit, count, exp, revoked) = row.ok_or_else(|| TelegramError::NotFound("Invite link not found".into()))?;
+            let (invite_id, cid, limit, count, exp, revoked, request_needed) =
+                row.ok_or_else(|| TelegramError::NotFound("Invite link not found".into()))?;
             if revoked != 0 { return Err(TelegramError::Validation("Invite link has been revoked".into())); }
             if let Some(e) = exp { if e <= now_ms { return Err(TelegramError::Validation("Invite link expired".into())); } }
             if let Some(lim) = limit { if count >= lim { return Err(TelegramError::Validation("Invite usage limit reached".into())); } }
@@ -218,12 +236,44 @@ impl ServerDatabase {
                 if matches!(norm.as_str(), "kicked" | "banned") {
                     return Err(TelegramError::PermissionDenied("User is banned from this chat".into()));
                 }
-                if norm == "left" {
-                    tx.execute(
-                        "UPDATE chat_members SET role = 'member', updated_at_ms = ?3 WHERE chat_id = ?1 AND user_id = ?2",
-                        params![cid, user_id.0 as i64, now_ms],
-                    ).map_err(|e| TelegramError::Database(e.to_string()))?;
+                if norm != "left" {
+                    return Ok(InviteJoinOutcome::Joined(ChatId(cid)));
                 }
+            }
+            if request_needed != 0 {
+                let bio: Option<String> = tx
+                    .query_row("SELECT bio FROM users WHERE user_id = ?1", params![user_id.0 as i64], |r| r.get(0))
+                    .optional()
+                    .map_err(|e| TelegramError::Database(e.to_string()))?
+                    .flatten();
+                tx.execute(
+                    r#"INSERT INTO chat_join_requests (chat_id, user_id, invite_id, bio, status, decided_by, created_at_ms, decided_at_ms)
+                       VALUES (?1, ?2, ?3, ?4, 'pending', NULL, ?5, NULL)
+                       ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                           invite_id = excluded.invite_id,
+                           bio = excluded.bio,
+                           status = 'pending',
+                           decided_by = NULL,
+                           created_at_ms = excluded.created_at_ms,
+                           decided_at_ms = NULL"#,
+                    params![cid, user_id.0 as i64, invite_id, bio, now_ms],
+                ).map_err(|e| TelegramError::Database(e.to_string()))?;
+                let request_id: i64 = tx.query_row(
+                    "SELECT request_id FROM chat_join_requests WHERE chat_id = ?1 AND user_id = ?2",
+                    params![cid, user_id.0 as i64],
+                    |r| r.get(0),
+                ).map_err(|e| TelegramError::Database(e.to_string()))?;
+                return Ok(InviteJoinOutcome::PendingApproval {
+                    chat_id: ChatId(cid),
+                    invite_id,
+                    request_id,
+                });
+            }
+            if existing_role.is_some() {
+                tx.execute(
+                    "UPDATE chat_members SET role = 'member', updated_at_ms = ?3 WHERE chat_id = ?1 AND user_id = ?2",
+                    params![cid, user_id.0 as i64, now_ms],
+                ).map_err(|e| TelegramError::Database(e.to_string()))?;
             } else {
                 tx.execute(
                     r#"INSERT INTO chat_members (chat_id, user_id, role, permissions_bitmask, admin_title, admin_rights, banned_rights, until_date_ms, joined_at_ms, invited_by, updated_at_ms)
@@ -233,7 +283,7 @@ impl ServerDatabase {
             }
             tx.execute("UPDATE chat_invites SET usage_count = usage_count + 1 WHERE invite_id = ?1", params![invite_id])
                 .map_err(|e| TelegramError::Database(e.to_string()))?;
-            Ok(ChatId(cid))
+            Ok(InviteJoinOutcome::Joined(ChatId(cid)))
         })
     }
 
@@ -399,6 +449,14 @@ impl ServerDatabase {
         &self,
         chat_id: ChatId,
     ) -> Result<Vec<gpui_telegram_proto::contracts::chats::PinnedMessageDto>> {
+        self.list_pinned_message_dtos_for_user(chat_id, None)
+    }
+
+    pub fn list_pinned_message_dtos_for_user(
+        &self,
+        chat_id: ChatId,
+        viewer_id: Option<UserId>,
+    ) -> Result<Vec<gpui_telegram_proto::contracts::chats::PinnedMessageDto>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
                 .prepare(
@@ -406,11 +464,12 @@ impl ServerDatabase {
                      FROM pinned_messages pm
                      INNER JOIN messages m ON m.chat_id = pm.chat_id AND m.message_id = pm.message_id
                      WHERE pm.chat_id = ?1 AND m.deleted_at_ms IS NULL
+                       AND (?2 IS NULL OR NOT EXISTS(SELECT 1 FROM message_hidden_for_user h WHERE h.user_id = ?2 AND h.chat_id = m.chat_id AND h.message_id = m.message_id))
                      ORDER BY pm.pinned_at_ms DESC, pm.message_id DESC",
                 )
                 .map_db()?;
             let rows = stmt
-                .query_map(params![chat_id.0], |r| {
+                .query_map(params![chat_id.0, viewer_id.map(|u| u.0 as i64)], |r| {
                     let message_id: i64 = r.get(0)?;
                     let pinned_by = r.get::<_, i64>(1)?.max(0) as u64;
                     let pinned_at_ms: i64 = r.get(2)?;
@@ -544,8 +603,8 @@ impl ServerDatabase {
                     r#"SELECT m.chat_id, m.message_id
                        FROM messages m
                        JOIN chats c ON c.chat_id = m.chat_id
-                       WHERE c.message_ttl_seconds > 0
-                         AND (m.date_ms + (c.message_ttl_seconds * 1000)) <= ?1
+                       WHERE COALESCE(NULLIF(m.ttl_seconds, 0), NULLIF(c.message_ttl_seconds, 0), 0) > 0
+                         AND (m.date_ms + (COALESCE(NULLIF(m.ttl_seconds, 0), NULLIF(c.message_ttl_seconds, 0), 0) * 1000)) <= ?1
                        ORDER BY m.chat_id ASC, m.message_id ASC"#,
                 )
                 .map_db()?;

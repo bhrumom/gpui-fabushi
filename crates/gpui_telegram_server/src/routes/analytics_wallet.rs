@@ -1,5 +1,4 @@
-use crate::routes::{check_active_membership, map_telegram_err, parse_json_object};
-use crate::search::schema::SearchQueryParams;
+use crate::routes::{check_active_membership, err_resp, map_telegram_err, parse_json_object};
 use crate::server::{extract_message_content_text, is_welcome_bot_chat, AppState, AuthBearer};
 use axum::{body::Bytes, extract::{Path, Query, State}, http::StatusCode, response::{IntoResponse, Json, Response}};
 use gpui_telegram_core::types::{ChatId, MsgId, UserId};
@@ -8,6 +7,30 @@ use gpui_telegram_proto::message::MessageContent;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+fn normalize_timestamp_ms(raw: i64) -> i64 {
+    if raw > 0 && raw < 10_000_000_000 {
+        raw.saturating_mul(1000)
+    } else {
+        raw
+    }
+}
+
+fn contains_hashtag_ci(text: &str, hashtag_lower: &str) -> bool {
+    let lower = text.to_lowercase();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(hashtag_lower) {
+        let pos = start + rel;
+        let end = pos + hashtag_lower.len();
+        let prev_ok = pos == 0 || !lower[..pos].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let next_ok = end == lower.len() || !lower[end..].chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_');
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
 
 pub async fn search_unified(
     auth: AuthBearer, State(state): State<Arc<AppState>>, Query(params): Query<HashMap<String, String>>,
@@ -38,9 +61,35 @@ pub async fn search_unified(
     let q_lower = q.to_lowercase();
     let q_clean = q_lower.trim_start_matches('@');
 
-    // 1. Scoped Hybrid Memory + Tantivy full-text search over message & file bodies
-    if !q.is_empty() && matches!(category.as_str(), "all" | "chats" | "messages" | "hybrid" | "") {
-        if mode == "hybrid" || category == "hybrid" {
+    let sender_filter = params
+        .get("sender_id")
+        .or_else(|| params.get("from_id"))
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0);
+    let sender_filter_str = sender_filter.map(|v| v.to_string());
+    let from_date_ms = params
+        .get("from_date")
+        .or_else(|| params.get("from_date_ms"))
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(normalize_timestamp_ms);
+    let to_date_ms = params
+        .get("to_date")
+        .or_else(|| params.get("to_date_ms"))
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(normalize_timestamp_ms);
+    let media_type_filter = params
+        .get("media_type")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let has_message_filters =
+        sender_filter.is_some() || from_date_ms.is_some() || to_date_ms.is_some() || media_type_filter.is_some();
+    let is_hashtag_query = q.starts_with('#') && q.len() > 1;
+
+    // 1. Scoped Hybrid Memory + Tantivy full-text + hashtag/filtered DB search over message bodies
+    if (!q.is_empty() || has_message_filters)
+        && matches!(category.as_str(), "all" | "chats" | "messages" | "hybrid" | "")
+    {
+        if !q.is_empty() && (mode == "hybrid" || category == "hybrid") {
             let hybrid_hits = state.hybrid_memory.search_with_limit(&q, None, &allowed_vec, entity_hint, limit);
             for h in hybrid_hits {
                 if !allowed_set.contains(&h.chat_id) { continue; }
@@ -53,13 +102,24 @@ pub async fn search_unified(
                         .and_then(|s| s.parse::<i64>().ok())
                         .unwrap_or(0)
                 };
+                if mid > 0 && state.db.is_message_hidden_for_user(auth.user_id, ChatId(h.chat_id), MsgId(mid)).unwrap_or(false) {
+                    continue;
+                }
                 let (sender_id, date_ms, media_type) = if mid > 0 {
-                    state.db.get_message(ChatId(h.chat_id), MsgId(mid)).ok().flatten()
-                        .map(|r| (r.sender_id.0, r.date_ms, r.media_type))
-                        .unwrap_or((0, 0, None))
+                    let Some(r) = state.db.get_message(ChatId(h.chat_id), MsgId(mid)).ok().flatten().filter(|r| r.deleted_at_ms.is_none()) else {
+                        continue;
+                    };
+                    if r.content_json.contains("\"type\":\"Encrypted\"") { continue; }
+                    (r.sender_id.0, r.date_ms, r.media_type)
                 } else {
                     (0, 0, Some("file".to_string()))
                 };
+                if let Some(sf) = sender_filter { if sender_id != sf { continue; } }
+                if let Some(fd) = from_date_ms { if date_ms < fd { continue; } }
+                if let Some(td) = to_date_ms { if date_ms > td { continue; } }
+                if let Some(ref mt) = media_type_filter {
+                    if media_type.as_deref().map(|s| s.to_ascii_lowercase()) != Some(mt.clone()) { continue; }
+                }
                 hits.push(SearchHitDto {
                     chat_id: h.chat_id,
                     message_id: mid,
@@ -71,26 +131,68 @@ pub async fn search_unified(
                 });
             }
         }
-        let mut sq = SearchQueryParams::new(&q).with_limit(limit * 3);
-        if let Some(cid) = scoped_chat { sq = sq.with_chat_id(cid.0.to_string()); }
-        if hits.len() < limit {
-            if let Ok(t_hits) = state.search_indexer.search_hits_for_chats(&q, &allowed_vec, limit * 2) {
+        if is_hashtag_query {
+            let tag_lower = q_lower.clone();
+            if let Ok(rows) = state.db.list_messages_filtered_db(
+                &allowed_vec,
+                auth.user_id,
+                Some(&q),
+                sender_filter.map(UserId),
+                media_type_filter.as_deref(),
+                from_date_ms,
+                to_date_ms,
+                limit * 2,
+            ) {
+                for rec in rows {
+                    if hits.iter().any(|e| e.chat_id == rec.chat_id.0 && e.message_id == rec.message_id.0) {
+                        continue;
+                    }
+                    if let Ok(item) = crate::messaging::pipeline::MessagePipeline::record_to_item(&rec) {
+                        if matches!(item.content, MessageContent::Encrypted(_)) { continue; }
+                        let text = extract_message_content_text(&item.content);
+                        if !contains_hashtag_ci(&text, &tag_lower) { continue; }
+                        hits.push(SearchHitDto {
+                            chat_id: rec.chat_id.0,
+                            message_id: rec.message_id.0,
+                            sender_id: rec.sender_id.0,
+                            date_ms: rec.date_ms,
+                            snippet_html: text.clone(),
+                            text,
+                            media_type: rec.media_type,
+                        });
+                        if hits.len() >= limit { break; }
+                    }
+                }
+            }
+        } else if hits.len() < limit {
+            let q_opt = (!q.is_empty()).then_some(q.as_str());
+            if let Ok(t_hits) = state.search_indexer.search_hits_filtered(
+                q_opt,
+                &allowed_vec,
+                sender_filter_str.as_deref(),
+                media_type_filter.as_deref(),
+                from_date_ms,
+                to_date_ms,
+                limit * 2,
+            ) {
                 for h in t_hits {
                     if let Ok(cid_num) = h.chat_id.parse::<i64>() {
                         if !allowed_set.contains(&cid_num) { continue; }
                         let mid = if h.message_id.starts_with("file:") {
-                    0
-                } else {
-                    h.message_id
-                        .rsplit(':')
-                        .next()
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .unwrap_or(0)
-                };
+                            0
+                        } else {
+                            h.message_id
+                                .rsplit(':')
+                                .next()
+                                .and_then(|s| s.parse::<i64>().ok())
+                                .unwrap_or(0)
+                        };
                         if hits.iter().any(|existing| existing.chat_id == cid_num && existing.message_id == mid) {
                             continue;
                         }
-                        let sid = h.sender_id.parse::<u64>().unwrap_or(0);
+                        if mid > 0 && state.db.is_message_hidden_for_user(auth.user_id, ChatId(cid_num), MsgId(mid)).unwrap_or(false) {
+                            continue;
+                        }
                         let Some(rec) = state
                             .db
                             .get_message(ChatId(cid_num), MsgId(mid))
@@ -100,21 +202,55 @@ pub async fn search_unified(
                         else {
                             continue;
                         };
-                        let text = crate::messaging::pipeline::MessagePipeline::record_to_item(&rec)
-                            .ok()
-                            .map(|i| extract_message_content_text(&i.content))
-                            .unwrap_or_else(|| h.snippet_html.clone());
-                        let media_type = rec.media_type;
+                        let Ok(item) = crate::messaging::pipeline::MessagePipeline::record_to_item(&rec) else {
+                            continue;
+                        };
+                        if matches!(item.content, MessageContent::Encrypted(_)) {
+                            continue;
+                        }
+                        let text = extract_message_content_text(&item.content);
                         hits.push(SearchHitDto {
-                            chat_id: cid_num, message_id: mid, sender_id: sid, date_ms: h.date,
-                            text, snippet_html: h.snippet_html, media_type,
+                            chat_id: cid_num,
+                            message_id: mid,
+                            sender_id: rec.sender_id.0,
+                            date_ms: rec.date_ms,
+                            text,
+                            snippet_html: h.snippet_html,
+                            media_type: rec.media_type,
                         });
                         if hits.len() >= limit { break; }
                     }
                 }
             }
+            if hits.is_empty() && has_message_filters {
+                if let Ok(rows) = state.db.list_messages_filtered_db(
+                    &allowed_vec,
+                    auth.user_id,
+                    q_opt,
+                    sender_filter.map(UserId),
+                    media_type_filter.as_deref(),
+                    from_date_ms,
+                    to_date_ms,
+                    limit,
+                ) {
+                    for rec in rows {
+                        if let Ok(item) = crate::messaging::pipeline::MessagePipeline::record_to_item(&rec) {
+                            if matches!(item.content, MessageContent::Encrypted(_)) { continue; }
+                            let text = extract_message_content_text(&item.content);
+                            hits.push(SearchHitDto {
+                                chat_id: rec.chat_id.0,
+                                message_id: rec.message_id.0,
+                                sender_id: rec.sender_id.0,
+                                date_ms: rec.date_ms,
+                                snippet_html: text.clone(),
+                                text,
+                                media_type: rec.media_type,
+                            });
+                        }
+                    }
+                }
+            }
         }
-        let _ = sq;
     }
 
     // 2. Categorized chat & media/link/file filter scan over authorized chats
@@ -126,8 +262,8 @@ pub async fn search_unified(
                 || c.username.as_deref().map(|u| u.to_lowercase().ends_with("bot")).unwrap_or(false)
                 || (c.chat_type == 0 && members.iter().any(|&m| m != auth.user_id && state.db.get_user(m).ok().flatten().map(|u| u.is_bot).unwrap_or(false)));
             let ctype = if is_bot { "bot" } else if c.chat_type == 0 { "private" } else if c.chat_type == 3 { "channel" } else { "group" };
-            let msgs = state.db.list_messages_with_topic(c.chat_id, None, None, 40).unwrap_or_default();
-            let preview = msgs.last().and_then(|r| crate::messaging::pipeline::MessagePipeline::record_to_item(r).ok())
+            let msgs = state.db.list_messages_with_topic_for_user(c.chat_id, None, None, 40, Some(auth.user_id)).unwrap_or_default();
+            let preview = msgs.first().and_then(|r| crate::messaging::pipeline::MessagePipeline::record_to_item(r).ok())
                 .map(|i| extract_message_content_text(&i.content))
                 .unwrap_or_else(|| c.about.clone().unwrap_or_default());
 
@@ -146,7 +282,7 @@ pub async fn search_unified(
                     || c.username
                         .as_deref()
                         .is_some_and(|u| u.to_lowercase().contains(q_clean));
-                if cat_ok && q_ok {
+                if cat_ok && q_ok && !has_message_filters && !is_hashtag_query {
                     results.push(json!({
                         "chat_id": c.chat_id.0, "title": c.title, "subtitle": preview,
                         "chat_type": ctype, "is_bot": is_bot, "kind": "chat",
@@ -155,13 +291,14 @@ pub async fn search_unified(
             } else {
                 for r in &msgs {
                     if let Ok(item) = crate::messaging::pipeline::MessagePipeline::record_to_item(r) {
+                        if matches!(item.content, MessageContent::Encrypted(_)) { continue; }
                         let txt = extract_message_content_text(&item.content);
                         let matched = match category.as_str() {
                             "media" | "photos" | "videos" => matches!(item.content, MessageContent::Media(_) | MessageContent::Photo { .. } | MessageContent::Video { .. }),
                             "files" | "documents" => matches!(item.content, MessageContent::Document { .. } | MessageContent::Media(_)),
                             "music" | "audio" => matches!(item.content, MessageContent::Audio { .. }),
                             "voice" => matches!(item.content, MessageContent::Voice(_) | MessageContent::VideoNote(_)),
-                            "links" => txt.contains("http://") || txt.contains("https://"),
+                            "links" => matches!(item.content, MessageContent::WebPage(_)) || txt.contains("http://") || txt.contains("https://"),
                             _ => false,
                         };
                         if matched && (q_lower.is_empty() || txt.to_lowercase().contains(&q_lower)) {
@@ -275,12 +412,54 @@ pub async fn search_unified(
         }
     }
 
+    // 4. Global public peer discovery (public channels/groups & public human/bot users — NEVER private unjoined chats)
+    let mut public_chats: Vec<Value> = Vec::new();
+    let mut public_peers: Vec<Value> = Vec::new();
+    if scoped_chat.is_none() && !q_clean.is_empty() && !is_hashtag_query && !has_message_filters {
+        if let Ok(pub_chats) = state.db.search_public_chats(q_clean, 20) {
+            for c in pub_chats {
+                let kind_str = if c.chat_type == 3 { "channel" } else { "group" };
+                let entry = json!({
+                    "kind": kind_str,
+                    "chat_id": c.chat_id.0,
+                    "title": c.title,
+                    "username": c.username,
+                    "about": c.about,
+                    "chat_type": c.chat_type,
+                    "is_public": true,
+                });
+                public_chats.push(entry.clone());
+                public_peers.push(entry);
+            }
+        }
+        if let Ok(pub_users) = state.db.search_public_users(q_clean, 20) {
+            for u in pub_users {
+                if state.db.is_user_blocked(u.user_id, auth.user_id).unwrap_or(false)
+                    || state.db.is_user_blocked(auth.user_id, u.user_id).unwrap_or(false)
+                {
+                    continue;
+                }
+                let profile = crate::routes::user_record_to_profile_for_viewer(&state, &u, Some(auth.user_id));
+                public_peers.push(json!({
+                    "kind": if u.is_bot { "bot" } else { "user" },
+                    "user_id": profile.user_id,
+                    "username": profile.username,
+                    "first_name": profile.first_name,
+                    "last_name": profile.last_name,
+                    "bio": profile.bio,
+                    "is_bot": profile.is_bot,
+                    "is_verified": profile.is_verified,
+                }));
+            }
+        }
+    }
+
     if results.is_empty() && !hits.is_empty() {
         for h in &hits {
             results.push(json!({ "chat_id": h.chat_id, "message_id": h.message_id, "sender_id": h.sender_id, "text": h.text, "snippet_html": h.snippet_html, "date_ms": h.date_ms, "kind": "message" }));
         }
     }
-    let total = hits.len().max(results.len());
+    let total = hits.len().max(results.len()).max(public_peers.len());
     (
         StatusCode::OK,
         Json(json!({
@@ -291,6 +470,8 @@ pub async fn search_unified(
             "results": results,
             "apps": global_apps,
             "bots": global_bots,
+            "peers": public_peers,
+            "public_chats": public_chats,
         })),
     )
         .into_response()
@@ -308,7 +489,7 @@ pub async fn chat_export(auth: AuthBearer, State(state): State<Arc<AppState>>, P
     if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) { return r; }
     crate::routes::enforce_ttl_expiry(&state).await;
     let limit = q.get("limit").and_then(|s| s.parse::<u32>().ok()).unwrap_or(500).clamp(1, 5000);
-    match state.db.export_chat_payload(ChatId(chat_id), limit) {
+    match state.db.export_chat_payload_for_user(ChatId(chat_id), Some(auth.user_id), limit) {
         Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
         Err(e) => map_telegram_err(e),
     }
@@ -350,6 +531,18 @@ pub async fn wallet_topup(auth: AuthBearer, State(state): State<Arc<AppState>>, 
 }
 
 pub async fn wallet_send_stars(auth: AuthBearer, State(state): State<Arc<AppState>>, Json(req): Json<StarGiftRequest>) -> Response {
+    if !crate::routes::privacy::evaluate_privacy_rule(
+        &state.db,
+        UserId(req.to_user_id),
+        auth.user_id,
+        crate::routes::privacy::PrivacyCategory::Gifts,
+    ) {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "privacy_restricted",
+            "Recipient's privacy settings forbid receiving gifts from this user",
+        );
+    }
     let desc = req.message.as_deref().unwrap_or(req.gift_id.as_deref().unwrap_or("Telegram Stars Gift"));
     match state.db.transfer_wallet_stars(auth.user_id, UserId(req.to_user_id), req.amount_stars, desc) {
         Ok((balance, tx)) => (

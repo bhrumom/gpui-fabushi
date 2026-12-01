@@ -126,9 +126,13 @@ impl ServerDatabase {
     }
 
     pub fn export_chat_payload(&self, chat_id: ChatId, limit: u32) -> Result<Value> {
+        self.export_chat_payload_for_user(chat_id, None, limit)
+    }
+
+    pub fn export_chat_payload_for_user(&self, chat_id: ChatId, viewer_id: Option<UserId>, limit: u32) -> Result<Value> {
         let chat = self.get_chat(chat_id)?.ok_or_else(|| TelegramError::NotFound("Chat not found".into()))?;
         let members = self.get_chat_member_details(chat_id)?;
-        let messages = self.list_messages(chat_id, None, limit.clamp(1, 5000))?;
+        let messages = self.list_messages_for_user(chat_id, None, limit.clamp(1, 5000), viewer_id)?;
         let msg_values: Vec<Value> = messages.into_iter().filter(|m| m.deleted_at_ms.is_none()).map(|m| {
             let content: Value = serde_json::from_str(&m.content_json).unwrap_or(json!({}));
             json!({
@@ -165,7 +169,7 @@ impl ServerDatabase {
     ) -> Result<Vec<(i64, i64, u64, i64, String, Option<String>)>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare("SELECT message_id, chat_id, sender_id, date_ms, content_json FROM messages WHERE deleted_at_ms IS NULL ORDER BY date_ms DESC LIMIT ?1")
+                .prepare("SELECT message_id, chat_id, sender_id, date_ms, content_json, media_type FROM messages WHERE deleted_at_ms IS NULL AND content_json NOT LIKE '%\"type\":\"Encrypted\"%' ORDER BY date_ms DESC LIMIT ?1")
                 .map_db()?;
             let rows = stmt
                 .query_map(params![limit as i64], |r| {
@@ -174,26 +178,43 @@ impl ServerDatabase {
                     let sid: u64 = r.get::<_, i64>(2)? as u64;
                     let date_ms: i64 = r.get(3)?;
                     let raw: String = r.get(4)?;
+                    let db_media_type: Option<String> = r.get(5)?;
                     let val: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                    if val.get("type").and_then(|v| v.as_str()) == Some("Encrypted") {
+                        return Ok(None);
+                    }
                     let data = val.get("data");
                     let text = val
                         .get("text")
                         .or_else(|| {
-                            data.and_then(|d| d.get("text").or_else(|| d.get("caption")))
+                            data.and_then(|d| {
+                                d.get("text")
+                                    .or_else(|| d.get("caption"))
+                                    .or_else(|| d.get("question"))
+                                    .or_else(|| d.get("title"))
+                                    .or_else(|| d.get("file_name"))
+                            })
                         })
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    let media_type = val
-                        .get("media_type")
-                        .or_else(|| val.get("type"))
-                        .and_then(|v| v.as_str())
-                        .filter(|t| *t != "Text")
-                        .map(|t| t.to_ascii_lowercase());
-                    Ok((mid, cid, sid, date_ms, text, media_type))
+                    let media_type = db_media_type.or_else(|| {
+                        val.get("media_type")
+                            .or_else(|| val.get("type"))
+                            .and_then(|v| v.as_str())
+                            .filter(|t| *t != "Text")
+                            .map(|t| t.to_ascii_lowercase())
+                    });
+                    Ok(Some((mid, cid, sid, date_ms, text, media_type)))
                 })
                 .map_db()?;
-            rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
+            let mut out = Vec::new();
+            for row in rows {
+                if let Some(entry) = row.map_db()? {
+                    out.push(entry);
+                }
+            }
+            Ok(out)
         })
     }
 }

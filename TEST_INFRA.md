@@ -2564,3 +2564,134 @@ Always invoke with zero-bytecode hygiene: `PYTHONDONTWRITEBYTECODE=1 python3 -B 
 | **SA-5** | Boundary Reachability, Zero Mock-Pass & `/tmp` Hygiene | Depth `<= 3` call-graph proves every test reaches a real opaque-box `BlueskyE2EEnv` boundary API; zero forbidden mock-pass symbols; zero hardcoded `"/tmp"` literals outside `harness.py`/runner. |
 | **SA-6** | Full 31-Feature Cross-Tier Representation Matrix | Full mode enforces every `BSKY-F01`..`BSKY-F31` has `T1 >= 5`, `T2 >= 5`, `T3 >= 2`, `T4 >= 1`, and `>= 1` local-mode test. |
 | **SA-7** | Runner CLI Contract & `TEST_READY.md` Honesty Gate | AST verifies all required CLI flags and integer exit codes `0`/`1`/`2`; verifies `TEST_READY.md[:43891]` SHA-256 `2df6cb27...`; `TEST_READY.md` MUST NOT publish `BLUESKY_RUST_COMMUNITY_E2E: READY` until all 31 features and `>= 357` tests across all 4 tiers pass `SA-1`..`SA-6`. |
+
+---
+
+## 13. Full tdesktop Fusion & First-Class Human+Bot E2E Specification (`TD-F01`..`TD-F73`)
+
+> **Authoritative Scope**: Opaque-box 4-tier E2E test suite verifying 100% of the **73** `telegramdesktop/tdesktop` Rust/GPUI Fusion & First-Class Human+Bot IM features (`TD-F01`..`TD-F73`), **18/18** Step 0 Survey Edge Cases (`EC-01`..`EC-18`), **15/15** mandated security & negative guards, **6/6** mandated Tier 3 cross-feature flows `(a)`–`(f)`, **12** Tier 4 self-hosted production scenarios, Zero-Telegram Static Purity (Class A + Class B), and zero regression on OpenBot 3-zone UI / Apple Sidebar ContentHub / Ledger Closure.
+>
+> **Append-Only Preservation Invariant**: Bytes `0..152875` (`daa96e4165085964ccd552ca1d6213166e70d7a5bd43f4d3f37dc573711ce8ff`), `0..224319` (`543ac94ed88e4d1536f9e94a0e632463bb5de28300fb0f2c134196d7ccb370e9`), and `0..254968` (`d7606dd498963f659307bd3d80b931193dec33de1573b31cdc481a72d0adc0ad`) of `TEST_INFRA.md` are preserved bit-for-bit.
+
+### 13.1 CLI Runner Contract (`scripts/run_tdesktop_fusion_e2e.py`)
+
+Implemented in **100% Python 3.10+ standard library** (`sys.dont_write_bytecode = True`, zero external pip dependencies, zero Cargo compiles during M1–M6):
+
+| Flag | Semantics |
+|---|---|
+| `--tier 1\|2\|3\|4\|all` | Repeatable or comma-separated tier filter; empty/invalid tokens exit `2`. |
+| `--mode static\|live\|all` | `static` runs offline/oracle/purity/packaging checks only; `live`/`all` require `--server-url` or `--spawn-server` whenever any `live` test is selected (fail-closed exit `2`, zero mock-pass). |
+| `--server-url <http(s)://...>` | Mutually exclusive with `--spawn-server`; probes `GET /health` before executing live tests (unreachable -> exit `1`). |
+| `--spawn-server <bin>` | Spawns isolated `gpui_telegram_server` in RAII `TemporaryDirectory` (`cwd=tmp`, free loopback port, `HOST=127.0.0.1`, `PUBLIC_BASE_URL`, `TURN_SECRET`, `GPUI_EXPOSE_DEBUG_OTP=false`, `GPUI_HIDE_DEBUG_CODE=1`, `SSRF_ALLOW_PRIVATE_NETS=false`, `GPUI_OFFLINE_TEST=1`), polls `/health` + `/ready`, tears down cleanly via `SIGTERM`/`SIGKILL` group in `finally:`. |
+| `--list [--json]` | Enumerates all matched registered tests (`id`, `tier`, `mode`, `cluster`/`edge_case`/`flow_tag`, `features`, `description`); `--json` emits `{total, tier_counts, mode_counts, features_covered, tests}`. |
+| `--self-test` | Runs Part A (`SA-1`..`SA-8` AST/registry/coverage audit) + Part B (6 empirical positive conformance probes + 32 independent single-defect mutations; requires `mutations_escaped == 0`). |
+| `--feature <TD-Fxx>` | Repeatable, CSV, or range (`TD-F01..TD-F08`) validated against `TD-F01`..`TD-F73`. |
+| `--filter <regex>` | Case-insensitive regex across ID, features, cluster/EC/flow, description, and qualname. |
+| `--baseline [--strict-dist]` | Safe read-only workspace check (doc prefixes, lean `Cargo.toml`, preserved `pub const`s, 74 plush assets, 23 Apple routes, `payments_checkout_process.rs` fix, and memoized `verify_ledger_closure.py --ci-without-upstream --skip-cargo`). |
+| `--json-out` / `--json-report` | Writes structured JSON report on every exit code (`0`, `1`, `2`). |
+
+**Exit Codes**: `0` = all passed; `1` = test failure, `--self-test` failure, `--baseline` failure, or live server unreachable/unhealthy; `2` = CLI usage error, missing server for live selection, invalid regex/flags, non-executable `--spawn-server`, or `0` matched tests.
+
+### 13.2 Harness, Oracles & Purity Scanner (`tests/e2e_tdesktop_fusion/harness/`)
+
+- **`config.py` & `registry.py`**: `ALL_FEATURES` (`TD-F01`..`TD-F73`), `ALL_EDGE_CASES` (`EC-01`..`EC-18`), 11 `VALID_TIER1_CLUSTERS`, prefix SHA-256 constants, and `@td_e2e_test` enforcing `^TEST-TD-T[1-4]-[A-Z0-9]+-\d{3}$` at import time.
+- **`http_ws.py` & `server_mgr.py`**: `StdlibHttpClient` (`http.client`, `multipart/form-data`, `Range`, `Authorization: Bearer` / `Bot`, Bot API `split`/`compact`/`header`), full RFC 6455 `StdlibWebSocketClient` (`Sec-WebSocket-Accept`, client masking, `0..125`/`126`/`127` lengths, continuation reassembly, Ping/Pong, Close), `EphemeralWebhookReceiver`, `ManagedServerProcess`, and fail-closed `RunContext`.
+- **`oracles.py`**: Pure-stdlib RFC 5389/coturn TURN HMAC-SHA1 (`20`-byte digest, rejects `32`-byte SHA-256 & Google STUN), SHA-256 CAS + RFC 7233 `Content-Range` + `private` `Cache-Control`, UTF-16 code-unit & mid-surrogate entity validator (`ALL_24_ENTITY_TYPES`), `Pre` line-1 indent (`EC-17`) & IV blank-line (`EC-18`) validators, bit-exact 5-bit 63-byte 100-sample voice waveform codec (`EC-02`), IPv4/IPv6/mapped/encoded SSRF classifier (`EC-15`), FIPS 186-4 ECDSA P-256 & RFC 8032 Ed25519 COSE/WebAuthn FIDO2 signer/verifier + E2EE SPK signer (`b"gpui-e2ee-spk-v1" || spk_pub_32B`), and MiniApp `WebAppData` HMAC-SHA256 verifier.
+- **`purity_scanner.py` & `preserved_checks.py`**: Exact 2-class Zero-Telegram scanner (Class A hard infra/secondary leaks + Class B generated `t.me/`/`telegram.org` with exact 13-file line-level incoming-parser allowlist catching mixed parser+generator files `miniapp_contracts.rs`, `db/chat_extras.rs`, `sidebar_state_ops.rs`, plus comment & balanced-brace `#[cfg(test)]` stripping) and parameterized workspace/ledger preservation checks.
+
+### 13.3 `--self-test` Two-Part Audit (`self_test.py` + `_selftest_fakes.py`)
+
+`_selftest_fakes.py` is strictly isolated to `self_test.py` (enforced by `SA-6`; never reachable in `--mode live` or `--mode static`):
+
+- **Part A (`SA-1`..`SA-8`)**: `SA-1` (`py_compile` into RAII temp dir + discovery), `SA-2` (`TEST_INFRA.md` 3-prefix + `## 13.` & `TEST_READY.md` prefix), `SA-3` (unique IDs, metadata, zero `skip`/`xfail`/`async`/class tests), `SA-4` (`T1 >= 180` & `>= 5`/cluster x 11, `T2 >= 85` & `18/18` ECs, `T3 >= 24` & `flow-a..f`, `T4 >= 10`, `73/73` features in ALL 4 tiers), `SA-5` (pure AST constant anti-tautology evaluator, anti-silent-except, `>= 2` assertions/verifiers per test, zero hardcoded `"/tmp"`), `SA-6` (zero mock-pass, strict live/static boundary reachability, zero `_selftest_fakes` leakage), `SA-7` (runner CLI flags & exit codes `0`/`1`/`2`), `SA-8` (loopback-only self-test).
+- **Part B (6 Positive Conformance Checks + 32 Independent Single-Defect Mutations, `mutations_escaped == 0`)**: HTTP 206/416/Cache-Control/429/`/ready`, RFC 6455 WS accept/401/126-127/fragmentation/ping-pong, Webhook receiver, TURN HMAC-SHA256 & Google STUN, WebAuthn forged sig/wrong challenge/signCount replay/UP=0, UTF-16 mid-surrogate/OOB, 5-bit waveform length/corruption, SSRF private IPv4/IPv6-mapped, OTP `debug_code` leak, `getUpdates` 200 w/ webhook, Bot privacy leak, Story privacy leak, Slow mode 200, `NoForwards` 200, General topic delete 200, `for_everyone=false` deleting for peer, Class A purity leak, mixed-file Class B leak, `TEST_INFRA.md` prefix flip, `NAV_RAIL_WIDTH` pub const tamper, MiniApp `initData` HMAC tamper, and CLI fail-closed (`exit 2` missing server / `exit 1` unreachable).
+
+### 13.4 Four-Tier Architecture Summary (`356` Registered Tests, `73/73` Features in ALL 4 Tiers)
+
+| Tier | Package | Modules | Tests | Highlights |
+|---|---|---:|---:|---|
+| **Tier 1** | `tests/e2e_tdesktop_fusion/tier1_features/` | 12 (11 clusters) | **224** | `C01_auth_sessions` (24), `C02_dialogs_folders` (18), `C03_messaging_chats_actions_rich` (60), `C04_media_audio_downloads` (36), `C05_search_shared_media` (9), `C06_contacts_admin_moderation` (18), `C07_calls_webrtc_talk` (8), `C08_e2ee_privacy` (6), `C09_stories_export_settings` (10), `C10_first_class_bots` (27), `C11_purity_packaging_preserved` (8). |
+| **Tier 2** | `tests/e2e_tdesktop_fusion/tier2_boundaries/` | 8 | **96** | All **18/18** Survey Edge Cases (`EC-01`..`EC-18`) + all **15** mandated security/negative checks + Class A/B static purity + OpenBot/Apple/Ledger negative guards. |
+| **Tier 3** | `tests/e2e_tdesktop_fusion/tier3_pairwise/` | 2 | **24** | Mandated Flows **`flow-a`** (Forum Human+ExtBot+OpenBot+Privacy+Callbacks+SlowMode), **`flow-b`** (E2EE Tantivy exclusion vs indexed search), **`flow-c`** (Scheduled->Deliver->Edit->React->Quote->Fwd->Pin->TTL->AdminLog), **`flow-d`** (`request_needed` invite->JoinReq->Approve->Restrict->Ban->Unban), **`flow-e`** (Chunked->Album->Range 206->Private Cache-Control->SharedMedia), **`flow-f`** (Channel+Discussion+Poll+Story+Inline `@bot`+Apple `recommendContent`), plus 18 cross-feature pairwise flows (`PAIR-007`..`024`). |
+| **Tier 4** | `tests/e2e_tdesktop_fusion/tier4_scenarios/` | 2 | **12** | `SCEN-001` Cold-Start Onboarding/Security, `SCEN-002` Multi-Device WS/PTS Gap Sync, `SCEN-003` Enterprise Forum Supergroup, `SCEN-004` External Bot API SDK Lifecycle, `SCEN-005` WebRTC 1:1 & Group SFU + HMAC-SHA1 TURN + AI Talk, `SCEN-006` E2EE Secret Chat + 14-Category Privacy, `SCEN-007` Stories Lifecycle, `SCEN-008` Production Ops/Packaging, `SCEN-009` Workspace Zero-Telegram Purity Audit, `SCEN-010` OpenBot + Apple Hub + Ledger Regression, `SCEN-011` Rich Media/Search/Export Workflow, `SCEN-012` Broadcast Channel/Discussion/Polls/Boosts. |
+| **TOTAL** | `tests/e2e_tdesktop_fusion/**` | **24** | **356** | **100% (`73/73`) coverage of `TD-F01`..`TD-F73` in EVERY tier (T1, T2, T3, T4).** |
+
+**18 Step 0 Survey Edge Cases Mapped in Tier 2**: `EC-01` (`T2-MSG-013`), `EC-02` (`T2-MEDIA-003`), `EC-03` (`T2-MSG-005`), `EC-04` (`T2-MSG-008`), `EC-05` (`T2-MSG-012`), `EC-06` (`T2-AUTH-009`), `EC-07` (`T2-RICH-005`), `EC-08` (`T2-AUTH-008`), `EC-09` (`T2-RICH-002`, `T2-MEDIA-012`, `T2-MEDIA-013`), `EC-10` (`T2-BOT-004`), `EC-11` (`T2-BOT-013`), `EC-12` (`T2-BOT-012`), `EC-13` (`T2-RICH-007`, `T2-RICH-009`), `EC-14` (`T2-MEDIA-004`), `EC-15` (`T2-MEDIA-009`, `T2-BOT-005`), `EC-16` (`T2-MSG-011`), `EC-17` (`T2-MSG-014`), `EC-18` (`T2-MEDIA-010`).
+
+### 13.5 Complete 73-Feature 4-Tier Traceability Matrix (`TD-F01`..`TD-F73`)
+
+| Feature | Tier 1 (`TEST-TD-T1-*`) | Tier 2 (`TEST-TD-T2-*`) | Tier 3 (`TEST-TD-T3-PAIR-*`) | Tier 4 (`TEST-TD-T4-SCEN-*`) |
+|---|---|---|---|---|
+| `TD-F01` | `AUTH-001..003` | `AUTH-001`, `AUTH-002` | `PAIR-007` | `SCEN-001` |
+| `TD-F02` | `AUTH-004..006` | `AUTH-003` | `PAIR-007` | `SCEN-001` |
+| `TD-F03` | `AUTH-007..009` | `AUTH-004` | `PAIR-007` | `SCEN-001` |
+| `TD-F04` | `AUTH-010..012` | `AUTH-005..007` | `PAIR-007` | `SCEN-001` |
+| `TD-F05` | `AUTH-013..015` | `AUTH-008` (`EC-08`) | `PAIR-010` | `SCEN-001` |
+| `TD-F06` | `AUTH-016..018` | `AUTH-009` (`EC-06`) | `PAIR-011` | `SCEN-001` |
+| `TD-F07` | `AUTH-019..021` | `AUTH-010` | `PAIR-007` | `SCEN-001` |
+| `TD-F08` | `AUTH-022..024` | `AUTH-011`, `PURE-001`, `PURE-003` | `PAIR-012` | `SCEN-001`, `SCEN-008`, `SCEN-009` |
+| `TD-F09` | `DLG-001..003` | `MSG-001`, `MSG-012` (`EC-05`) | `PAIR-011` | `SCEN-002` |
+| `TD-F10` | `DLG-004..006` | `MSG-002` | `PAIR-011` | `SCEN-002` |
+| `TD-F11` | `DLG-007..009` | `MSG-003` | `PAIR-011` | `SCEN-002` |
+| `TD-F12` | `DLG-010..012` | `MSG-004` | `PAIR-011` | `SCEN-002` |
+| `TD-F13` | `DLG-013..015` | `MSG-005` (`EC-03`), `MSG-006` | `PAIR-011` | `SCEN-002` |
+| `TD-F14` | `DLG-016..018` | `MSG-007` | `PAIR-013` | `SCEN-002` |
+| `TD-F15` | `MSG-001..003` | `MSG-008` (`EC-04`), `MSG-009` | `PAIR-023` | `SCEN-002` |
+| `TD-F16` | `MSG-004..006` | `MSG-009` | `PAIR-001` (`flow-a`) | `SCEN-003` |
+| `TD-F17` | `MSG-007..009` | `MSG-010` | `PAIR-006` (`flow-f`) | `SCEN-012` |
+| `TD-F18` | `MSG-010..012` | `MSG-010` | `PAIR-006` (`flow-f`) | `SCEN-012` |
+| `TD-F19` | `MSG-013..015` | `MSG-011` (`EC-16`) | `PAIR-001` (`flow-a`) | `SCEN-003` |
+| `TD-F20` | `MSG-016..018` | `MSG-008` (`EC-04`), `MSG-012` (`EC-05`) | `PAIR-007` | `SCEN-002` |
+| `TD-F21` | `MSG-019..021` | `MSG-013` (`EC-01`), `MSG-014` (`EC-17`) | `PAIR-014` | `SCEN-002` |
+| `TD-F22` | `MSG-022..024` | `MSG-015` | `PAIR-003` (`flow-c`), `PAIR-014` | `SCEN-002` |
+| `TD-F23` | `MSG-025..027` | `MSG-015` | `PAIR-014` | `SCEN-002` |
+| `TD-F24` | `MSG-028..030` | `RICH-001` | `PAIR-003` (`flow-c`), `PAIR-013` | `SCEN-002` |
+| `TD-F25` | `RICH-001..003` | `RICH-002` (`EC-09`) | `PAIR-003` (`flow-c`), `PAIR-013` | `SCEN-002`, `SCEN-012` |
+| `TD-F26` | `RICH-004..006` | `RICH-003` | `PAIR-003` (`flow-c`) | `SCEN-002` |
+| `TD-F27` | `RICH-007..009` | `RICH-004` | `PAIR-003` (`flow-c`), `PAIR-015` | `SCEN-003` |
+| `TD-F28` | `RICH-010..012` | `RICH-005` (`EC-07`) | `PAIR-003` (`flow-c`), `PAIR-009`, `PAIR-015` | `SCEN-003`, `SCEN-006` |
+| `TD-F29` | `RICH-013..015` | `RICH-006` | `PAIR-003` (`flow-c`), `PAIR-014` | `SCEN-003`, `SCEN-012` |
+| `TD-F30` | `RICH-016..018` | `RICH-007` (`EC-13`) | `PAIR-006` (`flow-f`), `PAIR-015` | `SCEN-012` |
+| `TD-F31` | `RICH-019..021` | `RICH-008` | `PAIR-005` (`flow-e`) | `SCEN-011` |
+| `TD-F32` | `RICH-022..024` | `RICH-009` (`EC-13`) | `PAIR-015` | `SCEN-003` |
+| `TD-F33` | `RICH-025..027` | `RICH-010`, `MEDIA-010` (`EC-18`) | `PAIR-013`, `PAIR-018` | `SCEN-011` |
+| `TD-F34` | `RICH-028..030` | `RICH-011` | `PAIR-015` | `SCEN-004` |
+| `TD-F35` | `MEDIA-001..003` | `MEDIA-001`, `AUTH-008` (`EC-08`) | `PAIR-005` (`flow-e`), `PAIR-010` | `SCEN-011` |
+| `TD-F36` | `MEDIA-004..006` | `MEDIA-002` | `PAIR-005` (`flow-e`), `PAIR-019` | `SCEN-011` |
+| `TD-F37` | `MEDIA-007..009` | `MEDIA-003` (`EC-02`) | `PAIR-019` | `SCEN-011` |
+| `TD-F38` | `MEDIA-010..012` | `MEDIA-004` (`EC-14`), `MEDIA-005` | `PAIR-005` (`flow-e`) | `SCEN-011` |
+| `TD-F39` | `MEDIA-013..015` | `MEDIA-006` | `PAIR-016` | `SCEN-004` |
+| `TD-F40` | `MEDIA-016..018` | `MEDIA-007` | `PAIR-016` | `SCEN-004` |
+| `TD-F41` | `MEDIA-019..021` | `MEDIA-008` | `PAIR-017` | `SCEN-004` |
+| `TD-F42` | `MEDIA-022..024` | `MEDIA-009` (`EC-15`), `MEDIA-010` (`EC-18`) | `PAIR-018` | `SCEN-011` |
+| `TD-F43` | `MEDIA-025..027` | `MEDIA-011` | `PAIR-010` | `SCEN-007` |
+| `TD-F44` | `SRCH-001..003` | `ADMIN-001` | `PAIR-002` (`flow-b`), `PAIR-023` | `SCEN-011` |
+| `TD-F45` | `SRCH-004..006` | `ADMIN-002` | `PAIR-002` (`flow-b`) | `SCEN-011` |
+| `TD-F46` | `SRCH-007..009` | `ADMIN-003` | `PAIR-005` (`flow-e`) | `SCEN-011` |
+| `TD-F47` | `ADMIN-001..003` | `ADMIN-004` | `PAIR-017` | `SCEN-001` |
+| `TD-F48` | `ADMIN-004..006` | `ADMIN-005` | `PAIR-017` | `SCEN-001` |
+| `TD-F49` | `ADMIN-007..009` | `ADMIN-006`, `ADMIN-007` | `PAIR-004` (`flow-d`), `PAIR-012`, `PAIR-024` | `SCEN-003` |
+| `TD-F50` | `ADMIN-010..012` | `ADMIN-008`, `ADMIN-009` | `PAIR-004` (`flow-d`), `PAIR-024` | `SCEN-003` |
+| `TD-F51` | `ADMIN-013..015` | `ADMIN-010` | `PAIR-001` (`flow-a`), `PAIR-004` (`flow-d`) | `SCEN-003` |
+| `TD-F52` | `ADMIN-016..018` | `ADMIN-011` | `PAIR-003` (`flow-c`) | `SCEN-003`, `SCEN-012` |
+| `TD-F53` | `CALL-001..003` | `CALL-001`, `CALL-002` | `PAIR-008` | `SCEN-005` |
+| `TD-F54` | `CALL-004..006` | `CALL-003` | `PAIR-008` | `SCEN-005` |
+| `TD-F55` | `E2EE-001..003` | `CALL-004`, `CALL-005` | `PAIR-002` (`flow-b`) | `SCEN-006` |
+| `TD-F56` | `E2EE-004..006` | `AUTH-012`, `CALL-006..008` | `PAIR-009` | `SCEN-006`, `SCEN-007` |
+| `TD-F57` | `STORY-001..003` | `CALL-007`, `CALL-008` | `PAIR-006` (`flow-f`), `PAIR-009` | `SCEN-007` |
+| `TD-F58` | `MEDIA-028..030` | `MEDIA-012` (`EC-09`) | `PAIR-019` | `SCEN-011` |
+| `TD-F59` | `MEDIA-031..033` | `MEDIA-013` (`EC-09`) | `PAIR-019` | `SCEN-011` |
+| `TD-F60` | `MEDIA-034..036` | `MEDIA-013` (`EC-09`) | `PAIR-019` | `SCEN-011` |
+| `TD-F61` | `STORY-004..006` | `CALL-009` | `PAIR-020` | `SCEN-011` |
+| `TD-F62` | `STORY-007..010` | `MSG-005` (`EC-03`), `CALL-010`, `CALL-011` | `PAIR-020` | `SCEN-011` |
+| `TD-F63` | `BOT-001..003` | `BOT-001` | `PAIR-001` (`flow-a`), `PAIR-023` | `SCEN-003` |
+| `TD-F64` | `BOT-004..006` | `BOT-002` | `PAIR-021` | `SCEN-004` |
+| `TD-F65` | `BOT-007..009` | `BOT-003` | `PAIR-001` (`flow-a`), `PAIR-015`, `PAIR-024` | `SCEN-004`, `SCEN-010` |
+| `TD-F66` | `BOT-010..012` | `BOT-004` (`EC-10`), `BOT-005` (`EC-15`), `BOT-006`, `BOT-012` (`EC-12`) | `PAIR-001` (`flow-a`), `PAIR-021` | `SCEN-004` |
+| `TD-F67` | `BOT-013..015` | `BOT-007` | `PAIR-001` (`flow-a`), `PAIR-022` | `SCEN-004` |
+| `TD-F68` | `BOT-016..018` | `BOT-008`, `BOT-012` (`EC-12`) | `PAIR-001` (`flow-a`) | `SCEN-004` |
+| `TD-F69` | `BOT-019..021` | `BOT-009` | `PAIR-006` (`flow-f`) | `SCEN-004` |
+| `TD-F70` | `BOT-022..024` | `BOT-010`, `BOT-011` | `PAIR-022` | `SCEN-004` |
+| `TD-F71` | `CALL-007..008`, `BOT-025..027` | `BOT-012` (`EC-12`), `BOT-013` (`EC-11`), `BOT-014` | `PAIR-001` (`flow-a`), `PAIR-008` | `SCEN-003`, `SCEN-005` |
+| `TD-F72` | `PURE-001..004` | `PURE-001..004` | `PAIR-008`, `PAIR-012`, `PAIR-024` | `SCEN-008`, `SCEN-009` |
+| `TD-F73` | `PURE-005..008` | `PURE-005..009` | `PAIR-006` (`flow-f`), `PAIR-024` | `SCEN-010` |

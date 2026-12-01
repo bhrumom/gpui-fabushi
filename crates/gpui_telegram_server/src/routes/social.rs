@@ -581,6 +581,123 @@ pub async fn calls_signal(auth: AuthBearer, State(state): State<Arc<AppState>>, 
     (StatusCode::OK, Json(json!({ "call_id": req.call_id, "user_id": auth.user_id.0, "status": "relayed", "call": updated }))).into_response()
 }
 
+async fn apply_call_lifecycle_alias(
+    auth: AuthBearer,
+    state: Arc<AppState>,
+    body: Bytes,
+    action: &str,
+) -> Response {
+    let payload = match parse_json_object(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let call_id = match payload
+        .get("call_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_payload",
+                "call_id is required",
+            );
+        }
+    };
+    let reason = payload
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+
+    let updated = match state.db.apply_call_signal(
+        &call_id,
+        auth.user_id.0,
+        action,
+        Utc::now().timestamp_millis(),
+    ) {
+        Ok(CallSignalOutcome::Applied(c)) => c,
+        Ok(CallSignalOutcome::NotFound) => {
+            return err_resp(StatusCode::NOT_FOUND, "not_found", "Call not found");
+        }
+        Ok(CallSignalOutcome::Forbidden(msg)) => {
+            return err_resp(StatusCode::FORBIDDEN, "forbidden", msg);
+        }
+        Ok(CallSignalOutcome::Conflict { code, message }) => {
+            return err_resp(StatusCode::CONFLICT, code, message);
+        }
+        Err(e) => return map_telegram_err(e),
+    };
+
+    let frame = match action {
+        "accept" => SignalingFrame::Accept {
+            call_id: call_id.clone(),
+        },
+        _ => SignalingFrame::Hangup {
+            call_id: call_id.clone(),
+            reason: reason.clone().unwrap_or_else(|| action.to_string()),
+        },
+    };
+    if let Err(err) = state.signaling_hub.dispatch_frame(auth.user_id, frame).await {
+        tracing::debug!(
+            call_id = %call_id,
+            action = %action,
+            error = %err,
+            "SignalingHub dispatch_frame non-fatal fallback on call lifecycle alias"
+        );
+    }
+
+    let peer = if updated.caller_id == auth.user_id.0 {
+        UserId(updated.callee_id)
+    } else {
+        UserId(updated.caller_id)
+    };
+    let signal_req = CallSignalRequest {
+        call_id: call_id.clone(),
+        signal_type: action.to_string(),
+        sdp: None,
+        candidate: None,
+        sdp_mid: None,
+        sdp_mline_index: None,
+        reason,
+    };
+    state.gateway_hub.broadcast_to_user(
+        peer,
+        WsServerFrame::Update(UpdateEvent::CallUpdated {
+            call_id,
+            state: updated.state.clone(),
+            signal: Some(signal_req),
+        }),
+    );
+
+    (StatusCode::OK, Json(updated)).into_response()
+}
+
+pub async fn calls_accept(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Response {
+    apply_call_lifecycle_alias(auth, state, body, "accept").await
+}
+
+pub async fn calls_decline(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Response {
+    apply_call_lifecycle_alias(auth, state, body, "decline").await
+}
+
+pub async fn calls_hangup(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Response {
+    apply_call_lifecycle_alias(auth, state, body, "hangup").await
+}
+
 pub async fn calls_rate(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(call_id): Path<String>, body: Bytes) -> Response {
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
     let rating = match payload.get("rating").and_then(|v| v.as_u64()).filter(|&r| (1..=5).contains(&r)) {

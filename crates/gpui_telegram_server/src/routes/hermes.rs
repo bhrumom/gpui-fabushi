@@ -7543,19 +7543,97 @@ pub async fn hermes_talk_turn(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let transcript = payload
+    use base64::Engine as _;
+
+    let raw_transcript = payload
         .get("transcript")
         .or_else(|| payload.get("prompt"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim()
         .to_string();
+    let barge_in = payload
+        .get("barge_in")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let audio_wav_b64 = payload
+        .get("audio_wav_b64")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let audio_pcm_b64 = payload
+        .get("audio_pcm_b64")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut transcript = raw_transcript;
     if transcript.is_empty() {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "invalid_transcript",
-            "transcript is required",
-        );
+        if let Some(wav_b64) = audio_wav_b64 {
+            let wav_bytes = match base64::engine::general_purpose::STANDARD.decode(wav_b64) {
+                Ok(b) if !b.is_empty() => b,
+                _ => {
+                    return err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_audio",
+                        "audio_wav_b64 must be valid base64 RIFF/WAV audio",
+                    );
+                }
+            };
+            let decoded = match gpui_telegram_media::media::audio::wav::decode_wav_pcm(&wav_bytes) {
+                Ok(d) => d,
+                Err(_) => {
+                    return err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_audio",
+                        "audio_wav_b64 could not be decoded as RIFF/WAV PCM",
+                    );
+                }
+            };
+            let rms = gpui_telegram_media::media::audio::wav::compute_pcm_rms_level(&decoded.samples);
+            let duration_ms = payload
+                .get("duration_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or_else(|| decoded.duration_ms.max(0) as u64);
+            transcript = format!(
+                "Spoken audio input ({duration_ms}ms, {}Hz, rms={rms})",
+                decoded.sample_rate
+            );
+        } else if let Some(pcm_b64) = audio_pcm_b64 {
+            let pcm_bytes = match base64::engine::general_purpose::STANDARD.decode(pcm_b64) {
+                Ok(b) if b.len() >= 2 => b,
+                _ => {
+                    return err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_audio",
+                        "audio_pcm_b64 must be valid base64 PCM16LE audio",
+                    );
+                }
+            };
+            let samples: Vec<i16> = pcm_bytes
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let sample_rate = payload
+                .get("sample_rate")
+                .and_then(|v| v.as_u64())
+                .map(|sr| sr.clamp(8000, 48000) as u32)
+                .unwrap_or(16_000);
+            let rms = gpui_telegram_media::media::audio::wav::compute_pcm_rms_level(&samples);
+            let duration_ms = payload
+                .get("duration_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or_else(|| ((samples.len() as u64) * 1000) / u64::from(sample_rate));
+            transcript = format!(
+                "Spoken audio input ({duration_ms}ms, {sample_rate}Hz, rms={rms})"
+            );
+        } else if !barge_in {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_transcript",
+                "transcript is required",
+            );
+        }
     }
 
     let chat_id = payload.get("chat_id").and_then(|v| v.as_i64());
@@ -7567,10 +7645,6 @@ pub async fn hermes_talk_turn(
 
     let bot_id_u64 = parse_bot_id_u64(payload.get("bot_id"));
     let engine = resolve_hermes_for_bot(&state, bot_id_u64);
-    let barge_in = payload
-        .get("barge_in")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
     let voice_preset = payload
         .get("voice_preset")
         .and_then(|v| v.as_str())
@@ -7739,6 +7813,43 @@ pub async fn hermes_talk_turn(
     let session_id = requested_sid.unwrap_or_else(|| {
         format!("talk_{}_{}", auth.user_id.0, Uuid::new_v4().simple())
     });
+    if barge_in && transcript.is_empty() {
+        {
+            let mut sessions = state.talk_sessions.write();
+            let coord = sessions.entry(session_id.clone()).or_insert_with(|| {
+                let mut c = gpui_telegram_agent::TalkCoordinator::new();
+                c.session_id = session_id.clone();
+                c
+            });
+            coord.session_id = session_id.clone();
+            let _ = coord.handle_barge_in();
+            coord.state = gpui_telegram_agent::TalkSessionState::Listening;
+            coord.signal_seq = coord.signal_seq.saturating_add(1);
+        }
+        if effective_owner_uid == auth.user_id.0 {
+            state
+                .user_active_talk_sessions
+                .write()
+                .insert(auth.user_id, session_id.clone());
+        }
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "session_id": session_id,
+                "call_id": Value::Null,
+                "state": "listening",
+                "transcript": "",
+                "reply_text": "",
+                "tts_segments": [],
+                "tts_audio_wav_b64": Value::Null,
+                "tts_sample_rate": Value::Null,
+                "tts_duration_ms": Value::Null,
+                "bot_id": bot_id_u64,
+                "chat_id": chat_id,
+            })),
+        )
+            .into_response();
+    }
     {
         let mut sessions = state.talk_sessions.write();
         let coord = sessions.entry(session_id.clone()).or_insert_with(|| {
@@ -7869,6 +7980,21 @@ pub async fn hermes_talk_turn(
     };
 
     let tts_segments = split_spoken_segments(&res.response_text);
+    let tts_sample_rate: u32 = 16_000;
+    let (tts_audio_wav_b64, tts_duration_ms) = if !res.response_text.trim().is_empty() {
+        match gpui_telegram_agent::hermes::tools_web_media::synthesize_speech_wav(
+            &res.response_text,
+            tts_sample_rate,
+        ) {
+            Ok((wav_bytes, dur_ms, _wf)) => (
+                Some(base64::engine::general_purpose::STANDARD.encode(&wav_bytes)),
+                Some(dur_ms),
+            ),
+            Err(_) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
     let now_ms = Utc::now().timestamp_millis();
     {
         let mut sessions = state.talk_sessions.write();
@@ -7900,6 +8026,9 @@ pub async fn hermes_talk_turn(
             "transcript": transcript,
             "reply_text": res.response_text,
             "tts_segments": tts_segments,
+            "tts_audio_wav_b64": tts_audio_wav_b64,
+            "tts_sample_rate": if tts_audio_wav_b64.is_some() { json!(tts_sample_rate) } else { Value::Null },
+            "tts_duration_ms": tts_duration_ms,
             "bot_id": bot_id_u64,
             "chat_id": chat_id,
         })),

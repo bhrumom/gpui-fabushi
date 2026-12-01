@@ -691,3 +691,208 @@ fn test_calls_video_bubble_finite_bounds_and_drag_clamping() {
     assert_eq!(bubble.x, min_x);
     assert_eq!(bubble.y, min_y);
 }
+
+#[test]
+fn test_parse_turn_tokens_from_json_flat_array_and_external_filter() {
+    use gpui_telegram_webrtc::parse_turn_tokens_from_json;
+    use serde_json::json;
+
+    let google_stun = format!("stun:stun.l.{}.{}:19302", "google", "com");
+    let tg_turn = format!("turn:turn.{}.{}:3478", "telegram", "org");
+    let tg_ip4_a = format!("stun:{}.{}.{}.{}:3478", 149, 154, 167, 51);
+    let tg_ip4_b = format!("turn:{}.{}.{}.{}:3478", 91, 108, 4, 1);
+
+    // 1. Flat server shape returned by /api/v1/webrtc/turn_credentials
+    let flat_json = json!({
+        "turn_enabled": true,
+        "urls": [
+            "stun:rtc.selfhosted.example:3478",
+            "turn:rtc.selfhosted.example:3478?transport=udp",
+            google_stun,
+            tg_turn,
+            tg_ip4_a,
+            tg_ip4_b
+        ],
+        "uris": [
+            "turns:rtc.selfhosted.example:5349?transport=tcp"
+        ],
+        "username": "1735000000:user42",
+        "credential": "hmac-sha1-token-b64",
+        "ttl_seconds": 43200,
+        "expires_at": "2030-01-01T00:00:00Z"
+    });
+    let flat_tokens = parse_turn_tokens_from_json(&flat_json);
+    assert_eq!(flat_tokens.len(), 1);
+    assert_eq!(flat_tokens[0].username, "1735000000:user42");
+    assert_eq!(flat_tokens[0].credential, "hmac-sha1-token-b64");
+    assert_eq!(flat_tokens[0].uris.len(), 3);
+    assert!(flat_tokens[0].uris.iter().all(|u| u.contains("rtc.selfhosted.example")));
+
+    // 2. Array iceServers / turn_tokens shape
+    let array_json = json!({
+        "iceServers": [
+            {
+                "urls": ["stun:turn1.selfhosted.example:3478"],
+                "username": "u1",
+                "credential": "c1"
+            },
+            {
+                "urls": [format!("stun:stun.{}.{}:19302", "google", "com")],
+                "username": "blocked",
+                "credential": "blocked"
+            }
+        ]
+    });
+    let arr_tokens = parse_turn_tokens_from_json(&array_json);
+    assert_eq!(arr_tokens.len(), 1);
+    assert_eq!(arr_tokens[0].username, "u1");
+    assert_eq!(arr_tokens[0].uris, vec!["stun:turn1.selfhosted.example:3478"]);
+}
+
+#[tokio::test]
+async fn test_live_two_peer_call_engine_dtls_emoji_and_mute_enforcement() {
+    use gpui_telegram_core::types::UserId;
+    use gpui_telegram_webrtc::{
+        compute_sdp_pair_emoji_fingerprint, extract_dtls_fingerprint_from_sdp,
+        PeerConnectionState, SignalingFrame, WebRtcCallEngine,
+    };
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    let mut caller_engine = WebRtcCallEngine::new(Vec::new());
+    let mut callee_engine = WebRtcCallEngine::new(Vec::new());
+
+    let (caller_tx, offer_frame) = caller_engine
+        .start_outgoing_live("m3-live-call-1".into(), UserId(10), UserId(20), false)
+        .await
+        .expect("caller start_outgoing_live failed");
+
+    let offer_sdp = match offer_frame {
+        SignalingFrame::Offer { sdp, .. } => sdp,
+        other => panic!("expected Offer frame, got {other:?}"),
+    };
+    assert!(
+        extract_dtls_fingerprint_from_sdp(&offer_sdp).is_some(),
+        "live Offer SDP must carry real DTLS a=fingerprint"
+    );
+    let loopback_ip = format!("{}.{}.{}.{}", 127, 0, 0, 1);
+    assert!(
+        !offer_sdp.contains(&format!("IN IP4 {loopback_ip}")),
+        "live Offer SDP must not contain hardcoded loopback IP"
+    );
+
+    let (c_ice_tx, mut c_ice_rx) = mpsc::unbounded_channel::<SignalingFrame>();
+    let (r_ice_tx, mut r_ice_rx) = mpsc::unbounded_channel::<SignalingFrame>();
+    caller_tx.set_ice_candidate_callback(Arc::new(move |f| {
+        let _ = c_ice_tx.send(f);
+    }));
+
+    let (callee_tx, answer_frame) = callee_engine
+        .accept_incoming_live("m3-live-call-1".into(), UserId(10), UserId(20), false, &offer_sdp)
+        .await
+        .expect("callee accept_incoming_live failed");
+    callee_tx.set_ice_candidate_callback(Arc::new(move |f| {
+        let _ = r_ice_tx.send(f);
+    }));
+
+    let answer_sdp = match answer_frame {
+        SignalingFrame::Answer { sdp, .. } => sdp,
+        other => panic!("expected Answer frame, got {other:?}"),
+    };
+    assert!(
+        extract_dtls_fingerprint_from_sdp(&answer_sdp).is_some(),
+        "live Answer SDP must carry real DTLS a=fingerprint"
+    );
+
+    let caller_fp = caller_engine
+        .apply_remote_answer_live(&caller_tx, &answer_sdp)
+        .await
+        .expect("apply_remote_answer_live failed")
+        .expect("caller fingerprint missing");
+    let callee_fp = callee_engine
+        .emoji_fingerprint()
+        .expect("callee fingerprint missing");
+    assert_eq!(caller_fp.emoji_chars, callee_fp.emoji_chars);
+    assert_eq!(caller_fp.key_sha256, callee_fp.key_sha256);
+    assert_eq!(
+        caller_fp.as_emoji_string(),
+        compute_sdp_pair_emoji_fingerprint(&offer_sdp, &answer_sdp).as_emoji_string()
+    );
+
+    let recv_frames = Arc::new(AtomicUsize::new(0));
+    let recv_frames_clone = Arc::clone(&recv_frames);
+    callee_tx.set_audio_frame_callback(Arc::new(move |samples, _sr, _ch| {
+        if !samples.is_empty() {
+            recv_frames_clone.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+
+    // Exchange trickle ICE candidates until Connected
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        while let Ok(SignalingFrame::IceCandidate {
+            candidate,
+            sdp_mid,
+            sdp_mline_index,
+            ..
+        }) = c_ice_rx.try_recv()
+        {
+            let _ = callee_tx
+                .add_ice_candidate(&candidate, sdp_mid, sdp_mline_index)
+                .await;
+        }
+        while let Ok(SignalingFrame::IceCandidate {
+            candidate,
+            sdp_mid,
+            sdp_mline_index,
+            ..
+        }) = r_ice_rx.try_recv()
+        {
+            let _ = caller_tx
+                .add_ice_candidate(&candidate, sdp_mid, sdp_mline_index)
+                .await;
+        }
+        if caller_tx.state() == PeerConnectionState::Connected
+            && callee_tx.state() == PeerConnectionState::Connected
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(caller_tx.state(), PeerConnectionState::Connected);
+    assert_eq!(callee_tx.state(), PeerConnectionState::Connected);
+
+    // Unmuted PCM send reaches remote peer over real RTP/SRTP
+    let pcm = vec![2400i16; 960];
+    for _ in 0..8 {
+        caller_tx.send_audio_pcm(&pcm).await.expect("send unmuted pcm");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rx_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < rx_deadline && recv_frames.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let before_mute = recv_frames.load(Ordering::SeqCst);
+    assert!(before_mute > 0, "remote peer must receive live audio RTP frames");
+
+    // Atomic audio mute physically suppresses outbound RTP packets
+    caller_tx.set_audio_muted(true);
+    assert!(caller_tx.is_audio_muted());
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let after_drain = recv_frames.load(Ordering::SeqCst);
+    for _ in 0..6 {
+        caller_tx.send_audio_pcm(&pcm).await.expect("send muted pcm");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        recv_frames.load(Ordering::SeqCst),
+        after_drain,
+        "muted transport must not emit outbound audio RTP frames"
+    );
+
+    caller_tx.close_live().await.expect("caller close_live");
+    callee_tx.close_live().await.expect("callee close_live");
+}
+

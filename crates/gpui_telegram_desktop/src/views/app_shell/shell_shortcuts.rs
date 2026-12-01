@@ -191,11 +191,18 @@ impl AppShell {
                 shell.sync_calls_history(cx);
             }
             NavDestination::TalkMode => {
+                let active_chat = crate::views::app_shell::shell_actions::resolve_active_target_chat_id(
+                    self.stage.read(cx).active_chat_id,
+                    self.sidebar.read(cx).active_chat_id,
+                );
                 if self.is_active_chat_bot(cx) {
                     self.start_ai_talk_mode_session(false, cx);
                 } else if let Some(pid) = self.current_peer_user_id(cx) {
                     let name = self.stage.read(cx).chat_title.clone();
                     self.start_webrtc_call(pid, name, false, cx);
+                } else if let Some(cid) = active_chat.filter(|&c| self.is_chat_group_or_channel(c, cx)) {
+                    let title = self.stage.read(cx).chat_title.clone();
+                    self.start_or_join_group_call(cid, title, false, cx);
                 } else {
                     self.show_talk_mode(cx);
                 }

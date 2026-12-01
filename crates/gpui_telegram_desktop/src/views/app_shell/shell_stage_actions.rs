@@ -1421,7 +1421,22 @@ impl AppShell {
         let rich_meta_opt = self.session_sync.rich_chats_by_id.get(&chat_id).cloned();
         let self_uid = self.session_sync.user_id.unwrap_or(0);
         let lang_for_sync = self.active_lang_id().to_string();
-        let cached_history_snap = self.client.local_store.get_cached_chat_history(chat_id);
+        let mut cached_history_snap = self.client.local_store.get_cached_chat_history(chat_id);
+        if let Some(ref mut snap) = cached_history_snap {
+            if !snap.messages.is_empty() {
+                let raw = std::mem::take(&mut snap.messages);
+                let (visible, _, _) =
+                    crate::views::app_shell::shell_e2ee::preprocess_historical_messages(
+                        self.client.e2ee_manager(),
+                        &mut self.e2ee_state,
+                        &self.client.local_store,
+                        chat_id,
+                        raw,
+                        &lang_for_sync,
+                    );
+                snap.messages = visible;
+            }
+        }
         self.sidebar.update(cx, |sb, sb_cx| {
             let dlg_info = sb
                 .dialogs
@@ -1599,6 +1614,7 @@ impl AppShell {
         if !history_fresh_in_flight {
             self.load_historical_messages(chat_id, cx);
         }
+        self.sync_secret_chat_for_selected_chat(chat_id, cx);
         self.sync_composer_and_inspector_miniapp_state(cx);
         self.sync_active_bot_computer_to_inspector(cx);
         self.sync_fabushi_bots_to_views(cx);
@@ -1990,6 +2006,7 @@ impl AppShell {
                             insp.sync_channel_statistics(lvl, cur, tgt, bars);
                         }
                     });
+                    shell.push_e2ee_state_to_inspector_and_stage(chat_id, cx);
                 }
                 if let Some(pin_list) = pins {
                     let entries: Vec<PinnedBannerEntry> = pin_list
@@ -2413,9 +2430,12 @@ impl AppShell {
             } else if let Some(pid) = self.current_peer_user_id(cx) {
                 let name = self.stage.read(cx).chat_title.clone();
                 self.start_webrtc_call(pid, name, call_vid, cx);
+            } else if let Some(cid) = active_chat.filter(|&c| self.is_chat_group_or_channel(c, cx)) {
+                let name = self.stage.read(cx).chat_title.clone();
+                self.start_or_join_group_call(cid, name, call_vid, cx);
             } else {
                 self.show_toast(
-                    tr_str(lang, "当前群组或会话未绑定直接通话用户，请进入私聊或机器人对话。", "No direct user peer resolved for WebRTC call in this chat."),
+                    tr_str(lang, "当前会话未绑定通话目标，请选择私聊、群组或机器人对话。", "Select a direct peer, group, or bot chat for a call."),
                     3000,
                     cx,
                 );

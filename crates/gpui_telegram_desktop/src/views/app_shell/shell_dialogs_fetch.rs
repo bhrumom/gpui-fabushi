@@ -854,8 +854,10 @@ impl AppShell {
                             if !still_in_sidebar {
                                 continue;
                             }
+                            let (visible_msgs, _) =
+                                shell.decrypt_and_filter_historical_messages(cid, msgs, cx);
                             let models = build_cached_history_models(
-                                &msgs,
+                                &visible_msgs,
                                 rich_slice,
                                 self_uid,
                                 &peer_name,
@@ -993,7 +995,9 @@ impl AppShell {
                                 (cid == chat_id && cnt > 0).then_some(mid)
                             })
                             .collect();
-                        let msgs_for_bg = msgs.clone();
+                        let (visible_msgs, _) =
+                            shell.decrypt_and_filter_historical_messages(chat_id, msgs, cx);
+                        let msgs_for_bg = visible_msgs.clone();
                         let ok = shell.sidebar.update(cx, |sb, sb_cx| {
                             shell.stage.update(sb_cx, |st, st_cx| {
                                 let res = apply_fenced_history_response_preserving(
@@ -1006,7 +1010,7 @@ impl AppShell {
                                     sb,
                                     st,
                                     chat_id,
-                                    msgs,
+                                    visible_msgs,
                                     &protected_ids,
                                 );
                                 if res {

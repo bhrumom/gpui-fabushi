@@ -35,7 +35,7 @@ pub use apple_sidebar::{AppleAppSidebar, AppleSidebarEvent, AppleSidebarSection}
 pub use browser::{
     BrowserEngineKind, BrowserViewportStats, BrowserWorkspace, CdpViewportSurface,
 };
-pub use call_overlay::{CallOverlay, TalkModeState, TranscriptEntry};
+pub use call_overlay::{CallOverlay, GroupCallParticipantTile, TalkModeState, TranscriptEntry};
 pub use canonical_composer::CanonicalComposer;
 pub use chat_sidebar::ChatSidebar;
 pub use community::{

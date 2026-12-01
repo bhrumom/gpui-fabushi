@@ -145,8 +145,10 @@ impl AppShell {
                     self.start_ai_talk_mode_session(false, cx);
                 } else if let Some(pid) = self.current_peer_user_id(cx) {
                     self.start_webrtc_call(pid, name, false, cx);
+                } else if let Some(cid) = active_chat.filter(|&c| self.is_chat_group_or_channel(c, cx)) {
+                    self.start_or_join_group_call(cid, name, false, cx);
                 } else {
-                    let msg = tr_str(lang, "请选择私聊用户或机器人对话", "Select a direct peer or bot chat");
+                    let msg = tr_str(lang, "请选择私聊、群组或机器人对话", "Select a direct peer, group, or bot chat");
                     if let Some(cid) = active_chat {
                         self.show_chat_toast(cid, msg, 2600, cx);
                     } else {
@@ -159,8 +161,10 @@ impl AppShell {
                     self.start_ai_talk_mode_session(true, cx);
                 } else if let Some(pid) = self.current_peer_user_id(cx) {
                     self.start_webrtc_call(pid, name, true, cx);
+                } else if let Some(cid) = active_chat.filter(|&c| self.is_chat_group_or_channel(c, cx)) {
+                    self.start_or_join_group_call(cid, name, true, cx);
                 } else {
-                    let msg = tr_str(lang, "请选择私聊用户或机器人对话", "Select a direct peer or bot chat");
+                    let msg = tr_str(lang, "请选择私聊、群组或机器人对话", "Select a direct peer, group, or bot chat");
                     if let Some(cid) = active_chat {
                         self.show_chat_toast(cid, msg, 2600, cx);
                     } else {
@@ -799,6 +803,14 @@ impl AppShell {
             }
             InspectorAction::PatchFabushiBot { bot_id, req } => {
                 self.patch_fabushi_bot_from_ui(bot_id, req, active_chat, cx);
+            }
+            act @ (InspectorAction::StartSecretChat { .. }
+            | InspectorAction::AcceptSecretChat(_)
+            | InspectorAction::RekeySecretChat(_)
+            | InspectorAction::DestroySecretChat(_)
+            | InspectorAction::SetSecretChatTtl { .. }
+            | InspectorAction::ToggleEncryptedGroup(_)) => {
+                let _ = self.handle_e2ee_inspector_action(act, active_chat, cx);
             }
         }
         cx.notify();

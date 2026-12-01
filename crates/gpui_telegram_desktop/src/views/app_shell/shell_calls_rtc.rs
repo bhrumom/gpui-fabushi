@@ -1,20 +1,35 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
 use gpui::{AppContext, AsyncApp, Context, Entity, WeakEntity};
 use gpui_telegram_agent::{TalkCoordinator, TalkSessionState};
 use gpui_telegram_client::net::hermes_client::{HermesCallInviteRequest, HermesTalkTurnRequest};
+use gpui_telegram_client::net::m2_dtos::{
+    CreateGroupCallRequest, GroupCallStateDto, JoinGroupCallRequest,
+    MuteGroupCallParticipantRequest,
+};
 use gpui_telegram_client::net::RichSendMessageRequest;
-use gpui_telegram_core::types::UserId;
+use gpui_telegram_media::media::audio::media_audio::PlayerState;
+use gpui_telegram_media::media::audio::wav::decode_wav_pcm;
 use gpui_telegram_proto::contracts::features::{CallInviteRequest, CallSignalRequest};
 use gpui_telegram_proto::message::{MessageContent as ProtoMessageContent, VoiceItem};
-use gpui_telegram_webrtc::calls::{PeerTransportConfig, WebRtcPeerTransport};
+use gpui_telegram_proto::sync::GroupCallParticipantDto;
+use gpui_telegram_webrtc::calls::group::{CallsGroupController, CallsGroupSpeakRequestsQueue};
+use gpui_telegram_webrtc::calls::{
+    compute_sdp_pair_emoji_fingerprint, parse_turn_tokens_from_json, PeerConnectionState,
+    PeerTransportConfig, TransportMode, VideoFrameData, WebRtcPeerTransport,
+};
 use gpui_telegram_webrtc::media::{AiMediaTap, DefaultAiMediaTap};
-use gpui_telegram_webrtc::{SignalingFrame, TurnToken, WebRtcCallEngine};
+use gpui_telegram_webrtc::{SignalingFrame, WebRtcCallEngine};
+use serde_json::json;
 
 use crate::i18n::tr_str;
 use crate::views::app_shell::shell_actions::{
     calls_to_modal_logs, peer_avatar_color, resolve_active_target_chat_id,
 };
 use crate::views::app_shell::shell_truth::{derive_initials, ClientCallFence};
-use crate::views::call_overlay::TalkModeState;
+use crate::views::call_overlay::{GroupCallParticipantTile, TalkModeState};
 use crate::views::nav_rail::NavDestination;
 use crate::views::shell::AppShell;
 use crate::views::stage::cards::{
@@ -22,86 +37,62 @@ use crate::views::stage::cards::{
 };
 use crate::views::CallOverlay;
 
-fn signaling_frame_to_request(frame: SignalingFrame) -> Option<(CallSignalRequest, Option<u64>)> {
-    match frame {
-        SignalingFrame::Offer { call_id, sdp } => Some((
-            CallSignalRequest {
-                call_id,
-                signal_type: "offer".into(),
-                sdp: Some(sdp),
-                candidate: None,
-                sdp_mid: None,
-                sdp_mline_index: None,
-                reason: None,
-            },
-            None,
-        )),
-        SignalingFrame::Answer { call_id, sdp } => Some((
-            CallSignalRequest {
-                call_id,
-                signal_type: "answer".into(),
-                sdp: Some(sdp),
-                candidate: None,
-                sdp_mid: None,
-                sdp_mline_index: None,
-                reason: None,
-            },
-            None,
-        )),
-        SignalingFrame::IceCandidate {
-            call_id,
-            candidate,
-            sdp_mid,
-            sdp_mline_index,
-        } => Some((
-            CallSignalRequest {
-                call_id,
-                signal_type: "ice_candidate".into(),
-                sdp: None,
-                candidate: Some(candidate),
-                sdp_mid,
-                sdp_mline_index: sdp_mline_index.map(u32::from),
-                reason: None,
-            },
-            None,
-        )),
-        SignalingFrame::Ringing { call_id } => Some((
-            CallSignalRequest {
-                call_id,
-                signal_type: "ringing".into(),
-                sdp: None,
-                candidate: None,
-                sdp_mid: None,
-                sdp_mline_index: None,
-                reason: None,
-            },
-            None,
-        )),
-        SignalingFrame::Accept { call_id } => Some((
-            CallSignalRequest {
-                call_id,
-                signal_type: "accept".into(),
-                sdp: None,
-                candidate: None,
-                sdp_mid: None,
-                sdp_mline_index: None,
-                reason: None,
-            },
-            None,
-        )),
-        SignalingFrame::Hangup { call_id, reason } => Some((
-            CallSignalRequest {
-                call_id,
-                signal_type: "hangup".into(),
-                sdp: None,
-                candidate: None,
-                sdp_mid: None,
-                sdp_mline_index: None,
-                reason: Some(reason),
-            },
-            None,
-        )),
-        SignalingFrame::Invite { .. } => None,
+enum LiveTransportEvent {
+    IceCandidate {
+        candidate: String,
+        sdp_mid: Option<String>,
+        sdp_mline_index: Option<u16>,
+    },
+    StateChanged(PeerConnectionState),
+    RemoteAudio {
+        samples: Vec<i16>,
+        sample_rate: u32,
+        channels: u16,
+    },
+    RemoteVideo(VideoFrameData),
+}
+
+async fn send_call_lifecycle_with_fallback(
+    fence: &ClientCallFence,
+    call_id: &str,
+    action: &str,
+    peer_id: Option<u64>,
+) {
+    let ok = match action {
+        "accept" => fence
+            .client
+            .call_accept_with_token(&fence.token, fence.client_epoch, call_id)
+            .await
+            .is_ok(),
+        "decline" => fence
+            .client
+            .call_decline_with_token(&fence.token, fence.client_epoch, call_id)
+            .await
+            .is_ok(),
+        _ => fence
+            .client
+            .call_hangup_with_token(&fence.token, fence.client_epoch, call_id)
+            .await
+            .is_ok(),
+    };
+    if !ok {
+        let _ = fence
+            .client
+            .send_call_signal_with_token(
+                &fence.token,
+                fence.client_epoch,
+                CallSignalRequest {
+                    call_id: call_id.to_string(),
+                    signal_type: action.to_string(),
+                    sdp: None,
+                    candidate: None,
+                    sdp_mid: None,
+                    sdp_mline_index: None,
+                    reason: Some(action.to_string()),
+                },
+                peer_id,
+            )
+            .await;
     }
 }
 
@@ -157,6 +148,18 @@ impl AppShell {
             return false;
         };
         self.is_chat_bot(chat_id, cx)
+    }
+
+    pub fn is_chat_group_or_channel(&self, chat_id: u64, cx: &gpui::App) -> bool {
+        if let Some(rc) = self.session_sync.rich_chats_by_id.get(&chat_id) {
+            if rc.is_group || rc.is_channel {
+                return true;
+            }
+        }
+        let sb = self.sidebar.read(cx);
+        sb.dialogs
+            .iter()
+            .any(|d| d.id == chat_id && (d.folder == "Groups" || d.folder == "Channels"))
     }
 
     pub fn current_peer_user_id(&self, cx: &gpui::App) -> Option<u64> {
@@ -246,7 +249,7 @@ impl AppShell {
         .detach();
     }
 
-    fn bind_talk_overlay_observer(
+    pub fn bind_talk_overlay_observer(
         &self,
         overlay: &Entity<CallOverlay>,
         cx: &mut Context<Self>,
@@ -254,15 +257,95 @@ impl AppShell {
         cx.observe(
             overlay,
             |shell: &mut AppShell, ov: Entity<CallOverlay>, cx: &mut Context<AppShell>| {
-                let (should_close, pending_hangup, rating_opt) = ov.update(cx, |o, _| {
-                    let ph = if o.pending_hangup {
-                        o.pending_hangup = false;
-                        true
-                    } else {
-                        false
-                    };
-                    (o.should_close, ph, o.take_rating_submission())
+                let (
+                    should_close,
+                    pending_hangup,
+                    rating_opt,
+                    pending_accept,
+                    pending_decline,
+                    mute_chg,
+                    cam_chg,
+                    screen_chg,
+                    speaker_chg,
+                    out_dev_chg,
+                    hand_chg,
+                    mute_peer_chg,
+                ) = ov.update(cx, |o, _| {
+                    let ph = std::mem::take(&mut o.pending_hangup);
+                    let pa = std::mem::take(&mut o.pending_accept);
+                    let pd = std::mem::take(&mut o.pending_decline);
+                    (
+                        o.should_close,
+                        ph,
+                        o.take_rating_submission(),
+                        pa,
+                        pd,
+                        o.pending_mute_change.take(),
+                        o.pending_camera_change.take(),
+                        o.pending_screen_share_change.take(),
+                        o.pending_speaker_change.take(),
+                        o.pending_output_device_change.take(),
+                        o.pending_raise_hand_change.take(),
+                        o.pending_mute_participant.take(),
+                    )
                 });
+
+                if pending_accept {
+                    shell.accept_incoming_webrtc_call(cx);
+                }
+                if pending_decline {
+                    shell.decline_incoming_webrtc_call(cx);
+                    return;
+                }
+                if let Some(muted) = mute_chg {
+                    if let Some(tx) = shell.rtc_talk.live_call_transport.as_ref() {
+                        tx.set_audio_muted(muted);
+                    }
+                    if let Some(tx) = shell.rtc_talk.ai_peer_transport.as_ref() {
+                        tx.set_audio_muted(muted);
+                    }
+                    if let Some(cid) = shell.rtc_talk.active_group_call_chat_id {
+                        shell.dispatch_group_call_mute(cid, None, muted, cx);
+                    }
+                }
+                if let Some(enabled) = cam_chg {
+                    if let Some(tx) = shell.rtc_talk.live_call_transport.as_ref() {
+                        tx.set_video_enabled(enabled);
+                    }
+                    if let Some(tx) = shell.rtc_talk.ai_peer_transport.as_ref() {
+                        tx.set_video_enabled(enabled);
+                    }
+                }
+                if let Some(enabled) = screen_chg {
+                    if let Some(tx) = shell.rtc_talk.live_call_transport.as_ref() {
+                        tx.set_screen_sharing(enabled);
+                    }
+                    if let Some(cid) = shell.rtc_talk.active_group_call_chat_id {
+                        shell.dispatch_group_call_screen_share(cid, enabled, cx);
+                    }
+                }
+                if let Some(speaker_on) = speaker_chg {
+                    if let Some(tx) = shell.rtc_talk.live_call_transport.as_ref() {
+                        tx.set_speaker_muted(!speaker_on);
+                    }
+                    shell
+                        .rtc_talk
+                        .audio_player
+                        .set_volume(if speaker_on { 1.0 } else { 0.0 });
+                }
+                if let Some(dev) = out_dev_chg {
+                    shell.rtc_talk.active_output_device = Some(dev);
+                }
+                if let Some(raised) = hand_chg {
+                    if let Some(cid) = shell.rtc_talk.active_group_call_chat_id {
+                        shell.dispatch_group_call_raise_hand(cid, raised, cx);
+                    }
+                }
+                if let Some((target_uid, muted)) = mute_peer_chg {
+                    if let Some(cid) = shell.rtc_talk.active_group_call_chat_id {
+                        shell.dispatch_group_call_mute(cid, Some(target_uid), muted, cx);
+                    }
+                }
                 if let Some(stars) = rating_opt {
                     if let Some(cid) = shell.rtc_talk.active_call_id.clone() {
                         if let Some(fence) = shell.capture_client_fence() {
@@ -286,15 +369,15 @@ impl AppShell {
                     }
                 }
                 if pending_hangup && !should_close {
+                    shell.stop_live_call_media_only();
                     if let Some(cid) = shell.rtc_talk.active_call_id.clone() {
+                        let peer_id = shell.rtc_talk.active_call_peer_id;
                         if let Some(fence) = shell.capture_client_fence() {
                             cx.spawn(async move |weak: WeakEntity<AppShell>, app: &mut AsyncApp| {
                                 if !fence.preflight_ui(&weak, app).await {
                                     return;
                                 }
-                                let _ = fence
-                                    .client
-                                    .call_hangup_with_token(&fence.token, fence.client_epoch, &cid)
+                                send_call_lifecycle_with_fallback(&fence, &cid, "hangup", peer_id)
                                     .await;
                             })
                             .detach();
@@ -306,6 +389,1262 @@ impl AppShell {
                 }
             },
         )
+        .detach();
+    }
+
+    pub(crate) fn stop_live_call_media_only(&mut self) {
+        self.rtc_talk.active_call_generation = self.rtc_talk.active_call_generation.wrapping_add(1);
+        let _ = self.rtc_talk.call_mic_recorder.stop();
+        self.rtc_talk.audio_player.stop();
+        if let Some(tx) = self.rtc_talk.live_call_transport.take() {
+            self.client.runtime().spawn(async move {
+                let _ = tx.close_live().await;
+            });
+        }
+        if let Some(tx) = self.rtc_talk.ai_peer_transport.take() {
+            self.client.runtime().spawn(async move {
+                let _ = tx.close_live().await;
+            });
+        }
+    }
+
+    fn spawn_call_duration_and_media_pumps(
+        &mut self,
+        call_gen: u64,
+        transport: Option<Arc<WebRtcPeerTransport>>,
+        cx: &mut Context<Self>,
+    ) {
+        // 1-second call duration ticker enabling post-call Rating on hangup.
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            loop {
+                app.background_executor()
+                    .timer(Duration::from_secs(1))
+                    .await;
+                let keep = weak
+                    .update(app, |shell, cx| {
+                        if shell.rtc_talk.active_call_generation != call_gen {
+                            return false;
+                        }
+                        let Some(ov) = shell.rtc_talk.talk_mode_overlay.clone() else {
+                            return false;
+                        };
+                        let still_active = ov.update(cx, |o, ocx| {
+                            if o.should_close || o.show_rate_call {
+                                return false;
+                            }
+                            o.tick_duration();
+                            ocx.notify();
+                            true
+                        });
+                        still_active
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // 20ms mic-to-RTP capture pump consuming Worker A's VoiceRecorder::drain_live_pcm_i16().
+        if let Some(tx) = transport {
+            let _ = self.rtc_talk.call_mic_recorder.start();
+            let rt = self.client.runtime().clone();
+            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                loop {
+                    app.background_executor()
+                        .timer(Duration::from_millis(20))
+                        .await;
+                    let pcm_opt = weak
+                        .update(app, |shell, _| {
+                            if shell.rtc_talk.active_call_generation != call_gen
+                                || shell.rtc_talk.talk_mode_overlay.is_none()
+                            {
+                                return None;
+                            }
+                            let drained = shell.rtc_talk.call_mic_recorder.drain_live_pcm_i16();
+                            if !drained.is_empty() {
+                                let _ = shell.rtc_talk.webrtc_engine.push_audio_level_pcm(&drained);
+                            }
+                            Some(drained)
+                        })
+                        .ok()
+                        .flatten();
+                    let Some(pcm) = pcm_opt else {
+                        break;
+                    };
+                    if !pcm.is_empty() {
+                        let tx_c = Arc::clone(&tx);
+                        let _ = rt
+                            .spawn(async move {
+                                for frame in pcm.chunks(960) {
+                                    let _ = tx_c.send_audio_pcm(frame).await;
+                                }
+                            })
+                            .await;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn wire_live_transport_callbacks(
+        &self,
+        call_gen: u64,
+        call_id: String,
+        peer_id: Option<u64>,
+        transport: &Arc<WebRtcPeerTransport>,
+        fence: ClientCallFence,
+        cx: &mut Context<Self>,
+    ) {
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<LiveTransportEvent>();
+
+        let ice_tx = ev_tx.clone();
+        transport.set_ice_candidate_callback(Arc::new(move |frame| {
+            if let SignalingFrame::IceCandidate {
+                candidate,
+                sdp_mid,
+                sdp_mline_index,
+                ..
+            } = frame
+            {
+                let _ = ice_tx.send(LiveTransportEvent::IceCandidate {
+                    candidate,
+                    sdp_mid,
+                    sdp_mline_index,
+                });
+            }
+        }));
+
+        let st_tx = ev_tx.clone();
+        transport.set_state_change_callback(Arc::new(move |st| {
+            let _ = st_tx.send(LiveTransportEvent::StateChanged(st));
+        }));
+
+        let aud_tx = ev_tx.clone();
+        transport.set_audio_frame_callback(Arc::new(move |samples, sample_rate, channels| {
+            let _ = aud_tx.send(LiveTransportEvent::RemoteAudio {
+                samples: samples.to_vec(),
+                sample_rate,
+                channels,
+            });
+        }));
+
+        let vid_tx = ev_tx;
+        transport.set_video_frame_callback(Arc::new(move |frame| {
+            let _ = vid_tx.send(LiveTransportEvent::RemoteVideo(frame.clone()));
+        }));
+
+        let tx_for_pump = Arc::clone(transport);
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let mut audio_accum: Vec<i16> = Vec::with_capacity(4800);
+            let mut started_pumps = false;
+            loop {
+                let next_ev = fence
+                    .client
+                    .runtime()
+                    .spawn(async move {
+                        let ev = ev_rx.recv().await;
+                        (ev, ev_rx)
+                    })
+                    .await;
+                let Ok((Some(ev), rx_back)) = next_ev else {
+                    break;
+                };
+                ev_rx = rx_back;
+                match ev {
+                    LiveTransportEvent::IceCandidate {
+                        candidate,
+                        sdp_mid,
+                        sdp_mline_index,
+                    } => {
+                        if call_id.is_empty() {
+                            continue;
+                        }
+                        if !fence.preflight_ui(&weak, app).await {
+                            break;
+                        }
+                        let sig = CallSignalRequest {
+                            call_id: call_id.clone(),
+                            signal_type: "ice_candidate".into(),
+                            sdp: None,
+                            candidate: Some(candidate),
+                            sdp_mid,
+                            sdp_mline_index: sdp_mline_index.map(u32::from),
+                            reason: None,
+                        };
+                        let _ = fence
+                            .client
+                            .send_call_signal_with_token(
+                                &fence.token,
+                                fence.client_epoch,
+                                sig,
+                                peer_id,
+                            )
+                            .await;
+                    }
+                    LiveTransportEvent::StateChanged(state) => {
+                        let tx_clone = Arc::clone(&tx_for_pump);
+                        let keep = weak
+                            .update(app, |shell, cx| {
+                                if shell.rtc_talk.active_call_generation != call_gen {
+                                    return false;
+                                }
+                                if let Some(ov) = shell.rtc_talk.talk_mode_overlay.clone() {
+                                    ov.update(cx, |o, ocx| {
+                                        match state {
+                                            PeerConnectionState::Connected => {
+                                                o.is_connected = true;
+                                                o.set_signal_bars(4);
+                                                o.set_state(if o.is_mic_muted {
+                                                    TalkModeState::Muted
+                                                } else {
+                                                    TalkModeState::Listening
+                                                });
+                                            }
+                                            PeerConnectionState::Connecting => {
+                                                o.set_signal_bars(2);
+                                                o.set_state(TalkModeState::Connecting);
+                                            }
+                                            PeerConnectionState::Disconnected => {
+                                                o.set_signal_bars(1);
+                                            }
+                                            PeerConnectionState::Failed
+                                            | PeerConnectionState::Closed => {
+                                                o.is_connected = false;
+                                                o.set_signal_bars(0);
+                                            }
+                                            PeerConnectionState::New => {}
+                                        }
+                                        ocx.notify();
+                                    });
+                                }
+                                if state == PeerConnectionState::Connected && !started_pumps {
+                                    started_pumps = true;
+                                    shell.spawn_call_duration_and_media_pumps(
+                                        call_gen,
+                                        Some(tx_clone),
+                                        cx,
+                                    );
+                                }
+                                cx.notify();
+                                state != PeerConnectionState::Closed
+                            })
+                            .unwrap_or(false);
+                        if !keep {
+                            break;
+                        }
+                    }
+                    LiveTransportEvent::RemoteAudio {
+                        samples,
+                        sample_rate,
+                        channels,
+                    } => {
+                        audio_accum.extend_from_slice(&samples);
+                        let chunk_target = (sample_rate as usize / 10).max(960);
+                        if audio_accum.len() >= chunk_target {
+                            let to_play = std::mem::take(&mut audio_accum);
+                            let _ = weak.update(app, |shell, _| {
+                                if shell.rtc_talk.active_call_generation == call_gen {
+                                    let _ = shell
+                                        .rtc_talk
+                                        .audio_player
+                                        .play_pcm_chunk_nonblocking(
+                                            "rtc_remote_audio",
+                                            &to_play,
+                                            sample_rate,
+                                            channels,
+                                        );
+                                }
+                            });
+                        }
+                    }
+                    LiveTransportEvent::RemoteVideo(frame) => {
+                        let _ = weak.update(app, |shell, cx| {
+                            if shell.rtc_talk.active_call_generation == call_gen {
+                                if let Some(ov) = shell.rtc_talk.talk_mode_overlay.clone() {
+                                    ov.update(cx, |o, ocx| {
+                                        o.video_viewport.ingest_raw_remote_rgba(
+                                            frame.width,
+                                            frame.height,
+                                            &frame.data,
+                                        );
+                                        ocx.notify();
+                                    });
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn start_webrtc_call(
+        &mut self,
+        peer_id: u64,
+        peer_name: String,
+        is_video: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_active_chat_bot(cx) {
+            self.start_ai_talk_mode_session(is_video, cx);
+            return;
+        }
+        let Some((my_id, fence)) = self.build_session_fence() else {
+            return;
+        };
+        let lang = self.active_lang_id();
+        let pal = self.theme_state.palette;
+        self.stop_live_call_media_only();
+        let call_gen = self.rtc_talk.active_call_generation;
+        self.occlude_browser_for_overlay(cx);
+        self.prepare_for_media_or_call_overlay_open(cx);
+        self.clear_non_call_overlays();
+        self.reset_talk_session_flags();
+        self.rtc_talk.active_call_peer_id = Some(peer_id);
+        self.rtc_talk.active_call_is_video = is_video;
+        self.rtc_talk.active_call_is_incoming = false;
+        self.rtc_talk.pending_remote_offer_sdp = None;
+        self.rtc_talk.pending_remote_ice_candidates.clear();
+        self.rtc_talk.active_group_call_chat_id = None;
+        self.rtc_talk.active_group_call_room_id = None;
+        self.main_menu_drawer.update(cx, |d, _| d.close());
+        let overlay = cx.new(|_| {
+            let mut o = CallOverlay::new_live(peer_name.clone(), None, None, pal, lang);
+            o.refresh_audio_output_devices();
+            o.is_camera_on = is_video;
+            o.video_viewport.set_local_camera_active(is_video);
+            o
+        });
+        self.bind_talk_overlay_observer(&overlay, cx);
+        self.rtc_talk.talk_mode_overlay = Some(overlay);
+        self.reconcile_chat_scoped_toasts(cx);
+        cx.notify();
+
+        let chat_opt = resolve_active_target_chat_id(
+            self.stage.read(cx).active_chat_id,
+            self.sidebar.read(cx).active_chat_id,
+        )
+        .map(|id| id as i64);
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            let turn_json = fence
+                .client
+                .get_turn_credentials_with_token(&fence.token, fence.client_epoch)
+                .await
+                .ok();
+            let tokens = turn_json
+                .as_ref()
+                .map(parse_turn_tokens_from_json)
+                .unwrap_or_default();
+            if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            let invite_res = fence
+                .client
+                .call_invite_with_token(
+                    &fence.token,
+                    fence.client_epoch,
+                    &CallInviteRequest {
+                        callee_id: peer_id,
+                        is_video,
+                        chat_id: chat_opt,
+                    },
+                )
+                .await;
+            let Ok(rec) = invite_res else {
+                let err = invite_res.unwrap_err();
+                let _ = weak.update(app, |shell, cx| {
+                    if !fence.is_valid(shell) || shell.rtc_talk.active_call_generation != call_gen {
+                        return;
+                    }
+                    shell.rtc_talk.talk_mode_overlay = None;
+                    shell.clear_ime_if_below_z5_unoccluded(cx);
+                    shell.reset_nav_destination_if(
+                        &[NavDestination::TalkMode, NavDestination::Calls],
+                        cx,
+                    );
+                    let msg = format!(
+                        "{}: {}",
+                        tr_str(shell.active_lang_id(), "通话发起失败", "Call failed"),
+                        err
+                    );
+                    if let Some(cid) = chat_opt.and_then(|v| u64::try_from(v).ok()) {
+                        if shell.stage.read(cx).active_chat_id == Some(cid) {
+                            shell.show_chat_toast(cid, msg, 3200, cx);
+                        }
+                    } else {
+                        shell.show_non_chat_toast(msg, 3200, cx);
+                    }
+                    cx.notify();
+                });
+                return;
+            };
+
+            let cfg = PeerTransportConfig {
+                mode: TransportMode::Live,
+                ice_servers: tokens.clone(),
+                enable_audio: true,
+                enable_video: is_video,
+                audio_sample_rate: 48_000,
+                audio_channels: 1,
+                ..Default::default()
+            };
+            let transport_res = fence
+                .client
+                .runtime()
+                .spawn(async move { WebRtcPeerTransport::new(cfg).await.map(Arc::new) })
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+            let Some(transport) = transport_res else {
+                let _ = weak.update(app, |shell, cx| {
+                    if fence.is_valid(shell) && shell.rtc_talk.active_call_generation == call_gen {
+                        shell.hangup_active_call(cx);
+                    }
+                });
+                return;
+            };
+
+            let call_id = rec.call_id.clone();
+            let fence_cb = fence.clone();
+            let transport_store = Arc::clone(&transport);
+            let still_valid = weak
+                .update(app, |shell, cx| {
+                    if !fence.is_valid(shell) || shell.rtc_talk.active_call_generation != call_gen {
+                        return false;
+                    }
+                    shell.rtc_talk.webrtc_engine = WebRtcCallEngine::new(tokens);
+                    shell.rtc_talk.active_call_id = Some(call_id.clone());
+                    shell.rtc_talk.live_call_transport = Some(Arc::clone(&transport_store));
+                    shell.wire_live_transport_callbacks(
+                        call_gen,
+                        call_id.clone(),
+                        Some(peer_id),
+                        &transport_store,
+                        fence_cb,
+                        cx,
+                    );
+                    shell.sync_calls_history(cx);
+                    let _ = my_id;
+                    true
+                })
+                .unwrap_or(false);
+            if !still_valid {
+                let _ = fence
+                    .client
+                    .runtime()
+                    .spawn(async move {
+                        let _ = transport.close_live().await;
+                    })
+                    .await;
+                return;
+            }
+
+            let transport_offer = Arc::clone(&transport);
+            let offer_sdp = fence
+                .client
+                .runtime()
+                .spawn(async move { transport_offer.create_offer_live().await.ok() })
+                .await
+                .ok()
+                .flatten();
+            if let Some(sdp) = offer_sdp {
+                let _ = weak.update(app, |shell, _| {
+                    if shell.rtc_talk.active_call_generation == call_gen {
+                        shell.rtc_talk.webrtc_engine.local_sdp = Some(sdp.clone());
+                    }
+                });
+                let _ = fence
+                    .client
+                    .send_call_signal_with_token(
+                        &fence.token,
+                        fence.client_epoch,
+                        CallSignalRequest {
+                            call_id,
+                            signal_type: "offer".into(),
+                            sdp: Some(sdp),
+                            candidate: None,
+                            sdp_mid: None,
+                            sdp_mline_index: None,
+                            reason: None,
+                        },
+                        Some(peer_id),
+                    )
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    pub fn accept_incoming_webrtc_call(&mut self, cx: &mut Context<Self>) {
+        let Some(call_id) = self.rtc_talk.active_call_id.clone() else {
+            return;
+        };
+        let Some((_, fence)) = self.build_session_fence() else {
+            return;
+        };
+        let is_video = self.rtc_talk.active_call_is_video;
+        let peer_id = self.rtc_talk.active_call_peer_id;
+        let call_gen = self.rtc_talk.active_call_generation;
+        let buffered_offer = self.rtc_talk.pending_remote_offer_sdp.clone();
+        let buffered_ice = std::mem::take(&mut self.rtc_talk.pending_remote_ice_candidates);
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            send_call_lifecycle_with_fallback(&fence, &call_id, "accept", peer_id).await;
+            let turn_json = fence
+                .client
+                .get_turn_credentials_with_token(&fence.token, fence.client_epoch)
+                .await
+                .ok();
+            let tokens = turn_json
+                .as_ref()
+                .map(parse_turn_tokens_from_json)
+                .unwrap_or_default();
+            let cfg = PeerTransportConfig {
+                mode: TransportMode::Live,
+                ice_servers: tokens.clone(),
+                enable_audio: true,
+                enable_video: is_video,
+                audio_sample_rate: 48_000,
+                audio_channels: 1,
+                ..Default::default()
+            };
+            let transport_res = fence
+                .client
+                .runtime()
+                .spawn(async move { WebRtcPeerTransport::new(cfg).await.map(Arc::new) })
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+            let Some(transport) = transport_res else {
+                return;
+            };
+
+            let fence_cb = fence.clone();
+            let tx_store = Arc::clone(&transport);
+            let live_offer = weak
+                .update(app, |shell, cx| {
+                    if !fence.is_valid(shell) || shell.rtc_talk.active_call_generation != call_gen {
+                        return None;
+                    }
+                    shell.rtc_talk.webrtc_engine = WebRtcCallEngine::new(tokens);
+                    shell.rtc_talk.live_call_transport = Some(Arc::clone(&tx_store));
+                    shell.wire_live_transport_callbacks(
+                        call_gen,
+                        call_id.clone(),
+                        peer_id,
+                        &tx_store,
+                        fence_cb,
+                        cx,
+                    );
+                    let offer = shell
+                        .rtc_talk
+                        .pending_remote_offer_sdp
+                        .take()
+                        .or(buffered_offer);
+                    let mut all_ice = buffered_ice;
+                    all_ice.extend(shell.rtc_talk.pending_remote_ice_candidates.drain(..));
+                    Some((offer, all_ice))
+                })
+                .ok()
+                .flatten();
+
+            let Some((offer_opt, all_ice)) = live_offer else {
+                let _ = fence
+                    .client
+                    .runtime()
+                    .spawn(async move {
+                        let _ = transport.close_live().await;
+                    })
+                    .await;
+                return;
+            };
+
+            if let Some(offer_sdp) = offer_opt {
+                let tx_ans = Arc::clone(&transport);
+                let offer_c = offer_sdp.clone();
+                let answer_opt = fence
+                    .client
+                    .runtime()
+                    .spawn(async move {
+                        tx_ans.set_remote_description_live(&offer_c, true).await.ok()?;
+                        for (cand, mid, mline) in all_ice {
+                            let _ = tx_ans.add_ice_candidate(&cand, mid, mline).await;
+                        }
+                        tx_ans.create_answer_live().await.ok()
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(answer_sdp) = answer_opt {
+                    let fp = compute_sdp_pair_emoji_fingerprint(&answer_sdp, &offer_sdp);
+                    let emoji_str = fp.as_emoji_string();
+                    let _ = weak.update(app, |shell, cx| {
+                        if shell.rtc_talk.active_call_generation == call_gen {
+                            let _ = shell
+                                .rtc_talk
+                                .webrtc_engine
+                                .record_remote_sdp_and_fingerprint(&answer_sdp, &offer_sdp);
+                            if let Some(ov) = shell.rtc_talk.talk_mode_overlay.clone() {
+                                ov.update(cx, |o, ocx| {
+                                    o.e2ee_emojis = emoji_str.clone();
+                                    ocx.notify();
+                                });
+                            }
+                        }
+                    });
+                    let _ = fence
+                        .client
+                        .send_call_signal_with_token(
+                            &fence.token,
+                            fence.client_epoch,
+                            CallSignalRequest {
+                                call_id,
+                                signal_type: "answer".into(),
+                                sdp: Some(answer_sdp),
+                                candidate: None,
+                                sdp_mid: None,
+                                sdp_mline_index: None,
+                                reason: None,
+                            },
+                            peer_id,
+                        )
+                        .await;
+                }
+            } else {
+                // Re-stash ICE candidates until remote Offer arrives.
+                let _ = weak.update(app, |shell, _| {
+                    if shell.rtc_talk.active_call_generation == call_gen {
+                        shell.rtc_talk.pending_remote_ice_candidates.extend(all_ice);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn decline_incoming_webrtc_call(&mut self, cx: &mut Context<Self>) {
+        self.stop_live_call_media_only();
+        self.rtc_talk.pending_remote_offer_sdp = None;
+        self.rtc_talk.pending_remote_ice_candidates.clear();
+        let peer_id = self.rtc_talk.active_call_peer_id.take();
+        if let Some(call_id) = self.rtc_talk.active_call_id.take() {
+            if let Some(fence) = self.capture_client_fence() {
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    send_call_lifecycle_with_fallback(&fence, &call_id, "decline", peer_id).await;
+                    let _ = weak.update(app, |shell, cx| {
+                        if fence.is_valid(shell) {
+                            shell.sync_calls_history(cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        self.rtc_talk.talk_mode_overlay = None;
+        self.clear_ime_if_below_z5_unoccluded(cx);
+        self.reset_nav_destination_if(&[NavDestination::TalkMode, NavDestination::Calls], cx);
+        cx.notify();
+    }
+
+    pub fn handle_live_call_signal(
+        &mut self,
+        call_id: &str,
+        sig: CallSignalRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let st = sig.signal_type.to_ascii_lowercase();
+        let call_gen = self.rtc_talk.active_call_generation;
+        match st.as_str() {
+            "offer" => {
+                let Some(sdp) = sig.sdp.filter(|s| !s.trim().is_empty()) else {
+                    return;
+                };
+                self.rtc_talk.pending_remote_offer_sdp = Some(sdp.clone());
+                if let (Some(tx), Some(fence)) = (
+                    self.rtc_talk.live_call_transport.clone(),
+                    self.capture_client_fence(),
+                ) {
+                    let buffered_ice =
+                        std::mem::take(&mut self.rtc_talk.pending_remote_ice_candidates);
+                    let peer_id = self.rtc_talk.active_call_peer_id;
+                    let cid = call_id.to_string();
+                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                        let offer_c = sdp.clone();
+                        let answer_opt = fence
+                            .client
+                            .runtime()
+                            .spawn(async move {
+                                tx.set_remote_description_live(&offer_c, true).await.ok()?;
+                                for (cand, mid, mline) in buffered_ice {
+                                    let _ = tx.add_ice_candidate(&cand, mid, mline).await;
+                                }
+                                tx.create_answer_live().await.ok()
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                        if let Some(answer_sdp) = answer_opt {
+                            let fp = compute_sdp_pair_emoji_fingerprint(&answer_sdp, &sdp);
+                            let emoji_str = fp.as_emoji_string();
+                            let _ = weak.update(app, |shell, cx| {
+                                if shell.rtc_talk.active_call_generation == call_gen {
+                                    let _ = shell
+                                        .rtc_talk
+                                        .webrtc_engine
+                                        .record_remote_sdp_and_fingerprint(&answer_sdp, &sdp);
+                                    if let Some(ov) = shell.rtc_talk.talk_mode_overlay.clone() {
+                                        ov.update(cx, |o, ocx| {
+                                            o.e2ee_emojis = emoji_str.clone();
+                                            ocx.notify();
+                                        });
+                                    }
+                                }
+                            });
+                            let _ = fence
+                                .client
+                                .send_call_signal_with_token(
+                                    &fence.token,
+                                    fence.client_epoch,
+                                    CallSignalRequest {
+                                        call_id: cid,
+                                        signal_type: "answer".into(),
+                                        sdp: Some(answer_sdp),
+                                        candidate: None,
+                                        sdp_mid: None,
+                                        sdp_mline_index: None,
+                                        reason: None,
+                                    },
+                                    peer_id,
+                                )
+                                .await;
+                        }
+                    })
+                    .detach();
+                }
+            }
+            "answer" => {
+                let Some(sdp) = sig.sdp.filter(|s| !s.trim().is_empty()) else {
+                    return;
+                };
+                if let (Some(tx), Some(fence)) = (
+                    self.rtc_talk.live_call_transport.clone(),
+                    self.capture_client_fence(),
+                ) {
+                    let buffered_ice =
+                        std::mem::take(&mut self.rtc_talk.pending_remote_ice_candidates);
+                    let local_sdp = tx
+                        .local_sdp()
+                        .or_else(|| self.rtc_talk.webrtc_engine.local_sdp.clone())
+                        .unwrap_or_default();
+                    let answer_c = sdp.clone();
+                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                        let applied = fence
+                            .client
+                            .runtime()
+                            .spawn(async move {
+                                tx.set_remote_description_live(&answer_c, false)
+                                    .await
+                                    .is_ok()
+                                    .then(|| async move {
+                                        for (cand, mid, mline) in buffered_ice {
+                                            let _ = tx.add_ice_candidate(&cand, mid, mline).await;
+                                        }
+                                    })
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                        if let Some(flush_fut) = applied {
+                            let _ = fence.client.runtime().spawn(flush_fut).await;
+                            let fp = compute_sdp_pair_emoji_fingerprint(&local_sdp, &sdp);
+                            let emoji_str = fp.as_emoji_string();
+                            let _ = weak.update(app, |shell, cx| {
+                                if shell.rtc_talk.active_call_generation == call_gen {
+                                    let _ = shell
+                                        .rtc_talk
+                                        .webrtc_engine
+                                        .record_remote_sdp_and_fingerprint(&local_sdp, &sdp);
+                                    if let Some(ov) = shell.rtc_talk.talk_mode_overlay.clone() {
+                                        ov.update(cx, |o, ocx| {
+                                            o.e2ee_emojis = emoji_str.clone();
+                                            ocx.notify();
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                    })
+                    .detach();
+                }
+            }
+            "ice_candidate" | "ice" => {
+                let Some(cand) = sig.candidate.filter(|c| !c.trim().is_empty()) else {
+                    return;
+                };
+                let mid = sig.sdp_mid;
+                let mline = sig.sdp_mline_index.and_then(|v| u16::try_from(v).ok());
+                if let Some(tx) = self.rtc_talk.live_call_transport.clone() {
+                    if tx.remote_sdp().is_some() {
+                        self.client.runtime().spawn(async move {
+                            let _ = tx.add_ice_candidate(&cand, mid, mline).await;
+                        });
+                        return;
+                    }
+                }
+                self.rtc_talk
+                    .pending_remote_ice_candidates
+                    .push((cand, mid, mline));
+            }
+            _ => {}
+        }
+    }
+
+    fn resolve_group_participant_name(&self, chat_id: u64, user_id: u64) -> String {
+        if self.session_sync.user_id == Some(user_id) {
+            if let Some(u) = self.session_sync.username.as_deref() {
+                if !u.trim().is_empty() {
+                    return u.to_string();
+                }
+            }
+        }
+        if let Some(members) = self.session_sync.chat_members_by_chat.get(&chat_id) {
+            if let Some(m) = members.iter().find(|m| m.user_id == user_id) {
+                let full = match (m.first_name.as_deref(), m.last_name.as_deref()) {
+                    (Some(f), Some(l)) if !f.trim().is_empty() && !l.trim().is_empty() => {
+                        format!("{} {}", f.trim(), l.trim())
+                    }
+                    (Some(f), _) if !f.trim().is_empty() => f.trim().to_string(),
+                    _ => m.username.clone().unwrap_or_default(),
+                };
+                if !full.is_empty() {
+                    return full;
+                }
+            }
+        }
+        if let Some(c) = self
+            .session_sync
+            .contacts_list
+            .iter()
+            .find(|c| c.user_id == user_id)
+        {
+            let name = c.first_name.trim();
+            if !name.is_empty() {
+                return name.to_string();
+            }
+            if let Some(u) = c.username.as_deref() {
+                if !u.trim().is_empty() {
+                    return u.to_string();
+                }
+            }
+        }
+        format!("User #{user_id}")
+    }
+
+    pub fn apply_group_call_state_update(
+        &mut self,
+        chat_id: u64,
+        room_id: String,
+        participants: Vec<GroupCallParticipantDto>,
+        active_speakers: Vec<u64>,
+        screen_sharer: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let self_uid = self.session_sync.user_id.unwrap_or(0);
+        let prev = self.rtc_talk.group_calls_by_chat.get(&chat_id).cloned();
+        let dto = GroupCallStateDto {
+            chat_id: chat_id as i64,
+            room_id: room_id.clone(),
+            title: prev.as_ref().and_then(|p| p.title.clone()),
+            active: !participants.is_empty(),
+            creator_user_id: prev.as_ref().map(|p| p.creator_user_id).unwrap_or(self_uid),
+            participants: participants.clone(),
+            active_speakers: active_speakers.clone(),
+            screen_sharer,
+            sdp_answer: prev.and_then(|p| p.sdp_answer),
+            started_at_ms: chrono::Utc::now().timestamp_millis(),
+        };
+        self.rtc_talk.group_calls_by_chat.insert(chat_id, dto);
+
+        if self.rtc_talk.active_group_call_chat_id != Some(chat_id) {
+            return;
+        }
+        if !room_id.trim().is_empty() {
+            self.rtc_talk.active_group_call_room_id = Some(room_id.clone());
+        }
+
+        let mut tiles = Vec::with_capacity(participants.len());
+        self.rtc_talk.group_call_speak_queue = CallsGroupSpeakRequestsQueue::new();
+        for p in &participants {
+            let uid = p.user_id.0;
+            let name = self.resolve_group_participant_name(chat_id, uid);
+            let is_speaking = active_speakers.contains(&uid) && !p.muted;
+            let is_screen = p.screen_sharing || screen_sharer == Some(uid);
+            if p.hand_raised {
+                self.rtc_talk.group_call_speak_queue.raise_hand(uid, &name);
+            }
+            if let Some(ctrl) = self.rtc_talk.group_call_controller.as_mut() {
+                ctrl.handle_audio_level(uid, if is_speaking { 0.85 } else { 0.0 });
+            }
+            tiles.push(GroupCallParticipantTile {
+                user_id: uid,
+                initials: derive_initials(&name),
+                display_name: name,
+                avatar_color: peer_avatar_color(uid),
+                is_self: uid == self_uid,
+                muted: p.muted,
+                hand_raised: p.hand_raised,
+                screen_sharing: is_screen,
+                video_enabled: p.video_enabled,
+                is_speaking,
+                audio_level: if is_speaking { 0.85 } else { 0.0 },
+            });
+        }
+        if let Some(ov) = self.rtc_talk.talk_mode_overlay.clone() {
+            ov.update(cx, |o, ocx| {
+                o.sync_group_participants(room_id, tiles, self_uid);
+                ocx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn start_or_join_group_call(
+        &mut self,
+        chat_id: u64,
+        title: String,
+        is_video: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((my_id, fence)) = self.build_session_fence() else {
+            return;
+        };
+        let lang = self.active_lang_id();
+        let pal = self.theme_state.palette;
+        self.stop_live_call_media_only();
+        let call_gen = self.rtc_talk.active_call_generation;
+        self.occlude_browser_for_overlay(cx);
+        self.prepare_for_media_or_call_overlay_open(cx);
+        self.clear_non_call_overlays();
+        self.reset_talk_session_flags();
+        self.rtc_talk.active_call_id = None;
+        self.rtc_talk.active_call_peer_id = None;
+        self.rtc_talk.active_call_is_video = is_video;
+        self.rtc_talk.active_group_call_chat_id = Some(chat_id);
+        self.rtc_talk.active_group_call_room_id = None;
+        let can_manage = self
+            .session_sync
+            .chat_members_by_chat
+            .get(&chat_id)
+            .and_then(|ms| ms.iter().find(|m| m.user_id == my_id))
+            .is_some_and(|m| {
+                let r = m.role.to_ascii_lowercase();
+                r == "owner" || r == "creator" || r == "admin" || m.admin_rights > 0
+            });
+        let mut ctrl = CallsGroupController::new(chat_id, my_id, &title, can_manage);
+        ctrl.start_join(false, is_video);
+        self.rtc_talk.group_call_controller = Some(ctrl);
+        self.rtc_talk.group_call_speak_queue = CallsGroupSpeakRequestsQueue::new();
+        self.main_menu_drawer.update(cx, |d, _| d.close());
+
+        let overlay = cx.new(|_| {
+            let mut o = CallOverlay::new_group_call(
+                chat_id,
+                format!("group_{chat_id}"),
+                title.clone(),
+                can_manage,
+                pal,
+                lang,
+            );
+            o.is_camera_on = is_video;
+            o
+        });
+        self.bind_talk_overlay_observer(&overlay, cx);
+        self.rtc_talk.talk_mode_overlay = Some(overlay);
+        self.reconcile_chat_scoped_toasts(cx);
+        cx.notify();
+
+        let title_req = title.clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            let turn_json = fence
+                .client
+                .get_turn_credentials_with_token(&fence.token, fence.client_epoch)
+                .await
+                .ok();
+            let tokens = turn_json
+                .as_ref()
+                .map(parse_turn_tokens_from_json)
+                .unwrap_or_default();
+            let cfg = PeerTransportConfig {
+                mode: TransportMode::Live,
+                ice_servers: tokens,
+                enable_audio: true,
+                enable_video: is_video,
+                audio_sample_rate: 48_000,
+                audio_channels: 1,
+                ..Default::default()
+            };
+            let transport_opt = fence
+                .client
+                .runtime()
+                .spawn(async move { WebRtcPeerTransport::new(cfg).await.map(Arc::new).ok() })
+                .await
+                .ok()
+                .flatten();
+            let sdp_offer = if let Some(ref tx) = transport_opt {
+                let tx_c = Arc::clone(tx);
+                fence
+                    .client
+                    .runtime()
+                    .spawn(async move { tx_c.create_offer_live().await.ok() })
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+
+            let existing = fence
+                .client
+                .http_client
+                .get_group_call(&fence.token, chat_id as i64)
+                .await
+                .ok()
+                .flatten();
+            let join_res = if existing.as_ref().is_some_and(|g| g.active) {
+                fence
+                    .client
+                    .http_client
+                    .join_group_call(
+                        &fence.token,
+                        &JoinGroupCallRequest {
+                            chat_id: chat_id as i64,
+                            muted: false,
+                            video_enabled: is_video,
+                            sdp_offer,
+                        },
+                    )
+                    .await
+            } else {
+                let created = fence
+                    .client
+                    .http_client
+                    .create_group_call(
+                        &fence.token,
+                        &CreateGroupCallRequest {
+                            chat_id: chat_id as i64,
+                            title: Some(title_req),
+                            join_muted: false,
+                        },
+                    )
+                    .await;
+                match created {
+                    Ok(state) => {
+                        if sdp_offer.is_some() || is_video {
+                            fence
+                                .client
+                                .http_client
+                                .join_group_call(
+                                    &fence.token,
+                                    &JoinGroupCallRequest {
+                                        chat_id: chat_id as i64,
+                                        muted: false,
+                                        video_enabled: is_video,
+                                        sdp_offer,
+                                    },
+                                )
+                                .await
+                                .or(Ok(state))
+                        } else {
+                            Ok(state)
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+
+            let _ = weak.update(app, |shell, cx| {
+                if !fence.is_valid(shell) || shell.rtc_talk.active_call_generation != call_gen {
+                    return;
+                }
+                match join_res {
+                    Ok(dto) => {
+                        if let Some(ref tx) = transport_opt {
+                            if let Some(ref ans) = dto.sdp_answer {
+                                if ans.contains("v=0") {
+                                    let tx_c = Arc::clone(tx);
+                                    let ans_c = ans.clone();
+                                    shell.client.runtime().spawn(async move {
+                                        let _ = tx_c.set_remote_description_live(&ans_c, false).await;
+                                    });
+                                }
+                            }
+                            shell.rtc_talk.live_call_transport = Some(Arc::clone(tx));
+                        }
+                        if let Some(ctrl) = shell.rtc_talk.group_call_controller.as_mut() {
+                            ctrl.on_network_connected();
+                        }
+                        if dto.creator_user_id == my_id {
+                            if let Some(ov) = shell.rtc_talk.talk_mode_overlay.clone() {
+                                ov.update(cx, |o, _| o.can_manage_group_call = true);
+                            }
+                        }
+                        shell.apply_group_call_state_update(
+                            chat_id,
+                            dto.room_id,
+                            dto.participants,
+                            dto.active_speakers,
+                            dto.screen_sharer,
+                            cx,
+                        );
+                        shell.spawn_call_duration_and_media_pumps(call_gen, transport_opt, cx);
+                    }
+                    Err(err) => {
+                        shell.rtc_talk.active_group_call_chat_id = None;
+                        shell.rtc_talk.talk_mode_overlay = None;
+                        shell.clear_ime_if_below_z5_unoccluded(cx);
+                        let msg = format!(
+                            "{}: {}",
+                            tr_str(shell.active_lang_id(), "群组通话加入失败", "Group call failed"),
+                            err
+                        );
+                        shell.show_chat_toast(chat_id, msg, 3200, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn dispatch_group_call_mute(
+        &mut self,
+        chat_id: u64,
+        target_user_id: Option<u64>,
+        muted: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, fence)) = self.build_session_fence() else {
+            return;
+        };
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            if let Ok(dto) = fence
+                .client
+                .http_client
+                .mute_group_call_participant(
+                    &fence.token,
+                    &MuteGroupCallParticipantRequest {
+                        chat_id: chat_id as i64,
+                        target_user_id,
+                        muted,
+                    },
+                )
+                .await
+            {
+                let _ = weak.update(app, |shell, cx| {
+                    if fence.is_valid(shell) {
+                        shell.apply_group_call_state_update(
+                            chat_id,
+                            dto.room_id,
+                            dto.participants,
+                            dto.active_speakers,
+                            dto.screen_sharer,
+                            cx,
+                        );
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn dispatch_group_call_raise_hand(
+        &mut self,
+        chat_id: u64,
+        raised: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, fence)) = self.build_session_fence() else {
+            return;
+        };
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            if let Ok(dto) = fence
+                .client
+                .http_client
+                .raise_hand_group_call(&fence.token, chat_id as i64, raised)
+                .await
+            {
+                let _ = weak.update(app, |shell, cx| {
+                    if fence.is_valid(shell) {
+                        shell.apply_group_call_state_update(
+                            chat_id,
+                            dto.room_id,
+                            dto.participants,
+                            dto.active_speakers,
+                            dto.screen_sharer,
+                            cx,
+                        );
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn dispatch_group_call_screen_share(
+        &mut self,
+        chat_id: u64,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, fence)) = self.build_session_fence() else {
+            return;
+        };
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            if let Ok(dto) = fence
+                .client
+                .http_client
+                .screen_share_group_call(&fence.token, chat_id as i64, active)
+                .await
+            {
+                let _ = weak.update(app, |shell, cx| {
+                    if fence.is_valid(shell) {
+                        shell.apply_group_call_state_update(
+                            chat_id,
+                            dto.room_id,
+                            dto.participants,
+                            dto.active_speakers,
+                            dto.screen_sharer,
+                            cx,
+                        );
+                    }
+                });
+            }
+        })
         .detach();
     }
 
@@ -352,6 +1691,8 @@ impl AppShell {
             .or(chat_opt)
             .unwrap_or(777000);
 
+        self.stop_live_call_media_only();
+        let call_gen = self.rtc_talk.active_call_generation;
         self.occlude_browser_for_overlay(cx);
         self.prepare_for_media_or_call_overlay_open(cx);
         self.clear_non_call_overlays();
@@ -360,45 +1701,60 @@ impl AppShell {
         self.rtc_talk.active_talk_session_is_ai = true;
         self.rtc_talk.active_talk_bot_chat_id = chat_opt;
         self.rtc_talk.active_talk_session_id = None;
+        self.rtc_talk.active_group_call_chat_id = None;
+        self.rtc_talk.active_group_call_room_id = None;
 
-        let ai_tap = std::sync::Arc::new(DefaultAiMediaTap::new(48_000, 1, 0.05));
-        self.rtc_talk.ai_media_tap = ai_tap.clone();
-        let (local_peer, remote_peer) = WebRtcPeerTransport::create_loopback_pair(PeerTransportConfig::default());
-        local_peer.set_ai_media_tap(ai_tap.clone());
-        remote_peer.set_ai_media_tap(ai_tap.clone());
-        self.rtc_talk.ai_peer_transport = Some(std::sync::Arc::new(local_peer));
+        let ai_tap = Arc::new(DefaultAiMediaTap::new(48_000, 1, 0.05));
+        self.rtc_talk.ai_media_tap = Arc::clone(&ai_tap);
+        let vad_fence = fence.clone();
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             loop {
                 ai_tap.wait_for_barge_in().await;
-                let keep_running = weak
+                let barge_ctx = weak
                     .update(app, |shell, cx| {
-                        if !shell.rtc_talk.active_talk_session_is_ai
+                        if shell.rtc_talk.active_call_generation != call_gen
+                            || !shell.rtc_talk.active_talk_session_is_ai
                             || shell.rtc_talk.talk_coordinator.state == TalkSessionState::Closed
                         {
-                            return false;
+                            return None;
                         }
                         shell.rtc_talk.talk_coordinator.handle_barge_in();
                         shell.rtc_talk.audio_player.stop();
                         shell.rtc_talk.ai_media_tap.reset_barge_in();
+                        if let Some(ov) = shell.rtc_talk.talk_mode_overlay.clone() {
+                            ov.update(cx, |o, ocx| {
+                                o.set_state(TalkModeState::Listening);
+                                ocx.notify();
+                            });
+                        }
                         cx.notify();
-                        true
+                        Some((
+                            shell.rtc_talk.active_talk_session_id.clone(),
+                            shell.rtc_talk.active_call_id.clone(),
+                        ))
                     })
-                    .unwrap_or(false);
-                if !keep_running {
+                    .ok()
+                    .flatten();
+                let Some((sid_opt, cid_opt)) = barge_ctx else {
                     break;
+                };
+                if let Some(sid) = sid_opt {
+                    let payload = json!({
+                        "session_id": sid,
+                        "call_id": cid_opt,
+                    });
+                    let _ = vad_fence
+                        .client
+                        .talk_barge_in_with_token(&vad_fence.token, vad_fence.client_epoch, &payload)
+                        .await;
                 }
             }
         })
         .detach();
 
         let overlay = cx.new(|_| {
-            let mut o = CallOverlay::new_live(
-                peer_name.clone(),
-                Some("Fabushi Voice Agent".to_string()),
-                None,
-                pal,
-                lang,
-            );
+            let mut o = CallOverlay::new_live(peer_name.clone(), None, None, pal, lang);
+            o.refresh_audio_output_devices();
             o.is_camera_on = is_video;
             o.video_viewport.set_local_camera_active(is_video);
             o.latency_ms = 42;
@@ -419,7 +1775,42 @@ impl AppShell {
         self.reconcile_chat_scoped_toasts(cx);
         cx.notify();
 
+        let tap_for_live = Arc::clone(&self.rtc_talk.ai_media_tap);
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            let turn_json = fence
+                .client
+                .get_turn_credentials_with_token(&fence.token, fence.client_epoch)
+                .await
+                .ok();
+            let tokens = turn_json
+                .as_ref()
+                .map(parse_turn_tokens_from_json)
+                .unwrap_or_default();
+            let live_cfg = PeerTransportConfig {
+                mode: TransportMode::Live,
+                ice_servers: tokens,
+                enable_audio: true,
+                enable_video: is_video,
+                audio_sample_rate: 48_000,
+                audio_channels: 1,
+                ..Default::default()
+            };
+            let live_tx_opt = fence
+                .client
+                .runtime()
+                .spawn(async move {
+                    WebRtcPeerTransport::new(live_cfg).await.ok().map(|tx| {
+                        tx.set_ai_media_tap(tap_for_live);
+                        Arc::new(tx)
+                    })
+                })
+                .await
+                .ok()
+                .flatten();
+
             if !fence.preflight_ui(&weak, app).await {
                 return;
             }
@@ -436,7 +1827,7 @@ impl AppShell {
                 )
                 .await;
             let _ = weak.update(app, |shell, cx| {
-                if !fence.is_valid(shell) {
+                if !fence.is_valid(shell) || shell.rtc_talk.active_call_generation != call_gen {
                     return;
                 }
                 match invite_res {
@@ -448,6 +1839,7 @@ impl AppShell {
                         shell.rtc_talk.active_call_id = Some(rec.call_id.clone());
                         shell.rtc_talk.active_talk_session_id = Some(sid.clone());
                         shell.rtc_talk.talk_coordinator.session_id = sid;
+                        shell.rtc_talk.ai_peer_transport = live_tx_opt.clone();
                         let _ = shell
                             .rtc_talk
                             .talk_coordinator
@@ -474,6 +1866,7 @@ impl AppShell {
                                 );
                             });
                         }
+                        shell.spawn_call_duration_and_media_pumps(call_gen, live_tx_opt, cx);
                         shell.sync_calls_history(cx);
                     }
                     Err(err) => {
@@ -510,25 +1903,51 @@ impl AppShell {
         barge_in: bool,
         cx: &mut Context<Self>,
     ) {
+        self.send_ai_talk_audio_turn(transcript, None, None, None, barge_in, cx);
+    }
+
+    pub fn send_ai_talk_audio_turn(
+        &mut self,
+        transcript: String,
+        audio_wav_b64: Option<String>,
+        sample_rate: Option<u32>,
+        duration_ms: Option<u64>,
+        barge_in: bool,
+        cx: &mut Context<Self>,
+    ) {
         let clean = transcript.trim().to_string();
-        if clean.is_empty() && !barge_in {
+        if clean.is_empty() && audio_wav_b64.is_none() && !barge_in {
             return;
         }
         let Some((_, fence)) = self.build_session_fence() else {
             return;
         };
         let lang = self.active_lang_id();
+        let call_gen = self.rtc_talk.active_call_generation;
         if barge_in || self.rtc_talk.talk_coordinator.state == TalkSessionState::Speaking {
             self.rtc_talk.talk_coordinator.handle_barge_in();
             self.rtc_talk.audio_player.stop();
         }
         self.rtc_talk.ai_media_tap.reset_barge_in();
-        let _ = self.rtc_talk.talk_coordinator.transition(TalkSessionState::Thinking);
+        let _ = self
+            .rtc_talk
+            .talk_coordinator
+            .transition(TalkSessionState::Thinking);
         if let Some(ov) = self.rtc_talk.talk_mode_overlay.clone() {
             ov.update(cx, |o, _| {
                 o.set_state(TalkModeState::Thinking);
                 if !clean.is_empty() {
                     o.add_transcript(tr_str(lang, "我", "You"), &clean, true);
+                } else if let Some(dur) = duration_ms {
+                    o.add_transcript(
+                        tr_str(lang, "我", "You"),
+                        &format!(
+                            "{} ({:.1}s)",
+                            tr_str(lang, "已发送实时语音", "Spoken audio turn"),
+                            (dur as f64) / 1000.0
+                        ),
+                        true,
+                    );
                 }
             });
         }
@@ -560,41 +1979,119 @@ impl AppShell {
                         transcript: clean,
                         voice_preset: Some("hermes-neural".to_string()),
                         barge_in: Some(barge_in),
+                        audio_wav_b64,
+                        audio_file_id: None,
+                        sample_rate,
+                        duration_ms,
                     },
                 )
                 .await;
             let _ = weak.update(app, |shell, cx| {
-                if !fence.is_valid(shell) {
+                if !fence.is_valid(shell) || shell.rtc_talk.active_call_generation != call_gen {
                     return;
                 }
                 match res {
                     Ok(resp) => {
                         shell.rtc_talk.active_talk_session_id = Some(resp.session_id.clone());
                         shell.rtc_talk.talk_coordinator.session_id = resp.session_id.clone();
-                        let _ = shell
-                            .rtc_talk
-                            .talk_coordinator
-                            .transition(TalkSessionState::Speaking);
-                        for seg in &resp.tts_segments {
+
+                        // Decode real server RIFF/WAV TTS (or synthesize pure-Rust RIFF/WAV locally).
+                        let wav_opt: Option<Vec<u8>> = resp
+                            .tts_audio_wav_b64
+                            .as_deref()
+                            .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+                            .filter(|b| b.len() > 44)
+                            .or_else(|| {
+                                if resp.reply_text.trim().is_empty() {
+                                    None
+                                } else {
+                                    gpui_telegram_agent::hermes::tools_web_media::synthesize_speech_wav(
+                                        &resp.reply_text,
+                                        16_000,
+                                    )
+                                    .ok()
+                                    .map(|(w, _, _)| w)
+                                }
+                            });
+
+                        let mut played_audio = false;
+                        if let Some(wav_bytes) = wav_opt {
                             let _ = shell
                                 .rtc_talk
                                 .talk_coordinator
-                                .enqueue_audio(seg.as_bytes().to_vec());
+                                .transition(TalkSessionState::Speaking);
+                            if let Ok(decoded) = decode_wav_pcm(&wav_bytes) {
+                                let chunk_samples = (decoded.sample_rate as usize / 10).max(160);
+                                for chunk in decoded.samples.chunks(chunk_samples) {
+                                    let mut pcm_le = Vec::with_capacity(chunk.len() * 2);
+                                    for &s in chunk {
+                                        pcm_le.extend_from_slice(&s.to_le_bytes());
+                                    }
+                                    let _ = shell.rtc_talk.talk_coordinator.enqueue_audio(pcm_le);
+                                }
+                            }
+                            let track_key = format!("talk_tts_{}", resp.session_id);
+                            if shell
+                                .rtc_talk
+                                .audio_player
+                                .play_wav_bytes(&track_key, &wav_bytes)
+                                .is_ok()
+                            {
+                                played_audio = true;
+                                cx.spawn(async move |weak_p: WeakEntity<Self>, app_p: &mut AsyncApp| {
+                                    loop {
+                                        app_p
+                                            .background_executor()
+                                            .timer(Duration::from_millis(120))
+                                            .await;
+                                        let still_playing = weak_p
+                                            .update(app_p, |s, pcx| {
+                                                if s.rtc_talk.active_call_generation != call_gen {
+                                                    return false;
+                                                }
+                                                let st = s.rtc_talk.audio_player.poll_state();
+                                                if st == PlayerState::Playing {
+                                                    true
+                                                } else {
+                                                    s.rtc_talk.talk_coordinator.resume_listening();
+                                                    if let Some(ov) =
+                                                        s.rtc_talk.talk_mode_overlay.clone()
+                                                    {
+                                                        ov.update(pcx, |o, ocx| {
+                                                            if o.state == TalkModeState::Speaking {
+                                                                o.set_state(TalkModeState::Listening);
+                                                                ocx.notify();
+                                                            }
+                                                        });
+                                                    }
+                                                    pcx.notify();
+                                                    false
+                                                }
+                                            })
+                                            .unwrap_or(false);
+                                        if !still_playing {
+                                            break;
+                                        }
+                                    }
+                                })
+                                .detach();
+                            }
                         }
+
                         if let Some(ov) = shell.rtc_talk.talk_mode_overlay.clone() {
                             ov.update(cx, |o, _| {
                                 if !resp.reply_text.trim().is_empty() {
                                     let peer = o.peer_name.clone();
                                     o.add_transcript(&peer, &resp.reply_text, false);
                                 }
-                                if resp.state == "listening" || resp.tts_segments.is_empty() {
-                                    o.set_state(TalkModeState::Listening);
-                                } else {
+                                if played_audio && resp.state != "listening" {
                                     o.set_state(TalkModeState::Speaking);
+                                } else {
+                                    o.set_state(TalkModeState::Listening);
                                 }
                             });
                         }
-                        if resp.state == "listening" || resp.tts_segments.is_empty() {
+                        if !played_audio || resp.state == "listening" {
                             shell.rtc_talk.talk_coordinator.resume_listening();
                         }
                         if let Some(cid) = bot_chat_id {
@@ -653,184 +2150,42 @@ impl AppShell {
             return;
         };
         let session_id = self.rtc_talk.active_talk_session_id.clone();
+        let call_id = self.rtc_talk.active_call_id.clone();
         let chat_id = self.rtc_talk.active_talk_bot_chat_id.map(|id| id as i64);
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             if !fence.preflight_ui(&weak, app).await {
                 return;
             }
-            let _ = fence
-                .client
-                .hermes_talk_turn_with_token(
-                    &fence.token,
-                    fence.client_epoch,
-                    &HermesTalkTurnRequest {
-                        session_id,
-                        chat_id,
-                        bot_id: None,
-                        transcript: String::new(),
-                        voice_preset: None,
-                        barge_in: Some(true),
-                    },
-                )
-                .await;
+            if let Some(sid) = session_id.clone() {
+                let payload = json!({
+                    "session_id": sid,
+                    "call_id": call_id,
+                });
+                let _ = fence
+                    .client
+                    .talk_barge_in_with_token(&fence.token, fence.client_epoch, &payload)
+                    .await;
+            } else {
+                let _ = fence
+                    .client
+                    .hermes_talk_turn_with_token(
+                        &fence.token,
+                        fence.client_epoch,
+                        &HermesTalkTurnRequest {
+                            session_id,
+                            chat_id,
+                            bot_id: None,
+                            transcript: String::new(),
+                            voice_preset: None,
+                            barge_in: Some(true),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+            }
         })
         .detach();
         cx.notify();
-    }
-
-    pub fn start_webrtc_call(
-        &mut self,
-        peer_id: u64,
-        peer_name: String,
-        is_video: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if self.is_active_chat_bot(cx) {
-            self.start_ai_talk_mode_session(is_video, cx);
-            return;
-        }
-        let Some((my_id, fence)) = self.build_session_fence() else {
-            return;
-        };
-        let lang = self.active_lang_id();
-        let pal = self.theme_state.palette;
-        self.occlude_browser_for_overlay(cx);
-        self.prepare_for_media_or_call_overlay_open(cx);
-        self.clear_non_call_overlays();
-        self.reset_talk_session_flags();
-        self.main_menu_drawer.update(cx, |d, _| d.close());
-        let overlay = cx.new(|_| {
-            let mut o = CallOverlay::new_live(peer_name.clone(), None, None, pal, lang);
-            o.is_camera_on = is_video;
-            o.video_viewport.set_local_camera_active(is_video);
-            o
-        });
-        self.bind_talk_overlay_observer(&overlay, cx);
-        self.rtc_talk.talk_mode_overlay = Some(overlay);
-        self.reconcile_chat_scoped_toasts(cx);
-        cx.notify();
-
-        let chat_opt = resolve_active_target_chat_id(
-            self.stage.read(cx).active_chat_id,
-            self.sidebar.read(cx).active_chat_id,
-        )
-        .map(|id| id as i64);
-        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            if !fence.preflight_ui(&weak, app).await {
-                return;
-            }
-            let turn_json = fence
-                .client
-                .get_turn_credentials_with_token(&fence.token, fence.client_epoch)
-                .await
-                .ok();
-            if !fence.preflight_ui(&weak, app).await {
-                return;
-            }
-            let invite_res = fence
-                .client
-                .call_invite_with_token(
-                    &fence.token,
-                    fence.client_epoch,
-                    &CallInviteRequest {
-                        callee_id: peer_id,
-                        is_video,
-                        chat_id: chat_opt,
-                    },
-                )
-                .await;
-            let fence_for_signals = fence.clone();
-            let _ = weak.update(app, |shell, cx| {
-                if !fence.is_valid(shell) {
-                    return;
-                }
-                match invite_res {
-                    Ok(rec) => {
-                        let tokens: Vec<TurnToken> = turn_json
-                            .as_ref()
-                            .and_then(|v| {
-                                v.get("iceServers")
-                                    .or_else(|| v.get("turn_tokens"))
-                                    .cloned()
-                            })
-                            .and_then(|v| serde_json::from_value(v).ok())
-                            .unwrap_or_default();
-                        shell.rtc_talk.webrtc_engine = WebRtcCallEngine::new(tokens);
-                        let num_id = rec
-                            .call_id
-                            .parse::<i64>()
-                            .unwrap_or(rec.started_at_ms.max(1));
-                        shell.rtc_talk.webrtc_engine.start_outgoing(
-                            num_id,
-                            UserId(my_id),
-                            UserId(peer_id),
-                            is_video,
-                        );
-                        shell.rtc_talk.active_call_id = Some(rec.call_id.clone());
-                        let emojis = shell
-                            .rtc_talk
-                            .webrtc_engine
-                            .emoji_fingerprint()
-                            .map(|f| f.emoji_chars.join(" "));
-                        let outbound = shell.rtc_talk.webrtc_engine.drain_outbound_frames();
-                        for frame in outbound {
-                            if let Some((mut sig, target)) = signaling_frame_to_request(frame) {
-                                sig.call_id = rec.call_id.clone();
-                                let sig_fence = fence_for_signals.clone();
-                                cx.spawn(async move |weak2: WeakEntity<Self>, app2: &mut AsyncApp| {
-                                    if !sig_fence.preflight_ui(&weak2, app2).await {
-                                        return;
-                                    }
-                                    let _ = sig_fence
-                                        .client
-                                        .send_call_signal_with_token(
-                                            &sig_fence.token,
-                                            sig_fence.client_epoch,
-                                            sig,
-                                            target.or(Some(peer_id)),
-                                        )
-                                        .await;
-                                })
-                                .detach();
-                            }
-                        }
-                        if let Some(ov) = shell.rtc_talk.talk_mode_overlay.clone() {
-                            ov.update(cx, |o, _| {
-                                if let Some(e) = emojis {
-                                    o.e2ee_emojis = e;
-                                }
-                                o.is_connected = true;
-                                o.set_signal_bars(4);
-                                o.set_state(TalkModeState::Listening);
-                            });
-                        }
-                        shell.sync_calls_history(cx);
-                    }
-                    Err(err) => {
-                        shell.rtc_talk.talk_mode_overlay = None;
-                        shell.clear_ime_if_below_z5_unoccluded(cx);
-                        shell.reset_nav_destination_if(
-                            &[NavDestination::TalkMode, NavDestination::Calls],
-                            cx,
-                        );
-                        let msg = format!(
-                            "{}: {}",
-                            tr_str(shell.active_lang_id(), "通话发起失败", "Call failed"),
-                            err
-                        );
-                        if let Some(cid) = chat_opt.and_then(|v| u64::try_from(v).ok()) {
-                            if shell.stage.read(cx).active_chat_id == Some(cid) {
-                                shell.show_chat_toast(cid, msg, 3200, cx);
-                            }
-                        } else {
-                            shell.show_non_chat_toast(msg, 3200, cx);
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     pub fn process_incoming_ai_audio_pcm(
@@ -855,14 +2210,21 @@ impl AppShell {
     }
 
     pub fn hangup_active_call(&mut self, cx: &mut Context<Self>) {
+        self.stop_live_call_media_only();
         self.rtc_talk.webrtc_engine.hangup_local("user_hangup");
         let _ = self.rtc_talk.webrtc_engine.drain_outbound_frames();
         self.rtc_talk.talk_coordinator.close();
-        self.rtc_talk.audio_player.stop();
         self.rtc_talk.ai_media_tap.reset_barge_in();
-        self.rtc_talk.ai_peer_transport = None;
+        self.rtc_talk.pending_remote_offer_sdp = None;
+        self.rtc_talk.pending_remote_ice_candidates.clear();
+        let peer_id = self.rtc_talk.active_call_peer_id.take();
+        let group_cid = self.rtc_talk.active_group_call_chat_id.take();
+        self.rtc_talk.active_group_call_room_id = None;
+        self.rtc_talk.group_call_controller = None;
+        self.rtc_talk.group_call_speak_queue = CallsGroupSpeakRequestsQueue::new();
         self.reset_talk_session_flags();
-        if let Some(call_id) = self.rtc_talk.active_call_id.take() {
+
+        if let Some(cid) = group_cid {
             if let Some(fence) = self.capture_client_fence() {
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     if !fence.preflight_ui(&weak, app).await {
@@ -870,8 +2232,20 @@ impl AppShell {
                     }
                     let _ = fence
                         .client
-                        .call_hangup_with_token(&fence.token, fence.client_epoch, &call_id)
+                        .http_client
+                        .leave_group_call(&fence.token, cid as i64)
                         .await;
+                })
+                .detach();
+            }
+        }
+        if let Some(call_id) = self.rtc_talk.active_call_id.take() {
+            if let Some(fence) = self.capture_client_fence() {
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    send_call_lifecycle_with_fallback(&fence, &call_id, "hangup", peer_id).await;
                     let _ = weak.update(app, |shell, cx| {
                         if fence.is_valid(shell) {
                             shell.sync_calls_history(cx);
@@ -923,12 +2297,45 @@ impl AppShell {
                 self.composer.update(cx, |c, _| c.set_text(String::new()));
                 composer_draft
             } else {
-                format!(
-                    "[Voice {}s]",
-                    ((note.duration_ms.max(1000)) / 1000) as u32
-                )
+                String::new()
             };
-            self.send_ai_talk_voice_turn(transcript, true, cx);
+            let wav_b64 = base64::engine::general_purpose::STANDARD.encode(&note.wav_bytes);
+            if let (Some(sid), Some(fence)) = (
+                self.rtc_talk.active_talk_session_id.clone(),
+                self.capture_client_fence(),
+            ) {
+                let mut pcm_le = Vec::with_capacity(note.pcm_samples.len() * 2);
+                for &s in &note.pcm_samples {
+                    pcm_le.extend_from_slice(&s.to_le_bytes());
+                }
+                let pcm_b64 = base64::engine::general_purpose::STANDARD.encode(&pcm_le);
+                let sr = note.sample_rate;
+                let dur = note.duration_ms.max(1) as u64;
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let payload = json!({
+                        "session_id": sid,
+                        "audio_pcm_b64": pcm_b64,
+                        "sample_rate": sr,
+                        "duration_ms": dur,
+                    });
+                    let _ = fence
+                        .client
+                        .enqueue_talk_audio_with_token(&fence.token, fence.client_epoch, &payload)
+                        .await;
+                })
+                .detach();
+            }
+            self.send_ai_talk_audio_turn(
+                transcript,
+                Some(wav_b64),
+                Some(note.sample_rate),
+                Some(note.duration_ms.max(1) as u64),
+                true,
+                cx,
+            );
             return;
         }
         let Some(chat_id) = resolve_active_target_chat_id(

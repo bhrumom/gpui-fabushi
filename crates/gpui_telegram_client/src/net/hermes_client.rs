@@ -1301,6 +1301,14 @@ pub struct HermesTalkTurnRequest {
     pub voice_preset: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub barge_in: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_wav_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_file_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1316,6 +1324,12 @@ pub struct HermesTalkTurnResponse {
     pub reply_text: String,
     #[serde(default)]
     pub tts_segments: Vec<String>,
+    #[serde(default)]
+    pub tts_audio_wav_b64: Option<String>,
+    #[serde(default)]
+    pub tts_sample_rate: Option<u32>,
+    #[serde(default)]
+    pub tts_duration_ms: Option<u64>,
     #[serde(default)]
     pub bot_id: Option<u64>,
     #[serde(default)]

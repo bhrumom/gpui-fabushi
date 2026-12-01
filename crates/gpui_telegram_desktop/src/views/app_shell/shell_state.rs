@@ -10,6 +10,7 @@ use std::sync::Arc;
 use gpui::Entity;
 use gpui_telegram_agent::TalkCoordinator;
 use gpui_telegram_client::net::hermes_client::HermesRichChatDto;
+use gpui_telegram_client::net::m2_dtos::GroupCallStateDto;
 use gpui_telegram_media::{AudioPlaybackEngine, VoiceRecorder};
 use gpui_telegram_proto::computer_contracts::{
     BotComputerProfileDto, ComputerNodeDto, PendingComputerCommandDto,
@@ -21,6 +22,7 @@ use gpui_telegram_proto::contracts::auth::ContactDto;
 use gpui_telegram_proto::miniapp_contracts::{
     BotPublicProfileDto, BotRegistryEntry, FabushiBotSummaryDto, MiniAppEntry, MiniAppLaunchMode,
 };
+use gpui_telegram_webrtc::calls::group::{CallsGroupController, CallsGroupSpeakRequestsQueue};
 use gpui_telegram_webrtc::calls::WebRtcPeerTransport;
 use gpui_telegram_webrtc::media::DefaultAiMediaTap;
 use gpui_telegram_webrtc::WebRtcCallEngine;
@@ -354,8 +356,22 @@ pub struct ShellRtcTalkState {
     pub talk_mode_overlay: Option<Entity<CallOverlay>>,
     pub audio_player: AudioPlaybackEngine,
     pub voice_recorder: VoiceRecorder,
+    pub call_mic_recorder: VoiceRecorder,
     pub webrtc_engine: WebRtcCallEngine,
     pub active_call_id: Option<String>,
+    pub active_call_peer_id: Option<u64>,
+    pub active_call_is_video: bool,
+    pub active_call_is_incoming: bool,
+    pub active_call_generation: u64,
+    pub live_call_transport: Option<Arc<WebRtcPeerTransport>>,
+    pub pending_remote_offer_sdp: Option<String>,
+    pub pending_remote_ice_candidates: Vec<(String, Option<String>, Option<u16>)>,
+    pub active_group_call_chat_id: Option<u64>,
+    pub active_group_call_room_id: Option<String>,
+    pub group_call_controller: Option<CallsGroupController>,
+    pub group_call_speak_queue: CallsGroupSpeakRequestsQueue,
+    pub group_calls_by_chat: HashMap<u64, GroupCallStateDto>,
+    pub active_output_device: Option<String>,
     pub talk_coordinator: TalkCoordinator,
     pub active_talk_session_is_ai: bool,
     pub active_talk_bot_chat_id: Option<u64>,
@@ -371,14 +387,28 @@ impl Default for ShellRtcTalkState {
 }
 
 impl ShellRtcTalkState {
-    /// Initializes audio playback, 16kHz voice recorder, WebRTC engine, and Talk Mode coordinator.
+    /// Initializes audio playback, 16kHz voice recorder, 48kHz call recorder, WebRTC engine, and Talk Mode coordinator.
     pub fn new() -> Self {
         Self {
             talk_mode_overlay: None,
             audio_player: AudioPlaybackEngine::new(),
             voice_recorder: VoiceRecorder::new(16_000),
+            call_mic_recorder: VoiceRecorder::new(48_000),
             webrtc_engine: WebRtcCallEngine::default(),
             active_call_id: None,
+            active_call_peer_id: None,
+            active_call_is_video: false,
+            active_call_is_incoming: false,
+            active_call_generation: 0,
+            live_call_transport: None,
+            pending_remote_offer_sdp: None,
+            pending_remote_ice_candidates: Vec::new(),
+            active_group_call_chat_id: None,
+            active_group_call_room_id: None,
+            group_call_controller: None,
+            group_call_speak_queue: CallsGroupSpeakRequestsQueue::new(),
+            group_calls_by_chat: HashMap::new(),
+            active_output_device: None,
             talk_coordinator: TalkCoordinator::new(),
             active_talk_session_is_ai: false,
             active_talk_bot_chat_id: None,
@@ -390,10 +420,23 @@ impl ShellRtcTalkState {
 
     /// Tears down active WebRTC/AI talk sessions, stops media capture/playback, and closes the call overlay.
     pub fn reset_on_logout(&mut self) {
+        self.active_call_generation = self.active_call_generation.wrapping_add(1);
         self.active_call_id = None;
+        self.active_call_peer_id = None;
+        self.active_call_is_video = false;
+        self.active_call_is_incoming = false;
+        self.live_call_transport = None;
+        self.pending_remote_offer_sdp = None;
+        self.pending_remote_ice_candidates.clear();
+        self.active_group_call_chat_id = None;
+        self.active_group_call_room_id = None;
+        self.group_call_controller = None;
+        self.group_call_speak_queue = CallsGroupSpeakRequestsQueue::new();
+        self.group_calls_by_chat.clear();
         self.webrtc_engine.hangup_local("logout");
         let _ = self.webrtc_engine.drain_outbound_frames();
         let _ = self.voice_recorder.stop();
+        let _ = self.call_mic_recorder.stop();
         self.audio_player.stop();
         self.talk_mode_overlay = None;
         self.active_talk_session_is_ai = false;

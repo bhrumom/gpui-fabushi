@@ -43,6 +43,8 @@ pub mod shell_composer_actions;
 pub mod shell_computers_sync;
 pub mod shell_content_hub;
 pub mod shell_dialogs_fetch;
+pub mod shell_e2ee;
+pub use shell_e2ee::ShellE2eeState;
 pub mod shell_group_orchestrator;
 pub mod shell_hermes_studio_sync;
 pub mod shell_input_ime;

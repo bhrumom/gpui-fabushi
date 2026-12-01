@@ -292,6 +292,25 @@ pub enum InspectorAction {
     },
     OpenBotCompanion(BotCompanionTab),
     OpenMarketplaceApps,
+    StartSecretChat { ttl_seconds: Option<u32> },
+    AcceptSecretChat(u64),
+    RekeySecretChat(u64),
+    DestroySecretChat(u64),
+    SetSecretChatTtl { chat_id: u64, ttl_seconds: u32 },
+    ToggleEncryptedGroup(bool),
+}
+
+/// Live cryptographic Secret Chat state displayed inside `ContextInspector`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SecretChatInspectorSnapshot {
+    pub chat_id: u64,
+    pub state: String,
+    pub is_initiator: bool,
+    pub can_accept: bool,
+    pub safety_emojis: String,
+    pub key_fingerprint_hex: Option<String>,
+    pub ttl_seconds: u32,
+    pub rekey_epoch: u32,
 }
 
 /// Summary of a published/user Book, Music, or Game creation produced by the active Bot.
@@ -1275,7 +1294,13 @@ impl InspectorTabsView {
                     },
                     pal,
                     |this| {
-                        this.is_secret_chat_active = !this.is_secret_chat_active;
+                        this.pending_action = Some(if this.is_secret_chat_active {
+                            InspectorAction::DestroySecretChat(
+                                this.secret_chat.as_ref().map(|s| s.chat_id).unwrap_or(0),
+                            )
+                        } else {
+                            InspectorAction::StartSecretChat { ttl_seconds: None }
+                        });
                     },
                     cx,
                 ))

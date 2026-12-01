@@ -384,4 +384,24 @@ impl TelegramClient {
             self.http_client.enqueue_talk_audio(&token, payload).await
         }
     }
+
+    pub async fn talk_barge_in_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        payload: &serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client.talk_barge_in(token, payload).await
+    }
+
+    pub async fn enqueue_talk_audio_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        payload: &serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client.enqueue_talk_audio(token, payload).await
+    }
 }

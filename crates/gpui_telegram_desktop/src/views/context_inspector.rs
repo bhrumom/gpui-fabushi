@@ -17,7 +17,7 @@ use crate::views::drawer::bot_computer_inspector::{
     render_bot_settings_tab, render_openbot_bot_settings_root, render_openbot_bot_subpage,
 };
 use crate::views::drawer::inspector_panels::{
-    render_contact_profile_panel, render_members_panel_with_picker,
+    render_contact_profile_panel_with_secret_chat, render_members_panel_with_picker,
     render_openbot_channel_settings_root, render_openbot_channel_subpage,
     render_openbot_contact_profile_root, render_settings_and_stats_panel,
     render_shared_media_panel, segmented_active_bg, segmented_pill_shadow,
@@ -187,6 +187,8 @@ pub struct ContextInspector {
     pub media_items: Vec<SharedMediaItem>,
     pub channel_stats: Vec<ChartDataPoint>,
     pub is_secret_chat_active: bool,
+    pub secret_chat: Option<SecretChatInspectorSnapshot>,
+    pub is_encrypted_group_active: bool,
     pub is_contact_blocked: bool,
     pub pending_media_open: Option<(String, bool)>,
     pub pending_action: Option<InspectorAction>,
@@ -312,6 +314,8 @@ impl ContextInspector {
             media_items: Vec::new(),
             channel_stats: Vec::new(),
             is_secret_chat_active: false,
+            secret_chat: None,
+            is_encrypted_group_active: false,
             is_contact_blocked: false,
             pending_media_open: None,
             pending_action: None,
@@ -463,9 +467,44 @@ impl ContextInspector {
             MemberItem { id: 1, name: "Alice Smith".into(), initials: "AS".into(), color: 0x2AABEE, role: "Owner".into(), is_online: true, ..Default::default() },
             MemberItem { id: 2, name: "Bob Builder".into(), initials: "BB".into(), color: 0x9B59B6, role: "Admin".into(), is_online: false, ..Default::default() },
         ];
-        s.settings.e2ee_fingerprint = "🔐 🌟 🚀 ⚡".into();
+        s.settings.e2ee_fingerprint =
+            gpui_telegram_client::compute_safety_number_emojis(&[0x11u8; 32], &[0x22u8; 32]);
         s.channel_boosts_current = 24;
         s
+    }
+
+    /// Synchronizes live Secret Chat or Encrypted Group cryptographic state into the Inspector.
+    pub fn sync_secret_chat_state(
+        &mut self,
+        snapshot: Option<SecretChatInspectorSnapshot>,
+        encrypted_group: bool,
+        lang: &str,
+    ) {
+        self.is_encrypted_group_active = encrypted_group;
+        match snapshot {
+            Some(snap) => {
+                self.is_secret_chat_active = snap.state != "destroyed";
+                self.settings.e2ee_fingerprint = if snap.state == "ready" || snap.state == "rekeyed"
+                {
+                    snap.safety_emojis.clone()
+                } else {
+                    String::new()
+                };
+                if snap.ttl_seconds > 0 {
+                    self.settings.auto_delete_period =
+                        crate::views::app_shell::shell_e2ee::format_secret_chat_ttl_label(
+                            snap.ttl_seconds,
+                            lang,
+                        );
+                }
+                self.secret_chat = Some(snap);
+            }
+            None => {
+                self.is_secret_chat_active = false;
+                self.settings.e2ee_fingerprint.clear();
+                self.secret_chat = None;
+            }
+        }
     }
 
     fn empty_profile() -> ProfileTabModel {
@@ -505,6 +544,8 @@ impl ContextInspector {
         self.channel_boosts_current = 0;
         self.channel_boosts_target = 30;
         self.is_secret_chat_active = false;
+        self.secret_chat = None;
+        self.is_encrypted_group_active = false;
         self.is_contact_blocked = false;
         self.pending_media_open = None;
         self.pending_action = None;
@@ -2577,12 +2618,14 @@ impl Render for ContextInspector {
                         }
                     }
                 } else {
-                    render_contact_profile_panel(
+                    render_contact_profile_panel_with_secret_chat(
                         &self.profile,
                         &self.members,
                         &self.shared_media,
                         &self.collapsed_sections,
                         self.is_secret_chat_active,
+                        self.secret_chat.as_ref(),
+                        self.is_encrypted_group_active,
                         self.is_contact_blocked,
                         self.copied_feedback.as_ref(),
                         pal,

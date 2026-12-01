@@ -114,6 +114,17 @@ impl AppShell {
             .map(|r| r.snippet.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        if self.try_dispatch_encrypted_outgoing_text(
+            active_chat_id,
+            my_user_id,
+            text.clone(),
+            clear_composer_draft,
+            reply_ref.clone(),
+            cx,
+        ) {
+            return;
+        }
+
         self.stage.update(cx, |st, st_cx| {
             st.add_message(MessageItemModel {
                 id: msg_id,

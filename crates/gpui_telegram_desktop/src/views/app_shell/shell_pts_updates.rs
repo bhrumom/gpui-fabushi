@@ -20,7 +20,6 @@ use crate::views::app_shell::shell_truth::{
     decode_inline_keyboard_json, derive_initials, overlay_rich_message_metadata,
     proto_keyboard_to_stage, ClientCallFence, SessionRequestFence,
 };
-use crate::views::call_overlay::TalkModeState;
 use crate::views::conversation_stage::PinnedBannerEntry;
 use crate::views::shell::AppShell;
 use crate::views::stage::cards::{
@@ -1282,6 +1281,15 @@ impl AppShell {
             }
             UpdateEvent::ChatAction(action @ (ChatActionEvent::UserJoined { .. } | ChatActionEvent::UserLeft { .. })) => {
                 let target_chat_u64 = u64::try_from(chat_id.0).unwrap_or(0);
+                if matches!(action, ChatActionEvent::UserLeft { .. })
+                    && target_chat_u64 > 0
+                    && self.e2ee_state.is_encrypted_group(target_chat_u64)
+                {
+                    let _ = self
+                        .client
+                        .e2ee_manager()
+                        .rotate_group_sender_key(target_chat_u64 as i64);
+                }
                 let joined_uid = match action {
                     ChatActionEvent::UserJoined { user_id } => Some(user_id.0),
                     _ => None,
@@ -1713,6 +1721,40 @@ impl AppShell {
                     cx,
                 );
             }
+            UpdateEvent::GroupCallUpdated {
+                chat_id: ev_chat,
+                room_id,
+                participants,
+                active_speakers,
+                screen_sharer,
+            } => {
+                if let Ok(cid) = u64::try_from(ev_chat.0) {
+                    self.apply_group_call_state_update(
+                        cid,
+                        room_id,
+                        participants,
+                        active_speakers.into_iter().map(|u| u.0).collect(),
+                        screen_sharer.map(|u| u.0),
+                        cx,
+                    );
+                }
+            }
+            UpdateEvent::SecretChatUpdated {
+                chat_id: ev_chat,
+                state,
+                peer_public_key_b64,
+                key_fingerprint,
+                ttl_seconds,
+            } => {
+                self.handle_secret_chat_updated_event(
+                    ev_chat,
+                    state,
+                    peer_public_key_b64,
+                    key_fingerprint,
+                    ttl_seconds,
+                    cx,
+                );
+            }
             _ => {}
         }
     }
@@ -1923,14 +1965,22 @@ impl AppShell {
                     format!("📹 视频消息 ({}s)", vn.duration_seconds),
                 )
             }
-            gpui_telegram_proto::message::MessageContent::Encrypted(_) => (
-                MessageContent::Text {
-                    text: "🔒 Encrypted message".to_string(),
-                    is_edited: false,
-                },
-                "🔒 Encrypted message".to_string(),
-                "🔒 Encrypted message".to_string(),
-            ),
+            gpui_telegram_proto::message::MessageContent::Encrypted(env) => {
+                match self.decrypt_incoming_ws_encrypted_message(
+                    chat_u64,
+                    server_id,
+                    msg.sender_id.0,
+                    is_outgoing,
+                    env,
+                    cx,
+                ) {
+                    Some(decoded) => decoded,
+                    None => {
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
             _ => (
                 MessageContent::Text {
                     text: "[Media attachment]".to_string(),
@@ -2240,6 +2290,16 @@ impl AppShell {
     ) {
         if let Some(sig) = signal {
             let cid = call_id.clone();
+            let req = gpui_telegram_proto::contracts::features::CallSignalRequest {
+                call_id: cid.clone(),
+                signal_type: sig.signal_type.clone(),
+                sdp: sig.sdp.clone(),
+                candidate: sig.candidate.clone(),
+                sdp_mid: sig.sdp_mid.clone(),
+                sdp_mline_index: sig.sdp_mline_index,
+                reason: sig.reason.clone(),
+            };
+            self.handle_live_call_signal(&cid, req, cx);
             let frame_opt = match sig.signal_type.as_str() {
                 "offer" => sig.sdp.map(|sdp| SignalingFrame::Offer { call_id: cid, sdp }),
                 "answer" => sig.sdp.map(|sdp| SignalingFrame::Answer { call_id: cid, sdp }),
@@ -2265,58 +2325,134 @@ impl AppShell {
             .rtc_talk
             .webrtc_engine
             .emoji_fingerprint()
-            .map(|f| f.emoji_chars.join(" "));
+            .map(|f| f.as_emoji_string());
         match state.as_str() {
             "ended" | "declined" | "missed" | "cancelled" => {
                 if self.rtc_talk.active_call_id.as_deref() == Some(call_id.as_str()) {
-                    self.rtc_talk.active_call_id = None;
-                    self.rtc_talk.talk_mode_overlay = None;
-                    self.clear_ime_if_below_z5_unoccluded(cx);
-                    self.reset_nav_destination_if(
-                        &[
-                            crate::views::nav_rail::NavDestination::TalkMode,
-                            crate::views::nav_rail::NavDestination::Calls,
-                        ],
-                        cx,
-                    );
+                    self.stop_live_call_media_only();
+                    let keep_for_rating = self
+                        .rtc_talk
+                        .talk_mode_overlay
+                        .as_ref()
+                        .map(|ov| {
+                            ov.update(cx, |o, ocx| {
+                                if o.duration_secs > 0 && !o.is_group_call_grid && !o.show_rate_call {
+                                    o.enter_rate_call();
+                                    ocx.notify();
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                        })
+                        .unwrap_or(false);
+                    if !keep_for_rating {
+                        self.rtc_talk.active_call_id = None;
+                        self.rtc_talk.active_call_peer_id = None;
+                        self.rtc_talk.talk_mode_overlay = None;
+                        self.clear_ime_if_below_z5_unoccluded(cx);
+                        self.reset_nav_destination_if(
+                            &[
+                                crate::views::nav_rail::NavDestination::TalkMode,
+                                crate::views::nav_rail::NavDestination::Calls,
+                            ],
+                            cx,
+                        );
+                    }
                 }
                 self.sync_calls_history(cx);
             }
             "accepted" | "active" | "connected" => {
                 if let Some(ov) = self.rtc_talk.talk_mode_overlay.clone() {
-                    ov.update(cx, |o, _| {
+                    ov.update(cx, |o, ocx| {
                         if let Some(ref e) = emojis {
                             o.e2ee_emojis = e.clone();
                         }
-                        o.is_connected = true;
-                        o.set_state(TalkModeState::Listening);
+                        if o.is_incoming_ringing {
+                            o.is_incoming_ringing = false;
+                        }
+                        ocx.notify();
                     });
                 }
             }
             "ringing" | "initiated" => {
                 if self.rtc_talk.talk_mode_overlay.is_none() && !call_id.is_empty() {
                     self.prepare_for_media_or_call_overlay_open(cx);
-                    self.rtc_talk.active_call_id = Some(call_id);
+                    self.rtc_talk.active_call_id = Some(call_id.clone());
+                    self.rtc_talk.active_call_is_incoming = true;
                     let pal = self.theme_state.palette;
                     let lang = self.active_lang_id();
                     let ov = cx.new(|_| {
-                        let mut o = CallOverlay::new_live(
+                        let mut o = CallOverlay::new_incoming(
                             tr_str(lang, "来电通话", "Incoming Call").to_string(),
-                            None,
+                            false,
                             None,
                             pal,
                             lang,
                         );
-                        o.is_connected = false;
-                        o.set_state(TalkModeState::Connecting);
                         if let Some(ref e) = emojis {
                             o.e2ee_emojis = e.clone();
                         }
                         o
                     });
+                    self.bind_talk_overlay_observer(&ov, cx);
                     self.occlude_browser_for_overlay(cx);
                     self.rtc_talk.talk_mode_overlay = Some(ov);
                     self.reconcile_chat_scoped_toasts(cx);
+
+                    // Hydrate real caller name, caller_id, and video flag from /api/v1/calls.
+                    if let Some(fence) = self.capture_client_fence() {
+                        let lookup_cid = call_id.clone();
+                        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                            if !fence.preflight_ui(&weak, app).await {
+                                return;
+                            }
+                            if let Ok(calls) = fence
+                                .client
+                                .list_calls_with_token(&fence.token, fence.client_epoch)
+                                .await
+                            {
+                                if let Some(rec) = calls.into_iter().find(|c| c.call_id == lookup_cid) {
+                                    let _ = weak.update(app, |shell, cx| {
+                                        if !fence.is_valid(shell)
+                                            || shell.rtc_talk.active_call_id.as_deref()
+                                                != Some(lookup_cid.as_str())
+                                        {
+                                            return;
+                                        }
+                                        shell.rtc_talk.active_call_peer_id = Some(rec.caller_id);
+                                        shell.rtc_talk.active_call_is_video = rec.is_video;
+                                        let caller_name = shell
+                                            .session_sync
+                                            .contacts_list
+                                            .iter()
+                                            .find(|c| c.user_id == rec.caller_id)
+                                            .map(|c| {
+                                                let f = c.first_name.trim();
+                                                if !f.is_empty() {
+                                                    f.to_string()
+                                                } else {
+                                                    c.username
+                                                        .clone()
+                                                        .unwrap_or_else(|| format!("User #{}", rec.caller_id))
+                                                }
+                                            })
+                                            .unwrap_or_else(|| format!("User #{}", rec.caller_id));
+                                        if let Some(ov) = shell.rtc_talk.talk_mode_overlay.clone() {
+                                            ov.update(cx, |o, ocx| {
+                                                o.peer_name = caller_name.clone();
+                                                o.persona_name = caller_name;
+                                                o.incoming_is_video = rec.is_video;
+                                                o.is_camera_on = rec.is_video;
+                                                ocx.notify();
+                                            });
+                                        }
+                                    });
+                                }
+                            }
+                        })
+                        .detach();
+                    }
                 }
                 self.sync_calls_history(cx);
             }

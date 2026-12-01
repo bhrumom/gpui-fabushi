@@ -17,7 +17,8 @@ use crate::views::drawer::bot_computer_inspector::{
 use crate::views::drawer::inspector_tabs::{
     ChannelBrowserAccess, InspectorAction, InspectorTab, MembersTabModel, OpenBotConfirmGuard,
     OpenBotInspectorAction, OpenBotInspectorTextField, OpenBotSettingsSubpage, ProfileTabModel,
-    SettingsTabModel, SharedFileItem, SharedMediaItem, SharedMediaSubTab, SharedMediaTabModel,
+    SecretChatInspectorSnapshot, SettingsTabModel, SharedFileItem, SharedMediaItem,
+    SharedMediaSubTab, SharedMediaTabModel,
 };
 use crate::views::drawer::statistics::info_statistics_inner_widget::ChartDataPoint;
 use crate::views::openbot::channel_editor::{CHANNEL_ICON_CATALOG, CHANNEL_ICON_HUES};
@@ -543,6 +544,37 @@ pub fn render_contact_profile_panel(
     lang: &str,
     cx: &mut Context<ContextInspector>,
 ) -> AnyElement {
+    render_contact_profile_panel_with_secret_chat(
+        model,
+        members,
+        shared_media,
+        collapsed_sections,
+        is_secret_chat_active,
+        None,
+        false,
+        is_contact_blocked,
+        copied_feedback,
+        pal,
+        lang,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_contact_profile_panel_with_secret_chat(
+    model: &ProfileTabModel,
+    members: &MembersTabModel,
+    shared_media: &SharedMediaTabModel,
+    collapsed_sections: &std::collections::HashSet<&'static str>,
+    is_secret_chat_active: bool,
+    secret_chat: Option<&SecretChatInspectorSnapshot>,
+    is_encrypted_group_active: bool,
+    is_contact_blocked: bool,
+    copied_feedback: Option<&String>,
+    pal: TdesktopThemePalette,
+    lang: &str,
+    cx: &mut Context<ContextInspector>,
+) -> AnyElement {
     let layout = build_contact_profile_layout(model, members, pal, lang);
 
     let info_collapsed = collapsed_sections.contains("contact-sec-info");
@@ -690,21 +722,177 @@ pub fn render_contact_profile_panel(
             }
         }
         if layout.show_secret_chat {
+            if let Some(sc) = secret_chat {
+                let sc_cid = sc.chat_id;
+                let sc_ttl = sc.ttl_seconds;
+                let sc_emojis = sc.safety_emojis.clone();
+                if sc.state == "requested" && sc.can_accept {
+                    privacy_sec = privacy_sec
+                        .child(muse_icon_row(
+                            "inspector-secret-chat-accept",
+                            IconName::Lock,
+                            pal.success,
+                            tr_str(lang, "接受私密聊天", "Accept Secret Chat"),
+                            Some(tr_str(lang, "建立端到端加密会话", "Establish E2EE session").to_string()),
+                            Some(pal.success),
+                            None,
+                            pal,
+                            move |this, _| {
+                                this.pending_action = Some(InspectorAction::AcceptSecretChat(sc_cid));
+                            },
+                            cx,
+                        ))
+                        .child(muse_icon_row(
+                            "inspector-secret-chat-destroy",
+                            IconName::DeleteTrash,
+                            pal.danger,
+                            tr_str(lang, "拒绝并销毁", "Decline / Destroy"),
+                            None,
+                            Some(pal.danger),
+                            None,
+                            pal,
+                            move |this, _| {
+                                this.pending_action = Some(InspectorAction::DestroySecretChat(sc_cid));
+                            },
+                            cx,
+                        ));
+                } else if sc.state == "requested" {
+                    privacy_sec = privacy_sec
+                        .child(muse_icon_row(
+                            "inspector-secret-chat-pending",
+                            IconName::Lock,
+                            pal.accent,
+                            tr_str(lang, "等待对方接受私密聊天...", "Waiting for peer to accept..."),
+                            None,
+                            None,
+                            None,
+                            pal,
+                            |_, _| {},
+                            cx,
+                        ))
+                        .child(muse_icon_row(
+                            "inspector-secret-chat-destroy",
+                            IconName::DeleteTrash,
+                            pal.danger,
+                            tr_str(lang, "取消并销毁", "Cancel / Destroy"),
+                            None,
+                            Some(pal.danger),
+                            None,
+                            pal,
+                            move |this, _| {
+                                this.pending_action = Some(InspectorAction::DestroySecretChat(sc_cid));
+                            },
+                            cx,
+                        ));
+                } else if sc.state == "ready" || sc.state == "rekeyed" {
+                    let ttl_label = crate::views::app_shell::shell_e2ee::format_secret_chat_ttl_label(
+                        sc_ttl, lang,
+                    );
+                    let next_ttl = crate::views::app_shell::shell_e2ee::next_secret_chat_ttl(sc_ttl);
+                    let fp_copy = sc_emojis.clone();
+                    privacy_sec = privacy_sec
+                        .child(muse_icon_row(
+                            "inspector-secret-chat-fingerprint",
+                            IconName::Lock,
+                            pal.success,
+                            if sc_emojis.is_empty() {
+                                tr_str(lang, "安全密钥已就绪", "E2EE Keys Active").to_string()
+                            } else {
+                                sc_emojis.clone()
+                            },
+                            Some(format!("{} · Epoch #{}", tr_str(lang, "安全数字指纹", "Safety Number"), sc.rekey_epoch)),
+                            Some(pal.success),
+                            None,
+                            pal,
+                            move |this, _| {
+                                if !fp_copy.is_empty() {
+                                    this.pending_action = Some(InspectorAction::CopyText(fp_copy.clone()));
+                                }
+                            },
+                            cx,
+                        ))
+                        .child(muse_icon_row(
+                            "inspector-secret-chat-ttl",
+                            IconName::ClockSending,
+                            pal.accent,
+                            tr_str(lang, "阅后即焚定时", "Self-Destruct Timer"),
+                            Some(ttl_label),
+                            None,
+                            None,
+                            pal,
+                            move |this, _| {
+                                this.pending_action = Some(InspectorAction::SetSecretChatTtl {
+                                    chat_id: sc_cid,
+                                    ttl_seconds: next_ttl,
+                                });
+                            },
+                            cx,
+                        ))
+                        .child(muse_icon_row(
+                            "inspector-secret-chat-rekey",
+                            IconName::Lock,
+                            pal.accent,
+                            tr_str(lang, "轮换加密密钥 (Rekey)", "Rotate Keys (Rekey)"),
+                            None,
+                            None,
+                            None,
+                            pal,
+                            move |this, _| {
+                                this.pending_action = Some(InspectorAction::RekeySecretChat(sc_cid));
+                            },
+                            cx,
+                        ))
+                        .child(muse_icon_row(
+                            "inspector-secret-chat-destroy",
+                            IconName::DeleteTrash,
+                            pal.danger,
+                            tr_str(lang, "销毁私密聊天", "Destroy Secret Chat"),
+                            None,
+                            Some(pal.danger),
+                            None,
+                            pal,
+                            move |this, _| {
+                                this.pending_action = Some(InspectorAction::DestroySecretChat(sc_cid));
+                            },
+                            cx,
+                        ));
+                }
+            } else {
+                privacy_sec = privacy_sec.child(muse_icon_row(
+                    "inspector-secret-chat-toggle",
+                    IconName::Lock,
+                    if is_secret_chat_active { pal.success } else { pal.accent },
+                    if is_secret_chat_active {
+                        tr_str(lang, "端到端加密已开启", "Secret Chat Active")
+                    } else {
+                        tr_str(lang, "开启加密聊天", "Start Secret Chat")
+                    },
+                    None,
+                    None,
+                    Some(apple_switch_pill(is_secret_chat_active, pal).into_any_element()),
+                    pal,
+                    |this, _| {
+                        this.pending_action = Some(InspectorAction::StartSecretChat {
+                            ttl_seconds: None,
+                        });
+                    },
+                    cx,
+                ));
+            }
+        } else {
             privacy_sec = privacy_sec.child(muse_icon_row(
-                "inspector-secret-chat-toggle",
+                "inspector-encrypted-group-toggle",
                 IconName::Lock,
-                if is_secret_chat_active { pal.success } else { pal.accent },
-                if is_secret_chat_active {
-                    tr_str(lang, "端到端加密已开启", "Secret Chat Active")
-                } else {
-                    tr_str(lang, "开启加密聊天", "Start Secret Chat")
-                },
+                if is_encrypted_group_active { pal.success } else { pal.accent },
+                tr_str(lang, "端到端加密群组 (Sender Keys)", "E2EE Group (Sender Keys)"),
                 None,
                 None,
-                Some(apple_switch_pill(is_secret_chat_active, pal).into_any_element()),
+                Some(apple_switch_pill(is_encrypted_group_active, pal).into_any_element()),
                 pal,
-                |this, _| {
-                    this.is_secret_chat_active = !this.is_secret_chat_active;
+                move |this, _| {
+                    this.pending_action = Some(InspectorAction::ToggleEncryptedGroup(
+                        !is_encrypted_group_active,
+                    ));
                 },
                 cx,
             ));
@@ -2582,6 +2770,56 @@ pub fn render_openbot_channel_settings_root(
                 )
                 .child(ob_switch_pill(isolated, &ob))
                 .into_any_element(),
+            div()
+                .id("openbot-ch-e2ee-group-toggle")
+                .w_full()
+                .px(px(12.0))
+                .py(px(10.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(ob.hover()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        let next = !this.is_encrypted_group_active;
+                        this.pending_action = Some(InspectorAction::ToggleEncryptedGroup(next));
+                        cx.notify();
+                    }),
+                )
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_primary())
+                                .child(tr_str(
+                                    lang,
+                                    "端到端加密群组 (Sender Keys)",
+                                    "E2EE Group (Sender Keys)",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(ob.text_muted())
+                                .child(tr_str(
+                                    lang,
+                                    "使用 Signal 发送者密钥协议端到端加密群消息。",
+                                    "Encrypt group messages end-to-end with Sender Keys.",
+                                )),
+                        ),
+                )
+                .child(ob_switch_pill(inspector.is_encrypted_group_active, &ob))
+                .into_any_element(),
         ],
     );
 
@@ -3884,39 +4122,172 @@ pub fn render_openbot_contact_profile_root(
                 },
                 cx,
             ),
-            div()
-                .id("inspector-secret-chat-toggle")
-                .w_full()
-                .min_h(px(40.0))
-                .px(px(12.0))
-                .cursor_pointer()
-                .hover(|s| s.bg(ob.hover()))
-                .flex()
-                .items_center()
-                .justify_between()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.is_secret_chat_active = !this.is_secret_chat_active;
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(9.0))
-                        .child(tg_icon_rgba(IconName::Lock, 14.0, ob.text_muted()))
-                        .child(
-                            div()
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ob.text_primary())
-                                .child(tr_str(lang, "发起私密聊天", "Start Secret Chat")),
-                        ),
-                )
-                .child(ob_switch_pill(secret_on, &ob))
-                .into_any_element(),
+            if let Some(sc) = inspector.secret_chat.clone() {
+                let sc_cid = sc.chat_id;
+                let sc_ttl = sc.ttl_seconds;
+                let sc_emojis = sc.safety_emojis.clone();
+                let mut e2ee_col = div().w_full().flex().flex_col();
+                if sc.state == "requested" && sc.can_accept {
+                    e2ee_col = e2ee_col
+                        .child(ob_inset_row(
+                            "inspector-secret-chat-accept",
+                            IconName::Lock,
+                            tr_str(lang, "接受私密聊天", "Accept Secret Chat"),
+                            None,
+                            true,
+                            false,
+                            &ob,
+                            move |this, _| {
+                                this.pending_action = Some(InspectorAction::AcceptSecretChat(sc_cid));
+                            },
+                            cx,
+                        ))
+                        .child(ob_inset_row(
+                            "inspector-secret-chat-destroy",
+                            IconName::DeleteTrash,
+                            tr_str(lang, "拒绝并销毁", "Decline / Destroy"),
+                            None,
+                            false,
+                            true,
+                            &ob,
+                            move |this, _| {
+                                this.pending_action = Some(InspectorAction::DestroySecretChat(sc_cid));
+                            },
+                            cx,
+                        ));
+                } else if sc.state == "requested" {
+                    e2ee_col = e2ee_col
+                        .child(ob_inset_row(
+                            "inspector-secret-chat-pending",
+                            IconName::Lock,
+                            tr_str(lang, "等待对方接受...", "Waiting for acceptance..."),
+                            None,
+                            false,
+                            false,
+                            &ob,
+                            |_, _| {},
+                            cx,
+                        ))
+                        .child(ob_inset_row(
+                            "inspector-secret-chat-destroy",
+                            IconName::DeleteTrash,
+                            tr_str(lang, "取消并销毁", "Cancel / Destroy"),
+                            None,
+                            false,
+                            true,
+                            &ob,
+                            move |this, _| {
+                                this.pending_action = Some(InspectorAction::DestroySecretChat(sc_cid));
+                            },
+                            cx,
+                        ));
+                } else {
+                    let ttl_label = crate::views::app_shell::shell_e2ee::format_secret_chat_ttl_label(
+                        sc_ttl, lang,
+                    );
+                    let next_ttl = crate::views::app_shell::shell_e2ee::next_secret_chat_ttl(sc_ttl);
+                    let fp_copy = sc_emojis.clone();
+                    e2ee_col = e2ee_col
+                        .child(ob_inset_row(
+                            "inspector-secret-chat-fingerprint",
+                            IconName::Lock,
+                            if sc_emojis.is_empty() {
+                                tr_str(lang, "安全密钥已就绪", "E2EE Active").to_string()
+                            } else {
+                                sc_emojis
+                            },
+                            Some(format!("Epoch #{}", sc.rekey_epoch)),
+                            false,
+                            false,
+                            &ob,
+                            move |this, _| {
+                                if !fp_copy.is_empty() {
+                                    this.pending_action = Some(InspectorAction::CopyText(fp_copy.clone()));
+                                }
+                            },
+                            cx,
+                        ))
+                        .child(ob_inset_row(
+                            "inspector-secret-chat-ttl",
+                            IconName::ClockSending,
+                            tr_str(lang, "阅后即焚", "Self-Destruct TTL"),
+                            Some(ttl_label),
+                            false,
+                            false,
+                            &ob,
+                            move |this, _| {
+                                this.pending_action = Some(InspectorAction::SetSecretChatTtl {
+                                    chat_id: sc_cid,
+                                    ttl_seconds: next_ttl,
+                                });
+                            },
+                            cx,
+                        ))
+                        .child(ob_inset_row(
+                            "inspector-secret-chat-rekey",
+                            IconName::Lock,
+                            tr_str(lang, "轮换密钥 (Rekey)", "Rotate Keys (Rekey)"),
+                            None,
+                            false,
+                            false,
+                            &ob,
+                            move |this, _| {
+                                this.pending_action = Some(InspectorAction::RekeySecretChat(sc_cid));
+                            },
+                            cx,
+                        ))
+                        .child(ob_inset_row(
+                            "inspector-secret-chat-destroy",
+                            IconName::DeleteTrash,
+                            tr_str(lang, "销毁私密聊天", "Destroy Secret Chat"),
+                            None,
+                            false,
+                            true,
+                            &ob,
+                            move |this, _| {
+                                this.pending_action = Some(InspectorAction::DestroySecretChat(sc_cid));
+                            },
+                            cx,
+                        ));
+                }
+                e2ee_col.into_any_element()
+            } else {
+                div()
+                    .id("inspector-secret-chat-toggle")
+                    .w_full()
+                    .min_h(px(40.0))
+                    .px(px(12.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(ob.hover()))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.pending_action = Some(InspectorAction::StartSecretChat {
+                                ttl_seconds: None,
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(9.0))
+                            .child(tg_icon_rgba(IconName::Lock, 14.0, ob.text_muted()))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ob.text_primary())
+                                    .child(tr_str(lang, "发起私密聊天", "Start Secret Chat")),
+                            ),
+                    )
+                    .child(ob_switch_pill(secret_on, &ob))
+                    .into_any_element()
+            },
             ob_inset_row(
                 "inspector-block-contact-row",
                 IconName::Close,

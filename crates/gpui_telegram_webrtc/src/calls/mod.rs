@@ -8,7 +8,9 @@ pub use peer_transport::{
 };
 pub mod engine;
 pub use engine::{
-    build_sdp, gather_local_ice_candidates, sha256_digest, AudioLevelMeter, WebRtcCallEngine,
+    build_sdp, compute_sdp_pair_emoji_fingerprint, extract_dtls_fingerprint_from_sdp,
+    gather_local_ice_candidates, parse_turn_tokens_from_json, sha256_digest, AudioLevelMeter,
+    WebRtcCallEngine,
 };
 pub mod group;
 pub use group::*;

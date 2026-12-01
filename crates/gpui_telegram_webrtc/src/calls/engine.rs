@@ -4,12 +4,15 @@ use super::calls_controller_tgvoip::TgVoipEndpoint;
 use super::calls_controller_webrtc::{CallsControllerWebrtc, WebrtcSessionState};
 use super::calls_emoji_fingerprint::CallsEmojiFingerprint;
 use super::calls_instance::{CallSound, CallsInstance};
-use super::peer_transport::WebRtcPeerTransport;
+use super::peer_transport::{
+    PeerTransportConfig, TransportMode, WebRtcPeerTransport, WebRtcTransportError,
+};
 use crate::ice::TurnToken;
 use crate::signaling::{CallSession, CallState as SignalState, SignalingFrame};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use gpui_telegram_core::types::UserId;
 use std::collections::VecDeque;
-use std::net::UdpSocket;
+use std::net::{IpAddr, UdpSocket};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -89,7 +92,7 @@ pub fn gather_local_ice_candidates() -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
         if let Ok(addr) = sock.local_addr() {
-            out.push(format!("candidate:1 1 UDP 2122260223 127.0.0.1 {} typ host", addr.port()));
+            out.push(format!("candidate:1 1 UDP 2122260223 0.0.0.0 {} typ host", addr.port()));
         }
     }
     out
@@ -97,7 +100,7 @@ pub fn gather_local_ice_candidates() -> Vec<String> {
 
 pub fn build_sdp(call_id: &str, fingerprint_hex: &str, is_video: bool, role: &str) -> String {
     let mut sdp = format!(
-        "v=0\r\no=- {call_id} 2 IN IP4 127.0.0.1\r\ns=gpui-telegram-call\r\nt=0 0\r\n\
+        "v=0\r\no=- {call_id} 2 IN IP4 0.0.0.0\r\ns=gpui-telegram-call\r\nt=0 0\r\n\
          m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=rtpmap:111 opus/48000/2\r\n\
          a=setup:{role}\r\na=fingerprint:sha-256 {fingerprint_hex}\r\n"
     );
@@ -105,6 +108,199 @@ pub fn build_sdp(call_id: &str, fingerprint_hex: &str, is_video: bool, role: &st
         sdp.push_str("m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\n");
     }
     sdp
+}
+
+/// Extracts the DTLS certificate fingerprint (`a=fingerprint:sha-256 XX:YY:...`) from JSEP SDP.
+pub fn extract_dtls_fingerprint_from_sdp(sdp: &str) -> Option<String> {
+    for raw_line in sdp.lines() {
+        let line = raw_line.trim();
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("a=fingerprint:") {
+            let rest = line["a=fingerprint:".len()..].trim();
+            let mut parts = rest.split_whitespace();
+            let algo = parts.next()?.to_ascii_lowercase();
+            let fp = parts.next()?.trim().to_ascii_uppercase();
+            if !fp.is_empty() && (algo == "sha-256" || algo == "sha-512" || algo == "sha-1") {
+                return Some(format!("{algo}:{fp}"));
+            }
+        }
+    }
+    None
+}
+
+/// Computes a symmetric 4-emoji verification fingerprint using the 333-emoji `CallsEmojiFingerprint`
+/// table from a pair of local and remote JSEP SDPs (preferring DTLS `a=fingerprint:` attributes).
+pub fn compute_sdp_pair_emoji_fingerprint(
+    local_sdp: &str,
+    remote_sdp: &str,
+) -> CallsEmojiFingerprint {
+    let loc_key = extract_dtls_fingerprint_from_sdp(local_sdp)
+        .unwrap_or_else(|| local_sdp.trim().to_string());
+    let rem_key = extract_dtls_fingerprint_from_sdp(remote_sdp)
+        .unwrap_or_else(|| remote_sdp.trim().to_string());
+    let (first, second) = if loc_key <= rem_key {
+        (loc_key.as_str(), rem_key.as_str())
+    } else {
+        (rem_key.as_str(), loc_key.as_str())
+    };
+    let mut combined = Vec::with_capacity(first.len() + second.len() + 1);
+    combined.extend_from_slice(first.as_bytes());
+    combined.push(b'|');
+    combined.extend_from_slice(second.as_bytes());
+    CallsEmojiFingerprint::from_sha256(sha256_digest(&combined))
+}
+
+fn extract_ice_uri_host(uri: &str) -> Option<String> {
+    let trimmed = uri.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let after_scheme = if let Some(rest) = lower.strip_prefix("stuns:") {
+        rest
+    } else if let Some(rest) = lower.strip_prefix("stun:") {
+        rest
+    } else if let Some(rest) = lower.strip_prefix("turns:") {
+        rest
+    } else if let Some(rest) = lower.strip_prefix("turn:") {
+        rest
+    } else {
+        return None;
+    };
+    let authority = after_scheme
+        .trim_start_matches("//")
+        .split(['?', '/'])
+        .next()?
+        .trim();
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let end = bracketed.find(']')?;
+        return Some(bracketed[..end].to_string());
+    }
+    let host = authority.split(':').next()?.trim();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+fn is_forbidden_external_ice_uri(uri: &str) -> bool {
+    let Some(host) = extract_ice_uri_host(uri) else {
+        return true;
+    };
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                (o[0] == 149 && o[1] == 154) || (o[0] == 91 && o[1] == 108)
+            }
+            IpAddr::V6(v6) => {
+                let s = v6.segments();
+                s[0] == 0x2001 && (s[1] == 0x0b28 || s[1] == 0x067c)
+            }
+        };
+    }
+    let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
+    let n = labels.len();
+    if n >= 2 {
+        let last2 = (labels[n - 2], labels[n - 1]);
+        if last2 == ("google", "com")
+            || last2 == ("telegram", "org")
+            || last2 == ("t", "me")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_turn_entry_object(obj: &serde_json::Map<String, serde_json::Value>) -> Option<TurnToken> {
+    let mut raw_uris = Vec::new();
+    for key in ["urls", "uris"] {
+        if let Some(val) = obj.get(key) {
+            if let Some(arr) = val.as_array() {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        raw_uris.push(s.trim().to_string());
+                    }
+                }
+            } else if let Some(s) = val.as_str() {
+                raw_uris.push(s.trim().to_string());
+            }
+        }
+    }
+    let mut filtered_uris = Vec::new();
+    for uri in raw_uris {
+        if !uri.is_empty()
+            && !is_forbidden_external_ice_uri(&uri)
+            && !filtered_uris.contains(&uri)
+        {
+            filtered_uris.push(uri);
+        }
+    }
+    if filtered_uris.is_empty() {
+        return None;
+    }
+
+    let username = obj
+        .get("username")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let credential = obj
+        .get("credential")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let expires_at = obj
+        .get("expires_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|| {
+            let ttl = obj
+                .get("ttl_seconds")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(3600)
+                .clamp(60, 86_400);
+            Utc::now() + ChronoDuration::seconds(ttl)
+        });
+
+    Some(TurnToken {
+        username,
+        credential,
+        uris: filtered_uris,
+        expires_at,
+    })
+}
+
+/// Parses server TURN/STUN credentials JSON supporting BOTH:
+/// 1) Flat object returned by `/api/v1/webrtc/turn_credentials` (`urls`/`uris`, `username`, `credential`, `expires_at`, `ttl_seconds`), and
+/// 2) Array containers (`iceServers` / `turn_tokens`).
+/// Strips any forbidden external third-party STUN/TURN URLs.
+pub fn parse_turn_tokens_from_json(value: &serde_json::Value) -> Vec<TurnToken> {
+    let mut out = Vec::new();
+    if let Some(arr) = value
+        .get("iceServers")
+        .or_else(|| value.get("turn_tokens"))
+        .and_then(|v| v.as_array())
+    {
+        for entry in arr {
+            if let Some(obj) = entry.as_object() {
+                if let Some(tok) = parse_turn_entry_object(obj) {
+                    out.push(tok);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(obj) = value.as_object() {
+            if let Some(tok) = parse_turn_entry_object(obj) {
+                out.push(tok);
+            }
+        }
+    }
+    out
 }
 
 /// Real-time WebRTC signaling & call state coordinator bridging CallsInstance, CallsControllerWebrtc,
@@ -163,8 +359,8 @@ impl WebRtcCallEngine {
             .unwrap_or(0);
         let ep = TgVoipEndpoint {
             endpoint_id: call_id,
-            ipv4: "127.0.0.1".to_string(),
-            ipv6: "::1".to_string(),
+            ipv4: "0.0.0.0".to_string(),
+            ipv6: "::".to_string(),
             port: local_port,
             peer_tag: [0u8; 16],
             is_tcp: false,
@@ -197,8 +393,8 @@ impl WebRtcCallEngine {
             .unwrap_or(0);
         let ep = TgVoipEndpoint {
             endpoint_id: call_id,
-            ipv4: "127.0.0.1".to_string(),
-            ipv6: "::1".to_string(),
+            ipv4: "0.0.0.0".to_string(),
+            ipv6: "::".to_string(),
             port: local_port,
             peer_tag: [0u8; 16],
             is_tcp: false,
@@ -253,18 +449,137 @@ impl WebRtcCallEngine {
         }
     }
 
+    /// Starts a live WebRTC outgoing call using a real `RTCPeerConnection` (`TransportMode::Live`),
+    /// configured with self-hosted `turn_tokens`, and generates a real JSEP SDP Offer.
+    pub async fn start_outgoing_live(
+        &mut self,
+        call_id: String,
+        local_user: UserId,
+        remote_user: UserId,
+        is_video: bool,
+    ) -> Result<(Arc<WebRtcPeerTransport>, SignalingFrame), WebRtcTransportError> {
+        let numeric_id = call_id.parse::<i64>().unwrap_or(1);
+        self.instance
+            .start_outgoing_call(numeric_id, remote_user.raw(), is_video);
+        self.session = Some(CallSession::new(
+            call_id.clone(),
+            local_user,
+            remote_user,
+            is_video,
+        ));
+        let cfg = PeerTransportConfig {
+            mode: TransportMode::Live,
+            ice_servers: self.turn_tokens.clone(),
+            enable_audio: true,
+            enable_video: is_video,
+            audio_sample_rate: 48_000,
+            audio_channels: 1,
+            ..Default::default()
+        };
+        let transport = Arc::new(WebRtcPeerTransport::new(cfg).await?);
+        let offer_sdp = transport.create_offer_live().await?;
+        self.local_sdp = Some(offer_sdp.clone());
+        let offer_frame = SignalingFrame::Offer {
+            call_id: call_id.clone(),
+            sdp: offer_sdp,
+        };
+        self.outbound.push_back(SignalingFrame::Invite {
+            call_id,
+            from_user: local_user,
+            to_user: remote_user,
+            is_video,
+        });
+        self.outbound.push_back(offer_frame.clone());
+        Ok((transport, offer_frame))
+    }
+
+    /// Accepts an incoming live WebRTC call with a real `RTCPeerConnection` (`TransportMode::Live`),
+    /// applies the remote JSEP Offer, generates a real JSEP Answer, and computes the 333-emoji DTLS fingerprint.
+    pub async fn accept_incoming_live(
+        &mut self,
+        call_id: String,
+        caller: UserId,
+        callee: UserId,
+        is_video: bool,
+        remote_offer_sdp: &str,
+    ) -> Result<(Arc<WebRtcPeerTransport>, SignalingFrame), WebRtcTransportError> {
+        let numeric_id = call_id.parse::<i64>().unwrap_or(1);
+        let mut call = CallsCall::new(numeric_id, caller.raw(), CallType::Incoming, is_video);
+        call.answer();
+        self.instance.current_call = Some(call);
+        let mut sess = CallSession::new(call_id.clone(), caller, callee, is_video);
+        sess.state = SignalState::Connecting;
+        self.session = Some(sess);
+
+        let cfg = PeerTransportConfig {
+            mode: TransportMode::Live,
+            ice_servers: self.turn_tokens.clone(),
+            enable_audio: true,
+            enable_video: is_video,
+            audio_sample_rate: 48_000,
+            audio_channels: 1,
+            ..Default::default()
+        };
+        let transport = Arc::new(WebRtcPeerTransport::new(cfg).await?);
+        transport
+            .set_remote_description_live(remote_offer_sdp, true)
+            .await?;
+        let answer_sdp = transport.create_answer_live().await?;
+        self.local_sdp = Some(answer_sdp.clone());
+        self.remote_sdp = Some(remote_offer_sdp.to_string());
+        self.finalize_fingerprint_if_ready();
+        let answer_frame = SignalingFrame::Answer {
+            call_id: call_id.clone(),
+            sdp: answer_sdp,
+        };
+        self.outbound.push_back(SignalingFrame::Accept { call_id });
+        self.outbound.push_back(answer_frame.clone());
+        Ok((transport, answer_frame))
+    }
+
+    /// Applies the remote JSEP Answer SDP onto an active live `WebRtcPeerTransport` and computes
+    /// the symmetric 333-emoji DTLS verification fingerprint.
+    pub async fn apply_remote_answer_live(
+        &mut self,
+        transport: &WebRtcPeerTransport,
+        answer_sdp: &str,
+    ) -> Result<Option<CallsEmojiFingerprint>, WebRtcTransportError> {
+        transport
+            .set_remote_description_live(answer_sdp, false)
+            .await?;
+        if self.local_sdp.is_none() {
+            self.local_sdp = transport.local_sdp();
+        }
+        self.remote_sdp = Some(answer_sdp.to_string());
+        self.finalize_fingerprint_if_ready();
+        Ok(self.emoji_fingerprint())
+    }
+
+    /// Records a local/remote SDP pair and computes the symmetric DTLS 333-emoji fingerprint.
+    pub fn record_remote_sdp_and_fingerprint(
+        &mut self,
+        local_sdp: &str,
+        remote_sdp: &str,
+    ) -> Option<CallsEmojiFingerprint> {
+        self.local_sdp = Some(local_sdp.to_string());
+        self.remote_sdp = Some(remote_sdp.to_string());
+        self.finalize_fingerprint_if_ready();
+        self.emoji_fingerprint()
+            .or_else(|| Some(compute_sdp_pair_emoji_fingerprint(local_sdp, remote_sdp)))
+    }
+
     fn finalize_fingerprint_if_ready(&mut self) {
-        if let (Some(loc), Some(rem), Some(call)) = (&self.local_sdp, &self.remote_sdp, &mut self.instance.current_call) {
-            let (first, second) = if loc.as_str() <= rem.as_str() { (loc.as_str(), rem.as_str()) } else { (rem.as_str(), loc.as_str()) };
-            let mut combined = Vec::with_capacity(first.len() + second.len());
-            combined.extend_from_slice(first.as_bytes());
-            combined.extend_from_slice(second.as_bytes());
-            let key_sha = sha256_digest(&combined);
-            call.keys_exchanged(key_sha);
-            self.webrtc.encryption_key = key_sha.to_vec();
+        if let (Some(loc), Some(rem)) = (&self.local_sdp, &self.remote_sdp) {
+            let fp = compute_sdp_pair_emoji_fingerprint(loc, rem);
+            if let Some(call) = &mut self.instance.current_call {
+                call.keys_exchanged(fp.key_sha256);
+            }
+            self.webrtc.encryption_key = fp.key_sha256.to_vec();
             self.webrtc.set_session_state(WebrtcSessionState::Connected);
             self.controller.update_state(CallVoipState::Established);
-            if let Some(s) = &mut self.session { s.state = SignalState::Connected; }
+            if let Some(s) = &mut self.session {
+                s.state = SignalState::Connected;
+            }
         }
     }
 

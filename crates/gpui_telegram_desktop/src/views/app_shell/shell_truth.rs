@@ -861,8 +861,8 @@ pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
                 .to_string(),
         },
         Some("encrypted") => MessageContent::Text {
-            text: if hm.text.trim().is_empty() {
-                "🔒 Encrypted message".to_string()
+            text: if crate::views::app_shell::shell_e2ee::is_encrypted_placeholder_text(&hm.text) {
+                "🔒 Encrypted message (unable to decrypt on this device)".to_string()
             } else {
                 hm.text.clone()
             },
@@ -886,6 +886,57 @@ pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
                 .unwrap_or(false),
         },
     }
+}
+
+/// Companion historical decoder that attempts live E2EE decryption when `E2eeManager` + state are provided.
+pub fn decode_historical_content_with_e2ee(
+    hm: &HistoricalMessage,
+    e2ee: Option<&gpui_telegram_client::E2eeManager>,
+    state: Option<&mut crate::views::app_shell::shell_e2ee::ShellE2eeState>,
+    local_store: Option<&gpui_telegram_client::cache::local_store::LocalStore>,
+    chat_id: u64,
+    lang: &str,
+) -> MessageContent {
+    if let (Some(mgr), Some(st), Some(store), Some(env)) = (
+        e2ee,
+        state,
+        local_store,
+        hm.content
+            .as_ref()
+            .and_then(crate::views::app_shell::shell_e2ee::extract_encrypted_envelope_from_value),
+    ) {
+        let (outcome, _) = crate::views::app_shell::shell_e2ee::decrypt_envelope_cached(
+            mgr,
+            st,
+            store,
+            chat_id,
+            hm.message_id,
+            hm.sender_id,
+            &env,
+            lang,
+        );
+        return match outcome {
+            crate::views::app_shell::shell_e2ee::DecryptedEnvelopeOutcome::Plaintext(pt) => {
+                MessageContent::Text {
+                    text: pt,
+                    is_edited: false,
+                }
+            }
+            crate::views::app_shell::shell_e2ee::DecryptedEnvelopeOutcome::SenderKeyDistributionControl => {
+                MessageContent::Text {
+                    text: String::new(),
+                    is_edited: false,
+                }
+            }
+            crate::views::app_shell::shell_e2ee::DecryptedEnvelopeOutcome::Undecryptable(fb) => {
+                MessageContent::Text {
+                    text: fb,
+                    is_edited: false,
+                }
+            }
+        };
+    }
+    decode_historical_content(hm)
 }
 
 pub fn apply_fenced_chat_list_response(

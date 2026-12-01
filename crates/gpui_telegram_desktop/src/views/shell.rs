@@ -195,6 +195,7 @@ pub struct AppShell {
     pub session_sync: ShellSessionSyncState,
     pub miniapps: ShellMiniAppState,
     pub rtc_talk: ShellRtcTalkState,
+    pub e2ee_state: crate::views::app_shell::ShellE2eeState,
     pub overlays: ShellOverlayState,
     pub computers: ShellComputersState,
     pub remote_host: ShellRemoteHostRuntime,
@@ -409,6 +410,7 @@ impl AppShell {
             session_sync: ShellSessionSyncState::new(),
             miniapps: ShellMiniAppState::new(),
             rtc_talk: ShellRtcTalkState::new(),
+            e2ee_state: crate::views::app_shell::ShellE2eeState::new(),
             overlays,
             computers: ShellComputersState::new(),
             remote_host: ShellRemoteHostRuntime::new(),
@@ -725,13 +727,28 @@ impl AppShell {
             .into_iter()
             .filter_map(|rc| (rc.chat_id > 0).then(|| (rc.chat_id as u64, rc)))
             .collect();
-        let cached_histories = self.client.local_store.list_cached_chat_histories();
+        let mut cached_histories = self.client.local_store.list_cached_chat_histories();
         let last_active_chat_id = if restore_last_chat {
             self.client.local_store.get_last_active_chat_id()
         } else {
             None
         };
         let lang_for_hydrate = self.active_lang_id().to_string();
+        for (&cid, snap) in cached_histories.iter_mut() {
+            if !snap.messages.is_empty() {
+                let raw = std::mem::take(&mut snap.messages);
+                let (visible, _, _) =
+                    crate::views::app_shell::shell_e2ee::preprocess_historical_messages(
+                        self.client.e2ee_manager(),
+                        &mut self.e2ee_state,
+                        &self.client.local_store,
+                        cid,
+                        raw,
+                        &lang_for_hydrate,
+                    );
+                snap.messages = visible;
+            }
+        }
 
         for (&cid, rc) in &cached_rich_map {
             self.session_sync.rich_chats_by_id.insert(cid, rc.clone());
@@ -1281,6 +1298,7 @@ impl AppShell {
         self.clear_all_ime_preedits(cx);
         self.ime.clear_commit_fence();
         self.rtc_talk.reset_on_logout();
+        self.e2ee_state.reset_for_account_boundary();
         self.overlays.clear_overlays();
         self.overlays.is_passcode_locked = false;
         if let Some(ov) = self.miniapps.miniapp_overlay.take() {
@@ -1508,6 +1526,8 @@ impl AppShell {
         self.prev_composer_focused.set(init_comp_focused);
         self.maybe_start_auto_whats_new(cx);
 
+        self.e2ee_state
+            .hydrate_from_local_store(&self.client.local_store);
         let restore_last_chat = self.persist_account_stores || prev_user_id.is_none();
         let (hydrated_dialogs, restored_chat_id) =
             self.hydrate_workspace_from_local_store(auth.user_id, restore_last_chat, cx);
@@ -1522,6 +1542,7 @@ impl AppShell {
             });
         }
 
+        self.bootstrap_e2ee_on_session_auth(cx);
         self.refresh_chats(cx);
         if let Some(cid) = restored_chat_id {
             self.load_historical_messages(cid, cx);
@@ -1741,8 +1762,12 @@ impl AppShell {
         let peer = self.stage.read(cx).chat_title.clone();
         let pal = self.theme_state.palette;
         let lang = self.active_lang_id().to_string();
-        let overlay = cx.new(|_| CallOverlay::new_live(peer, None, None, pal, &lang));
-        self.attach_overlay_close_observer(&overlay, |ov| ov.should_close, Self::hide_talk_mode, cx);
+        let overlay = cx.new(|_| {
+            let mut o = CallOverlay::new_live(peer, None, None, pal, &lang);
+            o.refresh_audio_output_devices();
+            o
+        });
+        self.bind_talk_overlay_observer(&overlay, cx);
         self.rtc_talk.talk_mode_overlay = Some(overlay);
         self.reconcile_chat_scoped_toasts(cx);
     }

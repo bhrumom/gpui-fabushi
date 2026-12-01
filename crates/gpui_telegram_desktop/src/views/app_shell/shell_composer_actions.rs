@@ -634,6 +634,16 @@ impl AppShell {
             .as_ref()
             .map(|(_, s)| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        if self.try_dispatch_encrypted_rich_text(
+            chat_id,
+            trimmed.clone(),
+            silent,
+            scheduled_at_ms,
+            reply_to,
+            cx,
+        ) {
+            return;
+        }
         let run_local_group = scheduled_at_ms.is_none()
             && self.is_group_chat_by_id(chat_id, cx)
             && self.should_run_local_group_orchestration(chat_id, cx);

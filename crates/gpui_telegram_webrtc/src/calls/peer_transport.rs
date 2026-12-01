@@ -11,6 +11,7 @@ use crate::media::opus_codec::{
 use crate::signaling::SignalingFrame;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -199,8 +200,16 @@ pub struct WebRtcPeerTransport {
     loopback_rx_handle: Arc<parking_lot::Mutex<Option<tokio::task::AbortHandle>>>,
     loopback_open_channels: Arc<parking_lot::RwLock<HashSet<String>>>,
 
+    // Live media controls & SDP caches (lock-free atomic hot paths)
+    audio_muted: Arc<AtomicBool>,
+    video_enabled: Arc<AtomicBool>,
+    screen_sharing: Arc<AtomicBool>,
+    speaker_muted: Arc<AtomicBool>,
+    local_sdp_cache: Arc<parking_lot::RwLock<Option<String>>>,
+    remote_sdp_cache: Arc<parking_lot::RwLock<Option<String>>>,
+
     // Live WebRTC instance, local media tracks, and DataChannels
-    peer_connection: Option<Arc<RTCPeerConnection>>,
+    peer_connection: Arc<parking_lot::RwLock<Option<Arc<RTCPeerConnection>>>>,
     live_audio_track: Option<Arc<TrackLocalStaticRTP>>,
     live_video_track: Option<Arc<TrackLocalStaticSample>>,
     data_channels: Arc<parking_lot::RwLock<HashMap<String, Arc<RTCDataChannel>>>>,
@@ -212,6 +221,7 @@ impl WebRtcPeerTransport {
     pub async fn new(config: PeerTransportConfig) -> Result<Self, WebRtcTransportError> {
         let channels = config.audio_channels;
         let mode = config.mode;
+        let initial_video = config.enable_video;
         let mut transport = Self {
             config: config.clone(),
             mode,
@@ -235,7 +245,13 @@ impl WebRtcPeerTransport {
             loopback_dc_rx: Arc::new(Mutex::new(None)),
             loopback_rx_handle: Arc::new(parking_lot::Mutex::new(None)),
             loopback_open_channels: Arc::new(parking_lot::RwLock::new(HashSet::new())),
-            peer_connection: None,
+            audio_muted: Arc::new(AtomicBool::new(false)),
+            video_enabled: Arc::new(AtomicBool::new(initial_video)),
+            screen_sharing: Arc::new(AtomicBool::new(false)),
+            speaker_muted: Arc::new(AtomicBool::new(false)),
+            local_sdp_cache: Arc::new(parking_lot::RwLock::new(None)),
+            remote_sdp_cache: Arc::new(parking_lot::RwLock::new(None)),
+            peer_connection: Arc::new(parking_lot::RwLock::new(None)),
             live_audio_track: None,
             live_video_track: None,
             data_channels: Arc::new(parking_lot::RwLock::new(HashMap::new())),
@@ -416,6 +432,7 @@ impl WebRtcPeerTransport {
         let ai_tap = Arc::clone(&self.ai_media_tap);
         let on_audio = Arc::clone(&self.on_audio);
         let on_video = Arc::clone(&self.on_video);
+        let speaker_muted = Arc::clone(&self.speaker_muted);
         let sample_rate = self.config.audio_sample_rate;
         let channels = self.config.audio_channels;
         pc.on_track(Box::new(move |track, _receiver, _transceiver| {
@@ -423,6 +440,7 @@ impl WebRtcPeerTransport {
             let ai_tap = Arc::clone(&ai_tap);
             let on_audio = Arc::clone(&on_audio);
             let on_video = Arc::clone(&on_video);
+            let speaker_muted = Arc::clone(&speaker_muted);
             Box::pin(async move {
                 let kind = track.kind();
                 tokio::spawn(async move {
@@ -448,8 +466,10 @@ impl WebRtcPeerTransport {
                                 if let Some(tap) = ai_tap.read().clone() {
                                     tap.on_incoming_pcm_frame(&samples, sample_rate, channels);
                                 }
-                                if let Some(cb) = on_audio.read().clone() {
-                                    cb(&samples, sample_rate, channels);
+                                if !speaker_muted.load(Ordering::Relaxed) {
+                                    if let Some(cb) = on_audio.read().clone() {
+                                        cb(&samples, sample_rate, channels);
+                                    }
                                 }
                             }
                         }
@@ -518,7 +538,7 @@ impl WebRtcPeerTransport {
             })
         }));
 
-        self.peer_connection = Some(pc);
+        *self.peer_connection.write() = Some(pc);
         self.set_state(PeerConnectionState::New);
 
         Ok(())
@@ -586,6 +606,7 @@ impl WebRtcPeerTransport {
         dc_rx: mpsc::Receiver<DataChannelPayload>,
     ) -> Self {
         let channels = cfg.audio_channels;
+        let initial_video = cfg.enable_video;
         Self {
             config: cfg,
             mode: TransportMode::MockLoopback,
@@ -607,7 +628,13 @@ impl WebRtcPeerTransport {
             loopback_dc_rx: Arc::new(Mutex::new(Some(dc_rx))),
             loopback_rx_handle: Arc::new(parking_lot::Mutex::new(None)),
             loopback_open_channels: Arc::new(parking_lot::RwLock::new(HashSet::new())),
-            peer_connection: None,
+            audio_muted: Arc::new(AtomicBool::new(false)),
+            video_enabled: Arc::new(AtomicBool::new(initial_video)),
+            screen_sharing: Arc::new(AtomicBool::new(false)),
+            speaker_muted: Arc::new(AtomicBool::new(false)),
+            local_sdp_cache: Arc::new(parking_lot::RwLock::new(None)),
+            remote_sdp_cache: Arc::new(parking_lot::RwLock::new(None)),
+            peer_connection: Arc::new(parking_lot::RwLock::new(None)),
             live_audio_track: None,
             live_video_track: None,
             data_channels: Arc::new(parking_lot::RwLock::new(HashMap::new())),
@@ -677,6 +704,7 @@ impl WebRtcPeerTransport {
         let on_audio = Arc::clone(&this.on_audio);
         let on_video = Arc::clone(&this.on_video);
         let on_dc = Arc::clone(&this.on_data_channel_message);
+        let speaker_muted = Arc::clone(&this.speaker_muted);
         let sample_rate = this.config.audio_sample_rate;
         let channels = this.config.audio_channels;
 
@@ -700,8 +728,10 @@ impl WebRtcPeerTransport {
                             if let Some(tap) = ai_tap.read().clone() {
                                 tap.on_incoming_pcm_frame(&samples, sample_rate, channels);
                             }
-                            if let Some(cb) = on_audio.read().clone() {
-                                cb(&samples, sample_rate, channels);
+                            if !speaker_muted.load(Ordering::Relaxed) {
+                                if let Some(cb) = on_audio.read().clone() {
+                                    cb(&samples, sample_rate, channels);
+                                }
                             }
                         }
                     }
@@ -755,12 +785,14 @@ impl WebRtcPeerTransport {
                     self.config.audio_channels,
                 );
             }
-            if let Some(cb) = self.on_audio.read().clone() {
-                cb(
-                    &samples,
-                    self.config.audio_sample_rate,
-                    self.config.audio_channels,
-                );
+            if !self.speaker_muted.load(Ordering::Relaxed) {
+                if let Some(cb) = self.on_audio.read().clone() {
+                    cb(
+                        &samples,
+                        self.config.audio_sample_rate,
+                        self.config.audio_channels,
+                    );
+                }
             }
             return Ok(samples);
         }
@@ -896,7 +928,7 @@ impl WebRtcPeerTransport {
         }
 
         if self.mode == TransportMode::Live {
-            let pc = self.peer_connection.as_ref().ok_or_else(|| {
+            let pc = self.peer_connection.read().clone().ok_or_else(|| {
                 WebRtcTransportError::InvalidState("PeerConnection is closed".to_string())
             })?;
             let init = match reliability {
@@ -1113,9 +1145,50 @@ impl WebRtcPeerTransport {
         }
     }
 
-    pub async fn create_offer(&mut self) -> Result<String, WebRtcTransportError> {
+    pub fn set_audio_muted(&self, muted: bool) {
+        self.audio_muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn is_audio_muted(&self) -> bool {
+        self.audio_muted.load(Ordering::Relaxed)
+    }
+
+    pub fn set_video_enabled(&self, enabled: bool) {
+        self.video_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_video_enabled(&self) -> bool {
+        self.video_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_screen_sharing(&self, enabled: bool) {
+        self.screen_sharing.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_screen_sharing(&self) -> bool {
+        self.screen_sharing.load(Ordering::Relaxed)
+    }
+
+    pub fn set_speaker_muted(&self, muted: bool) {
+        self.speaker_muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn is_speaker_muted(&self) -> bool {
+        self.speaker_muted.load(Ordering::Relaxed)
+    }
+
+    pub fn local_sdp(&self) -> Option<String> {
+        self.local_sdp_cache.read().clone()
+    }
+
+    pub fn remote_sdp(&self) -> Option<String> {
+        self.remote_sdp_cache.read().clone()
+    }
+
+    pub async fn create_offer_live(&self) -> Result<String, WebRtcTransportError> {
         if self.mode == TransportMode::Live {
-            if let Some(ref pc) = self.peer_connection {
+            let pc_opt = self.peer_connection.read().clone();
+            if let Some(pc) = pc_opt {
                 let offer = pc
                     .create_offer(None)
                     .await
@@ -1123,23 +1196,30 @@ impl WebRtcPeerTransport {
                 pc.set_local_description(offer.clone())
                     .await
                     .map_err(|e| WebRtcTransportError::Internal(e.to_string()))?;
+                *self.local_sdp_cache.write() = Some(offer.sdp.clone());
                 self.set_state(PeerConnectionState::Connecting);
                 return Ok(offer.sdp);
             }
         }
 
-        // MockLoopback offer synthesis
+        // MockLoopback offer synthesis (RFC 4566 0.0.0.0)
         self.set_state(PeerConnectionState::Connecting);
-        let sdp = "v=0\r\no=- 1000 2 IN IP4 127.0.0.1\r\ns=gpui-webrtc-mock\r\nt=0 0\r\n\
+        let sdp = "v=0\r\no=- 1000 2 IN IP4 0.0.0.0\r\ns=gpui-webrtc-mock\r\nt=0 0\r\n\
              m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=rtpmap:111 opus/48000/2\r\n\
              m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\n"
             .to_string();
+        *self.local_sdp_cache.write() = Some(sdp.clone());
         Ok(sdp)
     }
 
-    pub async fn create_answer(&mut self) -> Result<String, WebRtcTransportError> {
+    pub async fn create_offer(&mut self) -> Result<String, WebRtcTransportError> {
+        self.create_offer_live().await
+    }
+
+    pub async fn create_answer_live(&self) -> Result<String, WebRtcTransportError> {
         if self.mode == TransportMode::Live {
-            if let Some(ref pc) = self.peer_connection {
+            let pc_opt = self.peer_connection.read().clone();
+            if let Some(pc) = pc_opt {
                 let answer = pc
                     .create_answer(None)
                     .await
@@ -1147,27 +1227,35 @@ impl WebRtcPeerTransport {
                 pc.set_local_description(answer.clone())
                     .await
                     .map_err(|e| WebRtcTransportError::Internal(e.to_string()))?;
+                *self.local_sdp_cache.write() = Some(answer.sdp.clone());
                 self.set_state(PeerConnectionState::Connecting);
                 return Ok(answer.sdp);
             }
         }
 
-        // MockLoopback answer synthesis
+        // MockLoopback answer synthesis (RFC 4566 0.0.0.0)
         self.set_state(PeerConnectionState::Connected);
-        let sdp = "v=0\r\no=- 1000 2 IN IP4 127.0.0.1\r\ns=gpui-webrtc-mock\r\nt=0 0\r\n\
+        let sdp = "v=0\r\no=- 1000 2 IN IP4 0.0.0.0\r\ns=gpui-webrtc-mock\r\nt=0 0\r\n\
              m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=rtpmap:111 opus/48000/2\r\n\
              m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\n"
             .to_string();
+        *self.local_sdp_cache.write() = Some(sdp.clone());
         Ok(sdp)
     }
 
-    pub async fn set_remote_description(
-        &mut self,
+    pub async fn create_answer(&mut self) -> Result<String, WebRtcTransportError> {
+        self.create_answer_live().await
+    }
+
+    pub async fn set_remote_description_live(
+        &self,
         sdp: &str,
         is_offer: bool,
     ) -> Result<(), WebRtcTransportError> {
+        *self.remote_sdp_cache.write() = Some(sdp.to_string());
         if self.mode == TransportMode::Live {
-            if let Some(ref pc) = self.peer_connection {
+            let pc_opt = self.peer_connection.read().clone();
+            if let Some(pc) = pc_opt {
                 let desc = if is_offer {
                     RTCSessionDescription::offer(sdp.to_string())
                         .map_err(|e| WebRtcTransportError::Internal(e.to_string()))?
@@ -1187,6 +1275,14 @@ impl WebRtcPeerTransport {
         Ok(())
     }
 
+    pub async fn set_remote_description(
+        &mut self,
+        sdp: &str,
+        is_offer: bool,
+    ) -> Result<(), WebRtcTransportError> {
+        self.set_remote_description_live(sdp, is_offer).await
+    }
+
     pub async fn add_ice_candidate(
         &self,
         candidate: &str,
@@ -1197,7 +1293,8 @@ impl WebRtcPeerTransport {
             if candidate.trim().is_empty() {
                 return Ok(());
             }
-            if let Some(ref pc) = self.peer_connection {
+            let pc_opt = self.peer_connection.read().clone();
+            if let Some(pc) = pc_opt {
                 let init = RTCIceCandidateInit {
                     candidate: candidate.to_string(),
                     sdp_mid,
@@ -1214,6 +1311,10 @@ impl WebRtcPeerTransport {
 
     /// Sends raw PCM audio samples (encodes with Opus and delivers to live peer or loopback)
     pub async fn send_audio_pcm(&self, samples: &[i16]) -> Result<(), WebRtcTransportError> {
+        if self.is_audio_muted() {
+            return Ok(());
+        }
+
         // AI Media Tap outgoing monitoring
         if let Some(tap) = self.ai_media_tap.read().clone() {
             tap.on_outgoing_pcm_frame(
@@ -1271,6 +1372,10 @@ impl WebRtcPeerTransport {
         &self,
         frame: &VideoFrameData,
     ) -> Result<(), WebRtcTransportError> {
+        if !self.is_video_enabled() && !self.is_screen_sharing() {
+            return Ok(());
+        }
+
         if self.mode == TransportMode::Live {
             if let Some(ref track) = self.live_video_track {
                 let encoded = encode_live_video_payload(frame);
@@ -1310,12 +1415,14 @@ impl WebRtcPeerTransport {
                 self.config.audio_channels,
             );
         }
-        if let Some(cb) = self.on_audio.read().clone() {
-            cb(
-                &samples,
-                self.config.audio_sample_rate,
-                self.config.audio_channels,
-            );
+        if !self.speaker_muted.load(Ordering::Relaxed) {
+            if let Some(cb) = self.on_audio.read().clone() {
+                cb(
+                    &samples,
+                    self.config.audio_sample_rate,
+                    self.config.audio_channels,
+                );
+            }
         }
         Ok(())
     }
@@ -1339,7 +1446,7 @@ impl WebRtcPeerTransport {
         &self.config
     }
 
-    pub async fn close(&mut self) -> Result<(), WebRtcTransportError> {
+    pub async fn close_live(&self) -> Result<(), WebRtcTransportError> {
         let dcs: Vec<Arc<RTCDataChannel>> = {
             let mut guard = self.data_channels.write();
             guard.drain().map(|(_, dc)| dc).collect()
@@ -1348,7 +1455,8 @@ impl WebRtcPeerTransport {
             let _ = dc.close().await;
         }
         self.loopback_open_channels.write().clear();
-        if let Some(pc) = self.peer_connection.take() {
+        let pc_opt = self.peer_connection.write().take();
+        if let Some(pc) = pc_opt {
             let _ = pc.close().await;
         }
         if let Some(handle) = self.loopback_rx_handle.lock().take() {
@@ -1356,6 +1464,10 @@ impl WebRtcPeerTransport {
         }
         self.set_state(PeerConnectionState::Closed);
         Ok(())
+    }
+
+    pub async fn close(&mut self) -> Result<(), WebRtcTransportError> {
+        self.close_live().await
     }
 }
 

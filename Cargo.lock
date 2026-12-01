@@ -1120,7 +1120,7 @@ dependencies = [
 
 [[package]]
 name = "bsky_appview"
-version = "2.1.19"
+version = "2.1.20"
 dependencies = [
  "async-trait",
  "atproto_core",
@@ -1153,7 +1153,7 @@ dependencies = [
 
 [[package]]
 name = "bsky_feedgen"
-version = "2.1.19"
+version = "2.1.20"
 dependencies = [
  "atproto_core",
  "atproto_pds",
@@ -1180,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "bsky_ozone"
-version = "2.1.19"
+version = "2.1.20"
 dependencies = [
  "atproto_core",
  "atproto_pds",

@@ -231,23 +231,28 @@ pub fn register_live_connection_in_mcp_registry_with_db(
     let metadata = conn.dto.metadata.clone();
 
     // Merge canonical native connector tools (e.g. all 16 GitHub tools) with persisted
-    // discovered_tools so previously connected accounts automatically gain newly added tools.
-    let mut effective_tools = conn.dto.discovered_tools.clone();
-    if is_native {
-        let mut seen: std::collections::HashSet<String> = effective_tools
-            .iter()
-            .map(|t| t.name.clone())
+    // discovered_tools so previously connected accounts automatically gain newly added tools
+    // AND upgraded parameter schemas (such as pagination & compact flags) without reconnecting.
+    let effective_tools = if is_native {
+        let mut merged: Vec<MarketplaceToolSchemaDto> = native_connector_tools(&connector_id)
+            .into_iter()
+            .map(|canonical| MarketplaceToolSchemaDto {
+                name: canonical.name,
+                description: canonical.description,
+                input_schema: canonical.input_schema,
+            })
             .collect();
-        for canonical in native_connector_tools(&connector_id) {
-            if seen.insert(canonical.name.clone()) {
-                effective_tools.push(MarketplaceToolSchemaDto {
-                    name: canonical.name,
-                    description: canonical.description,
-                    input_schema: canonical.input_schema,
-                });
+        let mut seen: std::collections::HashSet<String> =
+            merged.iter().map(|t| t.name.clone()).collect();
+        for persisted in &conn.dto.discovered_tools {
+            if seen.insert(persisted.name.clone()) {
+                merged.push(persisted.clone());
             }
         }
-    }
+        merged
+    } else {
+        conn.dto.discovered_tools.clone()
+    };
 
     let mut registered_tool_names: Vec<String> = Vec::with_capacity(effective_tools.len());
     for tool in &effective_tools {

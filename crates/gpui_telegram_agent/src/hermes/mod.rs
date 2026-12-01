@@ -16,6 +16,7 @@ pub mod providers;
 pub mod security;
 pub mod skills;
 pub mod state_db;
+pub mod tool_output;
 pub mod tools_agentic;
 pub mod tools_file;
 pub mod tools_terminal;
@@ -6814,12 +6815,18 @@ impl HermesEngine {
                     if let Some(stub) = guardrail_eval.stubbed_output {
                         output_for_model = stub;
                     }
-                    // Apply Codex-style head+tail middle truncation for oversized tool outputs so
-                    // huge DOM dumps or logs preserve both opening context and tail error lines.
-                    output_for_model = continuation::truncate_tool_output_middle(
+                    // Apply OpenBot-aligned lossless spill-to-disk + smart JSON compaction +
+                    // direction-aware line-aligned truncation so bloated REST/MCP/terminal outputs
+                    // never permanently lose data and compact cleanly whenever possible.
+                    let processed = tool_output::process_tool_output_for_model(
+                        Some(&self.inner.config.workspace_root),
+                        session_id,
+                        tool_calls_count,
+                        &tc.name,
                         &output_for_model,
                         continuation::MAX_TOOL_OUTPUT_CHARS,
                     );
+                    output_for_model = processed.text_for_model;
                     for warn in guardrail_eval.warning_messages {
                         if !output_for_model.is_empty() {
                             output_for_model.push('\n');
@@ -6887,11 +6894,16 @@ impl HermesEngine {
                         }
                     }
 
+                    let event_output = if result.output.len() > 64_000 {
+                        output_for_model.clone()
+                    } else {
+                        result.output.clone()
+                    };
                     let res_ev = HermesEvent::ToolResult {
                         tool_call_id: tc.id.clone(),
                         tool_name: tc.name.clone(),
                         success: result.success,
-                        output: result.output.clone(),
+                        output: event_output,
                         duration_ms: result.duration_ms,
                         inline_buttons: result.inline_buttons.clone(),
                         ui_actions: result.ui_actions.clone(),

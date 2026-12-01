@@ -462,15 +462,18 @@ pub fn sync_openbot_marketplace_into_mcp_registry(
             .unwrap_or_else(|| format!("desktop:{}", conn.app_id));
         covered_server_ids.insert(server_id.clone());
 
-        let mut tools = conn.discovered_tools.clone();
-        if is_native {
-            let mut seen: HashSet<String> = tools.iter().map(|t| t.name.clone()).collect();
-            for canonical in native_connector_tools(&connector_id) {
-                if seen.insert(canonical.name.clone()) {
-                    tools.push(canonical);
+        let tools = if is_native {
+            let mut merged_tools = native_connector_tools(&connector_id);
+            let mut seen: HashSet<String> = merged_tools.iter().map(|t| t.name.clone()).collect();
+            for persisted in &conn.discovered_tools {
+                if seen.insert(persisted.name.clone()) {
+                    merged_tools.push(persisted.clone());
                 }
             }
-        }
+            merged_tools
+        } else {
+            conn.discovered_tools.clone()
+        };
 
         let is_local_cli_vault = matches!(
             connector_id.as_str(),

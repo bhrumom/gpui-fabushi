@@ -903,6 +903,7 @@ fn load_gitignore_patterns(workspace_root: &Path) -> Vec<String> {
 fn is_ignored_path(name: &str, rel: &str, ignore_patterns: &[String]) -> bool {
     const DEFAULT_IGNORES: &[&str] = &[
         ".git",
+        ".fabushi",
         "target",
         "node_modules",
         ".DS_Store",

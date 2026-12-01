@@ -1,5 +1,62 @@
 [
   {
+    "version": "2.1.20",
+    "date": "2026-12-01",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.20",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "深度吸收 OpenBot 的上下文预算与无损落盘设计，重构工具输出处理管线（`hermes::tool_output`）：单次工具输出上限提升至 40,000 字符（对齐 OpenBot `MCP_RESULT_TEXT_LIMIT`）；任何超限输出均先以 `0600` 权限无损落盘至工作区 `.fabushi/tool-outputs/`（JSON 自动美化以便按行读取与检索，并按数量/时间自动清理），再执行两阶段智能 JSON 压缩（自动剔除 `null`、REST/GitHub 冗余 `*_url` 超媒体模板、`node_id`、超长 Base64 载荷及数组重复嵌套对象），让原本 495KB 的 38 仓库原始元数据在模型上下文中实现零截断完整交付。",
+            "对压缩后仍超预算的超大规模输出，升级为方向感知按行对齐截断（API/MCP/网页采用头权重 62%/30%，终端/执行日志采用尾权重 30%/62%），并在提示中附带精确的 JSON 结构与条目总数统计、无损落盘路径及可直接调用的 `read_file` / `search_files` / `jq` / 分页恢复指引，彻底杜绝助手“看不到中间内容只能猜测数量”的问题。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "全面升级原生连接器字段投影与分页能力（对齐 OpenBot 严格 Schema 投影设计）：`github_list_repos` 默认每页 100 条、支持自动翻页拉取最多 500 个仓库、`page` 分页与 `compact: true` 极简模式，并输出 `{ total, returned, page, per_page, has_more, repositories }`；同步为 `github_list_issues`、`github_create_issue`、`github_add_comment`、`github_search_code`、`github_list_commits`、`github_get_commit`、`github_list_pull_requests` 以及 Slack / Discord 列表与消息工具实施高信号字段投影与超长正文/补丁上限控制。",
+            "统一将 MCP 调用（`extract_mcp_display_text` 自动解包 `content[].text` 避免二次转义）、`mcp_list_tools`、`manage_connections` 与平台 IM 工具返回值改为紧凑单行 JSON 序列化，消除 `to_string_pretty` 带来的 2–3 倍字符膨胀；同时将 `terminal` 默认原始捕获上限提升至 1 MiB、`web_extract` 默认捕获上限提升至 512K 字符，交由统一无损落盘管线处理。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复旧版已连接账号在桌面端与服务端同步原生连接器工具时，历史缓存的旧 Schema 覆盖新版 `page`/`compact` 参数定义的问题：升级后无需重新连接 GitHub 等市场应用即可立即获得最新分页与紧凑模式参数。",
+            "修复动作类对话（`classify_adaptive_turn` `action` 档位）缺少 `File` 工具集导致助手无法读取落盘文件的问题；将 `.fabushi` 加入工作区默认扫描忽略列表（全局搜索不污染代码库，显式按路径读取/检索落盘文件在严格 TIR 沙箱下完全可用）；修复桥接 MCP 工具 `read_only` 标记被硬编码为 `true` 的缺陷。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Rebuilt the tool-output pipeline (`hermes::tool_output`) inspired by OpenBot's context-budget and disk-spill architecture: raised the inline tool budget to 40,000 chars (matching OpenBot `MCP_RESULT_TEXT_LIMIT`), losslessly spilling any oversized output (`0600` perms, pretty-printed JSON when applicable, automatic age/count pruning) into workspace `.fabushi/tool-outputs/` before running two-pass smart JSON compaction (stripping `null`s, redundant REST/GitHub `*_url` hypermedia templates, `node_id`, large Base64 blobs, and repeated nested array sub-objects) so even ~495 KB raw 38-repo GitHub payloads deliver 100% of items with zero truncation.",
+            "Upgraded fallback truncation for truly massive payloads to direction-aware, line-aligned head+tail slicing (62%/30% head-weighted for API/MCP/web vs. 30%/62% tail-weighted for terminal/execution logs), embedding exact JSON structural item counts, the workspace spill file path, and actionable `read_file` / `search_files` / `jq` / pagination recovery commands so assistants never guess omitted counts."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Upgraded native connectors with OpenBot-style strict field projection and pagination: `github_list_repos` now defaults to `per_page=100`, paginates up to 500 repos, supports `page` and `compact: true` (`{ full_name, private }`), and returns `{ total, returned, page, per_page, has_more, repositories }`; projected `github_list_issues`, `github_create_issue`, `github_add_comment`, `github_search_code`, `github_list_commits`, `github_get_commit`, `github_list_pull_requests`, Slack, and Discord responses to compact high-signal fields with bounded body/patch previews.",
+            "Switched MCP tool outputs (`extract_mcp_display_text` unwrapping `content[].text` without double-escaping), `mcp_list_tools`, `manage_connections`, and Platform IM tool outputs to compact single-line JSON serialization (eliminating 2x–3x pretty-print bloat), and raised raw capture ceilings in `terminal` (1 MiB) and `web_extract` (512K chars) so full outputs flow into the lossless spill-to-disk pipeline."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed native connector schema precedence on both desktop and server so canonical tool definitions (including new `page` and `compact` parameters) take priority over stale persisted `discovered_tools` without requiring users to reconnect GitHub or other Marketplace apps.",
+            "Added `ToolsetId::File` to adaptive `action` turns so assistants can always inspect spilled tool outputs; added `.fabushi` to default workspace search ignores while preserving strict-TIR direct `read_file`/`search_files` access on spilled paths; fixed bridged MCP tool specs hardcoding `read_only = true`."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.19",
     "date": "2026-12-01",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.19",

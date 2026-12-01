@@ -1277,10 +1277,13 @@ async fn tool_terminal(args: Value, ctx: &HermesToolContext) -> HermesToolResult
         .get("timeout_ms")
         .and_then(|v| v.as_u64())
         .unwrap_or(30_000);
+    // Default to 1 MiB raw capture (matching OpenBot `DEFAULT_MAX_BUFFER_BYTES`) so full output
+    // reaches the lossless spill-to-disk pipeline instead of being destructively dropped at 64 KB.
     let max_output_bytes = args
         .get("max_output_bytes")
         .and_then(|v| v.as_u64())
-        .unwrap_or(65_536) as usize;
+        .unwrap_or(1_048_576)
+        .clamp(4_096, 4 * 1_048_576) as usize;
 
     let backend = ConfiguredTerminalBackend::new(backend_cfg);
     match backend.execute(cmd, &cwd, timeout_ms, max_output_bytes, true).await {

@@ -394,10 +394,13 @@ async fn tool_web_extract(args: Value, ctx: &HermesToolContext) -> HermesToolRes
         return HermesToolResult::err("web_extract", "Blocked cloud metadata endpoint URL");
     }
 
-    let max_chars = args
+    // Let full extracted pages (up to 512K chars) flow into the lossless spill-to-disk pipeline
+    // unless the caller explicitly requests a tighter max_chars cap.
+    let explicit_max_chars = args
         .get("max_chars")
         .and_then(|v| v.as_u64())
-        .unwrap_or(20_000) as usize;
+        .map(|v| (v as usize).clamp(512, 512_000));
+    let max_chars = explicit_max_chars.unwrap_or(512_000);
     let include_links = args
         .get("include_links")
         .and_then(|v| v.as_bool())
@@ -418,9 +421,12 @@ async fn tool_web_extract(args: Value, ctx: &HermesToolContext) -> HermesToolRes
 
     let extracted = html_to_markdown(&body, include_links);
     let mut md = extracted.markdown;
-    if md.chars().count() > max_chars {
+    let total_md_chars = md.chars().count();
+    if total_md_chars > max_chars {
         md = md.chars().take(max_chars).collect::<String>();
-        md.push_str("\n...[truncated]...");
+        md.push_str(&format!(
+            "\n[... web_extract cut at {max_chars} of {total_md_chars} characters; omit max_chars or pass a larger max_chars to capture more ...]"
+        ));
     }
 
     let scan = scan_content_for_injection(&md);

@@ -17,8 +17,9 @@ pub const MAX_COMMENTARY_ONLY_CONTINUATIONS: usize = 4;
 pub const MAX_CONTENT_FILTER_RETRIES: usize = 1;
 
 /// Maximum character length of a single tool output sent into LLM context before
-/// applying Codex-style head+tail middle truncation.
-pub const MAX_TOOL_OUTPUT_CHARS: usize = 36_000;
+/// applying lossless spill-to-disk compaction and line-aligned head+tail truncation
+/// (matches OpenBot `MCP_RESULT_TEXT_LIMIT = 40_000`).
+pub const MAX_TOOL_OUTPUT_CHARS: usize = super::tool_output::DEFAULT_INLINE_TOOL_OUTPUT_CHARS;
 
 /// Maximum character length considered for short next-step announcement heuristics.
 const NEXT_STEP_ANSWER_MAX_CHARS: usize = 520;
@@ -282,45 +283,19 @@ pub fn is_parallel_safe_tool(tool_name: &str, active_specs: &[HermesToolSpec]) -
         || lower.ends_with("_search")
 }
 
-/// Codex-style head+tail middle truncation for oversized tool outputs.
-/// Keeps both opening context (~55%) and tail errors/exit summaries (~40%),
+/// Codex-style line-boundary-aligned head+tail middle truncation for oversized tool outputs.
+/// Keeps both opening context (~62%) and tail errors/exit summaries (~30%),
 /// annotating exact omitted character and line counts in the middle.
 pub fn truncate_tool_output_middle(text: &str, max_chars: usize) -> String {
-    if max_chars < 512 {
-        return text.to_string();
-    }
-    let total_chars = text.chars().count();
-    if total_chars <= max_chars {
-        return text.to_string();
-    }
-    let total_lines = text.lines().count();
-    let head_budget = (max_chars * 55) / 100;
-    let tail_budget = (max_chars * 40) / 100;
-
-    let head_end_byte = text
-        .char_indices()
-        .nth(head_budget)
-        .map(|(idx, _)| idx)
-        .unwrap_or(text.len());
-    let tail_start_char = total_chars.saturating_sub(tail_budget);
-    let tail_start_byte = text
-        .char_indices()
-        .nth(tail_start_char)
-        .map(|(idx, _)| idx)
-        .unwrap_or(text.len());
-
-    if head_end_byte >= tail_start_byte {
-        return text.to_string();
-    }
-
-    let head = &text[..head_end_byte];
-    let omitted = &text[head_end_byte..tail_start_byte];
-    let tail = &text[tail_start_byte..];
-    let omitted_chars = omitted.chars().count();
-    let omitted_lines = omitted.lines().count();
-
-    format!(
-        "{head}\n\n[... middle truncated: {omitted_chars} chars (~{omitted_lines} lines) omitted out of {total_chars} chars ({total_lines} lines). Use targeted read/search/offset if you need the omitted middle section. ...]\n\n{tail}"
+    super::tool_output::truncate_line_aligned(
+        text,
+        max_chars,
+        super::tool_output::OutputDirection::HeadWeighted,
+        |omitted_chars, omitted_lines, total_chars, total_lines| {
+            format!(
+                "[... middle truncated: {omitted_chars} chars (~{omitted_lines} lines) omitted out of {total_chars} chars ({total_lines} lines). Use targeted read/search/offset if you need the omitted middle section. ...]"
+            )
+        },
     )
 }
 

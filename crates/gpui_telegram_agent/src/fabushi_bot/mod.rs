@@ -1088,6 +1088,7 @@ impl FabushiBotHost {
         if is_miniapp_or_action {
             let mut sets = vec![
                 ToolsetId::Core,
+                ToolsetId::File,
                 ToolsetId::PlatformIm,
                 ToolsetId::Memory,
                 ToolsetId::Skills,

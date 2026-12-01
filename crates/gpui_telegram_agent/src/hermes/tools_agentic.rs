@@ -2064,7 +2064,7 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
 
                 HermesToolResult::ok(
                     "manage_connections",
-                    serde_json::to_string_pretty(&list).unwrap_or_default(),
+                    serde_json::to_string(&list).unwrap_or_default(),
                     Some(json!({ "count": list.len(), "connections": list })),
                 )
             }
@@ -2167,14 +2167,14 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
                 }) {
                     HermesToolResult::ok(
                         "manage_connections",
-                        serde_json::to_string_pretty(integ).unwrap_or_default(),
+                        serde_json::to_string(integ).unwrap_or_default(),
                         Some(serde_json::to_value(integ).unwrap_or_default()),
                     )
                 } else {
                     match store.connections.get(name) {
                         Some(entry) => HermesToolResult::ok(
                             "manage_connections",
-                            serde_json::to_string_pretty(entry).unwrap_or_default(),
+                            serde_json::to_string(entry).unwrap_or_default(),
                             Some(serde_json::to_value(entry).unwrap_or_default()),
                         ),
                         None => HermesToolResult::err(
@@ -2197,7 +2197,7 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
                 }
                 return HermesToolResult::ok(
                     "manage_connections",
-                    serde_json::to_string_pretty(&val).unwrap_or_default(),
+                    serde_json::to_string(&val).unwrap_or_default(),
                     Some(val),
                 );
             }
@@ -2257,7 +2257,7 @@ fn tool_mcp_list_tools(ctx: &HermesToolContext) -> HermesToolResult {
     });
     HermesToolResult::ok(
         "mcp_list_tools",
-        serde_json::to_string_pretty(&payload).unwrap_or_default(),
+        serde_json::to_string(&payload).unwrap_or_default(),
         Some(payload),
     )
 }
@@ -2430,7 +2430,7 @@ async fn tool_mcp_call(args: Value, ctx: &HermesToolContext) -> HermesToolResult
     match exec_res {
         Ok(val) => HermesToolResult::ok(
             "mcp_call",
-            serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()),
+            super::tool_output::extract_mcp_display_text(&val),
             Some(val),
         ),
         Err(e) => HermesToolResult::err("mcp_call", e),

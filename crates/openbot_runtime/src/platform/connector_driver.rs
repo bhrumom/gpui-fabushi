@@ -243,12 +243,14 @@ pub fn native_connector_tools(connector_id: &str) -> Vec<McpDiscoveredTool> {
             },
             McpDiscoveredTool {
                 name: "github_list_repos".into(),
-                description: "List GitHub repositories accessible to the connected account (merges GitHub App authorized installation repositories and /user/repos).".into(),
+                description: "List GitHub repositories accessible to the connected account (merges GitHub App authorized installation repositories and /user/repos) with compact projected fields and pagination.".into(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
-                        "per_page": { "type": "integer", "description": "Maximum repositories to return (1-100, default 50)" },
-                        "query": { "type": "string", "description": "Optional case-insensitive substring filter on owner/repo" }
+                        "per_page": { "type": "integer", "description": "Maximum repositories per page (1-100, default 100)" },
+                        "page": { "type": "integer", "description": "1-based page index (default 1)" },
+                        "query": { "type": "string", "description": "Optional case-insensitive substring filter on owner/repo or description" },
+                        "compact": { "type": "boolean", "description": "When true, return only {full_name, private} per repo for ultra-compact counting/listing" }
                     }
                 }),
             },
@@ -334,7 +336,8 @@ pub fn native_connector_tools(connector_id: &str) -> Vec<McpDiscoveredTool> {
                         "repo": { "type": "string" },
                         "sha": { "type": "string", "description": "Optional branch name or commit SHA" },
                         "path": { "type": "string", "description": "Optional file path filter" },
-                        "per_page": { "type": "integer" }
+                        "per_page": { "type": "integer" },
+                        "page": { "type": "integer" }
                     }
                 }),
             },
@@ -361,7 +364,8 @@ pub fn native_connector_tools(connector_id: &str) -> Vec<McpDiscoveredTool> {
                         "owner": { "type": "string" },
                         "repo": { "type": "string" },
                         "state": { "type": "string", "description": "open, closed, or all (default open)" },
-                        "per_page": { "type": "integer" }
+                        "per_page": { "type": "integer" },
+                        "page": { "type": "integer" }
                     }
                 }),
             },
@@ -397,15 +401,16 @@ pub fn native_connector_tools(connector_id: &str) -> Vec<McpDiscoveredTool> {
             },
             McpDiscoveredTool {
                 name: "github_list_issues".into(),
-                description: "List issues or pull requests for owner/repo.".into(),
+                description: "List issues or pull requests for owner/repo with compact projected fields and pagination.".into(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["owner", "repo"],
                     "properties": {
                         "owner": { "type": "string" },
                         "repo": { "type": "string" },
-                        "state": { "type": "string" },
-                        "per_page": { "type": "integer" }
+                        "state": { "type": "string", "description": "open, closed, or all (default open)" },
+                        "per_page": { "type": "integer", "description": "Maximum issues per page (1-100, default 30)" },
+                        "page": { "type": "integer", "description": "1-based page index (default 1)" }
                     }
                 }),
             },
@@ -439,13 +444,14 @@ pub fn native_connector_tools(connector_id: &str) -> Vec<McpDiscoveredTool> {
             },
             McpDiscoveredTool {
                 name: "github_search_code".into(),
-                description: "Search source code across GitHub repositories (e.g. 'repo:owner/name query').".into(),
+                description: "Search source code across GitHub repositories (e.g. 'repo:owner/name query') with compact projected matches.".into(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["q"],
                     "properties": {
                         "q": { "type": "string" },
-                        "per_page": { "type": "integer" }
+                        "per_page": { "type": "integer", "description": "Maximum hits per page (1-50, default 20)" },
+                        "page": { "type": "integer", "description": "1-based page index (default 1)" }
                     }
                 }),
             },
@@ -1077,7 +1083,52 @@ pub async fn execute_native_connector_tool(
                 .send()
                 .await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            parse_native_api_json("Slack", resp, true).await
+            let val = parse_native_api_json("Slack", resp, true).await?;
+            let channels: Vec<JsonValue> = val
+                .get("channels")
+                .and_then(JsonValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|ch| {
+                            let mut obj = serde_json::Map::new();
+                            if let Some(id) = ch.get("id").and_then(JsonValue::as_str) {
+                                obj.insert("id".into(), JsonValue::String(id.to_string()));
+                            }
+                            if let Some(name) = ch.get("name").and_then(JsonValue::as_str) {
+                                obj.insert("name".into(), JsonValue::String(name.to_string()));
+                            }
+                            if let Some(priv_f) = ch.get("is_private").and_then(JsonValue::as_bool) {
+                                obj.insert("is_private".into(), JsonValue::Bool(priv_f));
+                            }
+                            if let Some(mem) = ch.get("is_member").and_then(JsonValue::as_bool) {
+                                obj.insert("is_member".into(), JsonValue::Bool(mem));
+                            }
+                            if let Some(n) = ch.get("num_members").and_then(JsonValue::as_u64) {
+                                obj.insert("num_members".into(), json!(n));
+                            }
+                            if let Some(topic) = ch
+                                .pointer("/topic/value")
+                                .and_then(JsonValue::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                obj.insert("topic".into(), JsonValue::String(cap_preview_chars(topic, 160)));
+                            }
+                            JsonValue::Object(obj)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let next_cursor = val
+                .pointer("/response_metadata/next_cursor")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty());
+            Ok(json!({
+                "ok": true,
+                "count": channels.len(),
+                "next_cursor": next_cursor,
+                "channels": channels,
+            }))
         }
         ("slack", "slack_read_history") => {
             let base = api_base(metadata, "https://slack.com/api");
@@ -1089,7 +1140,41 @@ pub async fn execute_native_connector_tool(
                 .send()
                 .await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            parse_native_api_json("Slack", resp, true).await
+            let val = parse_native_api_json("Slack", resp, true).await?;
+            let messages: Vec<JsonValue> = val
+                .get("messages")
+                .and_then(JsonValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|m| {
+                            let mut obj = serde_json::Map::new();
+                            if let Some(ts) = m.get("ts").and_then(JsonValue::as_str) {
+                                obj.insert("ts".into(), JsonValue::String(ts.to_string()));
+                            }
+                            if let Some(user) = m.get("user").or_else(|| m.get("bot_id")).and_then(JsonValue::as_str) {
+                                obj.insert("user".into(), JsonValue::String(user.to_string()));
+                            }
+                            if let Some(text) = m.get("text").and_then(JsonValue::as_str) {
+                                obj.insert("text".into(), JsonValue::String(cap_preview_chars(text, 2_000)));
+                            }
+                            if let Some(tts) = m.get("thread_ts").and_then(JsonValue::as_str) {
+                                obj.insert("thread_ts".into(), JsonValue::String(tts.to_string()));
+                            }
+                            if let Some(rc) = m.get("reply_count").and_then(JsonValue::as_u64) {
+                                obj.insert("reply_count".into(), json!(rc));
+                            }
+                            JsonValue::Object(obj)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!({
+                "ok": true,
+                "channel": channel,
+                "count": messages.len(),
+                "has_more": val.get("has_more").and_then(JsonValue::as_bool).unwrap_or(false),
+                "messages": messages,
+            }))
         }
         ("slack", "slack_post_message") => {
             let base = api_base(metadata, "https://slack.com/api");
@@ -1117,14 +1202,64 @@ pub async fn execute_native_connector_tool(
                 .send()
                 .await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            parse_native_api_json("Slack", resp, true).await
+            let val = parse_native_api_json("Slack", resp, true).await?;
+            let members: Vec<JsonValue> = val
+                .get("members")
+                .and_then(JsonValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|u| {
+                            let mut obj = serde_json::Map::new();
+                            if let Some(id) = u.get("id").and_then(JsonValue::as_str) {
+                                obj.insert("id".into(), JsonValue::String(id.to_string()));
+                            }
+                            if let Some(name) = u.get("name").and_then(JsonValue::as_str) {
+                                obj.insert("name".into(), JsonValue::String(name.to_string()));
+                            }
+                            if let Some(real) = u.get("real_name").and_then(JsonValue::as_str).filter(|s| !s.is_empty()) {
+                                obj.insert("real_name".into(), JsonValue::String(real.to_string()));
+                            }
+                            if let Some(disp) = u.pointer("/profile/display_name").and_then(JsonValue::as_str).filter(|s| !s.is_empty()) {
+                                obj.insert("display_name".into(), JsonValue::String(disp.to_string()));
+                            }
+                            if u.get("is_bot").and_then(JsonValue::as_bool) == Some(true) {
+                                obj.insert("is_bot".into(), JsonValue::Bool(true));
+                            }
+                            if u.get("deleted").and_then(JsonValue::as_bool) == Some(true) {
+                                obj.insert("deleted".into(), JsonValue::Bool(true));
+                            }
+                            JsonValue::Object(obj)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!({
+                "ok": true,
+                "count": members.len(),
+                "members": members,
+            }))
         }
         ("discord", "discord_list_guilds") => {
             let base = api_base(metadata, "https://discord.com/api/v10");
             let auth = format_discord_auth_header(credential, metadata);
             let resp = http.get(format!("{base}/users/@me/guilds")).header("Authorization", auth).send().await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            parse_native_api_json("Discord", resp, false).await
+            let val = parse_native_api_json("Discord", resp, false).await?;
+            let guilds: Vec<JsonValue> = val
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|g| {
+                            json!({
+                                "id": g.get("id").and_then(JsonValue::as_str),
+                                "name": g.get("name").and_then(JsonValue::as_str),
+                                "owner": g.get("owner").and_then(JsonValue::as_bool),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!({ "count": guilds.len(), "guilds": guilds }))
         }
         ("discord", "discord_list_channels") => {
             let base = api_base(metadata, "https://discord.com/api/v10");
@@ -1132,7 +1267,34 @@ pub async fn execute_native_connector_tool(
             let auth = format_discord_auth_header(credential, metadata);
             let resp = http.get(format!("{base}/guilds/{gid}/channels")).header("Authorization", auth).send().await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            parse_native_api_json("Discord", resp, false).await
+            let val = parse_native_api_json("Discord", resp, false).await?;
+            let channels: Vec<JsonValue> = val
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|c| {
+                            let mut obj = serde_json::Map::new();
+                            if let Some(id) = c.get("id").and_then(JsonValue::as_str) {
+                                obj.insert("id".into(), JsonValue::String(id.to_string()));
+                            }
+                            if let Some(name) = c.get("name").and_then(JsonValue::as_str) {
+                                obj.insert("name".into(), JsonValue::String(name.to_string()));
+                            }
+                            if let Some(ty) = c.get("type").and_then(JsonValue::as_u64) {
+                                obj.insert("type".into(), json!(ty));
+                            }
+                            if let Some(pid) = c.get("parent_id").and_then(JsonValue::as_str) {
+                                obj.insert("parent_id".into(), JsonValue::String(pid.to_string()));
+                            }
+                            if let Some(topic) = c.get("topic").and_then(JsonValue::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                                obj.insert("topic".into(), JsonValue::String(cap_preview_chars(topic, 160)));
+                            }
+                            JsonValue::Object(obj)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!({ "guild_id": gid, "count": channels.len(), "channels": channels }))
         }
         ("discord", "discord_read_messages") => {
             let base = api_base(metadata, "https://discord.com/api/v10");
@@ -1141,7 +1303,34 @@ pub async fn execute_native_connector_tool(
             let auth = format_discord_auth_header(credential, metadata);
             let resp = http.get(format!("{base}/channels/{ch}/messages?limit={limit}")).header("Authorization", auth).send().await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            parse_native_api_json("Discord", resp, false).await
+            let val = parse_native_api_json("Discord", resp, false).await?;
+            let messages: Vec<JsonValue> = val
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|m| {
+                            let mut obj = serde_json::Map::new();
+                            if let Some(id) = m.get("id").and_then(JsonValue::as_str) {
+                                obj.insert("id".into(), JsonValue::String(id.to_string()));
+                            }
+                            if let Some(author) = m.pointer("/author/username").and_then(JsonValue::as_str) {
+                                obj.insert("author".into(), JsonValue::String(author.to_string()));
+                            }
+                            if let Some(ts) = m.get("timestamp").and_then(JsonValue::as_str) {
+                                obj.insert("timestamp".into(), JsonValue::String(ts.to_string()));
+                            }
+                            if let Some(content) = m.get("content").and_then(JsonValue::as_str) {
+                                obj.insert("content".into(), JsonValue::String(cap_preview_chars(content, 2_000)));
+                            }
+                            if let Some(att_len) = m.get("attachments").and_then(JsonValue::as_array).map(Vec::len).filter(|&n| n > 0) {
+                                obj.insert("attachments_count".into(), json!(att_len));
+                            }
+                            JsonValue::Object(obj)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!({ "channel_id": ch, "count": messages.len(), "messages": messages }))
         }
         ("discord", "discord_send_message") => {
             let base = api_base(metadata, "https://discord.com/api/v10");
@@ -1529,6 +1718,16 @@ fn require_gh_owner_repo<'a>(args: &'a JsonValue) -> RuntimeResult<(&'a str, &'a
     Ok((owner, repo, full))
 }
 
+fn cap_preview_chars(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 async fn execute_github_connector_tool(
     http: &reqwest::Client,
     credential: &str,
@@ -1565,8 +1764,17 @@ async fn execute_github_connector_tool(
             let per_page = args
                 .get("per_page")
                 .and_then(JsonValue::as_u64)
-                .unwrap_or(50)
+                .unwrap_or(100)
                 .clamp(1, 100) as usize;
+            let page = args
+                .get("page")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(1)
+                .max(1) as usize;
+            let compact = args
+                .get("compact")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
             let query_filter = args
                 .get("query")
                 .and_then(JsonValue::as_str)
@@ -1574,36 +1782,57 @@ async fn execute_github_connector_tool(
                 .filter(|s| !s.is_empty());
 
             // 1. Collect GitHub App installation repos (works reliably for `ghu_` App tokens)
-            //    and also query `/user/repos` for rich metadata (description, default_branch, url).
+            //    and paginate `/user/repos` (up to 500 repos, matching OpenBot MAX_LISTED_REPOSITORIES)
+            //    for projected metadata without raw REST API bloat.
             let inst_res = fetch_github_repositories_from_base(http, &base, tok).await;
             let inst_repos = inst_res.as_ref().cloned().unwrap_or_default();
 
             let mut meta_by_name: BTreeMap<String, JsonValue> = BTreeMap::new();
-            let user_repos_res = github_api_request(
-                http.get(format!("{base}/user/repos?per_page=100&sort=updated")),
-                tok,
-            )
-            .send()
-            .await;
-
             let mut user_repos_err: Option<OpenBotRuntimeError> = None;
-            match user_repos_res {
-                Ok(resp) if resp.status().is_success() => {
-                    if let Ok(JsonValue::Array(arr)) = resp.json::<JsonValue>().await {
-                        for item in arr {
-                            if let Some(full) = item.get("full_name").and_then(JsonValue::as_str) {
-                                meta_by_name.insert(full.to_ascii_lowercase(), item);
+            const MAX_USER_REPO_PAGES: usize = 5;
+            for rp_page in 1..=MAX_USER_REPO_PAGES {
+                let user_repos_res = github_api_request(
+                    http.get(format!(
+                        "{base}/user/repos?per_page=100&sort=updated&page={rp_page}"
+                    )),
+                    tok,
+                )
+                .send()
+                .await;
+
+                match user_repos_res {
+                    Ok(resp) if resp.status().is_success() => {
+                        let has_next = response_has_next_link(resp.headers());
+                        if let Ok(JsonValue::Array(arr)) = resp.json::<JsonValue>().await {
+                            let page_len = arr.len();
+                            for item in arr {
+                                if let Some(full) = item.get("full_name").and_then(JsonValue::as_str)
+                                {
+                                    meta_by_name.insert(full.to_ascii_lowercase(), item);
+                                }
                             }
+                            if page_len < 100 || has_next == Some(false) {
+                                break;
+                            }
+                        } else {
+                            break;
                         }
                     }
-                }
-                Ok(resp) => {
-                    if let Err(err) = parse_github_response(resp, None).await {
-                        user_repos_err = Some(err);
+                    Ok(resp) => {
+                        if rp_page == 1 {
+                            if let Err(err) = parse_github_response(resp, None).await {
+                                user_repos_err = Some(err);
+                            }
+                        }
+                        break;
                     }
-                }
-                Err(e) => {
-                    user_repos_err = Some(OpenBotRuntimeError::Http(redact_secrets(&e.to_string())));
+                    Err(e) => {
+                        if rp_page == 1 {
+                            user_repos_err =
+                                Some(OpenBotRuntimeError::Http(redact_secrets(&e.to_string())));
+                        }
+                        break;
+                    }
                 }
             }
 
@@ -1622,6 +1851,63 @@ async fn execute_github_connector_tool(
                 }
             }
 
+            let project_repo = |full_name: &str, private: bool, rich: Option<&JsonValue>| -> JsonValue {
+                if compact {
+                    return json!({
+                        "full_name": full_name,
+                        "private": private,
+                    });
+                }
+                let mut obj = serde_json::Map::new();
+                obj.insert("full_name".into(), JsonValue::String(full_name.to_string()));
+                obj.insert("private".into(), JsonValue::Bool(private));
+                if let Some(branch) = rich
+                    .and_then(|v| v.get("default_branch"))
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    obj.insert("default_branch".into(), JsonValue::String(branch.to_string()));
+                }
+                if let Some(desc) = rich
+                    .and_then(|v| v.get("description"))
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    obj.insert(
+                        "description".into(),
+                        JsonValue::String(cap_preview_chars(desc, 200)),
+                    );
+                }
+                if let Some(lang) = rich
+                    .and_then(|v| v.get("language"))
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    obj.insert("language".into(), JsonValue::String(lang.to_string()));
+                }
+                if let Some(updated) = rich
+                    .and_then(|v| v.get("updated_at"))
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    obj.insert("updated_at".into(), JsonValue::String(updated.to_string()));
+                }
+                if let Some(perms) = rich.and_then(|v| v.get("permissions")).and_then(JsonValue::as_object)
+                {
+                    let mut granted: Vec<JsonValue> = Vec::new();
+                    for key in ["admin", "push", "pull"] {
+                        if perms.get(key).and_then(JsonValue::as_bool) == Some(true) {
+                            granted.push(JsonValue::String(key.to_string()));
+                        }
+                    }
+                    if !granted.is_empty() {
+                        obj.insert("permissions".into(), JsonValue::Array(granted));
+                    }
+                }
+                JsonValue::Object(obj)
+            };
+
             let mut merged: Vec<JsonValue> = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for r in inst_repos {
@@ -1629,25 +1915,8 @@ async fn execute_github_connector_tool(
                 if !seen.insert(key.clone()) {
                     continue;
                 }
-                let mut parts = r.full_name.splitn(2, '/');
-                let owner = parts.next().unwrap_or("");
-                let repo = parts.next().unwrap_or("");
                 let rich = meta_by_name.get(&key);
-                merged.push(json!({
-                    "full_name": r.full_name,
-                    "owner": owner,
-                    "repo": repo,
-                    "private": r.private,
-                    "default_branch": rich.and_then(|v| v.get("default_branch")).and_then(JsonValue::as_str),
-                    "description": rich.and_then(|v| v.get("description")).and_then(JsonValue::as_str),
-                    "language": rich.and_then(|v| v.get("language")).and_then(JsonValue::as_str),
-                    "html_url": rich
-                        .and_then(|v| v.get("html_url"))
-                        .and_then(JsonValue::as_str)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("https://github.com/{}", r.full_name)),
-                    "updated_at": rich.and_then(|v| v.get("updated_at")).and_then(JsonValue::as_str),
-                }));
+                merged.push(project_repo(&r.full_name, r.private, rich));
             }
             for (key, item) in meta_by_name {
                 if !seen.insert(key) {
@@ -1657,35 +1926,45 @@ async fn execute_github_connector_tool(
                     .get("full_name")
                     .and_then(JsonValue::as_str)
                     .unwrap_or("");
-                let mut parts = full_name.splitn(2, '/');
-                let owner = parts.next().unwrap_or("");
-                let repo = parts.next().unwrap_or("");
-                merged.push(json!({
-                    "full_name": full_name,
-                    "owner": owner,
-                    "repo": repo,
-                    "private": item.get("private").and_then(JsonValue::as_bool).unwrap_or(false),
-                    "default_branch": item.get("default_branch").and_then(JsonValue::as_str),
-                    "description": item.get("description").and_then(JsonValue::as_str),
-                    "language": item.get("language").and_then(JsonValue::as_str),
-                    "html_url": item.get("html_url").and_then(JsonValue::as_str),
-                    "updated_at": item.get("updated_at").and_then(JsonValue::as_str),
-                }));
+                if full_name.is_empty() {
+                    continue;
+                }
+                let private = item
+                    .get("private")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                merged.push(project_repo(full_name, private, Some(&item)));
             }
 
             if let Some(ref q) = query_filter {
                 merged.retain(|item| {
-                    item.get("full_name")
+                    let name_hit = item
+                        .get("full_name")
                         .and_then(JsonValue::as_str)
-                        .is_some_and(|n| n.to_ascii_lowercase().contains(q))
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(q));
+                    let desc_hit = item
+                        .get("description")
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|d| d.to_ascii_lowercase().contains(q));
+                    name_hit || desc_hit
                 });
             }
             let total = merged.len();
-            merged.truncate(per_page);
+            let offset = (page - 1).saturating_mul(per_page);
+            let page_items: Vec<JsonValue> = if offset < total {
+                merged.into_iter().skip(offset).take(per_page).collect()
+            } else {
+                Vec::new()
+            };
+            let returned = page_items.len();
+            let has_more = offset + returned < total;
             let mut result = json!({
                 "total": total,
-                "returned": merged.len(),
-                "repositories": merged,
+                "returned": returned,
+                "page": page,
+                "per_page": per_page,
+                "has_more": has_more,
+                "repositories": page_items,
             });
             if total == 0 {
                 result["hint"] = json!(
@@ -2000,12 +2279,20 @@ async fn execute_github_connector_tool(
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(20)
                 .clamp(1, 100);
+            let page = args
+                .get("page")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(1)
+                .max(1);
             let url = format!(
                 "{base}/repos/{}/{}/commits",
                 encode_github_path_segment(owner),
                 encode_github_path_segment(repo)
             );
-            let mut params: Vec<(&str, String)> = vec![("per_page", per_page.to_string())];
+            let mut params: Vec<(&str, String)> = vec![
+                ("per_page", per_page.to_string()),
+                ("page", page.to_string()),
+            ];
             if let Some(sha) = args
                 .get("sha")
                 .and_then(JsonValue::as_str)
@@ -2027,15 +2314,20 @@ async fn execute_github_connector_tool(
                 .send()
                 .await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
+            let has_more = response_has_next_link(resp.headers());
             let val = parse_github_response(resp, Some(&full)).await?;
             let commits: Vec<JsonValue> = val
                 .as_array()
                 .map(|arr| {
                     arr.iter()
                         .map(|c| {
+                            let msg = c
+                                .pointer("/commit/message")
+                                .and_then(JsonValue::as_str)
+                                .map(|m| cap_preview_chars(m.trim(), 240));
                             json!({
                                 "sha": c.get("sha").and_then(JsonValue::as_str),
-                                "message": c.pointer("/commit/message").and_then(JsonValue::as_str),
+                                "message": msg,
                                 "author": c.pointer("/commit/author/name").and_then(JsonValue::as_str),
                                 "date": c.pointer("/commit/author/date").and_then(JsonValue::as_str),
                                 "html_url": c.get("html_url").and_then(JsonValue::as_str),
@@ -2044,7 +2336,15 @@ async fn execute_github_connector_tool(
                         .collect()
                 })
                 .unwrap_or_default();
-            Ok(json!({ "repository": full, "commits": commits }))
+            let returned = commits.len();
+            Ok(json!({
+                "repository": full,
+                "page": page,
+                "per_page": per_page,
+                "returned": returned,
+                "has_more": has_more.unwrap_or(returned >= per_page as usize),
+                "commits": commits,
+            }))
         }
         "github_get_commit" => {
             let (owner, repo, full) = require_gh_owner_repo(args)?;
@@ -2065,6 +2365,12 @@ async fn execute_github_connector_tool(
                 .await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
             let val = parse_github_response(resp, Some(&full)).await?;
+            const MAX_COMMIT_FILE_PATCH_CHARS: usize = 8_000;
+            let total_files = val
+                .get("files")
+                .and_then(JsonValue::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
             let files: Vec<JsonValue> = val
                 .get("files")
                 .and_then(JsonValue::as_array)
@@ -2072,13 +2378,36 @@ async fn execute_github_connector_tool(
                     arr.iter()
                         .take(50)
                         .map(|f| {
-                            json!({
-                                "filename": f.get("filename").and_then(JsonValue::as_str),
-                                "status": f.get("status").and_then(JsonValue::as_str),
-                                "additions": f.get("additions").and_then(JsonValue::as_u64),
-                                "deletions": f.get("deletions").and_then(JsonValue::as_u64),
-                                "patch": f.get("patch").and_then(JsonValue::as_str),
-                            })
+                            let mut obj = serde_json::Map::new();
+                            if let Some(name) = f.get("filename").and_then(JsonValue::as_str) {
+                                obj.insert("filename".into(), JsonValue::String(name.to_string()));
+                            }
+                            if let Some(st) = f.get("status").and_then(JsonValue::as_str) {
+                                obj.insert("status".into(), JsonValue::String(st.to_string()));
+                            }
+                            if let Some(a) = f.get("additions").and_then(JsonValue::as_u64) {
+                                obj.insert("additions".into(), json!(a));
+                            }
+                            if let Some(d) = f.get("deletions").and_then(JsonValue::as_u64) {
+                                obj.insert("deletions".into(), json!(d));
+                            }
+                            if let Some(patch) = f.get("patch").and_then(JsonValue::as_str) {
+                                let patch_len = patch.chars().count();
+                                if patch_len > MAX_COMMIT_FILE_PATCH_CHARS {
+                                    obj.insert(
+                                        "patch".into(),
+                                        JsonValue::String(cap_preview_chars(
+                                            patch,
+                                            MAX_COMMIT_FILE_PATCH_CHARS,
+                                        )),
+                                    );
+                                    obj.insert("patch_truncated".into(), JsonValue::Bool(true));
+                                    obj.insert("patch_total_chars".into(), json!(patch_len));
+                                } else {
+                                    obj.insert("patch".into(), JsonValue::String(patch.to_string()));
+                                }
+                            }
+                            JsonValue::Object(obj)
                         })
                         .collect()
                 })
@@ -2089,6 +2418,7 @@ async fn execute_github_connector_tool(
                 "author": val.pointer("/commit/author/name").and_then(JsonValue::as_str),
                 "date": val.pointer("/commit/author/date").and_then(JsonValue::as_str),
                 "stats": val.get("stats").cloned(),
+                "total_files": total_files,
                 "files": files,
                 "html_url": val.get("html_url").and_then(JsonValue::as_str),
             }))
@@ -2101,16 +2431,26 @@ async fn execute_github_connector_tool(
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(30)
                 .clamp(1, 100);
+            let page = args
+                .get("page")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(1)
+                .max(1);
             let url = format!(
                 "{base}/repos/{}/{}/pulls",
                 encode_github_path_segment(owner),
                 encode_github_path_segment(repo)
             );
             let resp = github_api_request(http.get(&url), tok)
-                .query(&[("state", state), ("per_page", &per_page.to_string())])
+                .query(&[
+                    ("state", state),
+                    ("per_page", &per_page.to_string()),
+                    ("page", &page.to_string()),
+                ])
                 .send()
                 .await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
+            let has_more = response_has_next_link(resp.headers());
             let val = parse_github_response(resp, Some(&full)).await?;
             let pulls: Vec<JsonValue> = val
                 .as_array()
@@ -2132,7 +2472,15 @@ async fn execute_github_connector_tool(
                         .collect()
                 })
                 .unwrap_or_default();
-            Ok(json!({ "repository": full, "pull_requests": pulls }))
+            let returned = pulls.len();
+            Ok(json!({
+                "repository": full,
+                "page": page,
+                "per_page": per_page,
+                "returned": returned,
+                "has_more": has_more.unwrap_or(returned >= per_page as usize),
+                "pull_requests": pulls,
+            }))
         }
         "github_get_pull_request" => {
             let (owner, repo, full) = require_gh_owner_repo(args)?;
@@ -2239,17 +2587,108 @@ async fn execute_github_connector_tool(
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(30)
                 .clamp(1, 100);
+            let page = args
+                .get("page")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(1)
+                .max(1);
             let url = format!(
                 "{base}/repos/{}/{}/issues",
                 encode_github_path_segment(owner),
                 encode_github_path_segment(repo)
             );
             let resp = github_api_request(http.get(&url), tok)
-                .query(&[("state", state), ("per_page", &per_page.to_string())])
+                .query(&[
+                    ("state", state),
+                    ("per_page", &per_page.to_string()),
+                    ("page", &page.to_string()),
+                ])
                 .send()
                 .await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            parse_github_response(resp, Some(&full)).await
+            let has_more = response_has_next_link(resp.headers());
+            let val = parse_github_response(resp, Some(&full)).await?;
+            let issues: Vec<JsonValue> = val
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|it| {
+                            let mut obj = serde_json::Map::new();
+                            if let Some(num) = it.get("number").and_then(JsonValue::as_u64) {
+                                obj.insert("number".into(), json!(num));
+                            }
+                            if let Some(title) = it.get("title").and_then(JsonValue::as_str) {
+                                obj.insert("title".into(), JsonValue::String(cap_preview_chars(title, 256)));
+                            }
+                            if let Some(st) = it.get("state").and_then(JsonValue::as_str) {
+                                obj.insert("state".into(), JsonValue::String(st.to_string()));
+                            }
+                            if it.get("pull_request").is_some() {
+                                obj.insert("is_pull_request".into(), JsonValue::Bool(true));
+                            }
+                            if let Some(author) = it.pointer("/user/login").and_then(JsonValue::as_str) {
+                                obj.insert("author".into(), JsonValue::String(author.to_string()));
+                            }
+                            let labels: Vec<JsonValue> = it
+                                .get("labels")
+                                .and_then(JsonValue::as_array)
+                                .map(|ls| {
+                                    ls.iter()
+                                        .filter_map(|l| l.get("name").and_then(JsonValue::as_str))
+                                        .map(|n| JsonValue::String(n.to_string()))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if !labels.is_empty() {
+                                obj.insert("labels".into(), JsonValue::Array(labels));
+                            }
+                            let assignees: Vec<JsonValue> = it
+                                .get("assignees")
+                                .and_then(JsonValue::as_array)
+                                .map(|asg| {
+                                    asg.iter()
+                                        .filter_map(|a| a.get("login").and_then(JsonValue::as_str))
+                                        .map(|n| JsonValue::String(n.to_string()))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if !assignees.is_empty() {
+                                obj.insert("assignees".into(), JsonValue::Array(assignees));
+                            }
+                            if let Some(comments) = it.get("comments").and_then(JsonValue::as_u64) {
+                                obj.insert("comments".into(), json!(comments));
+                            }
+                            if let Some(body) = it
+                                .get("body")
+                                .and_then(JsonValue::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                obj.insert(
+                                    "body_preview".into(),
+                                    JsonValue::String(cap_preview_chars(body, 400)),
+                                );
+                            }
+                            if let Some(u) = it.get("html_url").and_then(JsonValue::as_str) {
+                                obj.insert("html_url".into(), JsonValue::String(u.to_string()));
+                            }
+                            if let Some(ts) = it.get("updated_at").and_then(JsonValue::as_str) {
+                                obj.insert("updated_at".into(), JsonValue::String(ts.to_string()));
+                            }
+                            JsonValue::Object(obj)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let returned = issues.len();
+            Ok(json!({
+                "repository": full,
+                "page": page,
+                "per_page": per_page,
+                "returned": returned,
+                "has_more": has_more.unwrap_or(returned >= per_page as usize),
+                "issues": issues,
+            }))
         }
         "github_create_issue" => {
             let (owner, repo, full) = require_gh_owner_repo(args)?;
@@ -2270,7 +2709,14 @@ async fn execute_github_connector_tool(
                 .send()
                 .await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            parse_github_response(resp, Some(&full)).await
+            let val = parse_github_response(resp, Some(&full)).await?;
+            Ok(json!({
+                "repository": full,
+                "number": val.get("number").and_then(JsonValue::as_u64),
+                "title": val.get("title").and_then(JsonValue::as_str),
+                "state": val.get("state").and_then(JsonValue::as_str),
+                "html_url": val.get("html_url").and_then(JsonValue::as_str),
+            }))
         }
         "github_add_comment" => {
             let (owner, repo, full) = require_gh_owner_repo(args)?;
@@ -2294,7 +2740,15 @@ async fn execute_github_connector_tool(
                 .send()
                 .await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            parse_github_response(resp, Some(&full)).await
+            let val = parse_github_response(resp, Some(&full)).await?;
+            Ok(json!({
+                "repository": full,
+                "issue_number": issue_number,
+                "id": val.get("id").and_then(JsonValue::as_u64),
+                "author": val.pointer("/user/login").and_then(JsonValue::as_str),
+                "html_url": val.get("html_url").and_then(JsonValue::as_str),
+                "created_at": val.get("created_at").and_then(JsonValue::as_str),
+            }))
         }
         "github_search_code" => {
             let q = args
@@ -2308,12 +2762,75 @@ async fn execute_github_connector_tool(
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(20)
                 .clamp(1, 50);
+            let page = args
+                .get("page")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(1)
+                .max(1);
             let resp = github_api_request(http.get(format!("{base}/search/code")), tok)
-                .query(&[("q", q), ("per_page", &per_page.to_string())])
+                .query(&[
+                    ("q", q),
+                    ("per_page", &per_page.to_string()),
+                    ("page", &page.to_string()),
+                ])
                 .send()
                 .await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            parse_github_response(resp, None).await
+            let val = parse_github_response(resp, None).await?;
+            let total_count = val.get("total_count").and_then(JsonValue::as_u64).unwrap_or(0);
+            let incomplete_results = val
+                .get("incomplete_results")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let items: Vec<JsonValue> = val
+                .get("items")
+                .and_then(JsonValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|it| {
+                            let mut obj = serde_json::Map::new();
+                            if let Some(repo_full) = it
+                                .pointer("/repository/full_name")
+                                .and_then(JsonValue::as_str)
+                            {
+                                obj.insert(
+                                    "repository".into(),
+                                    JsonValue::String(repo_full.to_string()),
+                                );
+                            }
+                            if let Some(priv_flag) = it
+                                .pointer("/repository/private")
+                                .and_then(JsonValue::as_bool)
+                            {
+                                obj.insert("private".into(), JsonValue::Bool(priv_flag));
+                            }
+                            if let Some(path) = it.get("path").and_then(JsonValue::as_str) {
+                                obj.insert("path".into(), JsonValue::String(path.to_string()));
+                            }
+                            if let Some(name) = it.get("name").and_then(JsonValue::as_str) {
+                                obj.insert("name".into(), JsonValue::String(name.to_string()));
+                            }
+                            if let Some(sha) = it.get("sha").and_then(JsonValue::as_str) {
+                                obj.insert("sha".into(), JsonValue::String(sha.to_string()));
+                            }
+                            if let Some(u) = it.get("html_url").and_then(JsonValue::as_str) {
+                                obj.insert("html_url".into(), JsonValue::String(u.to_string()));
+                            }
+                            JsonValue::Object(obj)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let returned = items.len();
+            Ok(json!({
+                "total_count": total_count,
+                "incomplete_results": incomplete_results,
+                "page": page,
+                "per_page": per_page,
+                "returned": returned,
+                "has_more": (page.saturating_sub(1) * per_page + returned as u64) < total_count,
+                "items": items,
+            }))
         }
         _ => Err(OpenBotRuntimeError::NotFound(format!(
             "Unknown native connector tool '{tool_name}' for connector 'github'."
@@ -4047,5 +4564,180 @@ mod openbot_connector_redirect_tests {
         assert_eq!(refreshed.access_token, "ghu_fresh_token");
         assert_eq!(refreshed.refresh_token.as_deref(), Some("ghr_next_refresh"));
     }
+
+    #[tokio::test]
+    async fn github_list_repos_compact_pagination_and_projected_issues_search_code() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status, body) = if first_line.starts_with("GET /user/installations?") {
+                        ("200 OK", r#"{"total_count":1,"installations":[{"id":77}]}"#.to_string())
+                    } else if first_line.starts_with("GET /user/installations/77/repositories?") {
+                        let repos: Vec<JsonValue> = (0..38)
+                            .map(|i| {
+                                json!({
+                                    "full_name": format!("bhrum/repo-{i:02}"),
+                                    "private": i % 2 == 0,
+                                    "forks_url": format!("https://api.github.com/repos/bhrum/repo-{i:02}/forks"),
+                                    "owner": { "login": "bhrum", "followers_url": "https://api.github.com/users/bhrum/followers" }
+                                })
+                            })
+                            .collect();
+                        ("200 OK", json!({ "total_count": 38, "repositories": repos }).to_string())
+                    } else if first_line.starts_with("GET /user/repos?") {
+                        let repos: Vec<JsonValue> = (0..38)
+                            .map(|i| {
+                                json!({
+                                    "full_name": format!("bhrum/repo-{i:02}"),
+                                    "private": i % 2 == 0,
+                                    "default_branch": "main",
+                                    "description": if i % 3 == 0 { JsonValue::Null } else { json!(format!("Service #{i:02}")) },
+                                    "language": "Rust",
+                                    "forks_url": "https://api.github.com/bloat",
+                                    "permissions": { "admin": true, "push": true, "pull": true }
+                                })
+                            })
+                            .collect();
+                        ("200 OK", JsonValue::Array(repos).to_string())
+                    } else if first_line.starts_with("GET /repos/bhrum/repo-00/issues?") {
+                        (
+                            "200 OK",
+                            json!([{
+                                "number": 9,
+                                "title": "Fix truncation",
+                                "state": "open",
+                                "user": { "login": "bhrum", "followers_url": "https://api.github.com/bloat" },
+                                "labels": [{ "name": "bug", "color": "ff0000", "url": "https://api.github.com/bloat" }],
+                                "assignees": [{ "login": "alice", "repos_url": "https://api.github.com/bloat" }],
+                                "comments": 2,
+                                "body": "Full details",
+                                "html_url": "https://github.com/bhrum/repo-00/issues/9",
+                                "events_url": "https://api.github.com/bloat"
+                            }])
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("GET /search/code?") {
+                        (
+                            "200 OK",
+                            json!({
+                                "total_count": 1,
+                                "incomplete_results": false,
+                                "items": [{
+                                    "name": "lib.rs",
+                                    "path": "src/lib.rs",
+                                    "sha": "abc123",
+                                    "html_url": "https://github.com/bhrum/repo-00/blob/main/src/lib.rs",
+                                    "repository": {
+                                        "full_name": "bhrum/repo-00",
+                                        "private": true,
+                                        "forks_url": "https://api.github.com/bloat",
+                                        "keys_url": "https://api.github.com/bloat"
+                                    }
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", r#"{"message":"Not Found"}"#.to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let http = reqwest::Client::new();
+        let mut meta = BTreeMap::new();
+        meta.insert("api_base_url".to_string(), format!("http://{addr}"));
+
+        // 1. Default github_list_repos returns all 38 repos in one compact projected payload (<8 KB!)
+        let all_val = execute_native_connector_tool(
+            &http,
+            "github",
+            "ghu_mock",
+            &meta,
+            "github_list_repos",
+            &json!({}),
+        )
+        .await
+        .expect("default github_list_repos");
+        assert_eq!(all_val["total"], 38);
+        assert_eq!(all_val["returned"], 38);
+        assert_eq!(all_val["page"], 1);
+        assert_eq!(all_val["has_more"], false);
+        let serialized_all = serde_json::to_string(&all_val).unwrap();
+        assert!(
+            serialized_all.len() < 8_000,
+            "projected 38 repos must stay compact (<8KB), got {} bytes",
+            serialized_all.len()
+        );
+        assert!(!serialized_all.contains("forks_url"));
+
+        // 2. Pagination + compact mode
+        let page2 = execute_native_connector_tool(
+            &http,
+            "github",
+            "ghu_mock",
+            &meta,
+            "github_list_repos",
+            &json!({ "per_page": 20, "page": 2, "compact": true }),
+        )
+        .await
+        .expect("page 2 compact github_list_repos");
+        assert_eq!(page2["total"], 38);
+        assert_eq!(page2["returned"], 18);
+        assert_eq!(page2["has_more"], false);
+        let first_compact = page2["repositories"][0].as_object().unwrap();
+        assert_eq!(first_compact.len(), 2);
+
+        // 3. Projected github_list_issues strips raw hypermedia bloat
+        let issues_val = execute_native_connector_tool(
+            &http,
+            "github",
+            "ghu_mock",
+            &meta,
+            "github_list_issues",
+            &json!({ "owner": "bhrum", "repo": "repo-00" }),
+        )
+        .await
+        .expect("github_list_issues");
+        assert_eq!(issues_val["returned"], 1);
+        assert_eq!(issues_val["issues"][0]["author"], "bhrum");
+        assert_eq!(issues_val["issues"][0]["labels"][0], "bug");
+        assert!(!issues_val.to_string().contains("events_url"));
+
+        // 4. Projected github_search_code strips nested 90-field repository bloat
+        let search_val = execute_native_connector_tool(
+            &http,
+            "github",
+            "ghu_mock",
+            &meta,
+            "github_search_code",
+            &json!({ "q": "repo:bhrum/repo-00 fn" }),
+        )
+        .await
+        .expect("github_search_code");
+        assert_eq!(search_val["total_count"], 1);
+        assert_eq!(search_val["items"][0]["repository"], "bhrum/repo-00");
+        assert!(!search_val.to_string().contains("forks_url"));
+    }
 }
+
 

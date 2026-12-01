@@ -3229,13 +3229,14 @@ impl HermesToolExecutor {
                     } else {
                         tool.description.clone()
                     };
+                    let is_read_only = tool.risk_level == ToolRiskLevel::ReadOnly;
                     specs.push(HermesToolSpec::new(
                         tool.name,
                         ToolsetId::Mcp,
                         desc,
                         schema,
                         tool.risk_level,
-                        true,
+                        is_read_only,
                     ));
                 }
             }
@@ -4259,7 +4260,7 @@ async fn execute_platform_im_tool(
 
     match bridge.execute_im_tool(spec_name, &args, caller).await {
         Ok(val) => {
-            let pretty = serde_json::to_string_pretty(&val).unwrap_or_default();
+            let compact = serde_json::to_string(&val).unwrap_or_default();
             if val.get("success") == Some(&Value::Bool(false)) {
                 let err_msg = val
                     .get("message")
@@ -4271,7 +4272,7 @@ async fn execute_platform_im_tool(
                     tool_call_id: String::new(),
                     tool_name: spec_name.to_string(),
                     success: false,
-                    output: pretty,
+                    output: compact,
                     structured: Some(val),
                     artifacts: Vec::new(),
                     ui_actions: Vec::new(),
@@ -4281,7 +4282,7 @@ async fn execute_platform_im_tool(
                     suspend_turn: None,
                 }
             } else {
-                HermesToolResult::ok(spec_name, pretty, Some(val))
+                HermesToolResult::ok(spec_name, compact, Some(val))
             }
         }
         Err(err) => HermesToolResult::err(spec_name, err),

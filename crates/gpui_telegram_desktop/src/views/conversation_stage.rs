@@ -106,13 +106,19 @@ pub fn compute_attachment(messages: &[MessageItemModel], index: usize) -> (bool,
         return (false, false);
     }
     let current = &messages[index];
-    if matches!(current.content, MessageContent::Service { .. }) {
+    if matches!(
+        current.content,
+        MessageContent::Service { .. } | MessageContent::ContextCompactionMarker(_)
+    ) {
         return (false, false);
     }
 
     let attached_prev = if index > 0 {
         let prev = &messages[index - 1];
-        if matches!(prev.content, MessageContent::Service { .. }) {
+        if matches!(
+            prev.content,
+            MessageContent::Service { .. } | MessageContent::ContextCompactionMarker(_)
+        ) {
             false
         } else if prev.sender_id == current.sender_id && prev.direction == current.direction {
             let prev_sec = parse_timestamp_seconds(&prev.timestamp);
@@ -130,7 +136,10 @@ pub fn compute_attachment(messages: &[MessageItemModel], index: usize) -> (bool,
 
     let attached_next = if index + 1 < messages.len() {
         let next = &messages[index + 1];
-        if matches!(next.content, MessageContent::Service { .. }) {
+        if matches!(
+            next.content,
+            MessageContent::Service { .. } | MessageContent::ContextCompactionMarker(_)
+        ) {
             false
         } else if next.sender_id == current.sender_id && next.direction == current.direction {
             let next_sec = parse_timestamp_seconds(&next.timestamp);
@@ -270,6 +279,7 @@ impl RowHeightCache {
                     (52.0 + (plan.steps.len() as f32 * 26.0) + margin).clamp(64.0, 420.0)
                 }
             }
+            MessageContent::ContextCompactionMarker(_) => 44.0 + margin,
         };
         estimated.clamp(24.0, 600.0)
     }
@@ -485,6 +495,8 @@ pub enum StageAction {
     RefreshAndActivateAiProvider(String),
     RefreshAllAiProviders,
     ToggleProfilePopover(bool),
+    CompactActiveContext,
+    StartFreshBotChat,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -739,6 +751,12 @@ pub struct ConversationStage {
     pub pinned_popover_open: bool,
     pub model_picker_open: bool,
     pub model_picker: crate::components::openbot_model_picker::OpenBotModelPickerState,
+    // OpenBot context utilization ring, popover & live compaction state
+    pub context_usage: Option<crate::views::openbot::ContextUsageViewModel>,
+    pub context_usage_by_chat: HashMap<u64, crate::views::openbot::ContextUsageViewModel>,
+    pub context_popover_open: bool,
+    pub context_breakdown_expanded: bool,
+    pub compaction_tick_gen: u64,
     pub active_thread_id: Option<String>,
     pub thread_tabs: Vec<(String, String)>,
     pub thread_tab_seq: u64,
@@ -927,6 +945,11 @@ impl ConversationStage {
             pinned_popover_open: false,
             model_picker_open: false,
             model_picker: crate::components::openbot_model_picker::OpenBotModelPickerState::default(),
+            context_usage: None,
+            context_usage_by_chat: HashMap::new(),
+            context_popover_open: false,
+            context_breakdown_expanded: false,
+            compaction_tick_gen: 0,
             active_thread_id: None,
             thread_tabs: Vec::new(),
             thread_tab_seq: 0,
@@ -1882,6 +1905,165 @@ impl ConversationStage {
         .detach();
     }
 
+    /// Updates OpenBot-aligned context utilization state for `chat_id`, syncing active view state.
+    pub fn set_context_usage_for_chat(
+        &mut self,
+        chat_id: u64,
+        usage: Option<crate::views::openbot::ContextUsageViewModel>,
+    ) {
+        if let Some(u) = usage {
+            self.context_usage_by_chat.insert(chat_id, u.clone());
+            if self.active_chat_id == Some(chat_id) {
+                self.context_usage = Some(u);
+            }
+        } else {
+            self.context_usage_by_chat.remove(&chat_id);
+            if self.active_chat_id == Some(chat_id) {
+                self.context_usage = None;
+                self.context_popover_open = false;
+            }
+        }
+    }
+
+    /// Applies a live compaction status snapshot (`running`, `completed`, `failed`) to `chat_id`.
+    pub fn apply_compaction_snapshot_for_chat(
+        &mut self,
+        chat_id: u64,
+        snap: &gpui_telegram_agent::ContextCompactionSnapshot,
+    ) {
+        let entry = self
+            .context_usage_by_chat
+            .entry(chat_id)
+            .or_default();
+        entry.apply_compaction_snapshot(snap);
+        if self.active_chat_id == Some(chat_id) {
+            self.context_usage = Some(entry.clone());
+        }
+    }
+
+    /// Records a manual compaction refusal/error message inside the context popover for `chat_id`.
+    pub fn set_context_manual_error_for_chat(&mut self, chat_id: u64, error: Option<String>) {
+        if let Some(entry) = self.context_usage_by_chat.get_mut(&chat_id) {
+            entry.manual_error = error.clone();
+        }
+        if self.active_chat_id == Some(chat_id) {
+            if let Some(ref mut active) = self.context_usage {
+                active.manual_error = error;
+            }
+        }
+    }
+
+    /// Inserts or updates an inline OpenBot `ContextCompactionMarker` row in `chat_id`'s transcript.
+    pub fn upsert_context_compaction_marker(
+        &mut self,
+        chat_id: u64,
+        marker: crate::views::openbot::ContextCompactionMarkerModel,
+        timestamp: &str,
+    ) {
+        let update_list = |list: &mut Vec<MessageItemModel>| {
+            if let Some(existing) = list.iter_mut().rev().find(|m| {
+                matches!(
+                    &m.content,
+                    MessageContent::ContextCompactionMarker(prev)
+                        if prev.compaction_id == marker.compaction_id
+                )
+            }) {
+                existing.content = MessageContent::ContextCompactionMarker(marker.clone());
+                if !timestamp.trim().is_empty() {
+                    existing.timestamp = timestamp.to_string();
+                }
+                return;
+            }
+            let next_local_id = list
+                .iter()
+                .map(|m| m.id)
+                .filter(|&id| id >= BOT_ASSIST_LOCAL_MSG_ID_BASE)
+                .max()
+                .map(|m| m.saturating_add(1))
+                .unwrap_or(BOT_ASSIST_LOCAL_MSG_ID_BASE + 50_000);
+            list.push(MessageItemModel {
+                id: next_local_id,
+                sender_id: 0,
+                sender_name: "System".to_string(),
+                avatar_initials: "SY".to_string(),
+                avatar_color: 0x6B7280,
+                direction: MessageDirection::Incoming,
+                timestamp: timestamp.to_string(),
+                delivery_status: DeliveryStatus::Read,
+                reply_to: None,
+                reactions: Vec::new(),
+                content: MessageContent::ContextCompactionMarker(marker.clone()),
+                bot_keyboard: None,
+                is_pinned: false,
+            });
+        };
+
+        if self.active_chat_id == Some(chat_id) {
+            let was_at_bottom = self.is_anchored_to_bottom || self.is_at_bottom();
+            update_list(&mut self.messages);
+            self.row_height_cache.rebuild_prefix_sums(&self.messages);
+            if was_at_bottom {
+                self.scroll_to_bottom();
+            }
+        }
+        if let Some(hist) = self.chat_histories.get_mut(&chat_id) {
+            update_list(hist);
+        }
+    }
+
+    /// Removes a provisional inline compaction marker by `compaction_id` (e.g. when a manual
+    /// compaction request is declined because the conversation is already short).
+    pub fn remove_context_compaction_marker(&mut self, chat_id: u64, compaction_id: &str) {
+        let matches_id = |m: &MessageItemModel| {
+            matches!(
+                &m.content,
+                MessageContent::ContextCompactionMarker(marker)
+                    if marker.compaction_id == compaction_id
+            )
+        };
+        if self.active_chat_id == Some(chat_id) {
+            let before = self.messages.len();
+            self.messages.retain(|m| !matches_id(m));
+            if self.messages.len() != before {
+                self.row_height_cache.rebuild_prefix_sums(&self.messages);
+            }
+        }
+        if let Some(hist) = self.chat_histories.get_mut(&chat_id) {
+            hist.retain(|m| !matches_id(m));
+        }
+    }
+
+    /// Starts a lightweight 120ms animation ticker while context compaction is running
+    /// (animates the spinning ring and climbs OpenBot's estimated progress percentage).
+    pub fn start_compaction_ticker(&mut self, cx: &mut Context<Self>) {
+        self.compaction_tick_gen = self.compaction_tick_gen.wrapping_add(1);
+        let tick_gen = self.compaction_tick_gen;
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            loop {
+                app.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let keep_going = weak
+                    .update(app, |this, cx| {
+                        let any_compacting = this
+                            .context_usage
+                            .as_ref()
+                            .is_some_and(|u| u.compacting);
+                        if this.compaction_tick_gen != tick_gen || !any_compacting {
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Handles clicks and replay actions inside the interactive OpenBot `追踪` modal.
     pub fn handle_trace_modal_action(&mut self, action: TraceModalAction, cx: &mut Context<Self>) {
         match action {
@@ -1999,6 +2181,10 @@ impl ConversationStage {
             self.model_picker_open = false;
             self.model_picker.search_focused = false;
             self.model_picker.effort_menu_open = false;
+            closed = true;
+        }
+        if self.context_popover_open {
+            self.context_popover_open = false;
             closed = true;
         }
         if self.side_chats_popover_open {
@@ -2123,6 +2309,11 @@ impl ConversationStage {
         self.is_loading_workspace = false;
         self.loaded_history_chats.clear();
         self.pinned_popover_open = false;
+        self.context_usage = None;
+        self.context_usage_by_chat.clear();
+        self.context_popover_open = false;
+        self.context_breakdown_expanded = false;
+        self.compaction_tick_gen = self.compaction_tick_gen.wrapping_add(1);
         self.clear_model_picker_state();
         self.active_thread_id = None;
         self.thread_tabs.clear();
@@ -2398,6 +2589,9 @@ impl ConversationStage {
         self.ttl_submenu_open = false;
         self.pinned_popover_open = false;
         self.model_picker_open = false;
+        self.context_popover_open = false;
+        self.context_breakdown_expanded = false;
+        self.context_usage = self.context_usage_by_chat.get(&chat_id).cloned();
         self.side_chats_popover_open = false;
         self.side_chats_search_focused = false;
         self.profile_popover_open = false;
@@ -4273,6 +4467,26 @@ impl Render for ConversationStage {
                 cx,
                 |this, action, cx| this.handle_topbar_action(action, cx),
             ));
+        }
+
+        if is_apple && self.context_popover_open && has_active_chat {
+            if let Some(ref usage) = self.context_usage {
+                root = root.child(
+                    crate::views::openbot::render_openbot_context_usage_popover(
+                        usage,
+                        self.context_breakdown_expanded,
+                        &self.palette,
+                        &self.lang_id,
+                        cx,
+                        |this, action, cx| {
+                            this.handle_topbar_action(
+                                TopBarUiAction::ContextPopoverAction(action),
+                                cx,
+                            );
+                        },
+                    ),
+                );
+            }
         }
 
         if is_apple && self.side_chats_popover_open && has_active_chat {

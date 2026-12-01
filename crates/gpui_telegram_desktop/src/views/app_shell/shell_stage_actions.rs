@@ -1423,6 +1423,7 @@ impl AppShell {
         self.sync_active_bot_computer_to_inspector(cx);
         self.sync_fabushi_bots_to_views(cx);
         self.sync_bot_published_creations_to_inspector(cx);
+        self.refresh_chat_context_usage(chat_id, cx);
         self.sync_side_browser_pane_from_workspace(cx);
         if self.theme_state.palette.is_apple_style() {
             self.sync_unified_side_panel_flags(cx);
@@ -2956,6 +2957,15 @@ impl AppShell {
                             self.sync_model_picker_to_stage(cx);
                         }
                     }
+                    if let Some(cid) = active_chat {
+                        self.refresh_chat_context_usage(cid, cx);
+                    }
+                }
+                StageAction::CompactActiveContext => {
+                    self.trigger_manual_context_compaction(cx);
+                }
+                StageAction::StartFreshBotChat => {
+                    self.start_fresh_bot_chat_session(cx);
                 }
                 StageAction::OpenAiProvidersSettings => {
                     self.open_ai_providers_settings(cx);

@@ -78,6 +78,9 @@ pub enum OpenBotStageIcon {
     ArrowLeftRight,
     Blocks,
     BookMarked,
+    Minimize2,
+    CircleCheck,
+    TriangleAlert,
 }
 
 fn stroke_poly(
@@ -531,6 +534,41 @@ fn paint_stage_icon_part2(
             stroke_poly(window, o, s, w, &[(5.5, 4.0), (18.5, 4.0), (18.5, 20.0), (5.5, 20.0), (5.5, 4.0)], c);
             stroke_poly(window, o, s, w, &[(11.0, 4.0), (11.0, 11.5), (13.5, 9.5), (16.0, 11.5), (16.0, 4.0)], c);
             stroke_poly(window, o, s, w, &[(5.5, 16.8), (18.5, 16.8)], c);
+        }
+        OpenBotStageIcon::Minimize2 => {
+            // Lucide minimize-2: opposing diagonal inward arrows (OpenBot "立即压缩" / "Compact now")
+            stroke_poly(window, o, s, w, &[(4.0, 14.0), (10.0, 14.0), (10.0, 20.0)], c);
+            stroke_poly(window, o, s, w, &[(3.5, 20.5), (10.0, 14.0)], c);
+            stroke_poly(window, o, s, w, &[(20.0, 10.0), (14.0, 10.0), (14.0, 4.0)], c);
+            stroke_poly(window, o, s, w, &[(20.5, 3.5), (14.0, 10.0)], c);
+        }
+        OpenBotStageIcon::CircleCheck => {
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (12.0, 3.0),
+                    (17.2, 4.7),
+                    (20.5, 9.0),
+                    (20.5, 15.0),
+                    (17.2, 19.3),
+                    (12.0, 21.0),
+                    (6.8, 19.3),
+                    (3.5, 15.0),
+                    (3.5, 9.0),
+                    (6.8, 4.7),
+                    (12.0, 3.0),
+                ],
+                c,
+            );
+            stroke_poly(window, o, s, w, &[(8.5, 12.2), (11.0, 14.8), (16.0, 9.5)], c);
+        }
+        OpenBotStageIcon::TriangleAlert => {
+            stroke_poly(window, o, s, w, &[(12.0, 3.5), (20.8, 19.5), (3.2, 19.5), (12.0, 3.5)], c);
+            stroke_poly(window, o, s, w, &[(12.0, 9.5), (12.0, 14.0)], c);
+            fill_poly(window, o, s, &[(11.1, 16.0), (12.9, 16.0), (12.9, 17.8), (11.1, 17.8)], c);
         }
         _ => {}
     }

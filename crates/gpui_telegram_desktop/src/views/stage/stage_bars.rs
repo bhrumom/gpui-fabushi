@@ -84,6 +84,8 @@ pub enum TopBarUiAction {
     ClearSideChatsSearch,
     ToggleProfilePopover,
     DismissProfilePopover,
+    ToggleContextUsagePopover,
+    ContextPopoverAction(crate::views::openbot::ContextPopoverUiAction),
 }
 
 fn format_ttl_badge(ttl_seconds: u32, lang_id: &str) -> String {

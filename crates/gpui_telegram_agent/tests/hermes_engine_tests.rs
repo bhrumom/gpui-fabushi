@@ -1932,4 +1932,202 @@ async fn test_hermes_stream_emits_staged_commentary_and_plan_updated() {
     assert_eq!(final_text, "已清理约 6.6 GB 旧缓存，磁盘可用空间增至 13 GB。");
 }
 
+#[tokio::test]
+async fn test_openbot_context_usage_streaming_manual_compaction_and_reset() {
+    use gpui_telegram_agent::{
+        ContextCompactionReason, ContextCompactionStatus, CONTEXT_COMPACTION_THRESHOLD,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock context server");
+    let addr = listener.local_addr().unwrap();
+    let call_counter = Arc::new(AtomicUsize::new(0));
+    let call_counter_srv = call_counter.clone();
+
+    std::thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let n = call_counter_srv.fetch_add(1, Ordering::SeqCst);
+            let mut req_buf = [0u8; 65536];
+            let read_n = stream.read(&mut req_buf).unwrap_or(0);
+            let req_str = String::from_utf8_lossy(&req_buf[..read_n]).to_string();
+
+            let is_compaction_summary = req_str.contains("CONTEXT CHECKPOINT")
+                || req_str.contains("conversation checkpoint")
+                || req_str.contains("context compaction");
+            let is_stream = req_str.contains("\"stream\":true");
+
+            if is_compaction_summary || !is_stream {
+                let body = json!({
+                    "id": format!("chatcmpl-cmp-{n}"),
+                    "object": "chat.completion",
+                    "model": "gpt-4o",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Goal: verify OpenBot context accounting.\nProgress: discussed architecture and ran checks.\nNext: continue seamlessly."
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 1200,
+                        "completion_tokens": 90,
+                        "total_tokens": 1290
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            } else {
+                let reply_text = format!(
+                    "Turn #{n} detailed engineering response with concrete findings and verification notes. {}",
+                    "analysis ".repeat(80)
+                );
+                let sse = format!(
+                    "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                    json!({
+                        "id": format!("chatcmpl-turn-{n}"),
+                        "object": "chat.completion.chunk",
+                        "model": "gpt-4o",
+                        "choices": [{"index": 0, "delta": {"content": reply_text}, "finish_reason": null}]
+                    }),
+                    json!({
+                        "id": format!("chatcmpl-turn-{n}"),
+                        "object": "chat.completion.chunk",
+                        "model": "gpt-4o",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": {
+                            "prompt_tokens": 4200 + (n as u64 * 1500),
+                            "completion_tokens": 250,
+                            "total_tokens": 4450 + (n as u64 * 1500)
+                        }
+                    }),
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    let dir = TempDir::new().expect("temp dir");
+    let engine = HermesEngine::open(dir.path(), dir.path()).expect("open engine");
+    engine.providers().set_allow_local_fallback(false);
+    let cfg = ProviderConfig::openai_compatible(
+        "mock_ctx",
+        "Mock Context Provider",
+        format!("http://{addr}/v1"),
+        "gpt-4o",
+        "sk-mock-ctx",
+    );
+    engine.providers().register_provider(cfg);
+    engine
+        .providers()
+        .set_active("mock_ctx", Some("gpt-4o"))
+        .expect("activate provider");
+
+    let session_id = "openbot_ctx_e2e_session";
+    let mut observed_context_states = Vec::new();
+    for i in 0..3 {
+        let mut req = HermesTurnRequest::new(format!(
+            "Question #{i}: please inspect module {i} and summarize design tradeoffs {}",
+            "details ".repeat(60)
+        ))
+        .with_session(session_id)
+        .with_chat_bot(555, "500");
+        req.preset = Some(ToolsetPreset::Minimal);
+
+        let mut rx = engine.run_turn_stream(req).await.expect("run turn");
+        while let Some(ev) = rx.recv().await {
+            if let HermesEvent::ContextUsageUpdated { state } = ev {
+                observed_context_states.push(state);
+            }
+        }
+    }
+
+    assert!(
+        !observed_context_states.is_empty(),
+        "streaming turn must emit HermesEvent::ContextUsageUpdated"
+    );
+    let last_live = observed_context_states.last().unwrap();
+    assert_eq!(last_live.usage.window_tokens, 128_000);
+    assert_eq!(last_live.usage.auto_compact_at, Some(CONTEXT_COMPACTION_THRESHOLD));
+    assert!(last_live.usage.used_tokens >= 4_450);
+    let cat_sum: u64 = last_live.usage.categories.iter().map(|c| c.tokens).sum();
+    assert_eq!(
+        cat_sum, last_live.usage.used_tokens,
+        "category breakdown must reconcile cleanly to used_tokens"
+    );
+
+    // Trigger manual compaction (same flow as clicking `立即压缩` in the Context popover)
+    let compacted = engine
+        .compact_session_async(
+            session_id,
+            None,
+            Some(555),
+            Some("500"),
+            Some("Fabushi"),
+            Some("gpt-4o"),
+            None,
+            None,
+            ContextCompactionReason::Manual,
+        )
+        .await
+        .expect("manual compaction should succeed on 3-turn session");
+
+    let cmp_snap = compacted
+        .compaction
+        .as_ref()
+        .expect("compacted state must include compaction snapshot");
+    assert_eq!(cmp_snap.status, ContextCompactionStatus::Completed);
+    assert_eq!(cmp_snap.reason, Some(ContextCompactionReason::Manual));
+    assert!(
+        cmp_snap.before_tokens.unwrap_or(0) > cmp_snap.after_tokens.unwrap_or(u64::MAX),
+        "manual compaction should reduce token footprint: {cmp_snap:?}"
+    );
+
+    // Inspecting persisted session context reflects last compaction metadata
+    let inspected = engine.inspect_session_context(
+        session_id,
+        None,
+        Some(555),
+        Some("500"),
+        Some("Fabushi"),
+        Some("gpt-4o"),
+        None,
+    );
+    assert!(inspected.compaction.is_some());
+
+    // Reset session (`新对话` / `New chat`) clears conversation messages & compaction history
+    let reset = engine
+        .reset_session_context(
+            session_id,
+            None,
+            Some(555),
+            Some("500"),
+            Some("Fabushi"),
+            Some("gpt-4o"),
+            None,
+        )
+        .expect("reset_session_context should succeed");
+    assert!(reset.compaction.is_none());
+    assert!(
+        reset.usage.used_tokens <= compacted.usage.used_tokens,
+        "reset context should not exceed pre-reset usage"
+    );
+}
+
+
 

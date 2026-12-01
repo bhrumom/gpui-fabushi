@@ -4373,6 +4373,79 @@ impl AppShell {
                             turn_id_for_plan = turn_id;
                         }
                     }
+                    Ok(HermesEvent::ContextUsageUpdated { state }) => {
+                        let vm = crate::views::openbot::ContextUsageViewModel::from_session_state(&state);
+                        let _ = weak.update(app, |shell, cx| {
+                            if !fence.is_valid(shell) {
+                                return;
+                            }
+                            let is_active = shell.stage.update(cx, |st, st_cx| {
+                                st.set_context_usage_for_chat(chat_id, Some(vm.clone()));
+                                if st.active_chat_id == Some(chat_id) {
+                                    st_cx.notify();
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            if is_active {
+                                let pop_open = shell.stage.read(cx).context_popover_open;
+                                shell.composer.update(cx, |c, ccx| {
+                                    c.set_context_usage(Some(vm.clone()), pop_open);
+                                    if vm.compacting
+                                        || vm.compaction_status
+                                            == Some(
+                                                gpui_telegram_agent::ContextCompactionStatus::Completed,
+                                            )
+                                    {
+                                        c.start_compaction_animation(ccx);
+                                    }
+                                    ccx.notify();
+                                });
+                            }
+                        });
+                    }
+                    Ok(HermesEvent::ContextCompaction { compaction, .. }) => {
+                        let marker =
+                            crate::views::openbot::ContextCompactionMarkerModel::from_snapshot(
+                                &compaction,
+                            );
+                        let ts = format_authoritative_timestamp(Some(
+                            chrono::Utc::now().timestamp_millis(),
+                        ));
+                        let is_running = compaction.status
+                            == gpui_telegram_agent::ContextCompactionStatus::Running;
+                        let is_done = compaction.status
+                            == gpui_telegram_agent::ContextCompactionStatus::Completed;
+                        let _ = weak.update(app, |shell, cx| {
+                            if !fence.is_valid(shell) {
+                                return;
+                            }
+                            let updated_vm = shell.stage.update(cx, |st, st_cx| {
+                                st.apply_compaction_snapshot_for_chat(chat_id, &compaction);
+                                st.upsert_context_compaction_marker(chat_id, marker.clone(), &ts);
+                                if is_running && st.active_chat_id == Some(chat_id) {
+                                    st.start_compaction_ticker(st_cx);
+                                }
+                                if st.active_chat_id == Some(chat_id) {
+                                    st_cx.notify();
+                                    st.context_usage.clone()
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some(vm) = updated_vm {
+                                let pop_open = shell.stage.read(cx).context_popover_open;
+                                shell.composer.update(cx, |c, ccx| {
+                                    c.set_context_usage(Some(vm), pop_open);
+                                    if is_running || is_done {
+                                        c.start_compaction_animation(ccx);
+                                    }
+                                    ccx.notify();
+                                });
+                            }
+                        });
+                    }
                     Ok(HermesEvent::ThinkingDelta { text }) => {
                         thought_buf.push_str(&text);
                         let latest_section = thought_buf
@@ -5085,6 +5158,7 @@ impl AppShell {
                                 });
                             })
                             .detach();
+                            shell.refresh_chat_context_usage(chat_id, cx);
                             cx.notify();
                         });
 
@@ -5153,6 +5227,603 @@ impl AppShell {
             }
         })
         .detach();
+    }
+
+    /// Resolves the local Hermes engine, session ID, model override, and system persona
+    /// associated with a 1:1 local Fabushi Bot chat for OpenBot-aligned context inspection
+    /// and manual compaction.
+    fn resolve_local_context_binding(
+        &self,
+        chat_id: u64,
+        cx: &App,
+    ) -> Option<(
+        Arc<gpui_telegram_agent::hermes::HermesEngine>,
+        String,
+        Option<String>,
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+    )> {
+        let host = self.bot_browser.local_fabushi.clone()?;
+        let target = self.resolve_fabushi_bot_target(chat_id, cx)?;
+        let bot_user_id = target.bot_user_id;
+        let engine = if bot_user_id != OFFICIAL_DEFAULT_BOT_USER_ID {
+            host.engine_for_bot(Some(bot_user_id))
+        } else {
+            host.core_engine()
+        };
+        let session_id = format!("local_chat_{chat_id}_bot_{bot_user_id}");
+        let user_id = self.session_sync.user_id.map(|u| u.to_string());
+        let explicit_profile_model = self
+            .computers
+            .bot_profiles
+            .get(&(bot_user_id.max(0) as u64))
+            .map(|p| p.preferred_model.trim().to_string())
+            .filter(|m| {
+                !m.is_empty()
+                    && !crate::views::drawer::InspectorAiModelCatalog::is_placeholder_model(m)
+            });
+        let stage_model = {
+            let st_r = self.stage.read(cx);
+            if st_r.active_chat_id == Some(chat_id) {
+                let raw = st_r.active_model_label.trim();
+                (!raw.is_empty()
+                    && !crate::views::drawer::InspectorAiModelCatalog::is_placeholder_model(raw))
+                .then(|| raw.to_string())
+            } else {
+                None
+            }
+        };
+        let model_override = target
+            .provision_spec
+            .as_ref()
+            .and_then(|s| s.preferred_model.clone())
+            .or(explicit_profile_model)
+            .or(stage_model)
+            .map(|m| m.trim().to_string())
+            .filter(|m| {
+                !m.is_empty()
+                    && !crate::views::drawer::InspectorAiModelCatalog::is_placeholder_model(m)
+            });
+        let (system_prompt, _) =
+            host.build_turn_system_prompt(bot_user_id, chat_id as i64, "", &[], &[]);
+        let persona_override = (!system_prompt.trim().is_empty()).then_some(system_prompt);
+        Some((
+            engine,
+            session_id,
+            user_id,
+            bot_user_id,
+            target.display_name,
+            model_override,
+            persona_override,
+        ))
+    }
+
+    /// Inspects and syncs OpenBot-aligned context utilization state for `chat_id` into both
+    /// `ConversationStage` and `CanonicalComposer` (hiding the meter on human DMs & groups).
+    pub fn refresh_chat_context_usage(&mut self, chat_id: u64, cx: &mut Context<Self>) {
+        let (is_active_chat, is_bot_chat, fallback_model, fallback_est_tokens, prev_vm) = {
+            let st_r = self.stage.read(cx);
+            let is_active = st_r.active_chat_id == Some(chat_id);
+            let rich = self.session_sync.rich_chats_by_id.get(&chat_id);
+            let is_group = if is_active {
+                st_r.is_group_chat
+            } else {
+                rich.is_some_and(|rc| {
+                    rc.is_group || rc.is_channel || matches!(rc.chat_type, 1 | 2 | 3)
+                })
+            };
+            let is_bot = !is_group
+                && (self.resolve_fabushi_bot_target(chat_id, cx).is_some()
+                    || (is_active && (st_r.is_bot_chat || st_r.active_fabushi_bot.is_some()))
+                    || rich.is_some_and(|rc| rc.is_bot));
+            let model = if is_active && !st_r.active_model_label.trim().is_empty() {
+                st_r.active_model_label.clone()
+            } else {
+                st_r.settings_default_model.clone()
+            };
+            let msgs = if is_active {
+                Some(st_r.messages.as_slice())
+            } else {
+                st_r.chat_histories.get(&chat_id).map(|v| v.as_slice())
+            };
+            let est_tokens: usize = msgs
+                .map(|list| {
+                    list.iter()
+                        .map(|m| match &m.content {
+                            MessageContent::Text { text, .. } => {
+                                gpui_telegram_agent::hermes::context::estimate_tokens(text) + 4
+                            }
+                            MessageContent::Media { caption, .. }
+                            | MessageContent::Album { caption, .. } => caption
+                                .as_deref()
+                                .map(gpui_telegram_agent::hermes::context::estimate_tokens)
+                                .unwrap_or(16),
+                            _ => 0,
+                        })
+                        .sum()
+                })
+                .unwrap_or(0);
+            let prev = st_r.context_usage_by_chat.get(&chat_id).cloned();
+            (is_active, is_bot, model, est_tokens, prev)
+        };
+
+        if !is_bot_chat {
+            self.stage.update(cx, |st, st_cx| {
+                st.set_context_usage_for_chat(chat_id, None);
+                if st.active_chat_id == Some(chat_id) {
+                    st_cx.notify();
+                }
+            });
+            if is_active_chat {
+                self.composer.update(cx, |c, ccx| {
+                    c.set_context_usage(None, false);
+                    ccx.notify();
+                });
+            }
+            return;
+        }
+
+        let mut vm = if let Some((
+            engine,
+            session_id,
+            user_id,
+            bot_user_id,
+            bot_display_name,
+            model_override,
+            persona_override,
+        )) = self.resolve_local_context_binding(chat_id, cx)
+        {
+            let bot_id_str = bot_user_id.to_string();
+            let state = engine.inspect_session_context(
+                &session_id,
+                user_id.as_deref(),
+                Some(chat_id as i64),
+                Some(bot_id_str.as_str()),
+                Some(bot_display_name.as_str()),
+                model_override.as_deref(),
+                persona_override.as_deref(),
+            );
+            crate::views::openbot::ContextUsageViewModel::from_session_state(&state)
+        } else {
+            let window = gpui_telegram_agent::resolve_model_context_window(
+                "",
+                &fallback_model,
+                None,
+            ) as u64;
+            let used = fallback_est_tokens as u64;
+            crate::views::openbot::ContextUsageViewModel {
+                used_tokens: used,
+                window_tokens: window.max(1),
+                auto_compact_at: Some(gpui_telegram_agent::CONTEXT_COMPACTION_THRESHOLD),
+                estimated: true,
+                model: fallback_model,
+                ..Default::default()
+            }
+        };
+
+        // Preserve any active in-flight compaction status or recent 2s green completion banner
+        // when inspecting static state mid-compaction.
+        if let Some(prev) = prev_vm {
+            if prev.compacting {
+                vm.compacting = true;
+                vm.compaction_id = prev.compaction_id;
+                vm.compaction_status = prev.compaction_status;
+                vm.compaction_reason = prev.compaction_reason;
+                vm.compaction_started_at_ms = prev.compaction_started_at_ms;
+                vm.compaction_finished_at_ms = None;
+                vm.compaction_expected_ms = prev.compaction_expected_ms;
+            } else if vm.compaction_status.is_none() && prev.compaction_status.is_some() {
+                vm.compaction_id = prev.compaction_id;
+                vm.compaction_status = prev.compaction_status;
+                vm.compaction_reason = prev.compaction_reason;
+                vm.compaction_started_at_ms = prev.compaction_started_at_ms;
+                vm.compaction_finished_at_ms = prev.compaction_finished_at_ms;
+                vm.compaction_expected_ms = prev.compaction_expected_ms;
+                vm.last_compaction = prev.last_compaction;
+            } else if vm.compaction_id == prev.compaction_id
+                && prev.compaction_finished_at_ms.is_some()
+            {
+                vm.compaction_finished_at_ms = prev.compaction_finished_at_ms;
+            }
+        }
+
+        let pop_open = self.stage.update(cx, |st, st_cx| {
+            st.set_context_usage_for_chat(chat_id, Some(vm.clone()));
+            if st.active_chat_id == Some(chat_id) {
+                st_cx.notify();
+            }
+            st.context_popover_open
+        });
+        if is_active_chat {
+            self.composer.update(cx, |c, ccx| {
+                c.set_context_usage(Some(vm), pop_open);
+                ccx.notify();
+            });
+        }
+    }
+
+    /// Triggers manual context compaction (`立即压缩` / `Compact now`) from the OpenBot context popover.
+    pub fn trigger_manual_context_compaction(&mut self, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.stage.read(cx).active_chat_id else {
+            return;
+        };
+        let lang = self.active_lang_id().to_string();
+        let is_busy = self.stage.read(cx).bot_activity_state != "idle"
+            || self.composer.read(cx).is_agent_busy;
+        if is_busy {
+            let err = tr_str(
+                &lang,
+                "请等待当前回复完成后再压缩上下文。",
+                "Wait for the current turn to finish before compacting.",
+            )
+            .to_string();
+            self.stage.update(cx, |st, st_cx| {
+                st.set_context_manual_error_for_chat(chat_id, Some(err));
+                st_cx.notify();
+            });
+            return;
+        }
+        if self
+            .stage
+            .read(cx)
+            .context_usage
+            .as_ref()
+            .is_some_and(|u| u.compacting)
+        {
+            return;
+        }
+
+        let Some((
+            engine,
+            session_id,
+            user_id,
+            bot_user_id,
+            bot_display_name,
+            model_override,
+            persona_override,
+        )) = self.resolve_local_context_binding(chat_id, cx)
+        else {
+            let err = tr_str(
+                &lang,
+                "当前为远端机器人会话，请发送 /compact 请求服务端压缩。",
+                "This is a remote bot chat — send /compact to compact on the server.",
+            )
+            .to_string();
+            self.stage.update(cx, |st, st_cx| {
+                st.set_context_manual_error_for_chat(chat_id, Some(err));
+                st_cx.notify();
+            });
+            return;
+        };
+
+        let Some(fence) = self.capture_client_fence() else {
+            return;
+        };
+
+        let provisional_id = format!("cmp-{}", self.client.next_client_nonce());
+        let started_ms_i64 = chrono::Utc::now().timestamp_millis();
+        let before_tokens = self
+            .stage
+            .read(cx)
+            .context_usage
+            .as_ref()
+            .map(|u| u.used_tokens)
+            .filter(|&t| t > 0);
+        let running_snap = gpui_telegram_agent::ContextCompactionSnapshot {
+            id: provisional_id.clone(),
+            started_at_ms: started_ms_i64,
+            status: gpui_telegram_agent::ContextCompactionStatus::Running,
+            before_tokens,
+            after_tokens: None,
+            expected_ms: Some(6_000),
+            reason: Some(gpui_telegram_agent::ContextCompactionReason::Manual),
+            summarized_messages: None,
+            error_message: None,
+        };
+        let running_marker =
+            crate::views::openbot::ContextCompactionMarkerModel::from_snapshot(&running_snap);
+        let ts = format_authoritative_timestamp(Some(started_ms_i64));
+
+        let updated_vm = self.stage.update(cx, |st, st_cx| {
+            st.context_popover_open = false;
+            st.set_context_manual_error_for_chat(chat_id, None);
+            st.apply_compaction_snapshot_for_chat(chat_id, &running_snap);
+            st.upsert_context_compaction_marker(chat_id, running_marker, &ts);
+            if st.active_chat_id == Some(chat_id) {
+                st.start_compaction_ticker(st_cx);
+            }
+            st_cx.notify();
+            st.context_usage.clone()
+        });
+        self.composer.update(cx, |c, ccx| {
+            c.set_context_usage(updated_vm, false);
+            c.start_compaction_animation(ccx);
+            ccx.notify();
+        });
+
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<
+            Result<gpui_telegram_agent::SessionContextState, String>,
+        >();
+        let runtime = self.client.runtime().clone();
+        let bot_id_str = bot_user_id.to_string();
+        runtime.spawn(async move {
+            let res = engine
+                .compact_session_async(
+                    &session_id,
+                    user_id.as_deref(),
+                    Some(chat_id as i64),
+                    Some(bot_id_str.as_str()),
+                    Some(bot_display_name.as_str()),
+                    model_override.as_deref(),
+                    persona_override.as_deref(),
+                    None,
+                    gpui_telegram_agent::ContextCompactionReason::Manual,
+                )
+                .await
+                .map_err(|e| e.to_string());
+            let _ = done_tx.send(res);
+        });
+
+        let lang_bg = lang.clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let Ok(result) = done_rx.await else {
+                return;
+            };
+            if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            let finished_ms_i64 = chrono::Utc::now().timestamp_millis();
+            let finished_ms = finished_ms_i64.max(0) as u64;
+            let finish_ts = format_authoritative_timestamp(Some(finished_ms_i64));
+            let _ = weak.update(app, |shell, cx| {
+                if !fence.is_valid(shell) {
+                    return;
+                }
+                match result {
+                    Ok(state) => {
+                        let mut vm =
+                            crate::views::openbot::ContextUsageViewModel::from_session_state(&state);
+                        vm.compaction_id = Some(provisional_id.clone());
+                        vm.compaction_finished_at_ms = Some(finished_ms);
+                        let mut final_marker = state
+                            .compaction
+                            .as_ref()
+                            .map(crate::views::openbot::ContextCompactionMarkerModel::from_snapshot)
+                            .unwrap_or_else(|| {
+                                crate::views::openbot::ContextCompactionMarkerModel {
+                                    compaction_id: provisional_id.clone(),
+                                    status:
+                                        gpui_telegram_agent::ContextCompactionStatus::Completed,
+                                    before_tokens,
+                                    after_tokens: Some(vm.used_tokens),
+                                    reason: Some(
+                                        gpui_telegram_agent::ContextCompactionReason::Manual,
+                                    ),
+                                }
+                            });
+                        final_marker.compaction_id = provisional_id.clone();
+
+                        let is_active = shell.stage.update(cx, |st, st_cx| {
+                            st.set_context_usage_for_chat(chat_id, Some(vm.clone()));
+                            st.upsert_context_compaction_marker(
+                                chat_id,
+                                final_marker,
+                                &finish_ts,
+                            );
+                            if st.active_chat_id == Some(chat_id) {
+                                st_cx.notify();
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if is_active {
+                            let pop_open = shell.stage.read(cx).context_popover_open;
+                            shell.composer.update(cx, |c, ccx| {
+                                c.set_context_usage(Some(vm), pop_open);
+                                c.start_compaction_animation(ccx);
+                                ccx.notify();
+                            });
+                        }
+                    }
+                    Err(err_msg) => {
+                        let lower = err_msg.to_ascii_lowercase();
+                        let too_short = lower.contains("already compact")
+                            || lower.contains("nothing to compact")
+                            || lower.contains("too few");
+                        if too_short {
+                            shell.stage.update(cx, |st, st_cx| {
+                                st.remove_context_compaction_marker(chat_id, &provisional_id);
+                                if let Some(u) = st.context_usage_by_chat.get_mut(&chat_id) {
+                                    u.compacting = false;
+                                    u.compaction_status = None;
+                                    u.compaction_id = None;
+                                    u.compaction_finished_at_ms = None;
+                                }
+                                if st.active_chat_id == Some(chat_id) {
+                                    if let Some(ref mut u) = st.context_usage {
+                                        u.compacting = false;
+                                        u.compaction_status = None;
+                                        u.compaction_id = None;
+                                        u.compaction_finished_at_ms = None;
+                                    }
+                                    st.context_popover_open = true;
+                                }
+                                st_cx.notify();
+                            });
+                            shell.refresh_chat_context_usage(chat_id, cx);
+                            let friendly = tr_str(
+                                &lang_bg,
+                                "当前对话较短，暂无需压缩。",
+                                "Conversation is already short enough to keep in full.",
+                            )
+                            .to_string();
+                            shell.stage.update(cx, |st, st_cx| {
+                                st.set_context_manual_error_for_chat(chat_id, Some(friendly));
+                                st_cx.notify();
+                            });
+                        } else {
+                            let failed_snap = gpui_telegram_agent::ContextCompactionSnapshot {
+                                id: provisional_id.clone(),
+                                started_at_ms: started_ms_i64,
+                                status: gpui_telegram_agent::ContextCompactionStatus::Failed,
+                                before_tokens,
+                                after_tokens: None,
+                                expected_ms: Some(6_000),
+                                reason: Some(
+                                    gpui_telegram_agent::ContextCompactionReason::Manual,
+                                ),
+                                summarized_messages: None,
+                                error_message: Some(err_msg.clone()),
+                            };
+                            let fail_marker =
+                                crate::views::openbot::ContextCompactionMarkerModel::from_snapshot(
+                                    &failed_snap,
+                                );
+                            let updated_vm = shell.stage.update(cx, |st, st_cx| {
+                                st.apply_compaction_snapshot_for_chat(chat_id, &failed_snap);
+                                st.upsert_context_compaction_marker(
+                                    chat_id,
+                                    fail_marker,
+                                    &finish_ts,
+                                );
+                                if st.active_chat_id == Some(chat_id) {
+                                    st_cx.notify();
+                                    st.context_usage.clone()
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some(vm) = updated_vm {
+                                let pop_open = shell.stage.read(cx).context_popover_open;
+                                shell.composer.update(cx, |c, ccx| {
+                                    c.set_context_usage(Some(vm), pop_open);
+                                    ccx.notify();
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Starts a fresh bot chat session (`新对话` / `New chat`) from the OpenBot context popover,
+    /// resetting Hermes session context to 0% and inserting a clean timeline divider.
+    pub fn start_fresh_bot_chat_session(&mut self, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.stage.read(cx).active_chat_id else {
+            return;
+        };
+        let lang = self.active_lang_id().to_string();
+        let is_busy = self.stage.read(cx).bot_activity_state != "idle"
+            || self.composer.read(cx).is_agent_busy;
+        if is_busy {
+            self.show_chat_toast(
+                chat_id,
+                tr_str(
+                    &lang,
+                    "请先等待或停止当前回复后再开启新对话",
+                    "Wait for or stop the active response before starting a new chat.",
+                ),
+                2400,
+                cx,
+            );
+            return;
+        }
+
+        let Some((
+            engine,
+            session_id,
+            user_id,
+            bot_user_id,
+            bot_display_name,
+            model_override,
+            persona_override,
+        )) = self.resolve_local_context_binding(chat_id, cx)
+        else {
+            self.show_chat_toast(
+                chat_id,
+                tr_str(
+                    &lang,
+                    "当前为远端机器人会话，请发送 /new 开启新对话",
+                    "Remote bot chat — send /new to start a fresh session.",
+                ),
+                2400,
+                cx,
+            );
+            return;
+        };
+
+        let bot_id_str = bot_user_id.to_string();
+        match engine.reset_session_context(
+            &session_id,
+            user_id.as_deref(),
+            Some(chat_id as i64),
+            Some(bot_id_str.as_str()),
+            Some(bot_display_name.as_str()),
+            model_override.as_deref(),
+            persona_override.as_deref(),
+        ) {
+            Ok(state) => {
+                let vm = crate::views::openbot::ContextUsageViewModel::from_session_state(&state);
+                let local_id = self.bot_browser.next_ephemeral_local_msg_id();
+                let ts = format_authoritative_timestamp(Some(chrono::Utc::now().timestamp_millis()));
+                let divider = MessageItemModel {
+                    id: local_id,
+                    sender_id: 0,
+                    sender_name: "System".to_string(),
+                    avatar_initials: "SY".to_string(),
+                    avatar_color: 0x6B7280,
+                    direction: MessageDirection::Incoming,
+                    timestamp: ts,
+                    delivery_status: DeliveryStatus::Read,
+                    reply_to: None,
+                    reactions: Vec::new(),
+                    content: MessageContent::Service {
+                        text: tr_str(&lang, "已开始新对话 · 上下文已重置", "New chat · context reset")
+                            .to_string(),
+                        service_type: ServiceType::DateDivider,
+                    },
+                    bot_keyboard: None,
+                    is_pinned: false,
+                };
+                self.stage.update(cx, |st, st_cx| {
+                    st.context_popover_open = false;
+                    st.set_context_usage_for_chat(chat_id, Some(vm.clone()));
+                    if st.active_chat_id == Some(chat_id) {
+                        st.add_message(divider);
+                    } else {
+                        st.chat_histories.entry(chat_id).or_default().push(divider);
+                    }
+                    st_cx.notify();
+                });
+                self.composer.update(cx, |c, ccx| {
+                    c.set_context_usage(Some(vm), false);
+                    ccx.notify();
+                });
+                self.show_chat_toast(
+                    chat_id,
+                    tr_str(&lang, "已开启新对话，上下文已重置", "Started a new chat — context reset"),
+                    2000,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.show_chat_toast(
+                    chat_id,
+                    format!(
+                        "{}: {}",
+                        tr_str(&lang, "重置上下文失败", "Failed to reset context"),
+                        err
+                    ),
+                    2600,
+                    cx,
+                );
+            }
+        }
     }
 
     /// Strips ANSI CSI/OSC escape sequences (e.g. `\x1b[31m...\x1b[0m`) so terminal color

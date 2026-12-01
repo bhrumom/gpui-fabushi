@@ -75,8 +75,13 @@ pub use hermes::commands::{
     InlineActionButton, SlashCommandParser, SlashCommandRegistry,
 };
 pub use hermes::context::{
-    AssembledPrompt, CompressionConfig, ContextCompressor, ContextRefResolver, PromptBuilder,
-    WorkspaceContextDiscovery,
+    build_context_categories, minimum_compaction_growth, resolve_model_context_window,
+    AssembledPrompt, CompressionConfig, ContextCategory, ContextCategoryUsage,
+    ContextCompactionGuardState, ContextCompactionReason, ContextCompactionSnapshot,
+    ContextCompactionStatus, ContextCompressor, ContextRefResolver, ContextUsageSnapshot,
+    PromptBuilder, SessionContextState, WorkspaceContextDiscovery,
+    CACHE_EXPIRY_COMPACTION_MIN_TOKENS, CONTEXT_COMPACTION_THRESHOLD, DEFAULT_MODEL_CONTEXT_WINDOW,
+    FAILED_COMPACTION_LIMIT, INEFFECTIVE_COMPACTION_LIMIT, INEFFECTIVE_COMPACTION_SHARE,
 };
 pub use hermes::memory::{
     HonchoDialectics, MemoryManager, MemoryQuarantineQueue, MemoryRollupEntry, MemoryRollupHorizon,

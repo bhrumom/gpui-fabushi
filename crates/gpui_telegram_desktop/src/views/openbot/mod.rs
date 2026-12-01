@@ -17,6 +17,7 @@ pub mod ask_ui;
 pub mod channel_editor;
 pub mod channel_view;
 pub mod composer;
+pub mod context_usage;
 pub mod conversation;
 pub mod machine_metrics;
 pub mod os_surfaces;
@@ -40,6 +41,13 @@ pub use ask_ui::{RuntimeTurnCard, UiBlockCardState, UiBlockEvaluationResult, UiB
 pub use channel_editor::{ChannelEditorAgentOption, ChannelEditorState, ChannelSettingsPaneState};
 pub use channel_view::{ChannelConversationState, ChannelRoutingEvent, ChannelStoppedTasksState};
 pub use composer::{ComposerAttachmentDraft, ComposerState, ComposerTrigger};
+pub use context_usage::{
+    COMPACTION_DONE_HOLD_MS, ContextCompactionMarkerModel, ContextMeterLevel,
+    ContextPopoverUiAction, ContextUsageViewModel, format_compact_tokens,
+    format_compaction_progress, render_composer_compaction_notice,
+    render_composer_context_ring_button, render_context_compaction_marker,
+    render_openbot_context_usage_popover,
+};
 pub use conversation::{ConversationViewState, StreamingBodyPacer, VoicePlayerState};
 pub use os_surfaces::{
     DesktopOsSurfaceKind, DesktopOsSurfacesState, OsSurfaceValidationError, SURFACE_NAMES,

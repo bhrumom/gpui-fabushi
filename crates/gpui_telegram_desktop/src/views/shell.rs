@@ -4905,10 +4905,18 @@ impl Render for AppShell {
                 && !st_r.is_group_chat;
             let cmp_open = st_r.model_picker_open;
             let cmp_side_chat = st_r.active_thread_label().map(str::to_string);
+            let cmp_ctx_usage = if cmp_vis {
+                st_r.context_usage.clone()
+            } else {
+                None
+            };
+            let cmp_ctx_open = cmp_vis && st_r.context_popover_open;
             let cmp_r = self.composer.read(cx);
             let need_cmp_sync = cmp_r.model_selector_visible != cmp_vis
                 || cmp_r.model_picker_open != cmp_open
-                || cmp_r.side_chat_title_placeholder != cmp_side_chat;
+                || cmp_r.side_chat_title_placeholder != cmp_side_chat
+                || cmp_r.context_usage != cmp_ctx_usage
+                || cmp_r.context_popover_open != cmp_ctx_open;
             if need_stage_sync {
                 self.stage.update(cx, |st, _| {
                     st.active_side_panel_width_px = active_side_panel_w;
@@ -4916,10 +4924,20 @@ impl Render for AppShell {
                 });
             }
             if need_cmp_sync {
-                self.composer.update(cx, |c, _| {
+                self.composer.update(cx, |c, ccx| {
+                    let was_compacting = c.context_usage.as_ref().is_some_and(|u| u.compacting);
+                    let was_done = c.context_usage.as_ref().and_then(|u| u.compaction_status)
+                        == Some(gpui_telegram_agent::ContextCompactionStatus::Completed);
                     c.model_selector_visible = cmp_vis;
                     c.model_picker_open = cmp_open;
                     c.set_side_chat_placeholder(cmp_side_chat);
+                    c.set_context_usage(cmp_ctx_usage, cmp_ctx_open);
+                    let now_compacting = c.context_usage.as_ref().is_some_and(|u| u.compacting);
+                    let now_done = c.context_usage.as_ref().and_then(|u| u.compaction_status)
+                        == Some(gpui_telegram_agent::ContextCompactionStatus::Completed);
+                    if (now_compacting && !was_compacting) || (now_done && !was_done) {
+                        c.start_compaction_animation(ccx);
+                    }
                 });
             }
         }

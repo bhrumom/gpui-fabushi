@@ -1,5 +1,38 @@
 [
   {
+    "version": "2.1.17",
+    "date": "2026-12-01",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.17",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "完整引入对标 OpenBot 的桌面端上下文可视化与压缩体验：在输入框右侧新增圆形径向进度环（四级状态色：静默 / 正常 / 预警 / 危险，以及压缩中旋转琥珀弧），点击即可展开锚定在输入框上方的上下文详情弹层。",
+            "上下文弹层支持 80% 自动压缩阈值刻度线、中英文紧凑 Token 计数（如 `3.1万 / 47.5万 个 token`）、可展开的 7 类上下文占用明细（系统提示词、记忆文件、工具、技能与子助手、工具调用与结果、消息、其他与剩余空间）、上次压缩前后对比，以及一键 `立即压缩` 和 `新对话` 重置操作。",
+            "新增压缩进行中状态条（`ComposerCompactionNotice`，采用 OpenBot 指数进度曲线 `0.95 * (1 - exp(-2.5 * elapsed / expected))`，超时自动切换 `M:SS` 计时，完成后绿色保持 2 秒并支持失败手动关闭）与会话时间线内嵌压缩标记胶囊（`ContextCompactionMarker`，展示 `上下文已压缩 · X → Y 个 token`）。",
+            "升级 Hermes 引擎上下文核算与自动压缩机制：按主流模型家族精准匹配真实上下文窗口（GPT-6.x / GPT-5 / Codex / GPT-4.1 / Claude 200K-1M / Gemini 1M-2M / DeepSeek / Qwen / Kimi / Grok 等），改用单次迭代权威上下文占用而非整轮累计 Token，支持 80% 回合前与工具循环中自动压缩（LLM 摘要 + 确定性降级回退）、连续低效/失败防循环保护及缓存过期前压缩判定。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced an OpenBot-aligned context utilization and compaction experience in the desktop composer: a circular radial progress ring with 4-tier visual severity (`quiet` / `normal` / `warning` / `danger`) plus an animated amber arc while compacting, opening an anchored context popover directly above the composer.",
+            "The context popover renders an 80% auto-compaction threshold tick mark, locale-aware compact token counts (e.g. `31K of 475K tokens`), a collapsible 7-category occupancy breakdown (system prompt, memory files, tools, skills & subagents, tool calls & results, messages, other, and free space), last-compaction delta, and one-click `Compact now` and `New chat` actions.",
+            "Added the composer compaction status notice (`ComposerCompactionNotice`) powered by OpenBot's exponential progress curve (`0.95 * (1 - exp(-2.5 * elapsed / expected))`) with slow-mode `M:SS` fallback, a 2-second green completion hold, dismissible error recovery, and centered inline timeline compaction markers (`ContextCompactionMarker`).",
+            "Upgraded Hermes context accounting and auto-compaction: accurate model context window resolution across modern model families, authoritative single-iteration context occupancy tracking (replacing cumulative turn totals), pre-turn and mid-turn 80% auto-compaction with LLM summarization and deterministic fallback, anti-loop pause guards, and cache-expiry compaction eligibility."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.16",
     "date": "2026-11-30",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.16",

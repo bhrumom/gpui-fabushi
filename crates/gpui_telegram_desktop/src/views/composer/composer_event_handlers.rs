@@ -1002,6 +1002,21 @@ impl CanonicalComposer {
                 self.editor.send_options_open = false;
                 self.pending_open_ai_providers_settings = true;
             }
+            ComposerBarAction::ToggleContextUsagePopover => {
+                self.attachments_drawer.close();
+                self.is_emoji_picker_open = false;
+                self.editor.send_options_open = false;
+                self.pending_toggle_context_popover = true;
+            }
+            ComposerBarAction::DismissCompactionNotice => {
+                if let Some(id) = self
+                    .context_usage
+                    .as_ref()
+                    .and_then(|u| u.compaction_id.clone())
+                {
+                    self.dismissed_compaction_id = Some(id);
+                }
+            }
         }
         cx.notify();
     }

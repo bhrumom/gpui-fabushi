@@ -1911,7 +1911,9 @@ impl StreamConsumerState {
 
     fn apply_event(&mut self, ev: HermesEvent) -> bool {
         match ev {
-            HermesEvent::Meta { .. } => false,
+            HermesEvent::Meta { .. }
+            | HermesEvent::ContextUsageUpdated { .. }
+            | HermesEvent::ContextCompaction { .. } => false,
             HermesEvent::ThinkingDelta { text } => {
                 self.thinking_buf.push_str(&text);
                 self.bot_msg_id.is_none() && !self.thinking_buf.trim().is_empty()
@@ -3097,6 +3099,12 @@ pub(crate) async fn execute_bot_turn_streamed(
             )),
             HermesEvent::PlanUpdated { .. } => {
                 Some(("thinking", Some("正在更新任务清单…".to_string())))
+            }
+            HermesEvent::ContextCompaction { compaction, .. }
+                if compaction.status
+                    == gpui_telegram_agent::ContextCompactionStatus::Running =>
+            {
+                Some(("thinking", Some("正在压缩上下文…".to_string())))
             }
             HermesEvent::CommentaryDelta { text, .. } if !text.trim().is_empty() => {
                 Some(("writing", Some("正在同步阶段进展…".to_string())))

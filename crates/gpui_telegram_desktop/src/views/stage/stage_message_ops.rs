@@ -667,7 +667,9 @@ impl ConversationStage {
                 max_line_px + 72.0
             }
             MessageContent::Voice { .. } => 260.0,
-            MessageContent::Service { .. } => MSG_MIN_WIDTH,
+            MessageContent::Service { .. } | MessageContent::ContextCompactionMarker(_) => {
+                MSG_MIN_WIDTH
+            }
             _ => 320.0,
         };
         estimated.clamp(MSG_MIN_WIDTH, max_avail)

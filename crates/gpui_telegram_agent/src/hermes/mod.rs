@@ -50,10 +50,14 @@ use commands::{
     CommandUiEffect, InlineActionButton, SlashCommandParser, SlashCommandRegistry,
 };
 use context::{
-    AssembledPrompt, CompressionConfig, ContextCompressor, ContextMessage, ContextRefResolver,
-    DiscoveredWorkspaceContext, PromptBuildInput, PromptBuilder, VolatileRuntimeContext,
-    WorkspaceContextDiscovery, estimate_tokens,
+    AssembledPrompt, CompressionConfig, ContextCompactionGuardState, ContextCompactionReason,
+    ContextCompactionSnapshot, ContextCompactionStatus, ContextCompressor, ContextMessage,
+    ContextRefResolver, ContextUsageSnapshot, DiscoveredWorkspaceContext, PromptBuildInput,
+    PromptBuilder, SessionContextState, VolatileRuntimeContext, WorkspaceContextDiscovery,
+    build_context_categories, estimate_tokens, minimum_compaction_growth,
+    resolve_model_context_window, CONTEXT_COMPACTION_THRESHOLD, INEFFECTIVE_COMPACTION_SHARE,
 };
+use uuid::Uuid;
 use gpui_telegram_core::error::{Result, TelegramError};
 use memory::{HonchoDialectics, MemoryManager, MemoryTarget, ObservationCategory, SoulProfile};
 use providers::{
@@ -284,6 +288,15 @@ pub enum HermesEvent {
         max_iterations: usize,
         status: String,
         note: String,
+    },
+    /// OpenBot-aligned live context window utilization snapshot for the active session.
+    ContextUsageUpdated {
+        state: SessionContextState,
+    },
+    /// OpenBot-aligned live compaction lifecycle event (`running`, `completed`, `failed`).
+    ContextCompaction {
+        session_id: String,
+        compaction: ContextCompactionSnapshot,
     },
     Done {
         session_id: String,
@@ -1725,6 +1738,8 @@ impl CommandHost for EngineCommandHost<'_> {
             .store()
             .replace_session_messages(&self.session_id, Vec::new())
             .map_err(|e| e.to_string())?;
+        self.engine
+            .save_context_guard(&self.session_id, ContextCompactionGuardState::default());
         Ok(count)
     }
 
@@ -1915,6 +1930,24 @@ impl CommandHost for EngineCommandHost<'_> {
             .store()
             .replace_session_messages(&self.session_id, replacement)
             .map_err(|e| e.to_string())?;
+        let mut guard = self.engine.load_context_guard(&self.session_id);
+        guard.last_actual_context_tokens = None;
+        guard.last_actual_message_count = None;
+        guard.last_compacted_tokens = Some(outcome.compressed_tokens as u64);
+        guard.ineffective_compactions = 0;
+        guard.failed_compactions = 0;
+        guard.last_compaction = Some(ContextCompactionSnapshot {
+            id: format!("cmp_{}", Uuid::new_v4().simple()),
+            started_at_ms: Utc::now().timestamp_millis(),
+            status: ContextCompactionStatus::Completed,
+            before_tokens: Some(outcome.original_tokens as u64),
+            after_tokens: Some(outcome.compressed_tokens as u64),
+            expected_ms: guard.last_duration_ms,
+            reason: Some(ContextCompactionReason::Manual),
+            summarized_messages: Some(outcome.summarized_message_count),
+            error_message: None,
+        });
+        self.engine.save_context_guard(&self.session_id, guard);
         Ok(format!(
             "Compacted session `{}`: {} -> {} tokens (summarized {} middle messages).",
             self.session_id,
@@ -3316,6 +3349,7 @@ struct HermesEngineInner {
     group_workspace_bridge: RwLock<Option<Arc<dyn GroupWorkspaceBridge>>>,
     permission_dock: RwLock<Option<Arc<ToolPermissionDock>>>,
     bound_agent_id: RwLock<Option<String>>,
+    session_context_guards: RwLock<HashMap<String, ContextCompactionGuardState>>,
 }
 
 #[derive(Clone)]
@@ -3490,6 +3524,7 @@ impl HermesEngine {
             group_workspace_bridge: RwLock::new(None),
             permission_dock: RwLock::new(None),
             bound_agent_id: RwLock::new(None),
+            session_context_guards: RwLock::new(HashMap::new()),
             config,
         });
         Ok(Self { inner })
@@ -3509,6 +3544,620 @@ impl HermesEngine {
 
     pub fn store(&self) -> &HermesStateStore {
         &self.inner.store
+    }
+
+    fn load_context_guard(&self, session_id: &str) -> ContextCompactionGuardState {
+        if let Some(cached) = self
+            .inner
+            .session_context_guards
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .cloned()
+        {
+            return cached;
+        }
+        let persisted = self
+            .inner
+            .store
+            .get_session(session_id)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<Value>(&s.metadata_json).ok())
+            .and_then(|v| v.get("openbot_context").cloned())
+            .and_then(|v| serde_json::from_value::<ContextCompactionGuardState>(v).ok())
+            .unwrap_or_default();
+        self.inner
+            .session_context_guards
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id.to_string(), persisted.clone());
+        persisted
+    }
+
+    fn save_context_guard(&self, session_id: &str, guard: ContextCompactionGuardState) {
+        self.inner
+            .session_context_guards
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id.to_string(), guard.clone());
+        if let Ok(Some(sess)) = self.inner.store.get_session(session_id) {
+            let mut meta = serde_json::from_str::<Value>(&sess.metadata_json)
+                .ok()
+                .filter(|v| v.is_object())
+                .unwrap_or_else(|| json!({}));
+            if let Some(obj) = meta.as_object_mut() {
+                if let Ok(val) = serde_json::to_value(&guard) {
+                    obj.insert("openbot_context".to_string(), val);
+                }
+            }
+            let _ = self.inner.store.update_session(
+                session_id,
+                SessionPatch {
+                    metadata: Some(meta),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    fn estimate_tool_specs_tokens(tools: &[ProviderToolSpec]) -> u64 {
+        let mut total = 0u64;
+        for spec in tools {
+            let schema_len = serde_json::to_string(&spec.parameters)
+                .map(|s| estimate_tokens(&s))
+                .unwrap_or(16);
+            total = total
+                .saturating_add(estimate_tokens(&spec.name) as u64)
+                .saturating_add(estimate_tokens(&spec.description) as u64)
+                .saturating_add(schema_len as u64)
+                .saturating_add(12);
+        }
+        total
+    }
+
+    fn estimate_history_category_tokens(records: &[MessageRecord]) -> (u64, u64) {
+        let mut tool_results_tokens = 0u64;
+        let mut messages_tokens = 0u64;
+        for rec in records {
+            let body_toks = if rec.token_count > 0 {
+                rec.token_count as u64
+            } else {
+                estimate_tokens(&rec.content) as u64
+            }
+            .saturating_add(4);
+            if rec.role == "tool" {
+                tool_results_tokens = tool_results_tokens.saturating_add(body_toks);
+            } else {
+                messages_tokens = messages_tokens.saturating_add(body_toks);
+                if let Some(ref tc_json) = rec.tool_calls_json {
+                    if !tc_json.trim().is_empty() {
+                        tool_results_tokens =
+                            tool_results_tokens.saturating_add(estimate_tokens(tc_json) as u64 + 6);
+                    }
+                }
+            }
+        }
+        (tool_results_tokens, messages_tokens)
+    }
+
+    fn resolve_effective_context_window(
+        &self,
+        providers: &ProviderRouter,
+        provider_id: &str,
+        model: &str,
+    ) -> u64 {
+        let profile_window = providers.model_context_window(model);
+        resolve_model_context_window(provider_id, model, profile_window)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_session_context_state(
+        &self,
+        session_id: &str,
+        model: &str,
+        window_tokens: u64,
+        assembled: &AssembledPrompt,
+        tools: &[ProviderToolSpec],
+        history_records: &[MessageRecord],
+        authoritative_used_tokens: Option<u64>,
+        guard: &ContextCompactionGuardState,
+        active_compaction: Option<ContextCompactionSnapshot>,
+    ) -> SessionContextState {
+        let trigger_ratio = self.inner.config.context_compression.trigger_ratio;
+        let auto_compact_at = if trigger_ratio > 0.0 && trigger_ratio <= 1.0 {
+            Some(trigger_ratio)
+        } else {
+            Some(CONTEXT_COMPACTION_THRESHOLD)
+        };
+
+        let effective_actual = authoritative_used_tokens.or_else(|| {
+            guard
+                .last_actual_context_tokens
+                .filter(|_| guard.last_actual_message_count == Some(history_records.len()))
+        });
+
+        let (used_tokens, estimated, categories) = if history_records.is_empty()
+            && effective_actual.is_none()
+        {
+            (0u64, false, Vec::new())
+        } else {
+            let skills_tokens = assembled.skills_estimated_tokens as u64;
+            let system_prompt_tokens = (assembled
+                .tier1_stable
+                .estimated_tokens
+                .saturating_sub(assembled.skills_estimated_tokens)
+                + assembled.tier3_volatile.estimated_tokens)
+                as u64;
+            let memory_files_tokens = assembled.tier2_context.estimated_tokens as u64;
+            let tools_tokens = Self::estimate_tool_specs_tokens(tools);
+            let (tool_results_tokens, messages_tokens) =
+                Self::estimate_history_category_tokens(history_records);
+            let (total, cats) = build_context_categories(
+                system_prompt_tokens,
+                memory_files_tokens,
+                tools_tokens,
+                skills_tokens,
+                tool_results_tokens,
+                messages_tokens,
+                effective_actual,
+            );
+            (total, effective_actual.is_none(), cats)
+        };
+
+        let used_pct = if window_tokens > 0 {
+            (((used_tokens as f64) / (window_tokens as f64)) * 100.0).round() as u32
+        } else {
+            0
+        };
+        let auto_compact_paused = guard.is_auto_paused();
+        let auto_compact_pause_reason = guard.pause_reason(used_pct);
+
+        SessionContextState {
+            session_id: session_id.to_string(),
+            model: model.to_string(),
+            usage: ContextUsageSnapshot {
+                used_tokens,
+                window_tokens: window_tokens.max(1),
+                auto_compact_at,
+                native_managed: false,
+                estimated,
+                categories,
+            },
+            compaction: active_compaction.or_else(|| guard.last_compaction.clone()),
+            auto_compact_paused,
+            auto_compact_pause_reason,
+        }
+    }
+
+    /// Inspects the current OpenBot-aligned context utilization and compaction state
+    /// for `session_id` (safe to call even before the first message is sent).
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect_session_context(
+        &self,
+        session_id: &str,
+        user_id: Option<&str>,
+        chat_id: Option<i64>,
+        bot_id: Option<&str>,
+        bot_name: Option<&str>,
+        model_override: Option<&str>,
+        persona_override: Option<&str>,
+    ) -> SessionContextState {
+        let turn_providers = self.resolve_providers(user_id);
+        let (active_prov, active_model, _active_mode) = turn_providers.active_info();
+        let chosen_model = model_override
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && !matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "auto" | "default" | "hermes-local-v1"
+                    )
+            })
+            .unwrap_or(&active_model)
+            .to_string();
+        let window_tokens =
+            self.resolve_effective_context_window(&turn_providers, &active_prov, &chosen_model);
+        let history_records = self
+            .inner
+            .store
+            .get_messages(session_id, None)
+            .unwrap_or_default();
+        let guard = self.load_context_guard(session_id);
+        let assembled = self.assemble_prompt_for_session_with_runtime(
+            session_id,
+            chat_id,
+            bot_id,
+            bot_name,
+            persona_override,
+            &[],
+            Some(&chosen_model),
+            Some("fabushi_bot"),
+        );
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let tool_ctx = self.build_tool_context_scoped(
+            session_id,
+            chat_id,
+            bot_id,
+            user_id,
+            history_records
+                .iter()
+                .filter(|m| m.role == "user")
+                .count()
+                .max(1) as u64,
+            None,
+            0,
+            cancel_flag,
+            None,
+            false,
+            true,
+        );
+        let provider_tools: Vec<ProviderToolSpec> = HermesToolExecutor::list_specs(&tool_ctx)
+            .into_iter()
+            .map(|s| ProviderToolSpec {
+                name: s.name,
+                description: s.description,
+                parameters: s.parameters_schema,
+            })
+            .collect();
+
+        self.build_session_context_state(
+            session_id,
+            &chosen_model,
+            window_tokens,
+            &assembled,
+            &provider_tools,
+            &history_records,
+            None,
+            &guard,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_session_compaction_internal(
+        &self,
+        session_id: &str,
+        turn_providers: &ProviderRouter,
+        chosen_model: &str,
+        window_tokens: u64,
+        assembled: &AssembledPrompt,
+        provider_tools: &[ProviderToolSpec],
+        history_records: &[MessageRecord],
+        focus: Option<&str>,
+        reason: ContextCompactionReason,
+        force: bool,
+    ) -> std::result::Result<(Vec<MessageRecord>, ContextCompactionSnapshot, SessionContextState), String>
+    {
+        let mut guard = self.load_context_guard(session_id);
+        let before_state = self.build_session_context_state(
+            session_id,
+            chosen_model,
+            window_tokens,
+            assembled,
+            provider_tools,
+            history_records,
+            None,
+            &guard,
+            None,
+        );
+        let before_tokens = before_state.usage.used_tokens;
+        let started_at_ms = Utc::now().timestamp_millis();
+        let started_inst = std::time::Instant::now();
+        let compaction_id = format!("cmp_{}", Uuid::new_v4().simple());
+
+        let ctx_msgs: Vec<ContextMessage> = history_records
+            .iter()
+            .map(|m| ContextMessage {
+                role: m.role.clone(),
+                content: m.content.clone(),
+                tool_call_id: m.tool_call_id.clone(),
+                tool_name: m.tool_name.clone(),
+                // Allow earlier compaction summaries to fold into a fresh rolling summary.
+                pinned: false,
+            })
+            .collect();
+
+        let mut comp_cfg = self.inner.config.context_compression.clone();
+        comp_cfg.context_window_tokens = window_tokens.max(1_024) as usize;
+        if comp_cfg.trigger_ratio <= 0.0 || comp_cfg.trigger_ratio > 1.0 {
+            comp_cfg.trigger_ratio = CONTEXT_COMPACTION_THRESHOLD;
+        }
+        let compressor = ContextCompressor::new(comp_cfg);
+
+        let Some(part) = compressor.partition(&ctx_msgs, force) else {
+            return Err(if history_records.len() < 2 {
+                "Conversation is too short to compact yet.".to_string()
+            } else {
+                "Conversation context is already compact.".to_string()
+            });
+        };
+
+        // Attempt high-fidelity LLM summarization when a live non-synthetic provider is active;
+        // fall back deterministically to structured summary if offline, mock, or timed out.
+        let (prov_id, prov_model, prov_mode) = turn_providers.active_info();
+        let can_use_llm = !providers::is_synthetic_local_rule_usage(
+            &prov_id,
+            if chosen_model.trim().is_empty() {
+                &prov_model
+            } else {
+                chosen_model
+            },
+            Some(prov_mode),
+        );
+        let llm_summary = if can_use_llm {
+            let prompt = ContextCompressor::build_llm_compaction_prompt(&part.to_summarize, focus);
+            let mut sum_req = ProviderRequest::new(
+                if chosen_model.trim().is_empty() {
+                    prov_model.clone()
+                } else {
+                    chosen_model.to_string()
+                },
+                vec![ProviderChatMessage::user(prompt)],
+            );
+            sum_req.system_tiers = vec![SystemPromptTier {
+                label: "compaction".to_string(),
+                text: "You compact conversation history into a concise, accurate handoff summary. Preserve exact facts, file paths, symbol names, commands, decisions, and pending tasks. Never invent information.".to_string(),
+                cache_ephemeral: false,
+            }];
+            sum_req.temperature = Some(0.1);
+            sum_req.max_tokens = Some(1_024);
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(45),
+                turn_providers.complete(sum_req, None),
+            )
+            .await
+            {
+                Ok(Ok(resp)) if !resp.content.trim().is_empty() => Some(resp.content),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let outcome = if let Some(summary) = llm_summary {
+            compressor.apply_external_summary(&ctx_msgs, summary, force)
+        } else {
+            compressor.compress(&ctx_msgs, force)
+        };
+
+        if !outcome.compressed {
+            return Err("Conversation context is already compact.".to_string());
+        }
+
+        let summary_prefix = focus
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .map(|f| format!("[Focus: {f}]\n"))
+            .unwrap_or_default();
+
+        let replacement: Vec<AppendMessageRequest> = outcome
+            .messages
+            .into_iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let content = if i == 0 && !summary_prefix.is_empty() && m.role == "system" {
+                    format!("{summary_prefix}{}", m.content)
+                } else {
+                    m.content
+                };
+                AppendMessageRequest {
+                    id: None,
+                    session_id: session_id.to_string(),
+                    role: m.role,
+                    content: content.clone(),
+                    reasoning: None,
+                    tool_calls_json: None,
+                    tool_call_id: m.tool_call_id,
+                    tool_name: m.tool_name,
+                    token_count: estimate_tokens(&content) as i64,
+                    created_at: None,
+                }
+            })
+            .collect();
+
+        let new_records = self
+            .inner
+            .store
+            .replace_session_messages(session_id, replacement)
+            .map_err(|e| e.to_string())?;
+
+        // Recompute post-compaction token usage cleanly (clearing stale pre-compaction actuals).
+        guard.last_actual_context_tokens = None;
+        guard.last_actual_message_count = None;
+        let post_probe = self.build_session_context_state(
+            session_id,
+            chosen_model,
+            window_tokens,
+            assembled,
+            provider_tools,
+            &new_records,
+            None,
+            &guard,
+            None,
+        );
+        let after_tokens = post_probe.usage.used_tokens;
+        let duration_ms = started_inst.elapsed().as_millis().max(1) as u64;
+        let after_share = (after_tokens as f32) / (window_tokens.max(1) as f32);
+
+        guard.last_duration_ms = Some(duration_ms);
+        guard.last_compacted_tokens = Some(after_tokens);
+        guard.failed_compactions = 0;
+        if reason == ContextCompactionReason::Manual {
+            // Manual compaction clears previous auto-pause counters.
+            guard.ineffective_compactions = 0;
+        } else if after_share >= INEFFECTIVE_COMPACTION_SHARE {
+            guard.ineffective_compactions = guard.ineffective_compactions.saturating_add(1);
+        } else {
+            guard.ineffective_compactions = 0;
+        }
+
+        let compaction = ContextCompactionSnapshot {
+            id: compaction_id,
+            started_at_ms,
+            status: ContextCompactionStatus::Completed,
+            before_tokens: Some(before_tokens),
+            after_tokens: Some(after_tokens),
+            expected_ms: Some(duration_ms),
+            reason: Some(reason),
+            summarized_messages: Some(outcome.summarized_message_count),
+            error_message: None,
+        };
+        guard.last_compaction = Some(compaction.clone());
+        self.save_context_guard(session_id, guard.clone());
+
+        let final_state = self.build_session_context_state(
+            session_id,
+            chosen_model,
+            window_tokens,
+            assembled,
+            provider_tools,
+            &new_records,
+            None,
+            &guard,
+            Some(compaction.clone()),
+        );
+        Ok((new_records, compaction, final_state))
+    }
+
+    /// Manually or automatically compacts `session_id` using LLM-assisted summarization
+    /// with deterministic fallback, returning the refreshed [`SessionContextState`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn compact_session_async(
+        &self,
+        session_id: &str,
+        user_id: Option<&str>,
+        chat_id: Option<i64>,
+        bot_id: Option<&str>,
+        bot_name: Option<&str>,
+        model_override: Option<&str>,
+        persona_override: Option<&str>,
+        focus: Option<&str>,
+        reason: ContextCompactionReason,
+    ) -> Result<SessionContextState> {
+        let turn_providers = self.resolve_providers(user_id);
+        let (active_prov, active_model, _active_mode) = turn_providers.active_info();
+        let chosen_model = model_override
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && !matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "auto" | "default" | "hermes-local-v1"
+                    )
+            })
+            .unwrap_or(&active_model)
+            .to_string();
+        let window_tokens =
+            self.resolve_effective_context_window(&turn_providers, &active_prov, &chosen_model);
+        let history_records = self
+            .inner
+            .store
+            .get_messages(session_id, None)
+            .unwrap_or_default();
+        let assembled = self.assemble_prompt_for_session_with_runtime(
+            session_id,
+            chat_id,
+            bot_id,
+            bot_name,
+            persona_override,
+            &[],
+            Some(&chosen_model),
+            Some("fabushi_bot"),
+        );
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let tool_ctx = self.build_tool_context_scoped(
+            session_id,
+            chat_id,
+            bot_id,
+            user_id,
+            history_records
+                .iter()
+                .filter(|m| m.role == "user")
+                .count()
+                .max(1) as u64,
+            None,
+            0,
+            cancel_flag,
+            None,
+            false,
+            true,
+        );
+        let provider_tools: Vec<ProviderToolSpec> = HermesToolExecutor::list_specs(&tool_ctx)
+            .into_iter()
+            .map(|s| ProviderToolSpec {
+                name: s.name,
+                description: s.description,
+                parameters: s.parameters_schema,
+            })
+            .collect();
+
+        match self
+            .run_session_compaction_internal(
+                session_id,
+                &turn_providers,
+                &chosen_model,
+                window_tokens,
+                &assembled,
+                &provider_tools,
+                &history_records,
+                focus,
+                reason,
+                reason == ContextCompactionReason::Manual,
+            )
+            .await
+        {
+            Ok((_recs, _cmp, state)) => Ok(state),
+            Err(msg) => {
+                if reason != ContextCompactionReason::Manual {
+                    let mut guard = self.load_context_guard(session_id);
+                    guard.failed_compactions = guard.failed_compactions.saturating_add(1);
+                    guard.last_compaction = Some(ContextCompactionSnapshot {
+                        id: format!("cmp_{}", Uuid::new_v4().simple()),
+                        started_at_ms: Utc::now().timestamp_millis(),
+                        status: ContextCompactionStatus::Failed,
+                        before_tokens: guard.last_actual_context_tokens,
+                        after_tokens: None,
+                        expected_ms: guard.last_duration_ms,
+                        reason: Some(reason),
+                        summarized_messages: None,
+                        error_message: Some(msg.clone()),
+                    });
+                    self.save_context_guard(session_id, guard);
+                }
+                Err(TelegramError::Validation(msg))
+            }
+        }
+    }
+
+    /// Resets `session_id` messages and context compaction guards for a clean "New chat" start.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reset_session_context(
+        &self,
+        session_id: &str,
+        user_id: Option<&str>,
+        chat_id: Option<i64>,
+        bot_id: Option<&str>,
+        bot_name: Option<&str>,
+        model_override: Option<&str>,
+        persona_override: Option<&str>,
+    ) -> Result<SessionContextState> {
+        if self.inner.store.get_session(session_id)?.is_some() {
+            let _ = self
+                .inner
+                .store
+                .replace_session_messages(session_id, Vec::new())?;
+        }
+        self.save_context_guard(session_id, ContextCompactionGuardState::default());
+        Ok(self.inspect_session_context(
+            session_id,
+            user_id,
+            chat_id,
+            bot_id,
+            bot_name,
+            model_override,
+            persona_override,
+        ))
     }
 
     pub fn memory(&self) -> &MemoryManager {
@@ -5356,41 +6005,119 @@ impl HermesEngine {
         recorded.push(meta_ev.clone());
         let _ = tx.send(meta_ev).await;
 
-        // Apply automatic context compression if conversation exceeds token budget
-        let compressor = ContextCompressor::new(self.inner.config.context_compression.clone());
-        let ctx_view: Vec<ContextMessage> = history_records
-            .iter()
-            .map(|m| ContextMessage {
-                role: m.role.clone(),
-                content: m.content.clone(),
-                tool_call_id: m.tool_call_id.clone(),
-                tool_name: m.tool_name.clone(),
-                pinned: false,
-            })
-            .collect();
-        if compressor.should_compress(&ctx_view) {
-            let outcome = compressor.compress(&ctx_view, false);
-            if outcome.compressed {
-                let replacement: Vec<AppendMessageRequest> = outcome
-                    .messages
-                    .into_iter()
-                    .map(|m| AppendMessageRequest {
-                        id: None,
-                        session_id: session_id.to_string(),
-                        role: m.role,
-                        content: m.content.clone(),
-                        reasoning: None,
-                        tool_calls_json: None,
-                        tool_call_id: m.tool_call_id,
-                        tool_name: m.tool_name,
-                        token_count: estimate_tokens(&m.content) as i64,
-                        created_at: None,
-                    })
-                    .collect();
-                if let Ok(new_recs) = self.inner.store.replace_session_messages(session_id, replacement) {
+        // OpenBot-aligned dynamic model context window, predictive 80% auto-compaction, and live usage emission
+        let window_tokens = self.resolve_effective_context_window(
+            &turn_providers,
+            &active_prov,
+            &effective_display_model,
+        );
+        let auto_threshold = {
+            let r = self.inner.config.context_compression.trigger_ratio;
+            if r > 0.0 && r <= 1.0 {
+                r
+            } else {
+                CONTEXT_COMPACTION_THRESHOLD
+            }
+        };
+        let mut ctx_guard = self.load_context_guard(session_id);
+        let pre_ctx_state = self.build_session_context_state(
+            session_id,
+            &effective_display_model,
+            window_tokens,
+            &assembled,
+            &provider_tools,
+            &history_records,
+            None,
+            &ctx_guard,
+            None,
+        );
+        let pre_used = pre_ctx_state.usage.used_tokens;
+        let pre_share = pre_ctx_state.usage.used_share();
+        let min_growth = minimum_compaction_growth(window_tokens);
+        let growth_ok = ctx_guard
+            .last_compacted_tokens
+            .is_none_or(|prev| pre_used >= prev.saturating_add(min_growth));
+        if pre_share >= auto_threshold && !ctx_guard.is_auto_paused() && growth_ok {
+            let running_cmp = ContextCompactionSnapshot {
+                id: format!("cmp_{}", Uuid::new_v4().simple()),
+                started_at_ms: Utc::now().timestamp_millis(),
+                status: ContextCompactionStatus::Running,
+                before_tokens: Some(pre_used),
+                after_tokens: None,
+                expected_ms: ctx_guard.last_duration_ms,
+                reason: Some(ContextCompactionReason::Auto),
+                summarized_messages: None,
+                error_message: None,
+            };
+            let start_ev = HermesEvent::ContextCompaction {
+                session_id: session_id.to_string(),
+                compaction: running_cmp.clone(),
+            };
+            recorded.push(start_ev.clone());
+            let _ = tx.send(start_ev).await;
+
+            match self
+                .run_session_compaction_internal(
+                    session_id,
+                    &turn_providers,
+                    &effective_display_model,
+                    window_tokens,
+                    &assembled,
+                    &provider_tools,
+                    &history_records,
+                    None,
+                    ContextCompactionReason::Auto,
+                    true,
+                )
+                .await
+            {
+                Ok((new_recs, completed_cmp, post_state)) => {
                     history_records = new_recs;
+                    ctx_guard = self.load_context_guard(session_id);
+                    let done_cmp_ev = HermesEvent::ContextCompaction {
+                        session_id: session_id.to_string(),
+                        compaction: completed_cmp,
+                    };
+                    recorded.push(done_cmp_ev.clone());
+                    let _ = tx.send(done_cmp_ev).await;
+                    let usage_ev = HermesEvent::ContextUsageUpdated { state: post_state };
+                    recorded.push(usage_ev.clone());
+                    let _ = tx.send(usage_ev).await;
+                }
+                Err(err_msg) => {
+                    ctx_guard.failed_compactions = ctx_guard.failed_compactions.saturating_add(1);
+                    let failed_cmp = ContextCompactionSnapshot {
+                        id: running_cmp.id,
+                        started_at_ms: running_cmp.started_at_ms,
+                        status: ContextCompactionStatus::Failed,
+                        before_tokens: Some(pre_used),
+                        after_tokens: None,
+                        expected_ms: ctx_guard.last_duration_ms,
+                        reason: Some(ContextCompactionReason::Auto),
+                        summarized_messages: None,
+                        error_message: Some(err_msg),
+                    };
+                    ctx_guard.last_compaction = Some(failed_cmp.clone());
+                    self.save_context_guard(session_id, ctx_guard.clone());
+                    let fail_ev = HermesEvent::ContextCompaction {
+                        session_id: session_id.to_string(),
+                        compaction: failed_cmp,
+                    };
+                    recorded.push(fail_ev.clone());
+                    let _ = tx.send(fail_ev).await;
+                    let usage_ev = HermesEvent::ContextUsageUpdated {
+                        state: pre_ctx_state,
+                    };
+                    recorded.push(usage_ev.clone());
+                    let _ = tx.send(usage_ev).await;
                 }
             }
+        } else {
+            let usage_ev = HermesEvent::ContextUsageUpdated {
+                state: pre_ctx_state,
+            };
+            recorded.push(usage_ev.clone());
+            let _ = tx.send(usage_ev).await;
         }
 
         // Convert stored messages into ProviderChatMessages (expanding @refs on latest user turn)
@@ -5581,6 +6308,7 @@ impl HermesEngine {
             };
 
             total_usage.accumulate(&resp.usage);
+            let mut iter_actual_context_tokens: Option<u64> = None;
             if !providers::is_synthetic_local_rule_usage(
                 &resp.provider_id,
                 &resp.model,
@@ -5594,6 +6322,11 @@ impl HermesEngine {
                 } else {
                     resp.usage.input_tokens
                 };
+                let single_call_ctx =
+                    recorded_input_tokens.saturating_add(resp.usage.output_tokens);
+                if single_call_ctx > 0 {
+                    iter_actual_context_tokens = Some(single_call_ctx);
+                }
                 let _ = self.inner.store.record_token_usage(
                     session_id,
                     recorded_input_tokens as i64,
@@ -5665,6 +6398,36 @@ impl HermesEngine {
                     token_count: estimate_tokens(&final_response_text) as i64,
                     created_at: None,
                 });
+                let latest_recs = self
+                    .inner
+                    .store
+                    .get_messages(session_id, None)
+                    .unwrap_or_default();
+                ctx_guard.last_activity_at_ms = Some(Utc::now().timestamp_millis());
+                if let Some(actual_toks) = iter_actual_context_tokens {
+                    ctx_guard.last_actual_context_tokens = Some(actual_toks);
+                    ctx_guard.last_actual_message_count = Some(latest_recs.len());
+                    let ratio = (actual_toks as f32) / (window_tokens.max(1) as f32);
+                    if ratio < INEFFECTIVE_COMPACTION_SHARE {
+                        ctx_guard.ineffective_compactions = 0;
+                        ctx_guard.failed_compactions = 0;
+                    }
+                }
+                self.save_context_guard(session_id, ctx_guard.clone());
+                let live_ctx = self.build_session_context_state(
+                    session_id,
+                    &effective_display_model,
+                    window_tokens,
+                    &assembled,
+                    &provider_tools,
+                    &latest_recs,
+                    iter_actual_context_tokens,
+                    &ctx_guard,
+                    None,
+                );
+                let usage_ev = HermesEvent::ContextUsageUpdated { state: live_ctx };
+                recorded.push(usage_ev.clone());
+                let _ = tx.send(usage_ev).await;
                 break;
             }
 
@@ -5918,6 +6681,137 @@ impl HermesEngine {
                     tc.name.clone(),
                     output_for_model,
                 ));
+            }
+
+            // Emit live mid-turn context utilization and trigger mid-turn auto-compaction
+            // if tool outputs pushed the session across the 80% threshold.
+            {
+                let latest_recs = self
+                    .inner
+                    .store
+                    .get_messages(session_id, None)
+                    .unwrap_or_default();
+                let est_after_tools = self.build_session_context_state(
+                    session_id,
+                    &effective_display_model,
+                    window_tokens,
+                    &assembled,
+                    &provider_tools,
+                    &latest_recs,
+                    iter_actual_context_tokens,
+                    &ctx_guard,
+                    None,
+                );
+                let live_used = est_after_tools.usage.used_tokens;
+                let live_share = est_after_tools.usage.used_share();
+                ctx_guard.last_activity_at_ms = Some(Utc::now().timestamp_millis());
+                if let Some(actual_toks) = iter_actual_context_tokens {
+                    ctx_guard.last_actual_context_tokens = Some(actual_toks);
+                    ctx_guard.last_actual_message_count = Some(latest_recs.len());
+                }
+                self.save_context_guard(session_id, ctx_guard.clone());
+
+                let growth_ok = ctx_guard
+                    .last_compacted_tokens
+                    .is_none_or(|prev| live_used >= prev.saturating_add(min_growth));
+                if iter < max_iters
+                    && grace_synthesis_reason.is_none()
+                    && !cancel_flag.load(Ordering::SeqCst)
+                    && live_share >= auto_threshold
+                    && !ctx_guard.is_auto_paused()
+                    && growth_ok
+                {
+                    let running_cmp = ContextCompactionSnapshot {
+                        id: format!("cmp_{}", Uuid::new_v4().simple()),
+                        started_at_ms: Utc::now().timestamp_millis(),
+                        status: ContextCompactionStatus::Running,
+                        before_tokens: Some(live_used),
+                        after_tokens: None,
+                        expected_ms: ctx_guard.last_duration_ms,
+                        reason: Some(ContextCompactionReason::Auto),
+                        summarized_messages: None,
+                        error_message: None,
+                    };
+                    let start_ev = HermesEvent::ContextCompaction {
+                        session_id: session_id.to_string(),
+                        compaction: running_cmp.clone(),
+                    };
+                    recorded.push(start_ev.clone());
+                    let _ = tx.send(start_ev).await;
+
+                    match self
+                        .run_session_compaction_internal(
+                            session_id,
+                            &turn_providers,
+                            &effective_display_model,
+                            window_tokens,
+                            &assembled,
+                            &provider_tools,
+                            &latest_recs,
+                            None,
+                            ContextCompactionReason::Auto,
+                            true,
+                        )
+                        .await
+                    {
+                        Ok((new_recs, completed_cmp, post_state)) => {
+                            ctx_guard = self.load_context_guard(session_id);
+                            llm_messages = records_to_provider_messages(
+                                &new_recs,
+                                &user_record.id,
+                                &resolved_refs.expanded_prompt,
+                            );
+                            if self.inner.config.enable_prompt_caching {
+                                if let Some(last) = llm_messages.last_mut() {
+                                    last.cache_control = Some(CacheControl::ephemeral());
+                                }
+                            }
+                            let done_cmp_ev = HermesEvent::ContextCompaction {
+                                session_id: session_id.to_string(),
+                                compaction: completed_cmp,
+                            };
+                            recorded.push(done_cmp_ev.clone());
+                            let _ = tx.send(done_cmp_ev).await;
+                            let usage_ev = HermesEvent::ContextUsageUpdated { state: post_state };
+                            recorded.push(usage_ev.clone());
+                            let _ = tx.send(usage_ev).await;
+                        }
+                        Err(err_msg) => {
+                            ctx_guard.failed_compactions =
+                                ctx_guard.failed_compactions.saturating_add(1);
+                            let failed_cmp = ContextCompactionSnapshot {
+                                id: running_cmp.id,
+                                started_at_ms: running_cmp.started_at_ms,
+                                status: ContextCompactionStatus::Failed,
+                                before_tokens: Some(live_used),
+                                after_tokens: None,
+                                expected_ms: ctx_guard.last_duration_ms,
+                                reason: Some(ContextCompactionReason::Auto),
+                                summarized_messages: None,
+                                error_message: Some(err_msg),
+                            };
+                            ctx_guard.last_compaction = Some(failed_cmp.clone());
+                            self.save_context_guard(session_id, ctx_guard.clone());
+                            let fail_ev = HermesEvent::ContextCompaction {
+                                session_id: session_id.to_string(),
+                                compaction: failed_cmp,
+                            };
+                            recorded.push(fail_ev.clone());
+                            let _ = tx.send(fail_ev).await;
+                            let usage_ev = HermesEvent::ContextUsageUpdated {
+                                state: est_after_tools,
+                            };
+                            recorded.push(usage_ev.clone());
+                            let _ = tx.send(usage_ev).await;
+                        }
+                    }
+                } else {
+                    let usage_ev = HermesEvent::ContextUsageUpdated {
+                        state: est_after_tools,
+                    };
+                    recorded.push(usage_ev.clone());
+                    let _ = tx.send(usage_ev).await;
+                }
             }
 
             if grace_synthesis_reason.is_some() {

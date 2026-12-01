@@ -2338,6 +2338,25 @@ impl ProviderRouter {
         )
     }
 
+    /// Returns the registered `ModelProfile::context_window` for `model` when available.
+    pub fn model_context_window(&self, model: &str) -> Option<usize> {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .model_profiles
+            .get(trimmed)
+            .or_else(|| {
+                guard.model_profiles.values().find(|p| {
+                    p.id.eq_ignore_ascii_case(trimmed) || p.model.eq_ignore_ascii_case(trimmed)
+                })
+            })
+            .map(|p| p.context_window)
+            .filter(|&w| w >= 1_024)
+    }
+
     pub fn list_providers(&self) -> Vec<ProviderConfig> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut list: Vec<_> = guard.providers.values().cloned().collect();

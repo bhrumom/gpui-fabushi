@@ -86,6 +86,9 @@ impl ConversationStage {
                         .join(" ");
                     format!("{} {}", plan.title.as_deref().unwrap_or(""), steps_txt)
                 }
+                MessageContent::ContextCompactionMarker(marker) => {
+                    marker.summary_text(self.lang_id.starts_with("zh"))
+                }
                 _ => msg.sender_name.clone(),
             };
             if hay.to_lowercase().contains(&q) || msg.sender_name.to_lowercase().contains(&q) {
@@ -208,6 +211,8 @@ impl ConversationStage {
                 self.pinned_popover_open = false;
             } else if self.model_picker_open {
                 self.model_picker_open = false;
+            } else if self.context_popover_open {
+                self.context_popover_open = false;
             } else if self.more_menu_open {
                 self.more_menu_open = false;
                 self.ttl_submenu_open = false;
@@ -285,6 +290,7 @@ impl ConversationStage {
                 }
             }
             TopBarUiAction::ToggleTopMoreMenu => {
+                self.context_popover_open = false;
                 self.more_menu_open = !self.more_menu_open;
                 if !self.more_menu_open {
                     self.ttl_submenu_open = false;
@@ -543,6 +549,7 @@ impl ConversationStage {
             TopBarUiAction::ToggleModelPicker => {
                 self.more_menu_open = false;
                 self.pinned_popover_open = false;
+                self.context_popover_open = false;
                 self.model_picker_open = !self.model_picker_open;
                 if self.model_picker_open {
                     if !self.model_catalog_synced {
@@ -592,6 +599,7 @@ impl ConversationStage {
                 self.more_menu_open = false;
                 self.pinned_popover_open = false;
                 self.model_picker_open = false;
+                self.context_popover_open = false;
                 self.model_picker.search_focused = false;
                 self.model_picker.effort_menu_open = false;
                 self.pending_stage_action =
@@ -723,6 +731,7 @@ impl ConversationStage {
             TopBarUiAction::TogglePinnedMessagesPopover => {
                 self.more_menu_open = false;
                 self.model_picker_open = false;
+                self.context_popover_open = false;
                 self.model_picker.search_focused = false;
                 self.model_picker.effort_menu_open = false;
                 self.pinned_popover_open = !self.pinned_popover_open;
@@ -740,6 +749,7 @@ impl ConversationStage {
                 self.more_menu_open = false;
                 self.pinned_popover_open = false;
                 self.model_picker_open = false;
+                self.context_popover_open = false;
                 self.profile_popover_open = false;
                 self.side_chats_popover_open = !self.side_chats_popover_open;
                 if !self.side_chats_popover_open {
@@ -764,6 +774,7 @@ impl ConversationStage {
                 self.more_menu_open = false;
                 self.pinned_popover_open = false;
                 self.model_picker_open = false;
+                self.context_popover_open = false;
                 self.side_chats_popover_open = false;
                 self.side_chats_search_focused = false;
                 self.profile_popover_open = !self.profile_popover_open;
@@ -778,6 +789,50 @@ impl ConversationStage {
                 self.pending_stage_action = Some(
                     crate::views::conversation_stage::StageAction::ToggleProfilePopover(false),
                 );
+            }
+            TopBarUiAction::ToggleContextUsagePopover => {
+                self.more_menu_open = false;
+                self.ttl_submenu_open = false;
+                self.pinned_popover_open = false;
+                self.model_picker_open = false;
+                self.model_picker.search_focused = false;
+                self.model_picker.effort_menu_open = false;
+                self.side_chats_popover_open = false;
+                self.side_chats_search_focused = false;
+                self.profile_popover_open = false;
+                self.context_popover_open = !self.context_popover_open;
+                if self.context_popover_open {
+                    if let Some(ref mut u) = self.context_usage {
+                        u.manual_error = None;
+                    }
+                    if let Some(cid) = self.active_chat_id {
+                        if let Some(u) = self.context_usage_by_chat.get_mut(&cid) {
+                            u.manual_error = None;
+                        }
+                    }
+                }
+            }
+            TopBarUiAction::ContextPopoverAction(act) => {
+                use crate::views::openbot::ContextPopoverUiAction;
+                match act {
+                    ContextPopoverUiAction::Dismiss => {
+                        self.context_popover_open = false;
+                    }
+                    ContextPopoverUiAction::ToggleBreakdown => {
+                        self.context_breakdown_expanded = !self.context_breakdown_expanded;
+                    }
+                    ContextPopoverUiAction::CompactNow => {
+                        self.pending_stage_action = Some(
+                            crate::views::conversation_stage::StageAction::CompactActiveContext,
+                        );
+                    }
+                    ContextPopoverUiAction::StartNewChat => {
+                        self.context_popover_open = false;
+                        self.pending_stage_action = Some(
+                            crate::views::conversation_stage::StageAction::StartFreshBotChat,
+                        );
+                    }
+                }
             }
         }
     }
@@ -1430,6 +1485,9 @@ impl ConversationStage {
                             if is_zh { "[安全存储卡片]".to_string() } else { "[Secure Vault Card]".to_string() }
                         }
                         MessageContent::AgentPlanCard(plan) => plan.summary_text(is_zh),
+                        MessageContent::ContextCompactionMarker(marker) => {
+                            marker.summary_text(is_zh)
+                        }
                         _ => if is_zh { "消息".to_string() } else { "Message".to_string() },
                     };
                     let collapsed: String = raw_snippet

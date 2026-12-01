@@ -939,6 +939,26 @@ impl AcpRunner {
                             .await;
                     }
                     HermesEvent::CommandResult { .. } => {}
+                    HermesEvent::ContextUsageUpdated { .. } => {}
+                    HermesEvent::ContextCompaction { compaction, .. } => {
+                        let status = match compaction.status {
+                            crate::hermes::context::ContextCompactionStatus::Running => {
+                                "Compacting context..."
+                            }
+                            crate::hermes::context::ContextCompactionStatus::Completed => {
+                                "Context compacted"
+                            }
+                            crate::hermes::context::ContextCompactionStatus::Failed => {
+                                "Context compaction failed"
+                            }
+                        };
+                        let _ = tx
+                            .send(AgentTurnOutput::Thinking {
+                                token: status.to_string(),
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                            })
+                            .await;
+                    }
                     HermesEvent::GoalProgress { note, .. } => {
                         let _ = tx
                             .send(AgentTurnOutput::Thinking {

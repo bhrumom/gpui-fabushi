@@ -683,6 +683,386 @@ pub fn estimate_messages_tokens(messages: &[ContextMessage]) -> usize {
     messages.iter().map(ContextMessage::estimated_tokens).sum()
 }
 
+/// Auto-compaction threshold aligned with OpenBot (`CONTEXT_COMPACTION_THRESHOLD = 0.80`).
+pub const CONTEXT_COMPACTION_THRESHOLD: f32 = 0.80;
+/// Share below which a compaction is considered effective (`0.70`, matching OpenBot).
+pub const INEFFECTIVE_COMPACTION_SHARE: f32 = CONTEXT_COMPACTION_THRESHOLD - 0.10;
+/// Maximum consecutive ineffective compactions before auto-compaction pauses.
+pub const INEFFECTIVE_COMPACTION_LIMIT: u32 = 2;
+/// Maximum consecutive failed compactions before auto-compaction pauses.
+pub const FAILED_COMPACTION_LIMIT: u32 = 2;
+/// Minimum context tokens before idle cache-expiry compaction may fire (200K, matching OpenBot).
+pub const CACHE_EXPIRY_COMPACTION_MIN_TOKENS: u64 = 200_000;
+/// Fallback model context window when model metadata is unrecognized.
+pub const DEFAULT_MODEL_CONTEXT_WINDOW: u64 = 128_000;
+
+/// Minimum context token growth required after a compaction before auto-compacting again.
+pub fn minimum_compaction_growth(window_tokens: u64) -> u64 {
+    ((window_tokens as f64) * 0.05).floor().max(1_024.0) as u64
+}
+
+/// Resolves the effective model context window (in tokens) using explicit provider metadata
+/// when available and well-known model-family defaults otherwise.
+pub fn resolve_model_context_window(
+    provider_id: &str,
+    model: &str,
+    profile_window: Option<usize>,
+) -> u64 {
+    let m = model.trim().to_ascii_lowercase();
+    let short = m.rsplit('/').next().unwrap_or(&m);
+
+    // Explicit `[1m]` or `1m` suffix (e.g. `claude-opus-4-6[1m]`, `claude-sonnet-4-5-1m`)
+    if short.contains("[1m]") || short.ends_with("-1m") || short.contains(":1m") {
+        return 1_000_000;
+    }
+
+    // Specific model-family windows (prioritized over generic 128K/200K provider fallbacks)
+    if short.starts_with("gpt-6") {
+        // OpenBot / Codex next-gen GPT-6 series (e.g., gpt-6.1-sol -> 475K effective window)
+        return if short.contains("1m") {
+            1_000_000
+        } else {
+            475_000
+        };
+    }
+    if short.starts_with("gpt-5") || short.contains("codex") {
+        if short.contains("5.4") || short.contains("5.3") || short.contains("5.2") || short.contains("codex") {
+            return if short.contains("1m") {
+                1_000_000
+            } else if short.contains("codex") {
+                272_000
+            } else {
+                400_000
+            };
+        }
+        return 400_000;
+    }
+    if short.starts_with("gpt-4.1") || short.starts_with("gpt-4-1") {
+        return 1_047_576;
+    }
+    if short.starts_with("gpt-4o") || short.starts_with("gpt-4-turbo") || short.starts_with("chatgpt-4o") {
+        return 128_000;
+    }
+    if short.starts_with("o1") || short.starts_with("o3") || short.starts_with("o4") {
+        return 200_000;
+    }
+    if short.starts_with("claude") {
+        if short.contains("sonnet-4") || short.contains("opus-4") || short.contains("haiku-4") {
+            return 200_000;
+        }
+        if short.contains("3-7") || short.contains("3.7") || short.contains("3-5") || short.contains("3.5") || short.contains("3-") {
+            return 200_000;
+        }
+        return 200_000;
+    }
+    if short.starts_with("gemini") {
+        if short.contains("1.5-pro") {
+            return 2_000_000;
+        }
+        return 1_048_576;
+    }
+    if short.starts_with("grok-4") {
+        if short.contains("fast") {
+            return 2_000_000;
+        }
+        return 256_000;
+    }
+    if short.starts_with("grok-3") || short.starts_with("grok-2") {
+        return 131_072;
+    }
+    if short.starts_with("deepseek") {
+        return 128_000;
+    }
+    if short.starts_with("qwen3") || short.starts_with("qwen-3") {
+        return 262_144;
+    }
+    if short.starts_with("qwen") || short.starts_with("qwq") {
+        return 131_072;
+    }
+    if short.starts_with("kimi") || short.starts_with("moonshot") {
+        if short.contains("k2") {
+            return 256_000;
+        }
+        return 128_000;
+    }
+    if short.starts_with("glm-4") || short.starts_with("glm-5") {
+        return 128_000;
+    }
+    if short.starts_with("minimax") {
+        return if short.contains("m1") || short.contains("01") {
+            1_000_000
+        } else {
+            204_800
+        };
+    }
+    if short.starts_with("llama-4") || short.starts_with("llama4") {
+        return 1_000_000;
+    }
+    if short.starts_with("llama") || short.starts_with("mistral") || short.starts_with("devstral") {
+        return 128_000;
+    }
+
+    if let Some(cw) = profile_window.filter(|&w| w >= 1_024) {
+        return cw as u64;
+    }
+
+    let prov = provider_id.trim().to_ascii_lowercase();
+    if prov.contains("gemini") || prov.contains("google") || prov.contains("vertex") {
+        return 1_048_576;
+    }
+    if prov.contains("anthropic") || prov.contains("claude") {
+        return 200_000;
+    }
+    if prov.contains("codex") {
+        return 272_000;
+    }
+    DEFAULT_MODEL_CONTEXT_WINDOW
+}
+
+/// OpenBot `context-usage-v1` context occupancy categories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContextCategory {
+    SystemPrompt,
+    MemoryFiles,
+    Tools,
+    Skills,
+    ToolResults,
+    Messages,
+    Other,
+}
+
+impl ContextCategory {
+    pub const ALL: [Self; 7] = [
+        Self::SystemPrompt,
+        Self::MemoryFiles,
+        Self::Tools,
+        Self::Skills,
+        Self::ToolResults,
+        Self::Messages,
+        Self::Other,
+    ];
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextCategoryUsage {
+    pub category: ContextCategory,
+    pub tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUsageSnapshot {
+    pub used_tokens: u64,
+    pub window_tokens: u64,
+    pub auto_compact_at: Option<f32>,
+    #[serde(default)]
+    pub native_managed: bool,
+    #[serde(default)]
+    pub estimated: bool,
+    #[serde(default)]
+    pub categories: Vec<ContextCategoryUsage>,
+}
+
+impl ContextUsageSnapshot {
+    pub fn used_share(&self) -> f32 {
+        if self.window_tokens == 0 {
+            0.0
+        } else {
+            ((self.used_tokens as f64) / (self.window_tokens as f64)).clamp(0.0, 1.0) as f32
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContextCompactionStatus {
+    Running,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContextCompactionReason {
+    Auto,
+    Manual,
+    CacheExpiry,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextCompactionSnapshot {
+    pub id: String,
+    pub started_at_ms: i64,
+    pub status: ContextCompactionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ContextCompactionReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summarized_messages: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+}
+
+/// Complete OpenBot-aligned per-session context state emitted to desktop/server consumers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionContextState {
+    pub session_id: String,
+    pub model: String,
+    pub usage: ContextUsageSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<ContextCompactionSnapshot>,
+    #[serde(default)]
+    pub auto_compact_paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_pause_reason: Option<String>,
+}
+
+/// Persisted anti-loop & duration state for a session's context compaction lifecycle.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextCompactionGuardState {
+    #[serde(default)]
+    pub last_actual_context_tokens: Option<u64>,
+    #[serde(default)]
+    pub last_actual_message_count: Option<usize>,
+    #[serde(default)]
+    pub last_compacted_tokens: Option<u64>,
+    #[serde(default)]
+    pub ineffective_compactions: u32,
+    #[serde(default)]
+    pub failed_compactions: u32,
+    #[serde(default)]
+    pub last_duration_ms: Option<u64>,
+    #[serde(default)]
+    pub last_activity_at_ms: Option<i64>,
+    #[serde(default)]
+    pub last_compaction: Option<ContextCompactionSnapshot>,
+}
+
+impl ContextCompactionGuardState {
+    pub fn is_auto_paused(&self) -> bool {
+        self.ineffective_compactions >= INEFFECTIVE_COMPACTION_LIMIT
+            || self.failed_compactions >= FAILED_COMPACTION_LIMIT
+    }
+
+    pub fn pause_reason(&self, used_percent: u32) -> Option<String> {
+        if self.ineffective_compactions >= INEFFECTIVE_COMPACTION_LIMIT {
+            Some(format!(
+                "Auto-compaction paused after {} compactions left context at {}% full.",
+                self.ineffective_compactions, used_percent
+            ))
+        } else if self.failed_compactions >= FAILED_COMPACTION_LIMIT {
+            Some(format!(
+                "Auto-compaction paused after {} consecutive failures. Choose Compact now to retry.",
+                self.failed_compactions
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Returns whether an idle session qualifies for OpenBot's cache-expiry compaction
+    /// (`>= 200K` tokens before prompt cache TTL expires).
+    pub fn should_compact_before_cache_expiry(
+        &self,
+        now_ms: i64,
+        prompt_cache_ttl_ms: i64,
+    ) -> bool {
+        if self.is_auto_paused() || prompt_cache_ttl_ms < 3_600_000 {
+            return false;
+        }
+        let Some(used) = self.last_actual_context_tokens else {
+            return false;
+        };
+        if used < CACHE_EXPIRY_COMPACTION_MIN_TOKENS {
+            return false;
+        }
+        let Some(last_ts) = self.last_activity_at_ms else {
+            return false;
+        };
+        let elapsed = now_ms.saturating_sub(last_ts);
+        let fire_at = ((prompt_cache_ttl_ms as f64) * 0.90) as i64;
+        elapsed >= fire_at && elapsed <= prompt_cache_ttl_ms + 60_000
+    }
+}
+
+/// Builds OpenBot-aligned category breakdown reconciled cleanly against `total_used_tokens`.
+pub fn build_context_categories(
+    system_prompt_tokens: u64,
+    memory_files_tokens: u64,
+    tools_tokens: u64,
+    skills_tokens: u64,
+    tool_results_tokens: u64,
+    messages_tokens: u64,
+    authoritative_total: Option<u64>,
+) -> (u64, Vec<ContextCategoryUsage>) {
+    let mut sys = system_prompt_tokens;
+    let mut mem = memory_files_tokens;
+    let mut tools = tools_tokens;
+    let mut skills = skills_tokens;
+    let mut tool_res = tool_results_tokens;
+    let mut msgs = messages_tokens;
+    let mut other = 0u64;
+
+    let estimated_sum = sys
+        .saturating_add(mem)
+        .saturating_add(tools)
+        .saturating_add(skills)
+        .saturating_add(tool_res)
+        .saturating_add(msgs);
+
+    let total = if let Some(actual) = authoritative_total {
+        if actual > estimated_sum {
+            other = actual - estimated_sum;
+        } else if actual < estimated_sum && estimated_sum > 0 {
+            // Proportionally reconcile over-estimates (mirrors OpenBot's claudeContextCategories).
+            let scale = (actual as f64) / (estimated_sum as f64);
+            sys = ((sys as f64) * scale).round() as u64;
+            mem = ((mem as f64) * scale).round() as u64;
+            tools = ((tools as f64) * scale).round() as u64;
+            skills = ((skills as f64) * scale).round() as u64;
+            tool_res = ((tool_res as f64) * scale).round() as u64;
+            let partial = sys
+                .saturating_add(mem)
+                .saturating_add(tools)
+                .saturating_add(skills)
+                .saturating_add(tool_res);
+            msgs = actual.saturating_sub(partial);
+        }
+        actual
+    } else {
+        estimated_sum
+    };
+
+    let mut out = Vec::with_capacity(7);
+    for (cat, val) in [
+        (ContextCategory::SystemPrompt, sys),
+        (ContextCategory::MemoryFiles, mem),
+        (ContextCategory::Tools, tools),
+        (ContextCategory::Skills, skills),
+        (ContextCategory::ToolResults, tool_res),
+        (ContextCategory::Messages, msgs),
+        (ContextCategory::Other, other),
+    ] {
+        if val > 0 {
+            out.push(ContextCategoryUsage {
+                category: cat,
+                tokens: val,
+            });
+        }
+    }
+    (total, out)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompressionConfig {
     pub context_window_tokens: usize,
@@ -695,8 +1075,8 @@ pub struct CompressionConfig {
 impl Default for CompressionConfig {
     fn default() -> Self {
         Self {
-            context_window_tokens: 128_000,
-            trigger_ratio: 0.78,
+            context_window_tokens: DEFAULT_MODEL_CONTEXT_WINDOW as usize,
+            trigger_ratio: CONTEXT_COMPACTION_THRESHOLD,
             preserve_head_turns: 1,
             preserve_tail_turns: 4,
             max_summary_chars: 4000,
@@ -712,6 +1092,15 @@ pub struct CompressionOutcome {
     pub summarized_message_count: usize,
     pub summary_markdown: String,
     pub messages: Vec<ContextMessage>,
+}
+
+/// Partition of a conversation slice into head, middle (to summarize), pinned middle, and tail.
+#[derive(Debug, Clone)]
+pub struct CompactionPartition<'a> {
+    pub head: &'a [ContextMessage],
+    pub pinned_middle: Vec<ContextMessage>,
+    pub to_summarize: Vec<&'a ContextMessage>,
+    pub tail: &'a [ContextMessage],
 }
 
 /// Compresses middle conversation turns into a structured summary while preserving
@@ -732,43 +1121,49 @@ impl ContextCompressor {
 
     pub fn should_compress(&self, messages: &[ContextMessage]) -> bool {
         let total = estimate_messages_tokens(messages);
-        total >= self.threshold_tokens() && messages.len() > (self.config.preserve_head_turns + self.config.preserve_tail_turns + 2)
+        total >= self.threshold_tokens()
+            && messages.len() > (self.config.preserve_head_turns + self.config.preserve_tail_turns + 2)
     }
 
-    pub fn compress(&self, messages: &[ContextMessage], force: bool) -> CompressionOutcome {
-        let original_tokens = estimate_messages_tokens(messages);
-        if !force && !self.should_compress(messages) {
-            return CompressionOutcome {
-                compressed: false,
-                original_tokens,
-                compressed_tokens: original_tokens,
-                summarized_message_count: 0,
-                summary_markdown: String::new(),
-                messages: messages.to_vec(),
-            };
+    /// Computes a safe head / middle / tail partition without ever splitting tool call pairs.
+    /// When `force == true` (manual "Compact now"), relaxes head/tail retention on shorter
+    /// sessions so chats with at least 2 non-system messages can still be compacted cleanly.
+    pub fn partition<'a>(
+        &self,
+        messages: &'a [ContextMessage],
+        force: bool,
+    ) -> Option<CompactionPartition<'a>> {
+        let mut sys_end = 0usize;
+        while sys_end < messages.len() && messages[sys_end].role == "system" {
+            sys_end += 1;
+        }
+        let non_sys_count = messages.len().saturating_sub(sys_end);
+        if non_sys_count == 0 {
+            return None;
         }
 
-        // Keep leading system messages + preserve_head_turns non-system messages.
-        let mut head_end = 0usize;
-        while head_end < messages.len() && messages[head_end].role == "system" {
-            head_end += 1;
-        }
+        let (eff_head, eff_tail) = if !force {
+            (self.config.preserve_head_turns, self.config.preserve_tail_turns)
+        } else if non_sys_count > self.config.preserve_head_turns + self.config.preserve_tail_turns {
+            (self.config.preserve_head_turns, self.config.preserve_tail_turns)
+        } else if non_sys_count >= 4 {
+            (0, 2)
+        } else if non_sys_count >= 2 {
+            (0, 1)
+        } else {
+            return None;
+        };
+
+        let mut head_end = sys_end;
         let mut head_non_sys = 0usize;
-        while head_end < messages.len() && head_non_sys < self.config.preserve_head_turns {
+        while head_end < messages.len() && head_non_sys < eff_head {
             head_end += 1;
             head_non_sys += 1;
         }
 
-        let mut tail_start = messages.len().saturating_sub(self.config.preserve_tail_turns);
+        let mut tail_start = messages.len().saturating_sub(eff_tail);
         if tail_start <= head_end {
-            return CompressionOutcome {
-                compressed: false,
-                original_tokens,
-                compressed_tokens: original_tokens,
-                summarized_message_count: 0,
-                summary_markdown: String::new(),
-                messages: messages.to_vec(),
-            };
+            return None;
         }
 
         // Never start tail in the middle of tool responses: back up to include calling assistant turn.
@@ -776,14 +1171,7 @@ impl ContextCompressor {
             tail_start -= 1;
         }
         if tail_start <= head_end {
-            return CompressionOutcome {
-                compressed: false,
-                original_tokens,
-                compressed_tokens: original_tokens,
-                summarized_message_count: 0,
-                summary_markdown: String::new(),
-                messages: messages.to_vec(),
-            };
+            return None;
         }
 
         let head = &messages[..head_end];
@@ -799,8 +1187,110 @@ impl ContextCompressor {
                 to_summarize.push(msg);
             }
         }
-
         if to_summarize.is_empty() {
+            return None;
+        }
+
+        Some(CompactionPartition {
+            head,
+            pinned_middle,
+            to_summarize,
+            tail,
+        })
+    }
+
+    /// Builds a concise, structured summarization prompt for LLM-assisted compaction.
+    pub fn build_llm_compaction_prompt(
+        messages: &[&ContextMessage],
+        focus: Option<&str>,
+    ) -> String {
+        let mut transcript = String::new();
+        let mut total_chars = 0usize;
+        const MAX_TRANSCRIPT_CHARS: usize = 36_000;
+        for msg in messages {
+            let role = msg.role.as_str();
+            let tool_tag = msg
+                .tool_name
+                .as_deref()
+                .map(|t| format!(" ({t})"))
+                .unwrap_or_default();
+            let snippet = cap_chars(msg.content.trim(), 1_600).0;
+            let entry = format!("[{role}{tool_tag}]: {snippet}\n");
+            if total_chars + entry.len() > MAX_TRANSCRIPT_CHARS {
+                transcript.push_str("\n[... earlier excerpt truncated for compaction budget ...]\n");
+                break;
+            }
+            total_chars += entry.len();
+            transcript.push_str(&entry);
+        }
+        let focus_clause = focus
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .map(|f| format!("\nPrioritize preserving details related to: {f}\n"))
+            .unwrap_or_default();
+
+        format!(
+            "Summarize the following earlier conversation turns into a dense, factual handoff checkpoint so the assistant can seamlessly continue without losing important context. Write in the same language as the conversation.{focus_clause}\nUse these concise markdown sections:\n## Goal\n## Progress\n## Key Decisions & Facts\n## Files / Symbols / Tools\n## Next Steps\n\nConversation to compact:\n{transcript}"
+        )
+    }
+
+    /// Applies a precomputed (e.g. LLM-generated) summary to the partitioned conversation.
+    pub fn apply_external_summary(
+        &self,
+        messages: &[ContextMessage],
+        summary_markdown: String,
+        force: bool,
+    ) -> CompressionOutcome {
+        let original_tokens = estimate_messages_tokens(messages);
+        let Some(part) = self.partition(messages, force) else {
+            return CompressionOutcome {
+                compressed: false,
+                original_tokens,
+                compressed_tokens: original_tokens,
+                summarized_message_count: 0,
+                summary_markdown: String::new(),
+                messages: messages.to_vec(),
+            };
+        };
+
+        let bounded = cap_chars(summary_markdown.trim(), self.config.max_summary_chars).0;
+        let decorated = if bounded.starts_with("[Context Compression Summary") {
+            bounded
+        } else {
+            format!(
+                "[Context Compression Summary — {} turns compacted]\n\n{}",
+                part.to_summarize.len(),
+                bounded
+            )
+        };
+
+        let mut compacted =
+            Vec::with_capacity(part.head.len() + part.pinned_middle.len() + 1 + part.tail.len());
+        compacted.extend_from_slice(part.head);
+        compacted.push(ContextMessage {
+            role: "system".into(),
+            content: decorated.clone(),
+            tool_call_id: None,
+            tool_name: None,
+            pinned: true,
+        });
+        compacted.extend(part.pinned_middle);
+        compacted.extend_from_slice(part.tail);
+
+        let compressed_tokens = estimate_messages_tokens(&compacted);
+        CompressionOutcome {
+            compressed: true,
+            original_tokens,
+            compressed_tokens,
+            summarized_message_count: part.to_summarize.len(),
+            summary_markdown: decorated,
+            messages: compacted,
+        }
+    }
+
+    pub fn compress(&self, messages: &[ContextMessage], force: bool) -> CompressionOutcome {
+        let original_tokens = estimate_messages_tokens(messages);
+        if !force && !self.should_compress(messages) {
             return CompressionOutcome {
                 compressed: false,
                 original_tokens,
@@ -811,10 +1301,23 @@ impl ContextCompressor {
             };
         }
 
-        let summary_markdown = build_structured_middle_summary(&to_summarize, self.config.max_summary_chars);
+        let Some(part) = self.partition(messages, force) else {
+            return CompressionOutcome {
+                compressed: false,
+                original_tokens,
+                compressed_tokens: original_tokens,
+                summarized_message_count: 0,
+                summary_markdown: String::new(),
+                messages: messages.to_vec(),
+            };
+        };
 
-        let mut compacted = Vec::with_capacity(head.len() + pinned_middle.len() + 1 + tail.len());
-        compacted.extend_from_slice(head);
+        let summary_markdown =
+            build_structured_middle_summary(&part.to_summarize, self.config.max_summary_chars);
+
+        let mut compacted =
+            Vec::with_capacity(part.head.len() + part.pinned_middle.len() + 1 + part.tail.len());
+        compacted.extend_from_slice(part.head);
         compacted.push(ContextMessage {
             role: "system".into(),
             content: summary_markdown.clone(),
@@ -822,15 +1325,15 @@ impl ContextCompressor {
             tool_name: None,
             pinned: true,
         });
-        compacted.extend(pinned_middle);
-        compacted.extend_from_slice(tail);
+        compacted.extend(part.pinned_middle);
+        compacted.extend_from_slice(part.tail);
 
         let compressed_tokens = estimate_messages_tokens(&compacted);
         CompressionOutcome {
             compressed: true,
             original_tokens,
             compressed_tokens,
-            summarized_message_count: to_summarize.len(),
+            summarized_message_count: part.to_summarize.len(),
             summary_markdown,
             messages: compacted,
         }
@@ -1025,6 +1528,8 @@ pub struct AssembledPrompt {
     pub combined_system_prompt: String,
     pub tier1_hash: String,
     pub estimated_tokens: usize,
+    #[serde(default)]
+    pub skills_estimated_tokens: usize,
 }
 
 impl AssembledPrompt {
@@ -1093,12 +1598,15 @@ impl PromptBuilder {
             ));
         }
 
+        let mut skills_estimated_tokens = 0usize;
         if let Some(skills_mgr) = input.skills {
             let idx = skills_mgr.render_progressive_index();
             if !idx.is_empty() {
-                t1_parts.push(format!(
+                let skills_block = format!(
                     "## Progressive Skills Index\nLoad full instructions via `skill_view` (or `skill_manage` with `action=\"view\"`) only when a skill matches the task:\n{idx}"
-                ));
+                );
+                skills_estimated_tokens = estimate_tokens(&skills_block);
+                t1_parts.push(skills_block);
             }
         }
 
@@ -1275,6 +1783,7 @@ impl PromptBuilder {
             combined_system_prompt,
             tier1_hash,
             estimated_tokens,
+            skills_estimated_tokens,
         }
     }
 }
@@ -1416,5 +1925,74 @@ mod tests {
             .tier3_volatile
             .content
             .contains("login-shell PATH hydrated"));
+    }
+
+    #[test]
+    fn test_resolve_model_context_window_covers_modern_families() {
+        assert_eq!(resolve_model_context_window("openai", "gpt-6.1-sol", None), 475_000);
+        assert_eq!(resolve_model_context_window("openai", "gpt-5.3-codex", None), 272_000);
+        assert_eq!(resolve_model_context_window("openai", "gpt-5.4", None), 400_000);
+        assert_eq!(resolve_model_context_window("openai", "gpt-4.1", None), 1_047_576);
+        assert_eq!(resolve_model_context_window("openai", "gpt-4o", None), 128_000);
+        assert_eq!(resolve_model_context_window("anthropic", "claude-sonnet-4-6", None), 200_000);
+        assert_eq!(resolve_model_context_window("anthropic", "claude-opus-4-6[1m]", None), 1_000_000);
+        assert_eq!(resolve_model_context_window("google", "gemini-2.5-pro", None), 1_048_576);
+        assert_eq!(resolve_model_context_window("deepseek", "deepseek-chat", None), 128_000);
+        assert_eq!(resolve_model_context_window("custom", "my-custom-llm", Some(320_000)), 320_000);
+    }
+
+    #[test]
+    fn test_build_context_categories_reconciles_authoritative_total() {
+        // When actual > estimate, residual is placed in Other
+        let (total, cats) = build_context_categories(4_000, 1_000, 6_000, 500, 2_500, 10_000, Some(31_000));
+        assert_eq!(total, 31_000);
+        let sum: u64 = cats.iter().map(|c| c.tokens).sum();
+        assert_eq!(sum, 31_000);
+        assert!(cats.iter().any(|c| c.category == ContextCategory::Other && c.tokens == 7_000));
+
+        // When actual < estimate, categories scale down cleanly to match actual
+        let (total2, cats2) = build_context_categories(4_000, 1_000, 6_000, 500, 2_500, 10_000, Some(12_000));
+        assert_eq!(total2, 12_000);
+        let sum2: u64 = cats2.iter().map(|c| c.tokens).sum();
+        assert_eq!(sum2, 12_000);
+    }
+
+    #[test]
+    fn test_context_compressor_manual_force_compacts_short_conversation_safely() {
+        let compressor = ContextCompressor::new(CompressionConfig::default());
+        assert!((compressor.config.trigger_ratio - 0.80).abs() < 0.001);
+
+        let msgs = vec![
+            ContextMessage::new("user", "Please inspect our repository structure and tell me what crates exist."),
+            ContextMessage::new("assistant", "I checked crates/: gpui_telegram_agent, gpui_telegram_desktop, gpui_telegram_server."),
+            ContextMessage::new("user", "Great, now let's implement OpenBot context meter and auto-compaction."),
+            ContextMessage::new("assistant", "Working on it now."),
+        ];
+        let outcome = compressor.compress(&msgs, true);
+        assert!(outcome.compressed);
+        assert!(outcome.summarized_message_count >= 1);
+        assert!(outcome.messages.iter().any(|m| m.role == "system" && m.content.contains("Context Compression Summary")));
+    }
+
+    #[test]
+    fn test_compaction_guard_pauses_and_checks_cache_expiry() {
+        let mut guard = ContextCompactionGuardState::default();
+        assert!(!guard.is_auto_paused());
+        guard.ineffective_compactions = 2;
+        assert!(guard.is_auto_paused());
+        assert!(guard.pause_reason(78).unwrap().contains("78%"));
+
+        let mut cache_guard = ContextCompactionGuardState {
+            last_actual_context_tokens: Some(250_000),
+            last_activity_at_ms: Some(1_000_000),
+            ..Default::default()
+        };
+        // 54 minutes (90% of 1h) -> eligible
+        assert!(cache_guard.should_compact_before_cache_expiry(1_000_000 + 54 * 60_000, 60 * 60_000));
+        // Only 10 minutes elapsed -> not yet
+        assert!(!cache_guard.should_compact_before_cache_expiry(1_000_000 + 10 * 60_000, 60 * 60_000));
+        // Too few tokens (< 200k) -> skip
+        cache_guard.last_actual_context_tokens = Some(120_000);
+        assert!(!cache_guard.should_compact_before_cache_expiry(1_000_000 + 54 * 60_000, 60 * 60_000));
     }
 }

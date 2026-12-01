@@ -1409,16 +1409,23 @@ impl AppShell {
             );
         }
 
-        let (ob_add_action, stop_turn, start_live_voice, toggle_model_picker, open_ai_providers) =
-            self.composer.update(cx, |c, _| {
-                (
-                    c.take_openbot_add_action(),
-                    c.take_stop_active_turn(),
-                    c.take_live_voice_start(),
-                    c.take_toggle_model_picker(),
-                    c.take_open_ai_providers_settings(),
-                )
-            });
+        let (
+            ob_add_action,
+            stop_turn,
+            start_live_voice,
+            toggle_model_picker,
+            toggle_context_popover,
+            open_ai_providers,
+        ) = self.composer.update(cx, |c, _| {
+            (
+                c.take_openbot_add_action(),
+                c.take_stop_active_turn(),
+                c.take_live_voice_start(),
+                c.take_toggle_model_picker(),
+                c.take_toggle_context_popover(),
+                c.take_open_ai_providers_settings(),
+            )
+        });
         if toggle_model_picker {
             let now_open = self.stage.update(cx, |st, scx| {
                 st.handle_topbar_action(
@@ -1429,6 +1436,26 @@ impl AppShell {
             });
             self.composer.update(cx, |c, ccx| {
                 c.model_picker_open = now_open;
+                c.context_popover_open = false;
+                ccx.notify();
+            });
+        }
+        if toggle_context_popover {
+            let (active_cid, now_open) = self.stage.update(cx, |st, scx| {
+                st.handle_topbar_action(
+                    crate::views::stage::stage_bars::TopBarUiAction::ToggleContextUsagePopover,
+                    scx,
+                );
+                (st.active_chat_id, st.context_popover_open)
+            });
+            if now_open {
+                if let Some(cid) = active_cid {
+                    self.refresh_chat_context_usage(cid, cx);
+                }
+            }
+            self.composer.update(cx, |c, ccx| {
+                c.context_popover_open = now_open;
+                c.model_picker_open = false;
                 ccx.notify();
             });
         }

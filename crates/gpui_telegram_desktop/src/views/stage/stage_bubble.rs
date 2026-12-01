@@ -801,6 +801,18 @@ pub fn render_message_row_openbot<V: 'static>(
     let ob = palette.openbot_palette();
     let is_dark = palette.mode.is_dark();
 
+    if let MessageContent::ContextCompactionMarker(marker) = &msg.content {
+        let now_ms = crate::views::conversation_stage::stage_now_ms();
+        return crate::views::openbot::render_context_compaction_marker(
+            msg_id,
+            marker,
+            &msg.timestamp,
+            now_ms,
+            palette,
+            lang_id,
+        );
+    }
+
     if let MessageContent::Service { text, .. } = &msg.content {
         if is_apple {
             let act_dm = on_action.clone();
@@ -2565,6 +2577,10 @@ fn render_bubble_inner_content_ext<V: 'static>(
         MessageContent::AgentPlanCard(plan) => {
             render_agent_plan_card(msg_id, plan, palette, lang_id, cx, on_action)
         }
+        MessageContent::ContextCompactionMarker(marker) => div()
+            .text_size(px(12.0))
+            .child(marker.summary_text(lang_id.starts_with("zh")))
+            .into_any_element(),
         MessageContent::Service { text, .. } => div().text_size(px(12.0)).child(text.clone()).into_any_element(),
     }
 }

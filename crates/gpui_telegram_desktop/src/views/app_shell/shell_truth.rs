@@ -887,6 +887,7 @@ fn message_content_preview(content: &MessageContent) -> String {
         MessageContent::GenerativeCard(card) => card.title.clone(),
         MessageContent::LocalBotAssistCard(_) => "[安全存储卡片]".to_string(),
         MessageContent::AgentPlanCard(plan) => plan.summary_text(true),
+        MessageContent::ContextCompactionMarker(marker) => marker.summary_text(true),
     }
 }
 

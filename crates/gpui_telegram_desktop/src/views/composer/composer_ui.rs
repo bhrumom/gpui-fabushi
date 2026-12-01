@@ -46,6 +46,9 @@ pub enum ComposerBarAction {
     // Inline composer model selector pill actions
     ToggleModelPicker,
     OpenAiProvidersSettings,
+    // OpenBot context usage ring & compaction notice actions
+    ToggleContextUsagePopover,
+    DismissCompactionNotice,
 }
 
 /// Live scroll & measurement handles shared between `CanonicalComposer` and `ComposerTextElement`
@@ -68,6 +71,14 @@ pub struct ComposerModelSelectorInfo<'a> {
     pub thinking_effort: &'a str,
     pub provider_connected: bool,
     pub picker_open: bool,
+}
+
+/// OpenBot circular context utilization ring props rendered in the composer right action cluster.
+#[derive(Debug, Clone, Copy)]
+pub struct ComposerContextMeterInfo<'a> {
+    pub usage: &'a crate::views::openbot::ContextUsageViewModel,
+    pub popover_open: bool,
+    pub now_ms: u64,
 }
 
 fn compact_composer_model_label(raw: &str, provider_connected: bool, lang_id: &str) -> String {
@@ -1221,6 +1232,7 @@ pub fn render_text_input_strip_openbot<V: 'static>(
         send_disabled,
         None,
         None,
+        None,
         palette,
         lang_id,
         cx,
@@ -1273,6 +1285,7 @@ pub fn render_text_input_strip_openbot_with_model<V: 'static>(
         send_disabled,
         model_selector,
         None,
+        None,
         palette,
         lang_id,
         cx,
@@ -1300,6 +1313,7 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
     placeholder_override: Option<&str>,
     send_disabled: bool,
     model_selector: Option<ComposerModelSelectorInfo<'_>>,
+    context_meter: Option<ComposerContextMeterInfo<'_>>,
     editor_scroll: Option<ComposerEditorScrollProps>,
     palette: &TdesktopThemePalette,
     lang_id: &str,
@@ -1319,6 +1333,7 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
     let a_stop = on_action.clone();
     let a_live_voice = on_action.clone();
     let a_model = on_action.clone();
+    let a_ctx = on_action.clone();
     let a_mic = on_action;
 
     let cur = clamp_char_boundary(text, cursor);
@@ -1690,12 +1705,24 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
                 ))
                 .into_any_element()
         });
+        let context_ring_el: Option<AnyElement> = context_meter.map(|cm| {
+            let act_ctx = a_ctx.clone();
+            crate::views::openbot::render_composer_context_ring_button(
+                cm.usage,
+                cm.popover_open,
+                cm.now_ms,
+                palette,
+                cx,
+                move |this, cx| act_ctx(this, ComposerBarAction::ToggleContextUsagePopover, cx),
+            )
+        });
         let right_cluster = div()
             .flex()
             .items_center()
             .gap(px(4.0))
             .flex_shrink_0()
             .when_some(model_pill_el, |cluster, pill| cluster.child(pill))
+            .when_some(context_ring_el, |cluster, ring| cluster.child(ring))
             .when(has_bot_keyboard, |cluster| {
                 cluster.child(
                     div()
@@ -1822,7 +1849,7 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
             .into_any_element();
     }
 
-    let _ = (&model_selector, &a_model);
+    let _ = (&model_selector, &a_model, &context_meter, &a_ctx);
     let scaled_content_h = px(palette.scaled_px(raw_content_h));
     let input_border_hex = if is_focused {
         palette.accent

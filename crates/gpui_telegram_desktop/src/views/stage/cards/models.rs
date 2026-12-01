@@ -254,6 +254,8 @@ pub enum MessageContent {
     LocalBotAssistCard(super::bot_assist_card::BotAssistCardModel),
     /// 14. Inline OpenBot-aligned live task checklist card (`任务 done/total`)
     AgentPlanCard(AgentPlanCardModel),
+    /// 15. Inline OpenBot-aligned context compaction timeline marker (`上下文已压缩`)
+    ContextCompactionMarker(crate::views::openbot::ContextCompactionMarkerModel),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -281,7 +283,9 @@ impl MessageItemModel {
     pub fn is_local_only(&self) -> bool {
         matches!(
             self.content,
-            MessageContent::LocalBotAssistCard(_) | MessageContent::AgentPlanCard(_)
+            MessageContent::LocalBotAssistCard(_)
+                | MessageContent::AgentPlanCard(_)
+                | MessageContent::ContextCompactionMarker(_)
         ) || self.id >= BOT_ASSIST_LOCAL_MSG_ID_BASE
     }
 

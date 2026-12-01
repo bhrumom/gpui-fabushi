@@ -261,6 +261,12 @@ pub struct CanonicalComposer {
     pub pending_toggle_model_picker: bool,
     pub pending_open_ai_providers_settings: bool,
     pub side_chat_title_placeholder: Option<String>,
+    // OpenBot context utilization ring & compaction notice state
+    pub context_usage: Option<crate::views::openbot::ContextUsageViewModel>,
+    pub context_popover_open: bool,
+    pub dismissed_compaction_id: Option<String>,
+    pub pending_toggle_context_popover: bool,
+    pub compaction_tick_gen: u64,
     // Multiline wrapping & scrollable input state (OpenBot composer parity)
     pub editor_scroll_handle: ScrollHandle,
     pub measured_editor_width: Rc<Cell<f32>>,
@@ -348,6 +354,11 @@ impl CanonicalComposer {
             pending_toggle_model_picker: false,
             pending_open_ai_providers_settings: false,
             side_chat_title_placeholder: None,
+            context_usage: None,
+            context_popover_open: false,
+            dismissed_compaction_id: None,
+            pending_toggle_context_popover: false,
+            compaction_tick_gen: 0,
             editor_scroll_handle: ScrollHandle::new(),
             measured_editor_width: Rc::new(Cell::new(0.0)),
             measured_editor_height: Rc::new(Cell::new(0.0)),
@@ -358,6 +369,87 @@ impl CanonicalComposer {
 
     pub fn set_agent_busy(&mut self, busy: bool) {
         self.is_agent_busy = busy;
+    }
+
+    pub fn set_context_usage(
+        &mut self,
+        usage: Option<crate::views::openbot::ContextUsageViewModel>,
+        popover_open: bool,
+    ) {
+        let new_id = usage.as_ref().and_then(|u| u.compaction_id.as_deref());
+        if self.dismissed_compaction_id.as_deref() != new_id {
+            if let Some(ref u) = usage {
+                if u.compacting {
+                    self.dismissed_compaction_id = None;
+                }
+            }
+        }
+        self.context_usage = usage;
+        self.context_popover_open = popover_open;
+    }
+
+    /// Drives the 120ms spinning radial ring / progress animation while compacting,
+    /// and schedules a clean post-completion repaint so OpenBot's 2-second green done hold
+    /// disappears on schedule without requiring user pointer activity.
+    pub fn start_compaction_animation(&mut self, cx: &mut Context<Self>) {
+        self.compaction_tick_gen = self.compaction_tick_gen.wrapping_add(1);
+        let tick_gen = self.compaction_tick_gen;
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            loop {
+                let next_wait_ms = weak
+                    .read_with(app, |this, _| {
+                        if this.compaction_tick_gen != tick_gen {
+                            return None;
+                        }
+                        let u = this.context_usage.as_ref()?;
+                        if u.compacting {
+                            return Some(120u64);
+                        }
+                        if u.compaction_status
+                            == Some(gpui_telegram_agent::ContextCompactionStatus::Completed)
+                        {
+                            if let Some(fin) = u.compaction_finished_at_ms {
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as u64)
+                                    .unwrap_or(0);
+                                let end = fin.saturating_add(
+                                    crate::views::openbot::COMPACTION_DONE_HOLD_MS + 120,
+                                );
+                                if now < end {
+                                    return Some((end - now).min(2400));
+                                }
+                            }
+                        }
+                        None
+                    })
+                    .ok()
+                    .flatten();
+                let Some(wait_ms) = next_wait_ms else {
+                    break;
+                };
+                app.background_executor()
+                    .timer(std::time::Duration::from_millis(wait_ms))
+                    .await;
+                let still_active = weak
+                    .update(app, |this, cx| {
+                        if this.compaction_tick_gen != tick_gen {
+                            return false;
+                        }
+                        cx.notify();
+                        this.context_usage.as_ref().is_some_and(|u| u.compacting)
+                    })
+                    .unwrap_or(false);
+                if !still_active && wait_ms > 120 {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn take_toggle_context_popover(&mut self) -> bool {
+        std::mem::take(&mut self.pending_toggle_context_popover)
     }
 
     pub fn sync_model_selector(
@@ -1288,6 +1380,26 @@ impl Render for CanonicalComposer {
                     .as_deref()
                     .or(side_chat_ph.as_deref())
                     .or(self.bot_keyboard.placeholder.as_deref());
+                let now_ms = crate::views::conversation_stage::stage_now_ms();
+                let compaction_notice = self
+                    .context_usage
+                    .as_ref()
+                    .filter(|u| {
+                        !self.is_compose_isolated
+                            && u.compaction_id.as_deref() != self.dismissed_compaction_id.as_deref()
+                    })
+                    .and_then(|u| {
+                        crate::views::openbot::render_composer_compaction_notice(
+                            u,
+                            now_ms,
+                            &self.palette,
+                            &self.lang_id,
+                            cx,
+                            |this, cx| {
+                                this.handle_bar_action(ComposerBarAction::DismissCompactionNotice, cx);
+                            },
+                        )
+                    });
                 let model_selector_info = (!self.is_compose_isolated
                     && self.model_selector_visible)
                     .then_some(ComposerModelSelectorInfo {
@@ -1297,7 +1409,15 @@ impl Render for CanonicalComposer {
                         provider_connected: self.provider_connected,
                         picker_open: self.model_picker_open,
                     });
-                render_text_input_strip_openbot_full(
+                let context_meter_info = (!self.is_compose_isolated)
+                    .then(|| self.context_usage.as_ref())
+                    .flatten()
+                    .map(|usage| crate::views::composer::composer_ui::ComposerContextMeterInfo {
+                        usage,
+                        popover_open: self.context_popover_open,
+                        now_ms,
+                    });
+                let input_strip = render_text_input_strip_openbot_full(
                     &text,
                     cursor,
                     selection,
@@ -1316,12 +1436,24 @@ impl Render for CanonicalComposer {
                     effective_placeholder,
                     self.compose_send_disabled,
                     model_selector_info,
+                    context_meter_info,
                     Some(editor_scroll_props),
                     &self.palette,
                     &self.lang_id,
                     cx,
                     |this, act, cx| this.handle_bar_action(act, cx),
-                )
+                );
+                if let Some(notice_el) = compaction_notice {
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .child(wrap_center(notice_el, false))
+                        .child(input_strip)
+                        .into_any_element()
+                } else {
+                    input_strip
+                }
             })
             .when(
                 !is_recording

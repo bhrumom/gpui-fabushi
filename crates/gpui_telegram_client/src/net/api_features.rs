@@ -19,9 +19,31 @@ struct CreateStoryBody<'a> {
     privacy: &'a str,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CreateStoryExtendedBody {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_url: Option<String>,
+    pub media_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    pub privacy: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_hours: Option<u32>,
+}
+
 #[derive(Serialize)]
 struct WalletTopupBody {
     amount_stars: i64,
+}
+
+#[derive(Serialize)]
+struct WalletWithdrawBody<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    amount_stars: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    address: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -154,6 +176,35 @@ impl HttpClient {
         };
         self.request_json(Method::POST, "/api/v1/stories", Some(token), Some(&body))
             .await
+    }
+
+    pub async fn create_story_extended(
+        &self,
+        token: &str,
+        body: &CreateStoryExtendedBody,
+    ) -> Result<StoryDto, HttpClientError> {
+        self.request_json(Method::POST, "/api/v1/stories", Some(token), Some(body))
+            .await
+    }
+
+    pub async fn view_story(
+        &self,
+        token: &str,
+        story_id: &str,
+        reaction: Option<&str>,
+    ) -> Result<u32, HttpClientError> {
+        let path = format!("/api/v1/stories/{}/view", percent_encode_rfc3986(story_id));
+        let body = match reaction {
+            Some(r) => serde_json::json!({ "reaction": r }),
+            None => serde_json::json!({}),
+        };
+        let val: serde_json::Value = self
+            .request_json(Method::POST, &path, Some(token), Some(&body))
+            .await?;
+        Ok(val
+            .get("views_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32)
     }
 
     pub async fn delete_story(&self, token: &str, story_id: &str) -> Result<(), HttpClientError> {
@@ -334,6 +385,23 @@ impl HttpClient {
     ) -> Result<WalletBalanceDto, HttpClientError> {
         let val: serde_json::Value = self
             .request_json(Method::POST, "/api/v1/wallet/gift", Some(token), Some(req))
+            .await?;
+        let target = val.get("balance").cloned().unwrap_or(val);
+        Ok(serde_json::from_value(target)?)
+    }
+
+    pub async fn wallet_withdraw(
+        &self,
+        token: &str,
+        amount_stars: Option<i64>,
+        address: Option<&str>,
+    ) -> Result<WalletBalanceDto, HttpClientError> {
+        let body = WalletWithdrawBody {
+            amount_stars,
+            address,
+        };
+        let val: serde_json::Value = self
+            .request_json(Method::POST, "/api/v1/wallet/withdraw", Some(token), Some(&body))
             .await?;
         let target = val.get("balance").cloned().unwrap_or(val);
         Ok(serde_json::from_value(target)?)

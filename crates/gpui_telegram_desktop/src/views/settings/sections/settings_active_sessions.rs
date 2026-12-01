@@ -1,8 +1,10 @@
 //! Upstream Source: Telegram/SourceFiles/settings/sections/settings_active_sessions.cpp
 
+use crate::components::ui::{render_unified_single_line_input, ImeAnchorKey};
 use crate::i18n::tr_str;
 use crate::theme::assets::IconName;
 use crate::theme::palette::{TdesktopThemeMode, TdesktopThemePalette};
+use crate::views::auth::extract_qr_pair_token;
 use crate::views::settings::settings_theme_ui::{
     settings_action_row, settings_card, settings_container, settings_empty_state,
     settings_group_card, settings_section_block,
@@ -30,6 +32,11 @@ pub struct SettingsActiveSessionsSections {
     pub session_ids_by_hash: std::collections::HashMap<u64, String>,
     pub pending_terminate_session_id: Option<String>,
     pub pending_terminate_all_other: bool,
+    pub qr_pair_input: String,
+    pub qr_pair_input_focused: bool,
+    pub qr_pair_preedit: Option<String>,
+    pub pending_approve_qr_token: Option<String>,
+    pub qr_pair_status_message: Option<String>,
     pub poll_timeout_ms: u64,
     pub is_visible: bool,
     pub has_divider: bool,
@@ -63,6 +70,11 @@ impl SettingsActiveSessionsSections {
             session_ids_by_hash: std::collections::HashMap::new(),
             pending_terminate_session_id: None,
             pending_terminate_all_other: false,
+            qr_pair_input: String::new(),
+            qr_pair_input_focused: false,
+            qr_pair_preedit: None,
+            pending_approve_qr_token: None,
+            qr_pair_status_message: None,
             poll_timeout_ms: K_SHORT_POLL_TIMEOUT_MS,
             is_visible: true,
             has_divider: true,
@@ -75,6 +87,31 @@ impl SettingsActiveSessionsSections {
         let mut s = Self::new();
         s.sessions.clear();
         s
+    }
+
+    pub fn submit_qr_pair_approval(&mut self) -> bool {
+        if let Some(tok) = extract_qr_pair_token(&self.qr_pair_input) {
+            self.pending_approve_qr_token = Some(tok);
+            self.qr_pair_status_message = Some(
+                tr_str(
+                    &self.language_id,
+                    "正在确认新设备登录请求...",
+                    "Approving new device login...",
+                )
+                .to_string(),
+            );
+            true
+        } else {
+            self.qr_pair_status_message = Some(
+                tr_str(
+                    &self.language_id,
+                    "请输入有效的配对码或 tg://login?token=... 链接",
+                    "Enter a valid pairing token or tg://login?token=... link",
+                )
+                .to_string(),
+            );
+            false
+        }
     }
 
     pub fn set_palette(&mut self, palette: TdesktopThemePalette) { self.palette = palette; }
@@ -172,7 +209,104 @@ impl Render for SettingsActiveSessionsSections {
             settings_group_card(pal, rows)
         };
 
+        let qr_approve_card = settings_card(pal).child(
+            div()
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("active-sessions-qr-token-input")
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .h(px(36.0))
+                                .px(px(10.0))
+                                .rounded(px(8.0))
+                                .bg(rgb(pal.input_bg))
+                                .border_1()
+                                .border_color(if self.qr_pair_input_focused {
+                                    rgb(pal.accent).into()
+                                } else {
+                                    pal.separator_rgba()
+                                })
+                                .flex()
+                                .items_center()
+                                .cursor_text()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.qr_pair_input_focused = true;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(render_unified_single_line_input(
+                                    &self.qr_pair_input,
+                                    self.qr_pair_preedit.as_deref(),
+                                    tr_str(
+                                        lang,
+                                        "粘贴 tg://login?token=... 或 pair_...",
+                                        "Paste tg://login?token=... or pair_...",
+                                    ),
+                                    self.qr_pair_input_focused,
+                                    false,
+                                    false,
+                                    13.0,
+                                    ImeAnchorKey::SettingsField,
+                                    &pal,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("active-sessions-qr-approve-btn")
+                                .cursor_pointer()
+                                .px(px(14.0))
+                                .h(px(36.0))
+                                .rounded(px(8.0))
+                                .bg(rgb(pal.accent))
+                                .hover(move |s| s.bg(rgb(pal.accent_hover)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(pal.active_button_fg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.submit_qr_pair_approval();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(tr_str(lang, "确认配对登录", "Approve Login")),
+                        ),
+                )
+                .when_some(self.qr_pair_status_message.clone(), |el, msg| {
+                    el.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(pal.text_secondary))
+                            .child(msg),
+                    )
+                }),
+        );
+
         settings_container(pal)
+            .child(settings_section_block(
+                tr_str(lang, "关联新设备 (QR 配对授权)", "Link Desktop Device (Approve QR Pairing)"),
+                Some(tr_str(
+                    lang,
+                    "粘贴新设备登录页面显示的二维码配对链接或配对码以授权登录",
+                    "Paste the pairing URI or token shown on a new device to authorize login",
+                )),
+                pal,
+                qr_approve_card,
+            ))
             .when(has_others, |el| {
                 el.child(settings_section_block(
                     tr_str(lang, "快捷操作", "Quick Actions"),

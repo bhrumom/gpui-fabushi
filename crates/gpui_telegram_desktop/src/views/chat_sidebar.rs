@@ -303,6 +303,9 @@ pub struct ChatSidebar {
     pub folders: Vec<(String, u32)>,
     pub search_focused: bool,
     pub story_clicked_peer: Option<String>,
+    pub story_clicked_user_id: Option<u64>,
+    pub pending_open_create_story: bool,
+    pub stories_tray_enabled: bool,
 
     // `+` button next to search box & Add Contact (Create AI Bot / Add Friend) / Create Group / Contacts modal state
     pub is_plus_menu_open: bool,
@@ -445,6 +448,9 @@ impl ChatSidebar {
             folders: vec![("All".to_string(), 0)],
             search_focused: false,
             story_clicked_peer: None,
+            story_clicked_user_id: None,
+            pending_open_create_story: false,
+            stories_tray_enabled: false,
             is_plus_menu_open: false,
             compose_recipient_query: String::new(),
             compose_draft: ComposeDraftState::default(),
@@ -878,6 +884,9 @@ impl ChatSidebar {
         self.search_query.clear();
         self.search_focused = false;
         self.story_clicked_peer = None;
+        self.story_clicked_user_id = None;
+        self.pending_open_create_story = false;
+        self.stories_tray_enabled = false;
         self.is_plus_menu_open = false;
         self.compose_recipient_query.clear();
         self.compose_draft = ComposeDraftState::default();

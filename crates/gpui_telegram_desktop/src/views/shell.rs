@@ -351,7 +351,10 @@ impl AppShell {
             dm.load_history(dl_history_path);
             dm
         });
-        let auth_wizard = cx.new(|cx| AuthWizardView::new(client.clone(), init_palette, is_chinese_locale, cx));
+        let auth_wizard = cx.new(|cx| {
+            AuthWizardView::new(client.clone(), init_palette, is_chinese_locale, cx)
+                .with_app_root_dir(&init_prefs_dir)
+        });
         let settings_router = cx.new(|_| SettingsRouter::new(init_palette, is_chinese_locale, preferences.clone()));
 
         let mut init_theme_state =
@@ -1549,6 +1552,7 @@ impl AppShell {
         }
         self.refresh_folders(cx);
         self.refresh_contacts(cx);
+        self.refresh_stories(cx);
         self.refresh_wallet(cx);
         self.refresh_settings_truth(cx);
         self.refresh_tasks_and_mcp(cx);

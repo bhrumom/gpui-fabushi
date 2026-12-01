@@ -1,4 +1,6 @@
-use crate::net::http_client::{HttpClient, HttpClientError};
+use crate::net::http_client::{
+    decode_auth_or_2fa_response, AuthStepOutcome, HttpClient, HttpClientError,
+};
 use crate::net::http_helpers::percent_encode_rfc3986;
 use crate::net::m2_dtos::ResolvedPeerDto;
 use gpui_telegram_proto::contracts::{
@@ -20,6 +22,12 @@ use serde::Serialize;
 struct EmailVerifyBody<'a> {
     email: &'a str,
     code: &'a str,
+}
+
+#[derive(Serialize)]
+struct QrPairInitBody<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_name: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -68,6 +76,22 @@ impl HttpClient {
             .await
     }
 
+    pub async fn phone_verify_with_2fa(
+        &self,
+        req: &PhoneVerifyRequest,
+    ) -> Result<AuthStepOutcome, HttpClientError> {
+        let client = self.client.clone();
+        let url = self.endpoint_url("/api/v1/auth/phone/verify");
+        let req_owned = req.clone();
+        self.run_on_tokio(async move {
+            let resp = client.post(&url).json(&req_owned).send().await?;
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            decode_auth_or_2fa_response(status, text)
+        })
+        .await
+    }
+
     pub async fn email_verify(
         &self,
         email: &str,
@@ -79,7 +103,10 @@ impl HttpClient {
     }
 
     pub async fn qr_pair_init(&self) -> Result<QrPairInitResponse, HttpClientError> {
-        self.request_json(Method::POST, "/api/v1/auth/pair/init", None, None::<&()>)
+        let body = QrPairInitBody {
+            device_name: Some("GPUI Desktop Client"),
+        };
+        self.request_json(Method::POST, "/api/v1/auth/pair/init", None, Some(&body))
             .await
     }
 
@@ -347,6 +374,22 @@ impl HttpClient {
     ) -> Result<ProtoAuthResponse, HttpClientError> {
         self.request_json(Method::POST, "/api/v1/auth/login", None, Some(req))
             .await
+    }
+
+    pub async fn login_split_key_with_2fa(
+        &self,
+        req: &SplitKeyLoginRequest,
+    ) -> Result<AuthStepOutcome, HttpClientError> {
+        let client = self.client.clone();
+        let url = self.endpoint_url("/api/v1/auth/login");
+        let req_owned = req.clone();
+        self.run_on_tokio(async move {
+            let resp = client.post(&url).json(&req_owned).send().await?;
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            decode_auth_or_2fa_response(status, text)
+        })
+        .await
     }
 
     pub async fn upgrade_split_key(

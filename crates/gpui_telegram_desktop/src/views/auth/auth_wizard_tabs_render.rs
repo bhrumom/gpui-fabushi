@@ -1,20 +1,23 @@
 //! Rendering helpers for the Alipay QR login tab and Email OTP registration tab inside `AuthWizardView`.
 
+use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::i18n::tr_str;
-use crate::theme::{tg_icon, IconName};
+use crate::theme::{tg_icon, IconName, TdesktopThemePalette};
 
-use super::auth_wizard_state::{AuthWizardTab, LoginInputField, LoginWizardStep};
+use super::auth_wizard_state::{AuthWizardEvent, AuthWizardTab, LoginInputField, LoginWizardStep};
 use super::auth_wizard_view::{AuthWizardView, WizardInputFieldSpec};
 
 impl AuthWizardView {
-    /// Renders an authentic scannable Alipay QR matrix using `qrcode` crate (`EcLevel::Q`),
-    /// or a loading/refresh placeholder card while awaiting backend QR payload generation.
-    pub fn render_real_alipay_qr_matrix(
+    /// Shared authentic scannable QR matrix renderer using `qrcode::QrCode` (`EcLevel::Q`).
+    pub fn render_qr_matrix_card(
         payload: Option<&str>,
         is_loading: bool,
-        zh: bool,
+        badge_bg: u32,
+        badge_glyph: &str,
+        loading_label: &str,
+        idle_label: &str,
     ) -> AnyElement {
         if let Some(url) = payload.filter(|s| !s.trim().is_empty()) {
             if let Ok(code) =
@@ -63,7 +66,7 @@ impl AuthWizardView {
                     }
                 }
 
-                // Compact center Alipay badge (~2.5% area, safely covered by EcLevel::Q 25% ECC)
+                // Compact center badge (~2.5% area, safely covered by EcLevel::Q 25% ECC)
                 let badge_outer = 28.0_f32;
                 let badge_offset = (grid_px - badge_outer) * 0.5;
                 matrix_layer = matrix_layer.child(
@@ -84,14 +87,14 @@ impl AuthWizardView {
                                 .w_full()
                                 .h_full()
                                 .rounded(px(4.0))
-                                .bg(rgb(0x1677FF))
+                                .bg(rgb(badge_bg))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(14.0))
+                                .text_size(px(12.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(0xFFFFFF))
-                                .child("支"),
+                                .child(badge_glyph.to_string()),
                         ),
                 );
 
@@ -139,32 +142,51 @@ impl AuthWizardView {
                 div()
                     .size(px(48.0))
                     .rounded(px(10.0))
-                    .bg(rgb(0x1677FF))
+                    .bg(rgb(badge_bg))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(24.0))
+                    .text_size(px(20.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(0xFFFFFF))
-                    .child("支"),
+                    .child(badge_glyph.to_string()),
             )
             .child(
                 div()
                     .text_size(px(12.0))
                     .text_color(rgb(0x475569))
                     .child(if is_loading {
-                        if zh {
-                            "正在生成支付宝二维码..."
-                        } else {
-                            "Generating Alipay QR..."
-                        }
-                    } else if zh {
-                        "请点击下方刷新获取二维码"
+                        loading_label.to_string()
                     } else {
-                        "Click Refresh below to load QR"
+                        idle_label.to_string()
                     }),
             )
             .into_any_element()
+    }
+
+    /// Renders an authentic scannable Alipay QR matrix using `qrcode` crate (`EcLevel::Q`),
+    /// or a loading/refresh placeholder card while awaiting backend QR payload generation.
+    pub fn render_real_alipay_qr_matrix(
+        payload: Option<&str>,
+        is_loading: bool,
+        zh: bool,
+    ) -> AnyElement {
+        Self::render_qr_matrix_card(
+            payload,
+            is_loading,
+            0x1677FF,
+            "支",
+            if zh {
+                "正在生成支付宝二维码..."
+            } else {
+                "Generating Alipay QR..."
+            },
+            if zh {
+                "请点击下方刷新获取二维码"
+            } else {
+                "Click Refresh below to load QR"
+            },
+        )
     }
 
     pub(super) fn render_alipay_qr_tab(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -553,6 +575,7 @@ impl AuthWizardView {
                             .child(tg_icon(IconName::Close, 11.0, pal.icon_fg)),
                     ),
             )
+            .when_some(self.render_login_error_banner(), |el, banner| el.child(banner))
             .child(self.render_numeric_keypad(false, cx))
             .child(
                 div()
@@ -581,6 +604,7 @@ impl AuthWizardView {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     this.ime.clear_ime_state();
+                                    this.login_error = None;
                                     this.login_step = LoginWizardStep::Start;
                                     cx.notify();
                                 }),
@@ -594,7 +618,11 @@ impl AuthWizardView {
                             .flex_1()
                             .h(px(42.0))
                             .rounded(px(10.0))
-                            .bg(rgb(pal.accent))
+                            .bg(if self.is_sending_phone_code {
+                                rgb(pal.accent_hover)
+                            } else {
+                                rgb(pal.accent)
+                            })
                             .hover(move |s| s.bg(rgb(pal.accent_hover)))
                             .flex()
                             .items_center()
@@ -606,11 +634,14 @@ impl AuthWizardView {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     this.ime.clear_ime_state();
-                                    this.login_step = LoginWizardStep::Code;
-                                    cx.notify();
+                                    this.send_phone_code(cx);
                                 }),
                             )
-                            .child(tr_str(lang, "下一步 (获取验证码) →", "NEXT →")),
+                            .child(if self.is_sending_phone_code {
+                                tr_str(lang, "正在发送验证码...", "Sending code...")
+                            } else {
+                                tr_str(lang, "下一步 (获取验证码) →", "NEXT (Send Code) →")
+                            }),
                     ),
             )
             .into_any_element()
@@ -620,6 +651,20 @@ impl AuthWizardView {
         let pal = self.palette;
         let lang = self.active_lang_id();
         let zh = self.is_chinese_locale;
+        let status_text = if self.qr_pair_status_text.is_empty() {
+            tr_str(
+                lang,
+                "请在已登录设备的「设置 → 活跃设备」中扫码或粘贴配对码",
+                "Approve in Settings → Active Sessions on a signed-in device",
+            )
+            .to_string()
+        } else {
+            self.qr_pair_status_text.clone()
+        };
+        let copy_payload = self
+            .qr_pair_url
+            .clone()
+            .or_else(|| self.qr_pair_token.clone());
 
         div()
             .w_full()
@@ -632,53 +677,162 @@ impl AuthWizardView {
                     .text_size(px(18.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(pal.text_primary))
-                    .child(tr_str(lang, "使用移动端扫码登录", "Scan QR Code with Mobile")),
+                    .child(tr_str(lang, "扫描二维码配对登录", "Log in by Device QR Code")),
             )
-            .child(Self::render_real_alipay_qr_matrix(
-                self.alipay_qr_payload.as_deref(),
-                self.alipay_is_loading,
-                zh,
+            .when_some(self.render_login_error_banner(), |el, banner| el.child(banner))
+            .child(Self::render_qr_matrix_card(
+                self.qr_pair_url.as_deref(),
+                self.qr_pair_is_loading,
+                pal.accent,
+                "TG",
+                if zh {
+                    "正在生成设备配对二维码..."
+                } else {
+                    "Generating Device QR..."
+                },
+                if zh {
+                    "点击下方刷新配对二维码"
+                } else {
+                    "Click Refresh to load QR"
+                },
             ))
             .child(
                 div()
-                    .cursor_pointer()
                     .w_full()
-                    .h(px(42.0))
-                    .rounded(px(10.0))
-                    .bg(rgb(0x1677FF))
-                    .hover(|s| s.bg(rgb(0x0E5CD6)))
+                    .text_size(px(12.0))
+                    .text_color(rgb(pal.text_secondary))
+                    .flex()
+                    .justify_center()
+                    .child(status_text),
+            )
+            .child(
+                div()
+                    .w_full()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .gap(px(6.0))
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xFFFFFF))
+                    .gap(px(8.0))
+                    .when_some(copy_payload, |el, payload| {
+                        el.child(
+                            div()
+                                .id("qr-pair-copy-token-btn")
+                                .cursor_pointer()
+                                .flex_1()
+                                .h(px(36.0))
+                                .rounded(px(9.0))
+                                .bg(pal.card_surface_rgba())
+                                .border_1()
+                                .border_color(pal.separator_rgba())
+                                .hover(move |s| s.bg(rgb(pal.dialogs_hover_bg)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(5.0))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(pal.text_primary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            payload.clone(),
+                                        ));
+                                        cx.emit(AuthWizardEvent::Toast {
+                                            message: this.loc(
+                                                "已复制设备配对链接，可在已登录设备的活跃设备中粘贴授权",
+                                                "Copied pairing URI — paste in Settings → Active Sessions to approve",
+                                            ),
+                                            duration_ms: 2400,
+                                        });
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(tg_icon(IconName::Copy, 12.0, pal.accent))
+                                .child(tr_str(lang, "复制配对码", "Copy Pairing Code")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("qr-pair-refresh-btn")
+                            .cursor_pointer()
+                            .px(px(12.0))
+                            .h(px(36.0))
+                            .rounded(px(9.0))
+                            .bg(rgb(pal.accent))
+                            .hover(move |s| s.bg(rgb(pal.accent_hover)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal.active_button_fg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.start_device_qr_pair_flow(cx);
+                                }),
+                            )
+                            .child(tr_str(lang, "刷新", "Refresh")),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .cursor_pointer()
+                            .text_size(px(12.5))
+                            .text_color(rgb(pal.text_secondary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.qr_pair_poll_generation =
+                                        this.qr_pair_poll_generation.wrapping_add(1);
+                                    this.ime.clear_ime_state();
+                                    this.login_error = None;
+                                    this.login_step = LoginWizardStep::Start;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tr_str(lang, "← 返回登录", "← Back")),
+                    )
+                    .child(
+                        div()
+                            .cursor_pointer()
+                            .text_size(px(12.5))
+                            .text_color(rgb(pal.accent))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.qr_pair_poll_generation =
+                                        this.qr_pair_poll_generation.wrapping_add(1);
+                                    this.ime.clear_ime_state();
+                                    this.login_error = None;
+                                    this.login_step = LoginWizardStep::Phone;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tr_str(lang, "改用手机号登录", "Log in by phone")),
+                    ),
+            )
+            .child(
+                div()
+                    .cursor_pointer()
+                    .text_size(px(12.0))
+                    .text_color(rgb(0x1677FF))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
+                            this.qr_pair_poll_generation =
+                                this.qr_pair_poll_generation.wrapping_add(1);
                             this.ime.clear_ime_state();
                             this.login_step = LoginWizardStep::Start;
                             this.switch_auth_tab(AuthWizardTab::AlipayQr, cx);
                         }),
                     )
-                    .child(tg_icon(IconName::WalletStars, 13.0, 0xFFFFFF))
-                    .child(tr_str(lang, "切换至支付宝真实扫码登录", "Switch to Alipay QR Login")),
-            )
-            .child(
-                div()
-                    .cursor_pointer()
-                    .text_size(px(13.0))
-                    .text_color(rgb(pal.accent))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.ime.clear_ime_state();
-                            this.login_step = LoginWizardStep::Phone;
-                            cx.notify();
-                        }),
-                    )
-                    .child(tr_str(lang, "改用手机号登录", "Log in by phone number")),
+                    .child(tr_str(lang, "切换至支付宝扫码登录", "Switch to Alipay QR Login")),
             )
             .into_any_element()
     }
@@ -690,6 +844,7 @@ impl AuthWizardView {
         let country = self.country_code.clone();
         let phone = self.phone_number.clone();
         let code = self.verification_code.clone();
+        let cooldown = self.phone_code_cooldown;
 
         div()
             .w_full()
@@ -707,6 +862,7 @@ impl AuthWizardView {
                         format!("Code sent to {} {}", country, phone)
                     }),
             )
+            .when_some(self.render_login_error_banner(), |el, banner| el.child(banner))
             .child(
                 div()
                     .cursor_pointer()
@@ -724,7 +880,7 @@ impl AuthWizardView {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             if !this.verification_code.trim().is_empty() {
-                                this.submit_login(cx);
+                                this.submit_phone_verify(cx);
                             } else {
                                 cx.notify();
                             }
@@ -760,7 +916,11 @@ impl AuthWizardView {
                     .w_full()
                     .h(px(44.0))
                     .rounded(px(10.0))
-                    .bg(rgb(pal.accent))
+                    .bg(if self.is_authenticating {
+                        rgb(pal.accent_hover)
+                    } else {
+                        rgb(pal.accent)
+                    })
                     .hover(move |s| s.bg(rgb(pal.accent_hover)))
                     .flex()
                     .items_center()
@@ -771,37 +931,220 @@ impl AuthWizardView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            if this.verification_code.trim().is_empty() {
-                                this.login_error = Some(
-                                    tr_str(
-                                        this.active_lang_id(),
-                                        "请输入您收到的验证码",
-                                        "Please enter the verification code you received",
-                                    )
-                                    .to_string(),
-                                );
-                                cx.notify();
-                            } else {
-                                this.submit_login(cx);
-                            }
+                            this.submit_phone_verify(cx);
                         }),
                     )
-                    .child(tr_str(lang, "验证并登录", "Verify & Sign In")),
+                    .child(if self.is_authenticating {
+                        tr_str(lang, "正在验证...", "Verifying...")
+                    } else {
+                        tr_str(lang, "验证并登录", "Verify & Sign In")
+                    }),
             )
             .child(
                 div()
-                    .cursor_pointer()
-                    .text_size(px(12.0))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .text_color(rgb(pal.text_secondary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.ime.clear_ime_state();
+                                    this.login_error = None;
+                                    this.login_step = LoginWizardStep::Phone;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tr_str(lang, "← 修改手机号", "← Change Phone Number")),
+                    )
+                    .child(
+                        div()
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .text_color(if cooldown > 0 {
+                                rgb(pal.text_secondary)
+                            } else {
+                                rgb(pal.accent)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    if this.phone_code_cooldown == 0 && !this.is_sending_phone_code {
+                                        this.send_phone_code(cx);
+                                    }
+                                }),
+                            )
+                            .child(if cooldown > 0 {
+                                if zh {
+                                    format!("{}秒后可重发", cooldown)
+                                } else {
+                                    format!("Resend in {}s", cooldown)
+                                }
+                            } else {
+                                tr_str(lang, "重新发送验证码", "Resend Code").to_string()
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_two_factor_step(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pal = self.palette;
+        let lang = self.active_lang_id();
+        let zh = self.is_chinese_locale;
+        let hint_opt = self
+            .two_factor_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .text_size(px(18.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(pal.text_primary))
+                    .child(tr_str(lang, "两步验证云密码", "Two-Step Verification")),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
                     .text_color(rgb(pal.text_secondary))
+                    .child(tr_str(
+                        lang,
+                        "您的账号已开启两步验证，请输入云密码继续登录",
+                        "Your account is protected with an additional cloud password.",
+                    )),
+            )
+            .when_some(hint_opt, |el, hint| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.10))
+                        .border_1()
+                        .border_color(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.24))
+                        .text_size(px(12.0))
+                        .text_color(rgb(pal.accent))
+                        .child(if zh {
+                            format!("密码提示：{}", hint)
+                        } else {
+                            format!("Password hint: {}", hint)
+                        }),
+                )
+            })
+            .when_some(self.render_login_error_banner(), |el, banner| el.child(banner))
+            .child(
+                div()
+                    .cursor_text()
+                    .w_full()
+                    .h(px(42.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(pal.input_bg))
+                    .border_1()
+                    .border_color(rgb(pal.accent))
+                    .px(px(14.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.ime.clear_ime_state();
-                            this.login_step = LoginWizardStep::Phone;
+                        cx.listener(|this, _, window, cx| {
+                            this.focus_handle.focus(window);
+                            crate::components::ui::notify_caret_activity();
                             cx.notify();
                         }),
                     )
-                    .child(tr_str(lang, "← 修改手机号", "← Change Phone Number")),
+                    .child(crate::components::ui::render_unified_single_line_input(
+                        &self.two_factor_password_input,
+                        self.ime.ime_preedit.as_deref(),
+                        tr_str(lang, "请输入两步验证密码", "Cloud Password"),
+                        true,
+                        true,
+                        false,
+                        14.0,
+                        crate::components::ui::ImeAnchorKey::AuthWizard,
+                        &pal,
+                    ))
+                    .child(tg_icon(IconName::Lock, 13.0, pal.icon_fg)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .cursor_pointer()
+                            .px(px(14.0))
+                            .h(px(42.0))
+                            .rounded(px(10.0))
+                            .bg(pal.card_surface_rgba())
+                            .border_1()
+                            .border_color(pal.separator_rgba())
+                            .hover(move |s| s.bg(rgb(pal.dialogs_hover_bg)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(5.0))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(pal.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.cancel_two_factor_step(cx);
+                                }),
+                            )
+                            .child(tg_icon(IconName::BackArrow, 13.0, pal.icon_fg))
+                            .child(tr_str(lang, "返回", "Back")),
+                    )
+                    .child(
+                        div()
+                            .id("auth-2fa-submit-btn")
+                            .cursor_pointer()
+                            .flex_1()
+                            .h(px(42.0))
+                            .rounded(px(10.0))
+                            .bg(if self.is_authenticating {
+                                rgb(pal.accent_hover)
+                            } else {
+                                rgb(pal.accent)
+                            })
+                            .hover(move |s| s.bg(rgb(pal.accent_hover)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal.active_button_fg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.submit_two_factor_password(cx);
+                                }),
+                            )
+                            .child(if self.is_authenticating {
+                                tr_str(lang, "正在验证密码...", "Verifying...")
+                            } else {
+                                tr_str(lang, "验证并登录", "Unlock & Sign In")
+                            }),
+                    ),
             )
             .into_any_element()
     }
@@ -839,8 +1182,8 @@ impl AuthWizardView {
                                         this.verification_code.pop();
                                     } else if this.verification_code.len() < 6 {
                                         this.verification_code.push_str(&d_str);
-                                        if this.verification_code.len() >= 5 {
-                                            this.submit_login(cx);
+                                        if this.verification_code.len() >= 6 {
+                                            this.submit_phone_verify(cx);
                                         }
                                     }
                                 } else if d_str == "⌫" {

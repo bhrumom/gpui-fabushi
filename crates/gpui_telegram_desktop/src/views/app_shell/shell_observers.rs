@@ -756,13 +756,16 @@ impl AppShell {
         let mut prev_compose_query = String::new();
         cx.observe(&self.sidebar, move |shell, sb, cx| {
             let (
-                selected_dialog, selection_rev, story_peer, search_focused, has_creation_modal,
+                selected_dialog, selection_rev, story_peer, story_uid, open_create_story,
+                search_focused, has_creation_modal,
                 pending_contact, pending_group, search_query, search_cat, search_seq,
                 open_menu, open_new_channel, context_action, is_collapsed, collapse_rev,
                 open_botfather, install_open_app, open_app_only, open_bot_profile,
                 launch_dialog_miniapp, open_search_hit, pending_forum_action,
             ) = sb.update(cx, |s, _| (
-                s.selected_dialog().cloned(), s.selection_revision, s.story_clicked_peer.take(),
+                s.selected_dialog().cloned(), s.selection_revision,
+                s.story_clicked_peer.take(), s.story_clicked_user_id.take(),
+                std::mem::take(&mut s.pending_open_create_story),
                 s.search_focused, s.active_creation_modal.is_some(),
                 s.pending_add_contact_request.take(), s.pending_create_group_request.take(),
                 s.search_query.clone(), s.active_search_category.clone(), s.search_request_seq,
@@ -1064,8 +1067,13 @@ impl AppShell {
                 shell.dispatch_categorized_search(search_query, search_cat, search_seq, cx);
                 shell_dirty = true;
             }
+            if open_create_story {
+                let title = tr_str(shell.active_lang_id(), "发布新动态", "Create Story").to_string();
+                shell.open_modal_dialog(title, ModalDialogKind::CreateStory, 480.0, 560.0, cx);
+                shell_dirty = true;
+            }
             if let Some(peer) = story_peer {
-                shell.open_modal_dialog(peer.clone(), ModalDialogKind::StoriesViewer { peer_name: peer }, 420.0, 560.0, cx);
+                shell.open_stories_viewer_for_peer(story_uid, peer, cx);
                 shell_dirty = true;
             }
             let cur_compose_or_modal = shell.is_compose_or_creation_modal_active(cx);
@@ -1720,8 +1728,66 @@ impl AppShell {
                 let pct = *pct;
                 self.update_preferences(cx, |p| p.interface_scale_pct = pct);
             }
-            SettingsRouterEvent::OpenModal { title, kind, width, height } =>
-                self.open_modal_dialog(title.clone(), kind.clone(), *width, *height, cx),
+            SettingsRouterEvent::OpenModal { title, kind, width, height } => {
+                if let ModalDialogKind::EditPrivacy { category } = kind {
+                    let exc_key =
+                        crate::views::app_shell::shell_settings_sync::privacy_category_to_exc_key(
+                            category,
+                        );
+                    let (rule_str, allow_ids, deny_ids) = self
+                        .settings_router
+                        .read(cx)
+                        .settings_privacy
+                        .as_ref()
+                        .map(|sp| {
+                            let s = sp.read(cx);
+                            let val = match exc_key {
+                                "phone_privacy" => s.phone_privacy.clone(),
+                                "phone_discovery_privacy" => s.phone_discovery_privacy.clone(),
+                                "last_seen_privacy" => s.last_seen_privacy.clone(),
+                                "photo_privacy" => s.photo_privacy.clone(),
+                                "calls_privacy" => s.calls_privacy.clone(),
+                                "p2p_calls_privacy" => s.p2p_calls_privacy.clone(),
+                                "forwards_privacy" => s.forwards_privacy.clone(),
+                                "voice_messages_privacy" => s.voice_messages_privacy.clone(),
+                                "bio_privacy" => s.bio_privacy.clone(),
+                                "birthday_privacy" => s.birthday_privacy.clone(),
+                                "gifts_privacy" => s.gifts_privacy.clone(),
+                                "saved_music_privacy" => s.saved_music_privacy.clone(),
+                                "messages_privacy" => s.messages_privacy.clone(),
+                                _ => s.groups_privacy.clone(),
+                            };
+                            let (a, d) = s
+                                .privacy_exceptions
+                                .get(exc_key)
+                                .map(|ex| (ex.allow_user_ids.clone(), ex.deny_user_ids.clone()))
+                                .unwrap_or_default();
+                            (val, a, d)
+                        })
+                        .unwrap_or_else(|| ("Contacts".to_string(), Vec::new(), Vec::new()));
+                    let rule_opt = match rule_str.trim().to_ascii_lowercase().as_str() {
+                        "everybody" | "everyone" | "all" => {
+                            crate::views::boxes::edit_privacy_box::PrivacyRuleOption::Everyone
+                        }
+                        "nobody" | "none" => {
+                            crate::views::boxes::edit_privacy_box::PrivacyRuleOption::Nobody
+                        }
+                        "premium" => {
+                            crate::views::boxes::edit_privacy_box::PrivacyRuleOption::Premium
+                        }
+                        _ => crate::views::boxes::edit_privacy_box::PrivacyRuleOption::Contacts,
+                    };
+                    self.open_modal_dialog(title.clone(), kind.clone(), *width, *height, cx);
+                    self.modal_container.update(cx, |m, mcx| {
+                        m.dialog.selected_privacy_rule = rule_opt;
+                        m.dialog.privacy_allow_user_ids = allow_ids;
+                        m.dialog.privacy_deny_user_ids = deny_ids;
+                        mcx.notify();
+                    });
+                } else {
+                    self.open_modal_dialog(title.clone(), kind.clone(), *width, *height, cx);
+                }
+            }
             SettingsRouterEvent::ApplyTheme { mode, accent, wallpaper } =>
                 self.apply_theme_selection(*mode, Some(*accent), Some(wallpaper.clone()), cx),
             SettingsRouterEvent::UpdateChatPrefs {
@@ -2016,6 +2082,52 @@ impl AppShell {
                     s.refresh_settings_truth(cx);
                 });
             }
+            SettingsRouterEvent::ApproveQrPairing(token) => {
+                let tok = token.clone();
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |fence| async move {
+                        fence
+                            .client
+                            .qr_pair_accept_with_token(&fence.token, fence.client_epoch, &tok)
+                            .await
+                    },
+                    |s, res, cx| {
+                        let sas = s.settings_router.update(cx, |r, rcx| r.ensure_active_sessions(rcx));
+                        match res {
+                            Ok(()) => {
+                                sas.update(cx, |sec, scx| {
+                                    sec.qr_pair_input.clear();
+                                    sec.qr_pair_input_focused = false;
+                                    sec.qr_pair_status_message = Some(
+                                        tr_str(
+                                            &sec.language_id,
+                                            "新设备配对登录已批准！",
+                                            "New device pairing approved!",
+                                        )
+                                        .to_string(),
+                                    );
+                                    scx.notify();
+                                });
+                                s.enqueue_localized_non_chat_toast(
+                                    "已批准新设备配对登录",
+                                    "Approved new device QR login",
+                                    2400,
+                                    cx,
+                                );
+                                s.refresh_settings_truth(cx);
+                            }
+                            Err(err) => {
+                                sas.update(cx, |sec, scx| {
+                                    sec.qr_pair_status_message = Some(format!("Pairing failed: {err}"));
+                                    scx.notify();
+                                });
+                                s.show_non_chat_toast(format!("QR approval failed: {err}"), 2600, cx);
+                            }
+                        }
+                    },
+                );
+            }
             SettingsRouterEvent::UnblockPeer { user_id, .. } => {
                 let uid = *user_id;
                 self.spawn_authed_shell_fut(
@@ -2166,6 +2278,7 @@ impl AppShell {
                     sb_cx.notify();
                 });
                 self.update_preferences(cx, |p| p.folder_tags_enabled = *on);
+                self.push_user_settings_to_backend(cx);
             }
             SettingsRouterEvent::CreateFolder { id, title } => {
                 let dto = ChatFolderDto {
@@ -2185,6 +2298,51 @@ impl AppShell {
                     |s, _, cx| s.refresh_folders(cx),
                 );
             }
+            SettingsRouterEvent::UpdateFolder(dto) => {
+                let dto_owned = dto.clone();
+                let fid = dto_owned.id;
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |fence| async move {
+                        fence
+                            .client
+                            .update_folder_with_token(&fence.token, fence.client_epoch, fid, &dto_owned)
+                            .await
+                    },
+                    |s, res, cx| match res {
+                        Ok(_) => {
+                            s.enqueue_localized_non_chat_toast(
+                                "分组规则已保存",
+                                "Folder filters saved",
+                                1800,
+                                cx,
+                            );
+                            s.refresh_folders(cx);
+                        }
+                        Err(e) => s.show_non_chat_toast(format!("Update folder failed: {e}"), 2400, cx),
+                    },
+                );
+            }
+            SettingsRouterEvent::ReorderFolders(dtos) => {
+                let dtos_owned = dtos.clone();
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |fence| async move {
+                        for dto in dtos_owned {
+                            let _ = fence
+                                .client
+                                .update_folder_with_token(
+                                    &fence.token,
+                                    fence.client_epoch,
+                                    dto.id,
+                                    &dto,
+                                )
+                                .await;
+                        }
+                    },
+                    |s, _, cx| s.refresh_folders(cx),
+                );
+            }
             SettingsRouterEvent::DeleteFolder(fid) => {
                 let fid = *fid as i64;
                 self.spawn_authed_shell_fut(
@@ -2198,22 +2356,205 @@ impl AppShell {
                     |s, _, cx| s.refresh_folders(cx),
                 );
             }
+            SettingsRouterEvent::RefreshFolderLinks(fid) => {
+                let fid = *fid;
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |fence| async move {
+                        fence
+                            .client
+                            .list_folder_links_with_token(&fence.token, fence.client_epoch, fid)
+                            .await
+                    },
+                    move |s, res, cx| {
+                        if let Ok(links) = res {
+                            s.settings_router.update(cx, |sr, scx| {
+                                let sf = sr.ensure_folders(scx);
+                                sf.update(scx, |sf, sf_cx| {
+                                    sf.sync_folder_links(fid, links);
+                                    sf_cx.notify();
+                                });
+                            });
+                        }
+                    },
+                );
+            }
+            SettingsRouterEvent::CreateFolderLink(fid) => {
+                let fid = *fid;
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |fence| async move {
+                        let created = fence
+                            .client
+                            .create_folder_link_with_token(
+                                &fence.token,
+                                fence.client_epoch,
+                                fid,
+                                None,
+                                None,
+                            )
+                            .await?;
+                        let list = fence
+                            .client
+                            .list_folder_links_with_token(&fence.token, fence.client_epoch, fid)
+                            .await
+                            .unwrap_or_else(|_| vec![created.clone()]);
+                        Ok::<_, gpui_telegram_client::HttpClientError>((created, list))
+                    },
+                    move |s, res, cx| match res {
+                        Ok((created, links)) => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(created.url.clone()));
+                            s.settings_router.update(cx, |sr, scx| {
+                                let sf = sr.ensure_folders(scx);
+                                sf.update(scx, |sf, sf_cx| {
+                                    sf.sync_folder_links(fid, links);
+                                    sf_cx.notify();
+                                });
+                            });
+                            s.enqueue_localized_non_chat_toast(
+                                "已生成并复制分组分享链接",
+                                "Folder share link created and copied",
+                                2200,
+                                cx,
+                            );
+                        }
+                        Err(e) => s.show_non_chat_toast(format!("Create folder link failed: {e}"), 2400, cx),
+                    },
+                );
+            }
+            SettingsRouterEvent::DeleteFolderLink { folder_id, slug } => {
+                let fid = *folder_id;
+                let slug = slug.clone();
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |fence| async move {
+                        fence
+                            .client
+                            .delete_folder_link_with_token(&fence.token, fence.client_epoch, fid, &slug)
+                            .await?;
+                        fence
+                            .client
+                            .list_folder_links_with_token(&fence.token, fence.client_epoch, fid)
+                            .await
+                    },
+                    move |s, res, cx| {
+                        if let Ok(links) = res {
+                            s.settings_router.update(cx, |sr, scx| {
+                                let sf = sr.ensure_folders(scx);
+                                sf.update(scx, |sf, sf_cx| {
+                                    sf.sync_folder_links(fid, links);
+                                    sf_cx.notify();
+                                });
+                            });
+                            s.enqueue_localized_non_chat_toast(
+                                "已撤销分组分享链接",
+                                "Folder share link revoked",
+                                2000,
+                                cx,
+                            );
+                        }
+                    },
+                );
+            }
+            SettingsRouterEvent::ImportFolderLink(slug) => {
+                let slug = slug.clone();
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |fence| async move {
+                        fence
+                            .client
+                            .import_folder_link_with_token(&fence.token, fence.client_epoch, &slug)
+                            .await
+                    },
+                    |s, res, cx| match res {
+                        Ok(folder) => {
+                            let msg = if s.active_lang_id().starts_with("zh") {
+                                format!("已导入分组「{}」", folder.title)
+                            } else {
+                                format!("Imported folder \"{}\"", folder.title)
+                            };
+                            s.show_non_chat_toast(msg, 2200, cx);
+                            s.refresh_folders(cx);
+                            s.refresh_chats(cx);
+                        }
+                        Err(e) => s.show_non_chat_toast(format!("Import folder failed: {e}"), 2600, cx),
+                    },
+                );
+            }
             SettingsRouterEvent::UpdateAdvancedPrefs {
                 ask_download_path, opengl_enabled, native_window_frame, tray_icon_enabled, auto_update_enabled,
-            } => self.update_preferences(cx, |p| {
-                p.ask_download_path = *ask_download_path;
-                p.opengl_enabled = *opengl_enabled;
-                p.native_window_frame = *native_window_frame;
-                p.tray_icon_enabled = *tray_icon_enabled;
-                p.auto_update_enabled = *auto_update_enabled;
-            }),
+            } => {
+                self.update_preferences(cx, |p| {
+                    p.ask_download_path = *ask_download_path;
+                    p.opengl_enabled = *opengl_enabled;
+                    p.native_window_frame = *native_window_frame;
+                    p.tray_icon_enabled = *tray_icon_enabled;
+                    p.auto_update_enabled = *auto_update_enabled;
+                });
+                self.push_user_settings_to_backend(cx);
+            }
+            SettingsRouterEvent::PickDownloadPath => {
+                let prompt_title = tr_str(self.active_lang_id(), "选择默认下载目录", "Choose Default Download Folder");
+                let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some(gpui::SharedString::from(prompt_title)),
+                });
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if let Ok(Ok(Some(paths))) = rx.await {
+                        if let Some(dir) = paths.into_iter().next() {
+                            let path_str = dir.display().to_string();
+                            let _ = weak.update(app, |shell, cx| {
+                                shell.update_preferences(cx, |p| {
+                                    p.download_path = Some(path_str.clone());
+                                });
+                                shell.settings_router.update(cx, |sr, scx| {
+                                    let sa = sr.ensure_advanced(scx);
+                                    sa.update(scx, |sa, sa_cx| {
+                                        sa.download_path = path_str.clone();
+                                        sa_cx.notify();
+                                    });
+                                });
+                                shell.push_user_settings_to_backend(cx);
+                                shell.enqueue_localized_non_chat_toast(
+                                    "默认下载目录已更新",
+                                    "Default download folder updated",
+                                    2000,
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                })
+                .detach();
+            }
             SettingsRouterEvent::OpenExportDataModal => {
                 let label = tr_str(self.active_lang_id(), "导出聊天数据", "Export Chat Data");
                 let title = self.stage.read(cx).chat_title.clone();
                 self.open_modal_dialog(label, ModalDialogKind::ExportData { chat_title: title }, 420.0, 360.0, cx);
             }
-            SettingsRouterEvent::UpdateLocalStoragePrefs { max_cache_gb, retention_weeks } =>
-                self.update_preferences(cx, |p| { p.max_cache_gb = u64::from(*max_cache_gb); p.retention_weeks = *retention_weeks; }),
+            SettingsRouterEvent::UpdateLocalStoragePrefs { max_cache_gb, retention_weeks } => {
+                self.update_preferences(cx, |p| {
+                    p.max_cache_gb = u64::from(*max_cache_gb);
+                    p.retention_weeks = *retention_weeks;
+                });
+                self.push_user_settings_to_backend(cx);
+            }
+            SettingsRouterEvent::UpdateAutoDownloadPrefs {
+                photos,
+                videos,
+                files,
+                max_file_size_mb,
+            } => {
+                self.update_preferences(cx, |p| {
+                    p.auto_download.photos = *photos;
+                    p.auto_download.videos = *videos;
+                    p.auto_download.files = *files;
+                    p.auto_download.max_file_size_mb = *max_file_size_mb;
+                });
+                self.push_user_settings_to_backend(cx);
+            }
             SettingsRouterEvent::ClearLocalCache => self.clear_local_cache_files(cx),
             SettingsRouterEvent::UpdateCallPrefs { input_device, output_device, camera_device } =>
                 self.update_preferences(cx, |p| {
@@ -2282,15 +2623,18 @@ impl AppShell {
             SettingsRouterEvent::UpdatePowerSavingPrefs {
                 enabled, threshold_pct, animate_stickers_chat, animate_stickers_panel,
                 animate_emoji_panel, autoplay_gifs, autoplay_videos,
-            } => self.update_preferences(cx, |p| {
-                p.power_saving_enabled = *enabled;
-                p.power_saving_threshold_pct = *threshold_pct;
-                p.animate_stickers_chat = *animate_stickers_chat;
-                p.animate_stickers_panel = *animate_stickers_panel;
-                p.animate_emoji_panel = *animate_emoji_panel;
-                p.autoplay_gifs = *autoplay_gifs;
-                p.autoplay_videos = *autoplay_videos;
-            }),
+            } => {
+                self.update_preferences(cx, |p| {
+                    p.power_saving_enabled = *enabled;
+                    p.power_saving_threshold_pct = *threshold_pct;
+                    p.animate_stickers_chat = *animate_stickers_chat;
+                    p.animate_stickers_panel = *animate_stickers_panel;
+                    p.animate_emoji_panel = *animate_emoji_panel;
+                    p.autoplay_gifs = *autoplay_gifs;
+                    p.autoplay_videos = *autoplay_videos;
+                });
+                self.push_user_settings_to_backend(cx);
+            }
             SettingsRouterEvent::TopupStars(amount) => {
                 if !self.is_authenticated || self.session_sync.session_token.is_none() {
                     return;
@@ -2317,22 +2661,220 @@ impl AppShell {
                 });
             }
             SettingsRouterEvent::WithdrawStars => {
-                self.enqueue_localized_non_chat_toast(
-                    "已提交创作者收益提现申请",
-                    "Creator TON withdrawal requested",
-                    2200,
+                if !self.is_authenticated || self.session_sync.session_token.is_none() {
+                    return;
+                }
+                self.spawn_authed_shell_fut(
                     cx,
+                    |fence| async move {
+                        fence
+                            .client
+                            .wallet_withdraw_with_token(&fence.token, fence.client_epoch, None, None)
+                            .await
+                    },
+                    |s, res, cx| {
+                        match res {
+                            Ok(_) => s.enqueue_localized_non_chat_toast(
+                                "创作者星币提现成功，已转入 TON 余额",
+                                "Stars withdrawn to TON balance",
+                                2400,
+                                cx,
+                            ),
+                            Err(e) => {
+                                let pfx = tr_str(s.active_lang_id(), "提现失败", "Withdrawal failed");
+                                s.show_non_chat_toast(format!("{pfx}: {e}"), 2800, cx);
+                            }
+                        }
+                        s.refresh_wallet(cx);
+                    },
                 );
             }
             SettingsRouterEvent::ActivatePremium(months) => {
-                self.push_user_settings_to_backend(cx);
-                let msg = if self.active_lang_id().starts_with("zh") {
-                    format!("Telegram 高级会员（{months} 个月）已生效")
-                } else {
-                    format!("Telegram Premium ({months} mo) activated")
-                };
-                self.show_non_chat_toast(msg, 2200, cx);
-                cx.notify();
+                let months = *months;
+                if !self.is_authenticated || self.session_sync.session_token.is_none() {
+                    self.enqueue_localized_non_chat_toast(
+                        "请先登录后再激活高级会员",
+                        "Sign in before activating Premium",
+                        2400,
+                        cx,
+                    );
+                    return;
+                }
+                let mut dto = self.build_user_settings_dto(cx);
+                dto.is_premium = true;
+                dto.premium_months = months;
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |fence| async move {
+                        fence
+                            .client
+                            .save_my_settings_with_token(&fence.token, fence.client_epoch, &dto)
+                            .await
+                    },
+                    move |s, res, cx| match res {
+                        Ok(saved) if saved.is_premium => {
+                            let confirmed_months = if saved.premium_months > 0 {
+                                saved.premium_months
+                            } else {
+                                months
+                            };
+                            s.settings_router.update(cx, |sr, scx| {
+                                let sprem = sr.ensure_premium(scx);
+                                sprem.update(scx, |p, pcx| {
+                                    p.is_premium_active = true;
+                                    p.selected_months = confirmed_months;
+                                    pcx.notify();
+                                });
+                                if let Some(sm) = sr.settings_main.clone() {
+                                    sm.update(scx, |m, mcx| {
+                                        m.profile.is_premium = true;
+                                        mcx.notify();
+                                    });
+                                }
+                            });
+                            let msg = if s.active_lang_id().starts_with("zh") {
+                                format!("高级会员（{confirmed_months} 个月）已生效")
+                            } else {
+                                format!("Premium ({confirmed_months} mo) activated")
+                            };
+                            s.show_non_chat_toast(msg, 2200, cx);
+                            cx.notify();
+                        }
+                        Ok(_) => {
+                            s.enqueue_localized_non_chat_toast(
+                                "服务端未确认高级会员状态",
+                                "Server did not confirm Premium activation",
+                                2600,
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            let pfx = tr_str(
+                                s.active_lang_id(),
+                                "激活高级会员失败",
+                                "Premium activation failed",
+                            );
+                            s.show_non_chat_toast(format!("{pfx}: {e}"), 2800, cx);
+                        }
+                    },
+                );
+            }
+            SettingsRouterEvent::RegisterPasskey(device_name) => {
+                let app_root = self.app_root_dir.clone();
+                let server_url = self.client.config.server_url.clone();
+                let user_id = self.session_sync.user_id.unwrap_or(0);
+                let username = self.session_sync.username.clone().unwrap_or_default();
+                let dev_name = device_name.clone();
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |fence| async move {
+                        let (rec, body) =
+                            crate::views::auth::local_passkey_store::generate_and_store_p256_credential(
+                                &app_root,
+                                &server_url,
+                                user_id,
+                                &username,
+                                &dev_name,
+                            )
+                            .map_err(|msg| gpui_telegram_client::HttpClientError::Api {
+                                status: 400,
+                                message: msg,
+                            })?;
+                        if let Err(err) = fence
+                            .client
+                            .register_passkey_with_token(&fence.token, fence.client_epoch, &body)
+                            .await
+                        {
+                            let _ = crate::views::auth::local_passkey_store::remove_local_credential(
+                                &app_root,
+                                &rec.credential_id,
+                            );
+                            return Err(err);
+                        }
+                        fence
+                            .client
+                            .list_passkeys_with_token(&fence.token, fence.client_epoch)
+                            .await
+                    },
+                    |s, res, cx| {
+                        let spk = s.settings_router.update(cx, |r, rcx| r.ensure_passkeys(rcx));
+                        match res {
+                            Ok(rows) => {
+                                spk.update(cx, |sec, scx| {
+                                    sec.sync_from_server_passkeys(&rows);
+                                    sec.status_message = Some(
+                                        tr_str(
+                                            &sec.language_id,
+                                            "P-256 通行密钥已绑定到服务器",
+                                            "P-256 Passkey registered on server",
+                                        )
+                                        .to_string(),
+                                    );
+                                    scx.notify();
+                                });
+                                s.enqueue_localized_non_chat_toast(
+                                    "通行密钥注册成功",
+                                    "Passkey registered",
+                                    2200,
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                spk.update(cx, |sec, scx| {
+                                    sec.is_registering = false;
+                                    sec.status_message = Some(format!("Registration failed: {err}"));
+                                    scx.notify();
+                                });
+                                s.show_non_chat_toast(format!("Passkey registration failed: {err}"), 2600, cx);
+                            }
+                        }
+                    },
+                );
+            }
+            SettingsRouterEvent::DeletePasskey(credential_id) => {
+                let cid = credential_id.clone();
+                let app_root = self.app_root_dir.clone();
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |fence| async move {
+                        fence
+                            .client
+                            .delete_passkey_with_token(&fence.token, fence.client_epoch, &cid)
+                            .await?;
+                        let _ = crate::views::auth::local_passkey_store::remove_local_credential(
+                            &app_root,
+                            &cid,
+                        );
+                        fence
+                            .client
+                            .list_passkeys_with_token(&fence.token, fence.client_epoch)
+                            .await
+                    },
+                    |s, res, cx| {
+                        let spk = s.settings_router.update(cx, |r, rcx| r.ensure_passkeys(rcx));
+                        match res {
+                            Ok(rows) => {
+                                spk.update(cx, |sec, scx| {
+                                    sec.sync_from_server_passkeys(&rows);
+                                    sec.status_message = Some(
+                                        tr_str(&sec.language_id, "通行密钥已移除", "Passkey removed")
+                                            .to_string(),
+                                    );
+                                    scx.notify();
+                                });
+                                s.enqueue_localized_non_chat_toast(
+                                    "已删除通行密钥",
+                                    "Passkey deleted",
+                                    2000,
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                s.show_non_chat_toast(format!("Delete passkey failed: {err}"), 2600, cx);
+                            }
+                        }
+                    },
+                );
             }
             SettingsRouterEvent::UpdatePasskeysPrefs(names) => {
                 self.update_preferences(cx, |p| p.passkey_names = names.clone());
@@ -2340,6 +2882,7 @@ impl AppShell {
             }
             SettingsRouterEvent::UpdateWebsitesPrefs(domains) => {
                 self.update_preferences(cx, |p| p.connected_website_domains = domains.clone());
+                self.push_user_settings_to_backend(cx);
                 self.enqueue_localized_non_chat_toast("已更新授权网站列表", "Connected websites updated", 1800, cx);
             }
             SettingsRouterEvent::UpdateShortcutsPrefs { enabled, filter } => {
@@ -2347,9 +2890,11 @@ impl AppShell {
                     p.shortcuts_enabled = *enabled;
                     p.shortcuts_filter = filter.clone();
                 });
+                self.push_user_settings_to_backend(cx);
             }
             SettingsRouterEvent::UpdateBusinessPrefs(tools) => {
                 self.update_preferences(cx, |p| p.business_configured_tools = tools.clone());
+                self.push_user_settings_to_backend(cx);
             }
             SettingsRouterEvent::SelectLanguage(code) =>
                 self.update_preferences(cx, |p| p.localization.language_code = code.to_string()),

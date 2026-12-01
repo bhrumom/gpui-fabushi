@@ -22,6 +22,10 @@ pub struct PasskeyEntry {
 #[derive(Debug, Clone)]
 pub struct SettingsPasskeysSections {
     pub passkeys: Vec<PasskeyEntry>,
+    pub credential_ids_by_id: std::collections::HashMap<u64, String>,
+    pub pending_register_device_name: Option<String>,
+    pub pending_delete_credential_id: Option<String>,
+    pub is_live_backend: bool,
     pub is_registering: bool,
     pub can_register: bool,
     pub is_visible: bool,
@@ -39,6 +43,10 @@ impl SettingsPasskeysSections {
                 PasskeyEntry { id: 1, name: "MacBook Touch ID".into(), software_emoji_id: Some(0x1F4BB), created_at: 1700000000, last_used_at: Some(1705000000) },
                 PasskeyEntry { id: 2, name: "YubiKey 5C NFC".into(), software_emoji_id: Some(0x1F511), created_at: 1701000000, last_used_at: None },
             ],
+            credential_ids_by_id: std::collections::HashMap::new(),
+            pending_register_device_name: None,
+            pending_delete_credential_id: None,
+            is_live_backend: false,
             is_registering: false,
             can_register: true,
             is_visible: true,
@@ -53,8 +61,57 @@ impl SettingsPasskeysSections {
     pub fn new_live() -> Self {
         let mut s = Self::new();
         s.passkeys.clear();
+        s.credential_ids_by_id.clear();
+        s.is_live_backend = true;
         s.next_id = 1;
         s
+    }
+
+    pub fn sync_from_server_passkeys(&mut self, rows: &[serde_json::Value]) {
+        self.passkeys.clear();
+        self.credential_ids_by_id.clear();
+        self.next_id = 1;
+        self.is_live_backend = true;
+        self.is_registering = false;
+        for row in rows {
+            let cid = row
+                .get("credential_id")
+                .or_else(|| row.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let device_name = row
+                .get("device_name")
+                .or_else(|| row.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Passkey #{}", self.next_id));
+            let created_at = row
+                .get("created_at_ms")
+                .and_then(|v| v.as_i64())
+                .map(|ms| (ms.max(0) / 1000) as u64)
+                .unwrap_or(0);
+            let last_used_at = row
+                .get("last_used_at_ms")
+                .and_then(|v| v.as_i64())
+                .filter(|&ms| ms > 0)
+                .map(|ms| (ms / 1000) as u64);
+            let id = self.next_id;
+            self.next_id += 1;
+            if !cid.is_empty() {
+                self.credential_ids_by_id.insert(id, cid);
+            }
+            self.passkeys.push(PasskeyEntry {
+                id,
+                name: device_name,
+                software_emoji_id: Some(0x1F511),
+                created_at,
+                last_used_at,
+            });
+        }
     }
 
     pub fn sync_from_names(&mut self, names: &[String]) {
@@ -170,7 +227,19 @@ impl Render for SettingsPasskeysSections {
                         pal,
                         true,
                         move |this| {
-                            this.delete_passkey(id);
+                            if let Some(cid) = this.credential_ids_by_id.get(&id).cloned() {
+                                this.pending_delete_credential_id = Some(cid);
+                                this.status_message = Some(
+                                    tr_str(
+                                        &this.language_id,
+                                        "正在从服务器移除通行密钥...",
+                                        "Removing passkey from server...",
+                                    )
+                                    .to_string(),
+                                );
+                            } else {
+                                this.delete_passkey(id);
+                            }
                         },
                         cx,
                     )
@@ -193,19 +262,35 @@ impl Render for SettingsPasskeysSections {
                     vec![settings_action_row(
                         IconName::Lock,
                         tr_str(lang, "注册新通行密钥", "Add Passkey"),
-                        "+",
+                        if self.is_registering { "..." } else { "+" },
                         pal,
                         false,
                         |this| {
-                            this.is_registering = true;
+                            if this.is_registering {
+                                return;
+                            }
                             let idx = this.next_id;
                             let label = if this.language_id.starts_with("zh") {
                                 format!("本机通行密钥 #{}", idx)
                             } else {
                                 format!("Desktop Passkey #{}", idx)
                             };
-                            this.add_passkey(&label, None);
-                            this.is_registering = false;
+                            if this.is_live_backend {
+                                this.is_registering = true;
+                                this.pending_register_device_name = Some(label);
+                                this.status_message = Some(
+                                    tr_str(
+                                        &this.language_id,
+                                        "正在生成 P-256 密钥并向服务器注册...",
+                                        "Generating P-256 passkey and registering with server...",
+                                    )
+                                    .to_string(),
+                                );
+                            } else {
+                                this.is_registering = true;
+                                this.add_passkey(&label, None);
+                                this.is_registering = false;
+                            }
                         },
                         cx,
                     )],

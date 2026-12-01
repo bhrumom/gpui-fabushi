@@ -2,75 +2,11 @@ use crate::db::schema::UserRecord;
 use crate::db::ServerDatabase;
 use crate::server::AppState;
 use gpui_telegram_core::types::UserId;
-use gpui_telegram_proto::contracts::{UserPrivacySettingsDto, UserProfileDto};
-use serde::{Deserialize, Serialize};
+use gpui_telegram_proto::contracts::{PrivacyExceptionsDto, UserPrivacySettingsDto, UserProfileDto};
 use serde_json::Value;
-use std::collections::HashMap;
 
-fn default_everybody() -> String {
-    "Everybody".to_string()
-}
-
-fn default_contacts() -> String {
-    "Contacts".to_string()
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrivacyExceptions {
-    #[serde(default)]
-    pub allow_user_ids: Vec<u64>,
-    #[serde(default)]
-    pub deny_user_ids: Vec<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExtendedPrivacySettings {
-    #[serde(flatten)]
-    pub base: UserPrivacySettingsDto,
-    #[serde(default = "default_everybody")]
-    pub phone_discovery_privacy: String,
-    #[serde(default = "default_everybody")]
-    pub voice_messages_privacy: String,
-    #[serde(default = "default_everybody")]
-    pub bio_privacy: String,
-    #[serde(default = "default_contacts")]
-    pub birthday_privacy: String,
-    #[serde(default = "default_everybody")]
-    pub gifts_privacy: String,
-    #[serde(default = "default_everybody")]
-    pub saved_music_privacy: String,
-    #[serde(default = "default_everybody")]
-    pub messages_privacy: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub p2p_calls_privacy: Option<String>,
-    #[serde(default)]
-    pub exceptions: HashMap<String, PrivacyExceptions>,
-    #[serde(default)]
-    pub hide_read_time: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub birthday: Option<String>,
-}
-
-impl Default for ExtendedPrivacySettings {
-    fn default() -> Self {
-        let base = UserPrivacySettingsDto::default();
-        let p2p = Some(base.p2p_mode.clone());
-        Self {
-            base,
-            phone_discovery_privacy: default_everybody(),
-            voice_messages_privacy: default_everybody(),
-            bio_privacy: default_everybody(),
-            birthday_privacy: default_contacts(),
-            gifts_privacy: default_everybody(),
-            saved_music_privacy: default_everybody(),
-            messages_privacy: default_everybody(),
-            p2p_calls_privacy: p2p,
-            exceptions: HashMap::new(),
-            hide_read_time: false,
-            birthday: None,
-        }
-    }
-}
+pub type PrivacyExceptions = PrivacyExceptionsDto;
+pub type ExtendedPrivacySettings = UserPrivacySettingsDto;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrivacyCategory {
@@ -112,14 +48,14 @@ impl PrivacyCategory {
 
     pub fn rule_value<'a>(self, s: &'a ExtendedPrivacySettings) -> &'a str {
         match self {
-            Self::Phone => &s.base.phone_privacy,
+            Self::Phone => &s.phone_privacy,
             Self::PhoneDiscovery => &s.phone_discovery_privacy,
-            Self::LastSeen => &s.base.last_seen_privacy,
-            Self::Photo => &s.base.photo_privacy,
-            Self::Forwards => &s.base.forwards_privacy,
-            Self::Calls => &s.base.calls_privacy,
-            Self::P2pCalls => s.p2p_calls_privacy.as_deref().unwrap_or(&s.base.p2p_mode),
-            Self::Groups => &s.base.groups_privacy,
+            Self::LastSeen => &s.last_seen_privacy,
+            Self::Photo => &s.photo_privacy,
+            Self::Forwards => &s.forwards_privacy,
+            Self::Calls => &s.calls_privacy,
+            Self::P2pCalls => s.p2p_calls_privacy.as_deref().unwrap_or(&s.p2p_mode),
+            Self::Groups => &s.groups_privacy,
             Self::VoiceMessages => &s.voice_messages_privacy,
             Self::Bio => &s.bio_privacy,
             Self::Birthday => &s.birthday_privacy,
@@ -136,7 +72,7 @@ pub fn get_extended_privacy(db: &ServerDatabase, user_id: UserId) -> ExtendedPri
     };
     let mut parsed: ExtendedPrivacySettings = serde_json::from_str(&raw).unwrap_or_default();
     if parsed.p2p_calls_privacy.is_none() {
-        parsed.p2p_calls_privacy = Some(parsed.base.p2p_mode.clone());
+        parsed.p2p_calls_privacy = Some(parsed.p2p_mode.clone());
     }
     parsed
 }
@@ -148,9 +84,9 @@ pub fn save_extended_privacy(
 ) -> gpui_telegram_core::error::Result<ExtendedPrivacySettings> {
     let mut normalized = settings.clone();
     if let Some(ref p2p) = normalized.p2p_calls_privacy {
-        normalized.base.p2p_mode = p2p.clone();
+        normalized.p2p_mode = p2p.clone();
     } else {
-        normalized.p2p_calls_privacy = Some(normalized.base.p2p_mode.clone());
+        normalized.p2p_calls_privacy = Some(normalized.p2p_mode.clone());
     }
     let raw = serde_json::to_string(&normalized)
         .map_err(|e| gpui_telegram_core::error::TelegramError::Validation(e.to_string()))?;
@@ -174,10 +110,18 @@ pub fn merge_privacy_patch(current: &mut ExtendedPrivacySettings, patch: &Value)
                     }
                 }
             } else {
-                dst.insert(k.clone(), v.clone());
-                if k == "p2p_calls_privacy" {
+                // Support legacy notify_* alias keys cleanly without creating duplicate fields
+                let canonical_key = match k.as_str() {
+                    "notify_private_chats" => "notifications_private",
+                    "notify_groups" => "notifications_groups",
+                    "notify_channels" => "notifications_channels",
+                    "notify_sound" => "notifications_sound",
+                    other => other,
+                };
+                dst.insert(canonical_key.to_string(), v.clone());
+                if canonical_key == "p2p_calls_privacy" {
                     dst.insert("p2p_mode".to_string(), v.clone());
-                } else if k == "p2p_mode" {
+                } else if canonical_key == "p2p_mode" {
                     dst.insert("p2p_calls_privacy".to_string(), v.clone());
                 }
             }
@@ -203,7 +147,7 @@ fn evaluate_single_direction(
         return false;
     }
     let settings = get_extended_privacy(db, target);
-    if category == PrivacyCategory::Calls && !settings.base.accept_calls {
+    if category == PrivacyCategory::Calls && !settings.accept_calls {
         return false;
     }
     if let Some(exc) = settings.exceptions.get(category.key()) {
@@ -290,7 +234,7 @@ pub fn redact_user_profile_for_viewer(
             emoji_status,
             is_bot: target.is_bot,
             is_verified: target.is_verified,
-            is_premium: ext.base.is_premium,
+            is_premium: ext.is_premium,
             status: if online { "online".into() } else { "offline".into() },
             last_seen_ms: true_last_seen_ms,
         };
@@ -321,7 +265,7 @@ pub fn redact_user_profile_for_viewer(
         emoji_status,
         is_bot: target.is_bot,
         is_verified: target.is_verified,
-        is_premium: ext.base.is_premium,
+        is_premium: ext.is_premium,
         status,
         last_seen_ms,
     }

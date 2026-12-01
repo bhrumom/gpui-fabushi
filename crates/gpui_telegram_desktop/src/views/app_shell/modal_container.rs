@@ -102,6 +102,13 @@ impl ModalContainer {
         self.dialog.pending_peer_avatar_path = None;
         self.dialog.stories.clear();
         self.dialog.story_slide_idx = 0;
+        self.dialog.story_media_path = None;
+        self.dialog.story_media_type = "photo".to_string();
+        self.dialog.story_privacy_mode = "contacts".to_string();
+        self.dialog.story_ttl_hours = 24;
+        self.dialog.story_allow_user_ids.clear();
+        self.dialog.privacy_allow_user_ids.clear();
+        self.dialog.privacy_deny_user_ids.clear();
         self.dialog.forward_targets.clear();
         self.dialog.pending_outcome = None;
     }

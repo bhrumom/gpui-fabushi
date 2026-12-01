@@ -109,6 +109,34 @@ pub async fn passkey_list(auth: AuthBearer, State(state): State<Arc<AppState>>) 
     }
 }
 
+pub async fn passkey_delete(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(credential_id): Path<String>,
+) -> Response {
+    let cid = credential_id.trim();
+    if cid.is_empty() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_credential_id",
+            "credential_id is required",
+        );
+    }
+    match state.db.delete_passkey_credential(auth.user_id, cid) {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({ "deleted": true, "credential_id": cid })),
+        )
+            .into_response(),
+        Ok(false) => err_resp(
+            StatusCode::NOT_FOUND,
+            "passkey_not_found",
+            "Passkey credential not found for current user",
+        ),
+        Err(e) => map_telegram_err(e),
+    }
+}
+
 pub async fn passkey_verify(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PasskeyVerifyRequest>,
@@ -208,8 +236,9 @@ pub struct PairInitReq {
 
 pub async fn pair_init(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<PairInitReq>,
+    req: Option<Json<PairInitReq>>,
 ) -> Response {
+    let req = req.map(|Json(r)| r).unwrap_or_default();
     let pair_token = format!("pair_{}", Uuid::new_v4().simple());
     let expires_at_ms = Utc::now().timestamp_millis() + 300_000;
     if let Err(e) = state.db.create_qr_session(&pair_token, expires_at_ms) {
@@ -284,7 +313,8 @@ pub async fn pair_verify(
         }
     }
     (StatusCode::OK, Json(json!({
-        "verified": true, "user_id": sess.user_id, "session_id": sess.session_id,
+        "status": "verified", "verified": true, "pair_token": req.pair_token,
+        "user_id": sess.user_id, "session_id": sess.session_id,
         "token": sess.token, "expires_at": sess.expires_at, "session": sess
     }))).into_response()
 }

@@ -443,8 +443,10 @@ impl Render for ChatSidebar {
 
         let stories_strip = {
             let stories_ui = self.stories.clone();
+            let show_add = self.stories_tray_enabled;
             render_stories_strip(
                 &stories_ui,
+                show_add,
                 &palette,
                 &lang_id,
                 cx,
@@ -452,10 +454,14 @@ impl Render for ChatSidebar {
                     this.stories.toggle_expanded();
                     cx.notify();
                 },
+                |this, cx| {
+                    this.pending_open_create_story = true;
+                    cx.notify();
+                },
                 |this, sid, peer, cx| {
+                    this.story_clicked_user_id = Some(sid);
                     this.story_clicked_peer = Some(peer);
                     this.stories.active_story_id = Some(sid);
-                    this.select_dialog_from_user(sid);
                     cx.notify();
                 },
             )

@@ -3,8 +3,8 @@ use crate::net::http_helpers::{extract_api_error, percent_encode_rfc3986};
 use crate::net::m2_dtos::JoinInviteOutcomeDto;
 use gpui_telegram_proto::contracts::{
     ChatDetailDto, ChatFolderDto, CreateChatRequest, CreatePollHttpRequest, DraftDto,
-    EditMessageHttpRequest, InviteLinkDto, PinnedMessageDto, PollHttpResponse, ReactionHttpRequest,
-    ReactionHttpResponse, ReadChatHttpRequest, ReadChatHttpResponse,
+    EditMessageHttpRequest, FolderShareLinkDto, InviteLinkDto, PinnedMessageDto, PollHttpResponse,
+    ReactionHttpRequest, ReactionHttpResponse, ReadChatHttpRequest, ReadChatHttpResponse,
     SendMessageHttpRequest as ProtoSendMessageHttpRequest,
     SendMessageHttpResponse as ProtoSendMessageHttpResponse, VotePollHttpRequest,
 };
@@ -164,6 +164,90 @@ impl HttpClient {
     pub async fn delete_folder(&self, token: &str, folder_id: i64) -> Result<(), HttpClientError> {
         let path = format!("/api/v1/folders/{}", folder_id);
         self.request_empty(Method::DELETE, &path, Some(token), None::<&()>).await
+    }
+
+    pub async fn list_folder_links(
+        &self,
+        token: &str,
+        folder_id: i64,
+    ) -> Result<Vec<FolderShareLinkDto>, HttpClientError> {
+        let path = format!("/api/v1/folders/{}/links", folder_id);
+        self.request_vec_or_field(Method::GET, &path, Some(token), &["links", "items"])
+            .await
+    }
+
+    pub async fn create_folder_link(
+        &self,
+        token: &str,
+        folder_id: i64,
+        title: Option<&str>,
+        chat_ids: Option<&[i64]>,
+    ) -> Result<FolderShareLinkDto, HttpClientError> {
+        let path = format!("/api/v1/folders/{}/links", folder_id);
+        let mut body = serde_json::Map::new();
+        if let Some(t) = title {
+            body.insert("title".to_string(), serde_json::json!(t));
+        }
+        if let Some(ids) = chat_ids {
+            body.insert("chat_ids".to_string(), serde_json::json!(ids));
+        }
+        let val = serde_json::Value::Object(body);
+        self.request_json(Method::POST, &path, Some(token), Some(&val))
+            .await
+    }
+
+    pub async fn delete_folder_link(
+        &self,
+        token: &str,
+        folder_id: i64,
+        slug: &str,
+    ) -> Result<(), HttpClientError> {
+        let path = format!(
+            "/api/v1/folders/{}/links/{}",
+            folder_id,
+            percent_encode_rfc3986(slug)
+        );
+        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>)
+            .await
+    }
+
+    pub async fn preview_folder_link(
+        &self,
+        token: &str,
+        slug: &str,
+    ) -> Result<FolderShareLinkDto, HttpClientError> {
+        let clean = slug
+            .trim()
+            .rsplit("/addlist/")
+            .next()
+            .unwrap_or(slug.trim())
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(slug.trim());
+        let path = format!("/api/v1/folders/links/{}", percent_encode_rfc3986(clean));
+        self.request_json(Method::GET, &path, Some(token), None::<&()>)
+            .await
+    }
+
+    pub async fn import_folder_link(
+        &self,
+        token: &str,
+        slug: &str,
+    ) -> Result<ChatFolderDto, HttpClientError> {
+        let clean = slug
+            .trim()
+            .rsplit("/addlist/")
+            .next()
+            .unwrap_or(slug.trim())
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(slug.trim());
+        let path = format!("/api/v1/folders/links/{}/join", percent_encode_rfc3986(clean));
+        let val: serde_json::Value = self
+            .request_json(Method::POST, &path, Some(token), None::<&()>)
+            .await?;
+        let target = val.get("folder").cloned().unwrap_or(val);
+        Ok(serde_json::from_value(target)?)
     }
 
     pub async fn set_chat_archived(&self, token: &str, chat_id: i64, archived: bool) -> Result<(), HttpClientError> {

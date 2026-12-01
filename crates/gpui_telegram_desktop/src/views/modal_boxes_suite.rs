@@ -47,6 +47,13 @@ pub struct ActiveModalDialog {
     pub iv_sepia: bool,
     pub stories: Vec<StorySlideEntry>,
     pub story_slide_idx: usize,
+    pub story_media_path: Option<String>,
+    pub story_media_type: String,
+    pub story_privacy_mode: String,
+    pub story_ttl_hours: u32,
+    pub story_allow_user_ids: Vec<u64>,
+    pub privacy_allow_user_ids: Vec<u64>,
+    pub privacy_deny_user_ids: Vec<u64>,
     pub export_status_path: Option<String>,
     pub forward_targets: Vec<(u64, String, String, u32)>,
     pub pending_outcome: Option<ModalActionOutcome>,
@@ -125,6 +132,13 @@ impl ActiveModalDialog {
             iv_sepia: false,
             stories: Vec::new(),
             story_slide_idx: 0,
+            story_media_path: None,
+            story_media_type: "photo".to_string(),
+            story_privacy_mode: "contacts".to_string(),
+            story_ttl_hours: 24,
+            story_allow_user_ids: Vec::new(),
+            privacy_allow_user_ids: Vec::new(),
+            privacy_deny_user_ids: Vec::new(),
             export_status_path: None,
             forward_targets: Vec::new(),
             pending_outcome: None,
@@ -218,6 +232,13 @@ impl ActiveModalDialog {
         self.translate_provider = None;
         self.translate_message_ctx = None;
         self.pending_peer_avatar_path = None;
+        self.story_media_path = None;
+        self.story_media_type = "photo".to_string();
+        self.story_privacy_mode = "contacts".to_string();
+        self.story_ttl_hours = 24;
+        self.story_allow_user_ids.clear();
+        self.privacy_allow_user_ids.clear();
+        self.privacy_deny_user_ids.clear();
     }
 
     pub fn open(&mut self, kind: ModalDialogKind, forward_targets: Vec<(u64, String, String, u32)>) {
@@ -424,7 +445,8 @@ impl ActiveModalDialog {
                 | ModalDialogKind::AdminLogViewer { .. }
                 | ModalDialogKind::TransferOwnership { .. }
                 | ModalDialogKind::ManageForumTopic { .. }
-                | ModalDialogKind::EditContact { .. },
+                | ModalDialogKind::EditContact { .. }
+                | ModalDialogKind::CreateStory,
             ) => true,
             Some(ModalDialogKind::StoriesViewer { .. }) => !self.stories.is_empty(),
             _ => false,

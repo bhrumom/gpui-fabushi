@@ -1,6 +1,6 @@
 use crate::views::app_shell::modal_container::macos_modal_backdrop_rgba;
 use crate::views::boxes::modal_render_gifts_stories::{
-    render_send_credits, render_star_gifts, render_stories_viewer,
+    render_create_story, render_send_credits, render_star_gifts, render_stories_viewer,
 };
 use crate::views::boxes::modal_render_media_bg::{
     render_background_picker, render_media_editor, render_translate_box,
@@ -124,6 +124,7 @@ pub fn render_dialog_overlay<V: 'static>(
         ModalDialogKind::StoriesViewer { peer_name } => {
             render_stories_viewer(dlg, peer_name, access, on_close, cx)
         }
+        ModalDialogKind::CreateStory => render_create_story(dlg, access, on_close, cx),
         ModalDialogKind::ShortcutsLegend => render_shortcuts_legend(dlg, on_close, cx),
         ModalDialogKind::AboutTelegram => render_about_telegram(dlg, access, on_close, cx),
         ModalDialogKind::InfoDocument { title, body } => {

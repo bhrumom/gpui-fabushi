@@ -1,6 +1,7 @@
 //! Standalone `AuthWizardView`: handles unauthenticated onboarding, password login/register,
 //! server URL editing, Alipay QR login, email OTP registration, focus, and IME integration.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
@@ -66,6 +67,26 @@ pub struct AuthWizardView {
     pub is_authenticated: bool,
     pub auth_request_generation: u64,
     pub pending_vault_bootstrap: Option<PendingAuthVaultBootstrap>,
+    pub app_root_dir: PathBuf,
+    // TD-F03: Two-Step Verification cloud password challenge state
+    pub two_factor_challenge_token: Option<String>,
+    pub two_factor_hint: Option<String>,
+    pub two_factor_password_input: String,
+    pub two_factor_qr_pair_token: Option<String>,
+    pub pending_2fa_vault_bootstrap: Option<PendingAuthVaultBootstrap>,
+    // TD-F01: Phone OTP send/resend state
+    pub phone_code_hash: Option<String>,
+    pub phone_code_cooldown: u32,
+    pub phone_send_generation: u64,
+    pub phone_cooldown_generation: u64,
+    pub is_sending_phone_code: bool,
+    // TD-F02: Device QR Pairing state
+    pub qr_pair_token: Option<String>,
+    pub qr_pair_url: Option<String>,
+    pub qr_pair_expires_at_ms: i64,
+    pub qr_pair_status_text: String,
+    pub qr_pair_is_loading: bool,
+    pub qr_pair_poll_generation: u64,
 }
 
 impl EventEmitter<AuthWizardEvent> for AuthWizardView {}
@@ -78,6 +99,12 @@ impl AuthWizardView {
         cx: &mut Context<Self>,
     ) -> Self {
         let server_url_draft = client.config.server_url.clone();
+        let app_root_dir = client
+            .local_store
+            .cache_dir()
+            .map(|p| p.to_path_buf())
+            .or_else(|| std::env::var_os("GPUI_TELEGRAM_CONFIG_DIR").map(PathBuf::from))
+            .unwrap_or_else(std::env::temp_dir);
         Self {
             client,
             focus_handle: cx.focus_handle(),
@@ -113,7 +140,33 @@ impl AuthWizardView {
             is_authenticated: false,
             auth_request_generation: 0,
             pending_vault_bootstrap: None,
+            app_root_dir,
+            two_factor_challenge_token: None,
+            two_factor_hint: None,
+            two_factor_password_input: String::new(),
+            two_factor_qr_pair_token: None,
+            pending_2fa_vault_bootstrap: None,
+            phone_code_hash: None,
+            phone_code_cooldown: 0,
+            phone_send_generation: 0,
+            phone_cooldown_generation: 0,
+            is_sending_phone_code: false,
+            qr_pair_token: None,
+            qr_pair_url: None,
+            qr_pair_expires_at_ms: 0,
+            qr_pair_status_text: String::new(),
+            qr_pair_is_loading: false,
+            qr_pair_poll_generation: 0,
         }
+    }
+
+    pub fn with_app_root_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.app_root_dir = dir.into();
+        self
+    }
+
+    pub fn set_app_root_dir(&mut self, dir: impl Into<PathBuf>) {
+        self.app_root_dir = dir.into();
     }
 
     /// Takes and clears the strictly in-memory post-auth vault bootstrap payload.
@@ -149,14 +202,26 @@ impl AuthWizardView {
         self.editing_server_url = false;
         self.is_authenticating = false;
         self.pending_vault_bootstrap = None;
+        self.clear_two_factor_state();
         self.login_error = None;
         self.auth_request_generation = self.auth_request_generation.wrapping_add(1);
         self.alipay_poll_generation = self.alipay_poll_generation.wrapping_add(1);
         self.email_send_generation = self.email_send_generation.wrapping_add(1);
         self.email_cooldown_generation = self.email_cooldown_generation.wrapping_add(1);
+        self.phone_send_generation = self.phone_send_generation.wrapping_add(1);
+        self.phone_cooldown_generation = self.phone_cooldown_generation.wrapping_add(1);
+        self.qr_pair_poll_generation = self.qr_pair_poll_generation.wrapping_add(1);
         self.alipay_is_loading = false;
         self.is_sending_email_code = false;
         self.email_code_cooldown = 0;
+        self.is_sending_phone_code = false;
+        self.phone_code_cooldown = 0;
+        self.phone_code_hash = None;
+        self.qr_pair_is_loading = false;
+        self.qr_pair_token = None;
+        self.qr_pair_url = None;
+        self.qr_pair_expires_at_ms = 0;
+        self.qr_pair_status_text.clear();
     }
 
     pub fn reset_after_logout(&mut self, client: Arc<TelegramClient>) {
@@ -175,6 +240,7 @@ impl AuthWizardView {
         self.alipay_qr_payload = None;
         self.alipay_status_text.clear();
         self.pending_vault_bootstrap = None;
+        self.clear_two_factor_state();
         self.login_step = LoginWizardStep::Start;
         self.verification_code.clear();
         self.login_error = None;
@@ -185,9 +251,20 @@ impl AuthWizardView {
         self.alipay_poll_generation = self.alipay_poll_generation.wrapping_add(1);
         self.email_send_generation = self.email_send_generation.wrapping_add(1);
         self.email_cooldown_generation = self.email_cooldown_generation.wrapping_add(1);
+        self.phone_send_generation = self.phone_send_generation.wrapping_add(1);
+        self.phone_cooldown_generation = self.phone_cooldown_generation.wrapping_add(1);
+        self.qr_pair_poll_generation = self.qr_pair_poll_generation.wrapping_add(1);
         self.alipay_is_loading = false;
         self.is_sending_email_code = false;
         self.email_code_cooldown = 0;
+        self.is_sending_phone_code = false;
+        self.phone_code_cooldown = 0;
+        self.phone_code_hash = None;
+        self.qr_pair_is_loading = false;
+        self.qr_pair_token = None;
+        self.qr_pair_url = None;
+        self.qr_pair_expires_at_ms = 0;
+        self.qr_pair_status_text.clear();
     }
 
     pub fn set_login_error(&mut self, err: Option<String>) {
@@ -739,6 +816,118 @@ impl AuthWizardView {
             .into_any_element()
     }
 
+    pub(super) fn render_login_error_banner(&self) -> Option<Div> {
+        let pal = self.palette;
+        self.login_error.clone().map(|err| {
+            div()
+                .w_full()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(10.0))
+                .bg(TdesktopThemePalette::rgba_with_alpha(pal.danger, 0.12))
+                .border_1()
+                .border_color(TdesktopThemePalette::rgba_with_alpha(pal.danger, 0.36))
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .text_size(px(12.0))
+                .text_color(rgb(pal.danger))
+                .child(tg_icon(IconName::Close, 12.0, pal.danger))
+                .child(err)
+        })
+    }
+
+    fn render_quick_auth_methods(&self, cx: &mut Context<Self>) -> Div {
+        let pal = self.palette;
+        let lang = self.active_lang_id();
+        let pill = |id_str: &'static str, icon: IconName, label: &'static str| {
+            div()
+                .id(id_str)
+                .cursor_pointer()
+                .flex_1()
+                .h(px(34.0))
+                .px(px(8.0))
+                .rounded(px(9.0))
+                .bg(pal.card_surface_rgba())
+                .border_1()
+                .border_color(pal.separator_rgba())
+                .hover(move |s| s.bg(rgb(pal.dialogs_hover_bg)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(pal.text_primary))
+                .child(tg_icon(icon, 12.0, pal.accent))
+                .child(label)
+        };
+        div()
+            .w_full()
+            .pt(px(4.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(11.0))
+                    .text_color(rgb(pal.text_secondary))
+                    .flex()
+                    .justify_center()
+                    .child(tr_str(lang, "更多登录方式", "More sign-in methods")),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        pill(
+                            "auth-quick-phone-otp",
+                            IconName::PhoneCall,
+                            tr_str(lang, "短信验证码", "Phone OTP"),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.ime.clear_ime_state();
+                                this.login_error = None;
+                                this.login_step = LoginWizardStep::Phone;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        pill(
+                            "auth-quick-device-qr",
+                            IconName::ComputerDesktop,
+                            tr_str(lang, "设备扫码", "Device QR"),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.start_device_qr_pair_flow(cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        pill(
+                            "auth-quick-passkey",
+                            IconName::Lock,
+                            tr_str(lang, "通行密钥", "Passkey"),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.submit_passkey_login(cx);
+                            }),
+                        ),
+                    ),
+            )
+    }
+
     pub fn render_login_wizard(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = self.palette;
 
@@ -781,34 +970,18 @@ impl AuthWizardView {
                     .gap(px(12.0))
                     .child(self.render_server_url_bar(cx))
                     .child(self.render_tab_switcher(cx))
-                    .when_some(self.login_error.clone(), |el, err| {
-                        el.child(
-                            div()
-                                .w_full()
-                                .px(px(10.0))
-                                .py(px(8.0))
-                                .rounded(px(10.0))
-                                .bg(TdesktopThemePalette::rgba_with_alpha(pal.danger, 0.12))
-                                .border_1()
-                                .border_color(TdesktopThemePalette::rgba_with_alpha(pal.danger, 0.36))
-                                .flex()
-                                .items_center()
-                                .gap(px(7.0))
-                                .text_size(px(12.0))
-                                .text_color(rgb(pal.danger))
-                                .child(tg_icon(IconName::Close, 12.0, pal.danger))
-                                .child(err),
-                        )
-                    })
+                    .when_some(self.render_login_error_banner(), |el, banner| el.child(banner))
                     .child(match self.auth_wizard_tab {
                         AuthWizardTab::PasswordLogin => self.render_password_login_tab(cx),
                         AuthWizardTab::AlipayQr => self.render_alipay_qr_tab(cx),
                         AuthWizardTab::EmailRegister => self.render_email_register_tab(cx),
                     })
+                    .child(self.render_quick_auth_methods(cx))
                     .into_any_element(),
                 LoginWizardStep::Phone => self.render_phone_step(cx),
                 LoginWizardStep::QrCode => self.render_qr_step(cx),
                 LoginWizardStep::Code => self.render_code_step(cx),
+                LoginWizardStep::TwoFactorPassword => self.render_two_factor_step(cx),
             })
     }
 }

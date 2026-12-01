@@ -80,6 +80,7 @@ pub struct ShellSessionSyncState {
     pub pending_jump_message: Option<(u64, u64)>,
     pub webpage_preview_attempted: HashSet<String>,
     pub my_avatar_media_id: Option<String>,
+    pub active_stories: Vec<gpui_telegram_proto::contracts::StoryDto>,
 }
 
 impl Default for ShellSessionSyncState {
@@ -133,6 +134,7 @@ impl ShellSessionSyncState {
             pending_jump_message: None,
             webpage_preview_attempted: HashSet::new(),
             my_avatar_media_id: None,
+            active_stories: Vec::new(),
         }
     }
 
@@ -196,6 +198,7 @@ impl ShellSessionSyncState {
         self.slowmode_until_by_chat.clear();
         self.pending_jump_message = None;
         self.webpage_preview_attempted.clear();
+        self.active_stories.clear();
     }
 
     /// Resets account-bound session identity, cached peer maps, and optimistic tracking on logout.

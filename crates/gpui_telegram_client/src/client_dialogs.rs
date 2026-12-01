@@ -1,7 +1,7 @@
 use crate::client::TelegramClient;
 use crate::net::{
     ChatDetailDto, ChatDetails, ChatFolderDto, ChatMemberItem, ChatSummary, CreateChatRequest,
-    DraftDto, ForumTopicItem, HttpClientError, InviteLinkDto, PinnedMessageDto,
+    DraftDto, FolderShareLinkDto, ForumTopicItem, HttpClientError, InviteLinkDto, PinnedMessageDto,
 };
 use gpui_telegram_core::types::{ChatId, MessageId};
 
@@ -547,11 +547,22 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .update_folder(&token, folder_id, folder)
+            self.update_folder_with_token(&token, expected_epoch, folder_id, folder)
                 .await
         }
+    }
+
+    pub async fn update_folder_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        folder_id: i64,
+        folder: &ChatFolderDto,
+    ) -> std::result::Result<ChatFolderDto, HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client
+            .update_folder(token, folder_id, folder)
+            .await
     }
 
     pub fn delete_folder(
@@ -574,6 +585,63 @@ impl TelegramClient {
     ) -> std::result::Result<(), HttpClientError> {
         self.ensure_pinned_session(expected_epoch, token)?;
         self.http_client.delete_folder(token, folder_id).await
+    }
+
+    pub async fn list_folder_links_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        folder_id: i64,
+    ) -> std::result::Result<Vec<FolderShareLinkDto>, HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client.list_folder_links(token, folder_id).await
+    }
+
+    pub async fn create_folder_link_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        folder_id: i64,
+        title: Option<&str>,
+        chat_ids: Option<&[i64]>,
+    ) -> std::result::Result<FolderShareLinkDto, HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client
+            .create_folder_link(token, folder_id, title, chat_ids)
+            .await
+    }
+
+    pub async fn delete_folder_link_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        folder_id: i64,
+        slug: &str,
+    ) -> std::result::Result<(), HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client
+            .delete_folder_link(token, folder_id, slug)
+            .await
+    }
+
+    pub async fn preview_folder_link_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        slug: &str,
+    ) -> std::result::Result<FolderShareLinkDto, HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client.preview_folder_link(token, slug).await
+    }
+
+    pub async fn import_folder_link_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        slug: &str,
+    ) -> std::result::Result<ChatFolderDto, HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client.import_folder_link(token, slug).await
     }
 
     pub fn set_chat_archived(

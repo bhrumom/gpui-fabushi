@@ -15,7 +15,7 @@ use gpui_telegram_client::{
         Argon2KdfParamsDto, SplitKeyEmailRegisterRequest, SplitKeyLoginRequest,
         SplitKeyRegisterRequest,
     },
-    AuthResponse, HttpClientError, LoginRequest, TelegramClient,
+    AuthResponse, AuthStepOutcome, HttpClientError, LoginRequest, TelegramClient,
 };
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -54,7 +54,7 @@ fn bot_kdf_to_proto(p: Argon2KdfParams) -> Argon2KdfParamsDto {
 }
 
 impl AuthWizardView {
-    fn loc(&self, zh: &str, en: &str) -> String {
+    pub(super) fn loc(&self, zh: &str, en: &str) -> String {
         if self.is_chinese_locale { zh } else { en }.to_string()
     }
 
@@ -68,7 +68,7 @@ impl AuthWizardView {
         }
     }
 
-    fn is_auth_request_current(
+    pub(super) fn is_auth_request_current(
         &self,
         req_gen: u64,
         expected_client: &std::sync::Arc<gpui_telegram_client::TelegramClient>,
@@ -83,7 +83,7 @@ impl AuthWizardView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn apply_auth_result_fenced(
+    pub(super) fn apply_auth_result_fenced(
         &mut self,
         req_gen: u64,
         expected_client: &std::sync::Arc<gpui_telegram_client::TelegramClient>,
@@ -118,6 +118,53 @@ impl AuthWizardView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_auth_step_outcome_fenced(
+        &mut self,
+        req_gen: u64,
+        expected_client: &std::sync::Arc<gpui_telegram_client::TelegramClient>,
+        expected_server_url: &str,
+        expected_client_epoch: u64,
+        res: Result<AuthStepOutcome, HttpClientError>,
+        pending_bootstrap: Option<PendingAuthVaultBootstrap>,
+        err_msg: impl FnOnce(HttpClientError) -> String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_auth_request_current(
+            req_gen,
+            expected_client,
+            expected_server_url,
+            expected_client_epoch,
+        ) {
+            drop(pending_bootstrap);
+            return;
+        }
+        self.is_authenticating = false;
+        match res {
+            Ok(AuthStepOutcome::Authenticated(auth)) => {
+                self.pending_vault_bootstrap = pending_bootstrap;
+                self.emit_authenticated(auth, cx);
+            }
+            Ok(AuthStepOutcome::TwoFactorRequired(info)) => {
+                self.clear_two_factor_state();
+                self.two_factor_challenge_token = Some(info.challenge_token);
+                self.two_factor_hint = info.hint;
+                self.pending_2fa_vault_bootstrap = pending_bootstrap;
+                self.verification_code.clear();
+                self.login_error = None;
+                self.ime.clear_ime_state();
+                self.login_step = LoginWizardStep::TwoFactorPassword;
+                cx.notify();
+            }
+            Err(err) => {
+                drop(pending_bootstrap);
+                self.pending_vault_bootstrap = None;
+                self.login_error = Some(err_msg(err));
+                cx.notify();
+            }
+        }
+    }
+
     pub(super) fn emit_authenticated(&mut self, auth: AuthResponse, cx: &mut Context<Self>) {
         if self.is_authenticated {
             return;
@@ -126,6 +173,7 @@ impl AuthWizardView {
         self.is_authenticating = false;
         self.login_error = None;
         self.password_input.zeroize();
+        self.clear_two_factor_state();
         self.ime.clear_ime_state();
         cx.emit(AuthWizardEvent::Authenticated(auth));
         cx.notify();
@@ -217,9 +265,8 @@ impl AuthWizardView {
                             };
                             let login_res = client
                                 .http_client
-                                .login_split_key(&req)
-                                .await
-                                .map(auth_from_proto);
+                                .login_split_key_with_2fa(&req)
+                                .await;
                             let boot = PendingAuthVaultBootstrap::SplitKeyV2 {
                                 split_kek: bundle.vault_kek.clone(),
                                 auth_salt_b64: bundle.auth_salt_b64.clone(),
@@ -265,7 +312,7 @@ impl AuthWizardView {
                         password: password.as_str().to_string(),
                         device_name: "GPUI Desktop Client".to_string(),
                     };
-                    let login_res = client.http_client.login(&req).await;
+                    let login_res = client.http_client.login_with_2fa(&req).await;
                     if login_res.is_ok() {
                         let still_current = weak_wizard
                             .update(app, |w, _| {
@@ -330,7 +377,7 @@ impl AuthWizardView {
                         device_name: "GPUI Desktop Client".to_string(),
                     };
                     drop(password);
-                    (client.http_client.login(&req).await, None)
+                    (client.http_client.login_with_2fa(&req).await, None)
                 }
                 Err(err) => {
                     drop(password);
@@ -338,7 +385,7 @@ impl AuthWizardView {
                 }
             };
             let _ = weak_wizard.update(app, |wizard, cx| {
-                wizard.apply_auth_result_fenced(
+                wizard.apply_auth_step_outcome_fenced(
                     req_gen,
                     &client,
                     &expected_server_url,
@@ -531,11 +578,23 @@ impl AuthWizardView {
         self.alipay_poll_generation = self.alipay_poll_generation.wrapping_add(1);
         self.email_send_generation = self.email_send_generation.wrapping_add(1);
         self.email_cooldown_generation = self.email_cooldown_generation.wrapping_add(1);
+        self.phone_send_generation = self.phone_send_generation.wrapping_add(1);
+        self.phone_cooldown_generation = self.phone_cooldown_generation.wrapping_add(1);
+        self.qr_pair_poll_generation = self.qr_pair_poll_generation.wrapping_add(1);
         self.is_authenticating = false;
         self.pending_vault_bootstrap = None;
+        self.clear_two_factor_state();
         self.alipay_is_loading = false;
         self.is_sending_email_code = false;
         self.email_code_cooldown = 0;
+        self.is_sending_phone_code = false;
+        self.phone_code_cooldown = 0;
+        self.phone_code_hash = None;
+        self.qr_pair_is_loading = false;
+        self.qr_pair_token = None;
+        self.qr_pair_url = None;
+        self.qr_pair_expires_at_ms = 0;
+        self.qr_pair_status_text.clear();
         self.server_url_draft = normalized.clone();
         self.ime.clear_ime_state();
         self.editing_server_url = false;
@@ -731,6 +790,14 @@ impl AuthWizardView {
     }
 
     pub fn simulate_alipay_scan(&mut self, cx: &mut Context<Self>) {
+        if !Self::is_dev_alipay_simulate_enabled() {
+            self.login_error = Some(self.loc(
+                "模拟扫码仅在显式开启调试开关时可用",
+                "Simulated scan is disabled outside explicit debug mode",
+            ));
+            cx.notify();
+            return;
+        }
         let Some(attempt_id) = self.alipay_attempt_id.clone() else {
             return;
         };
@@ -1054,6 +1121,9 @@ impl AuthWizardView {
             LoginWizardStep::Phone => (self.phone_number.clone(), None),
             LoginWizardStep::Code => (self.verification_code.clone(), None),
             LoginWizardStep::QrCode => (String::new(), None),
+            LoginWizardStep::TwoFactorPassword => {
+                self.ime.text_and_preedit(self.two_factor_password_input.clone())
+            }
         }
     }
 
@@ -1069,6 +1139,7 @@ impl AuthWizardView {
             LoginWizardStep::Phone => self.phone_number.clear(),
             LoginWizardStep::Code => self.verification_code.clear(),
             LoginWizardStep::QrCode => {}
+            LoginWizardStep::TwoFactorPassword => self.two_factor_password_input.zeroize(),
         }
         cx.notify();
     }
@@ -1115,9 +1186,13 @@ impl AuthWizardView {
                         self.verification_code.push(ch);
                     }
                 }
-                if self.verification_code.len() >= 5 {
-                    self.submit_login(cx);
+                if self.verification_code.len() >= 6 {
+                    self.submit_phone_verify(cx);
                 }
+                cx.notify();
+            }
+            LoginWizardStep::TwoFactorPassword => {
+                self.two_factor_password_input.push_str(&clean);
                 cx.notify();
             }
         }
@@ -1141,6 +1216,10 @@ impl AuthWizardView {
             if self.ime.ime_preedit.take().is_some() {
                 self.ime.clear_commit_fence();
                 cx.notify();
+                return true;
+            }
+            if self.login_step == LoginWizardStep::TwoFactorPassword {
+                self.cancel_two_factor_step(cx);
                 return true;
             }
             return false;
@@ -1216,12 +1295,8 @@ impl AuthWizardView {
             },
             LoginWizardStep::Phone => match key {
                 "enter" => {
-                    if !self.phone_number.trim().is_empty() {
-                        self.ime.clear_ime_state();
-                        self.login_step = LoginWizardStep::Code;
-                        self.login_error = None;
-                    }
-                    cx.notify();
+                    self.ime.clear_ime_state();
+                    self.send_phone_code(cx);
                     true
                 }
                 "backspace" => {
@@ -1232,11 +1307,11 @@ impl AuthWizardView {
                 _ => false,
             },
             LoginWizardStep::QrCode if key == "enter" => {
-                self.submit_login(cx);
+                self.start_device_qr_pair_flow(cx);
                 true
             }
             LoginWizardStep::Code if key == "enter" => {
-                self.submit_login(cx);
+                self.submit_phone_verify(cx);
                 true
             }
             LoginWizardStep::Code if key == "backspace" => {
@@ -1244,6 +1319,27 @@ impl AuthWizardView {
                 cx.notify();
                 true
             }
+            LoginWizardStep::TwoFactorPassword => match key {
+                "enter" => {
+                    if let Some(p) = self.ime.ime_preedit.take().filter(|s| !s.is_empty()) {
+                        self.insert_committed_text(&p, cx);
+                    } else if self.ime.take_just_committed() {
+                        cx.notify();
+                    } else {
+                        self.submit_two_factor_password(cx);
+                    }
+                    true
+                }
+                "backspace" => {
+                    if self.ime.ime_preedit.take().is_none() {
+                        Self::delete_token(&mut self.two_factor_password_input, is_alt);
+                    }
+                    self.ime.clear_commit_fence();
+                    cx.notify();
+                    true
+                }
+                _ => false,
+            },
             _ => false,
         }
     }

@@ -219,6 +219,8 @@ pub struct AppPreferences {
     pub retention_weeks: u32,
     #[serde(default)]
     pub ask_download_path: bool,
+    #[serde(default)]
+    pub download_path: Option<String>,
     #[serde(default = "default_true")]
     pub opengl_enabled: bool,
     #[serde(default)]
@@ -278,6 +280,7 @@ impl Default for AppPreferences {
             max_cache_gb: default_max_cache_gb(),
             retention_weeks: default_retention_weeks(),
             ask_download_path: false,
+            download_path: None,
             opengl_enabled: true,
             native_window_frame: false,
             tray_icon_enabled: true,

@@ -1845,12 +1845,61 @@ impl AppShell {
                 }
             }
             ModalActionOutcome::SendStoryReply { peer_name, text } => {
-                let trimmed = text.trim();
+                let trimmed = text.trim().to_string();
                 if !trimmed.is_empty() {
-                    self.append_non_composer_outgoing_text(
-                        format!("[Story · {peer_name}] {trimmed}"),
-                        cx,
-                    );
+                    let active_story_id = self.modal_container.read(cx).dialog.stories.get(
+                        self.modal_container
+                            .read(cx)
+                            .dialog
+                            .story_slide_idx
+                            .min(
+                                self.modal_container
+                                    .read(cx)
+                                    .dialog
+                                    .stories
+                                    .len()
+                                    .saturating_sub(1),
+                            ),
+                    )
+                    .map(|s| s.story_id.clone());
+                    if let Some(story_id) = active_story_id {
+                        self.spawn_authed_shell_fut(
+                            cx,
+                            move |f| async move {
+                                f.client
+                                    .reply_to_story_with_token(
+                                        &f.token,
+                                        f.client_epoch,
+                                        &story_id,
+                                        &trimmed,
+                                    )
+                                    .await
+                            },
+                            |s, res, cx| match res {
+                                Ok(_) => {
+                                    let lang = s.active_lang_id();
+                                    s.show_non_chat_toast(
+                                        tr_str(lang, "已回复动态", "Story reply sent"),
+                                        2000,
+                                        cx,
+                                    );
+                                    s.refresh_chats(cx);
+                                }
+                                Err(err) => {
+                                    s.show_non_chat_toast(
+                                        format!("Story reply failed: {}", err),
+                                        2600,
+                                        cx,
+                                    );
+                                }
+                            },
+                        );
+                    } else {
+                        self.append_non_composer_outgoing_text(
+                            format!("[Story · {peer_name}] {trimmed}"),
+                            cx,
+                        );
+                    }
                 }
             }
             ModalActionOutcome::CreatePollExtendedSubmitted {
@@ -3211,6 +3260,214 @@ impl AppShell {
                     }
                 })
                 .detach();
+            }
+            ModalActionOutcome::PickStoryMedia => {
+                let prompt_title = tr_str(
+                    self.active_lang_id(),
+                    "选择动态图片或视频",
+                    "Choose Story Photo or Video",
+                );
+                let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some(gpui::SharedString::from(prompt_title)),
+                });
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if let Ok(Ok(Some(paths))) = rx.await {
+                        if let Some(path) = paths.into_iter().next() {
+                            let ext = path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            let media_type = if matches!(ext.as_str(), "mp4" | "mov" | "webm" | "mkv")
+                            {
+                                "video".to_string()
+                            } else {
+                                "photo".to_string()
+                            };
+                            let p_str = path.display().to_string();
+                            let _ = weak.update(app, |s, cx| {
+                                s.modal_container.update(cx, |m, mcx| {
+                                    m.dialog.story_media_path = Some(p_str);
+                                    m.dialog.story_media_type = media_type;
+                                    mcx.notify();
+                                });
+                                cx.notify();
+                            });
+                        }
+                    }
+                })
+                .detach();
+            }
+            ModalActionOutcome::OpenCreateStoryModal => {
+                let title = tr_str(self.active_lang_id(), "发布新动态", "Create Story").to_string();
+                self.open_modal_dialog(title, ModalDialogKind::CreateStory, 480.0, 560.0, cx);
+            }
+            ModalActionOutcome::CreateStorySubmitted {
+                media_path,
+                media_type,
+                caption,
+                privacy,
+                ttl_hours,
+                allow_user_ids,
+            } => {
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |f| async move {
+                            let (uploaded_media_id, media_url, eff_type) =
+                                if let Some(ref p_str) = media_path {
+                                    let bytes = std::fs::read(p_str).map_err(|e| {
+                                        gpui_telegram_client::HttpClientError::Api {
+                                            status: 400,
+                                            message: format!("Failed to read story media: {e}"),
+                                        }
+                                    })?;
+                                    let p = std::path::Path::new(p_str);
+                                    let fname = p
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("story.jpg")
+                                        .to_string();
+                                    let mime = match p
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .unwrap_or("")
+                                        .to_ascii_lowercase()
+                                        .as_str()
+                                    {
+                                        "png" => "image/png",
+                                        "webp" => "image/webp",
+                                        "gif" => "image/gif",
+                                        "mp4" => "video/mp4",
+                                        "webm" => "video/webm",
+                                        "mov" => "video/quicktime",
+                                        _ => "image/jpeg",
+                                    };
+                                    let up = f
+                                        .client
+                                        .upload_media_with_token(
+                                            &f.token,
+                                            f.client_epoch,
+                                            &fname,
+                                            mime,
+                                            bytes,
+                                        )
+                                        .await?;
+                                    crate::views::stage::rich_meta::register_local_media_path(
+                                        &up.file_id,
+                                        p.to_path_buf(),
+                                    );
+                                    (Some(up.file_id), None, media_type)
+                                } else {
+                                    (
+                                        None,
+                                        Some("story://text-card".to_string()),
+                                        "text".to_string(),
+                                    )
+                                };
+                            let cap_opt = (!caption.trim().is_empty()).then_some(caption.as_str());
+                            f.client
+                                .create_story_with_token(
+                                    &f.token,
+                                    f.client_epoch,
+                                    uploaded_media_id.as_deref(),
+                                    media_url.as_deref(),
+                                    &eff_type,
+                                    cap_opt,
+                                    &privacy,
+                                    &allow_user_ids,
+                                    ttl_hours,
+                                )
+                                .await
+                        },
+                        |s, res, cx| match res {
+                            Ok(_story) => {
+                                let lang = s.active_lang_id();
+                                s.show_non_chat_toast(
+                                    tr_str(lang, "动态已发布", "Story published"),
+                                    2200,
+                                    cx,
+                                );
+                                s.refresh_stories(cx);
+                            }
+                            Err(err) => {
+                                s.show_non_chat_toast(
+                                    format!("Publish story failed: {}", err),
+                                    2800,
+                                    cx,
+                                );
+                            }
+                        },
+                    );
+            }
+            ModalActionOutcome::ViewStory { story_id } => {
+                self.mark_story_viewed_or_reacted(story_id, None, cx);
+            }
+            ModalActionOutcome::ReactStory { story_id, emoji } => {
+                self.mark_story_viewed_or_reacted(story_id, Some(emoji), cx);
+            }
+            ModalActionOutcome::DeleteStory { story_id } => {
+                let sid_clone = story_id.clone();
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |f| async move {
+                            f.client
+                                .delete_story_with_token(&f.token, f.client_epoch, &sid_clone)
+                                .await
+                        },
+                        move |s, res, cx| match res {
+                            Ok(()) => {
+                                s.session_sync
+                                    .active_stories
+                                    .retain(|st| st.story_id != story_id);
+                                let should_close = s.modal_container.update(cx, |m, mcx| {
+                                    m.dialog.stories.retain(|sl| sl.story_id != story_id);
+                                    if m.dialog.stories.is_empty() {
+                                        m.hide_all();
+                                        mcx.notify();
+                                        true
+                                    } else {
+                                        m.dialog.story_slide_idx =
+                                            m.dialog.story_slide_idx % m.dialog.stories.len();
+                                        mcx.notify();
+                                        false
+                                    }
+                                });
+                                let _ = should_close;
+                                s.rebuild_stories_sidebar_tray(cx);
+                                s.refresh_stories(cx);
+                                let lang = s.active_lang_id();
+                                s.show_non_chat_toast(
+                                    tr_str(lang, "已删除动态", "Story deleted"),
+                                    2000,
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                s.show_non_chat_toast(
+                                    format!("Delete story failed: {}", err),
+                                    2600,
+                                    cx,
+                                );
+                            }
+                        },
+                    );
+            }
+            ModalActionOutcome::SavePrivacyRuleExtended {
+                category,
+                rule,
+                allow_user_ids,
+                deny_user_ids,
+            } => {
+                self.apply_privacy_rule_extended_update(
+                    &category,
+                    rule,
+                    allow_user_ids,
+                    deny_user_ids,
+                    cx,
+                );
             }
         }
         cx.notify();

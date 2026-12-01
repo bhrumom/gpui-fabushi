@@ -604,9 +604,20 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client.reply_to_story(&token, story_id, text).await
+            self.reply_to_story_with_token(&token, expected_epoch, story_id, text)
+                .await
         }
+    }
+
+    pub async fn reply_to_story_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        story_id: &str,
+        text: &str,
+    ) -> Result<StoryReplyResponse, HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client.reply_to_story(token, story_id, text).await
     }
 
     pub fn init_secret_chat<'a>(

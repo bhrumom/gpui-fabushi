@@ -680,17 +680,19 @@ pub fn render_suggestion_bar<V: 'static>(
 
 pub fn render_stories_strip<V: 'static>(
     stories: &DialogsStoriesListUi,
+    show_add_button: bool,
     palette: &TdesktopThemePalette,
     lang_id: &str,
     cx: &mut Context<V>,
     on_toggle_expand: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_click_add_story: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_click_story: impl Fn(&mut V, u64, String, &mut Context<V>) + Clone + 'static,
 ) -> Option<AnyElement> {
-    if stories.elements.is_empty() {
+    if stories.elements.is_empty() && !show_add_button {
         return None;
     }
     let is_apple = palette.is_apple_style();
-    let limit = if stories.is_expanded { stories.elements.len() } else { 3 };
+    let limit = if stories.is_expanded { stories.elements.len() } else { 4 };
     let shown: Vec<_> = stories.elements.iter().take(limit).cloned().collect();
     let story_buttons: Vec<AnyElement> = shown
         .into_iter()
@@ -728,6 +730,33 @@ pub fn render_stories_strip<V: 'static>(
         })
         .collect();
 
+    let add_btn = div()
+        .id("sidebar-stories-add-btn")
+        .cursor_pointer()
+        .w(px(28.0))
+        .h(px(28.0))
+        .rounded_full()
+        .bg(palette.card_surface_rgba())
+        .border_1()
+        .border_color(rgb(palette.accent))
+        .hover({
+            let hover_bg = palette.dialogs_hover_bg;
+            move |s| s.bg(rgb(hover_bg))
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(15.0))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(palette.accent))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _ev, _w, cx| {
+                on_click_add_story(this, cx);
+            }),
+        )
+        .child("+");
+
     Some(
         div()
             .h(px(44.0))
@@ -747,8 +776,9 @@ pub fn render_stories_strip<V: 'static>(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(7.0))
                     .child(div().text_size(px(11.0)).font_weight(FontWeight::BOLD).text_color(rgb(palette.text_secondary)).child(tr_str(lang_id, "动态", "STORIES")))
+                    .child(add_btn)
                     .children(story_buttons),
             )
             .child(

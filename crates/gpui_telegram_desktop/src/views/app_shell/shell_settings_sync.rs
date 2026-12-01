@@ -124,8 +124,13 @@ pub(crate) fn apply_folders_to_shell(
     folders: &[ChatFolderDto],
     cx: &mut Context<AppShell>,
 ) {
-    let (nav_folders, cfg_folders) = shell.sidebar.update(cx, |sb, sb_cx| {
+    let (nav_folders, cfg_folders, avail_chats) = shell.sidebar.update(cx, |sb, sb_cx| {
         sb.set_custom_folders(folders.to_vec());
+        let avail: Vec<(i64, String)> = sb
+            .dialogs
+            .iter()
+            .map(|d| (d.id as i64, d.peer_name.clone()))
+            .collect();
         let nav: Vec<NavFolderItem> = folders
             .iter()
             .map(|f| {
@@ -171,16 +176,50 @@ pub(crate) fn apply_folders_to_shell(
             })
             .collect();
         sb_cx.notify();
-        (nav, cfg)
+        (nav, cfg, avail)
     });
     shell.nav_rail.update(cx, |r, _| r.set_folders(nav_folders));
     shell.settings_router.update(cx, |sr, scx| {
         let sf = sr.ensure_folders(scx);
         sf.update(scx, |sf, sf_cx| {
             sf.sync_folders(cfg_folders);
+            sf.sync_folder_dtos(folders.to_vec(), avail_chats);
             sf_cx.notify();
         });
     });
+}
+
+pub(crate) fn privacy_category_to_exc_key(category: &str) -> &'static str {
+    let low = category.to_ascii_lowercase();
+    if low.contains("discovery") || category.contains("查找") {
+        "phone_discovery_privacy"
+    } else if low.contains("phone") || category.contains("手机") {
+        "phone_privacy"
+    } else if low.contains("last") || category.contains("上线") {
+        "last_seen_privacy"
+    } else if low.contains("photo") || category.contains("头像") {
+        "photo_privacy"
+    } else if low.contains("p2p") || category.contains("点对点") {
+        "p2p_calls_privacy"
+    } else if low.contains("call") || category.contains("通话") {
+        "calls_privacy"
+    } else if low.contains("forward") || category.contains("转发") {
+        "forwards_privacy"
+    } else if low.contains("voice") || category.contains("语音") {
+        "voice_messages_privacy"
+    } else if low.contains("bio") || category.contains("简介") {
+        "bio_privacy"
+    } else if low.contains("birth") || category.contains("生日") {
+        "birthday_privacy"
+    } else if low.contains("gift") || category.contains("礼物") {
+        "gifts_privacy"
+    } else if low.contains("music") || category.contains("音乐") {
+        "saved_music_privacy"
+    } else if low.contains("message") || category.contains("私信") {
+        "messages_privacy"
+    } else {
+        "groups_privacy"
+    }
 }
 
 pub(crate) fn apply_wallet_to_shell(
@@ -247,11 +286,8 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Reads current settings state lazily from `SettingsRouter` / preferences and pushes to backend.
-    pub fn push_user_settings_to_backend(&self, cx: &mut Context<Self>) {
-        if !self.is_authenticated || self.session_sync.session_token.is_none() {
-            return;
-        }
+    /// Builds the full cloud-synced `UserPrivacySettingsDto` snapshot from current settings & preferences.
+    pub(crate) fn build_user_settings_dto(&self, cx: &Context<Self>) -> UserPrivacySettingsDto {
         let sr = self.settings_router.read(cx);
         let sp = sr.settings_privacy.as_ref().map(|e| e.read(cx));
         let gt = sr.settings_global_ttl.as_ref().map(|e| e.read(cx));
@@ -271,8 +307,10 @@ impl AppShell {
                 .settings_main
                 .as_ref()
                 .is_some_and(|e| e.read(cx).profile.is_premium);
-        let dto = UserPrivacySettingsDto {
+        UserPrivacySettingsDto {
             phone_privacy: sp.map_or_else(|| "Contacts".to_string(), |s| s.phone_privacy.clone()),
+            phone_discovery_privacy: sp
+                .map_or_else(|| "Everybody".to_string(), |s| s.phone_discovery_privacy.clone()),
             last_seen_privacy: sp
                 .map_or_else(|| "Everybody".to_string(), |s| s.last_seen_privacy.clone()),
             photo_privacy: sp.map_or_else(|| "Everybody".to_string(), |s| s.photo_privacy.clone()),
@@ -280,6 +318,23 @@ impl AppShell {
             forwards_privacy: sp
                 .map_or_else(|| "Everybody".to_string(), |s| s.forwards_privacy.clone()),
             groups_privacy: sp.map_or_else(|| "Contacts".to_string(), |s| s.groups_privacy.clone()),
+            voice_messages_privacy: sp
+                .map_or_else(|| "Everybody".to_string(), |s| s.voice_messages_privacy.clone()),
+            bio_privacy: sp.map_or_else(|| "Everybody".to_string(), |s| s.bio_privacy.clone()),
+            birthday_privacy: sp
+                .map_or_else(|| "Contacts".to_string(), |s| s.birthday_privacy.clone()),
+            gifts_privacy: sp.map_or_else(|| "Everybody".to_string(), |s| s.gifts_privacy.clone()),
+            saved_music_privacy: sp
+                .map_or_else(|| "Everybody".to_string(), |s| s.saved_music_privacy.clone()),
+            messages_privacy: sp
+                .map_or_else(|| "Everybody".to_string(), |s| s.messages_privacy.clone()),
+            p2p_calls_privacy: Some(sp.map_or_else(
+                || sc.map_or_else(|| "Contacts".to_string(), |s| s.p2p_mode.clone()),
+                |s| s.p2p_calls_privacy.clone(),
+            )),
+            exceptions: sp.map_or_else(HashMap::new, |s| s.privacy_exceptions.clone()),
+            hide_read_time: sp.is_some_and(|s| s.hide_read_time),
+            birthday: sp.and_then(|s| s.birthday.clone()),
             ttl_months: sp.map_or(6, |s| s.ttl_months),
             global_ttl_seconds: gt
                 .map(|s| s.current_ttl)
@@ -296,10 +351,39 @@ impl AppShell {
             badge_count_messages: sn.map_or(notif_prefs.badge_count_messages, |s| {
                 s.badge_count_type == BadgeCountType::CountMessages
             }),
-            p2p_mode: sc.map_or_else(|| "Contacts".to_string(), |s| s.p2p_mode.clone()),
+            p2p_mode: sc.map_or_else(
+                || sp.map_or_else(|| "Contacts".to_string(), |s| s.p2p_calls_privacy.clone()),
+                |s| s.p2p_mode.clone(),
+            ),
             accept_calls: sc.map_or(true, |s| s.accept_calls),
             is_premium,
-        };
+            premium_months: sr
+                .settings_premium
+                .as_ref()
+                .map_or(0, |e| e.read(cx).selected_months),
+            connected_website_domains: self.preferences.connected_website_domains.clone(),
+            business_configured_tools: self.preferences.business_configured_tools.clone(),
+            shortcuts_enabled: self.preferences.shortcuts_enabled,
+            shortcuts_filter: self.preferences.shortcuts_filter.clone(),
+            folder_tags_enabled: self.preferences.folder_tags_enabled,
+            ask_download_path: self.preferences.ask_download_path,
+            download_path: self.preferences.download_path.clone(),
+            auto_download_photos: self.preferences.auto_download.photos,
+            auto_download_videos: self.preferences.auto_download.videos,
+            auto_download_files: self.preferences.auto_download.files,
+            auto_download_max_mb: self.preferences.auto_download.max_file_size_mb,
+            max_cache_gb: self.preferences.max_cache_gb,
+            retention_weeks: self.preferences.retention_weeks,
+            power_saving_enabled: self.preferences.power_saving_enabled,
+        }
+    }
+
+    /// Reads current settings state lazily from `SettingsRouter` / preferences and pushes to backend.
+    pub fn push_user_settings_to_backend(&self, cx: &mut Context<Self>) {
+        if !self.is_authenticated || self.session_sync.session_token.is_none() {
+            return;
+        }
+        let dto = self.build_user_settings_dto(cx);
         if let Some(fence) = self.capture_client_fence() {
             cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                 if !fence.preflight_ui(&weak, app).await {
@@ -314,11 +398,32 @@ impl AppShell {
         }
     }
 
-    /// Applies an updated privacy rule option to settings sections and syncs to backend.
+    /// Applies an updated privacy rule option (preserving existing exceptions) and syncs to backend.
     pub fn apply_privacy_rule_update(
         &mut self,
         category: &str,
         rule: PrivacyRuleOption,
+        cx: &mut Context<Self>,
+    ) {
+        let exc_key = privacy_category_to_exc_key(category);
+        let (existing_allow, existing_deny) = self
+            .settings_router
+            .read(cx)
+            .settings_privacy
+            .as_ref()
+            .and_then(|e| e.read(cx).privacy_exceptions.get(exc_key).cloned())
+            .map(|ex| (ex.allow_user_ids, ex.deny_user_ids))
+            .unwrap_or_default();
+        self.apply_privacy_rule_extended_update(category, rule, existing_allow, existing_deny, cx);
+    }
+
+    /// Applies an updated privacy rule option AND per-contact Always/Never Allow exceptions across all 14 categories.
+    pub fn apply_privacy_rule_extended_update(
+        &mut self,
+        category: &str,
+        rule: PrivacyRuleOption,
+        allow_user_ids: Vec<u64>,
+        deny_user_ids: Vec<u64>,
         cx: &mut Context<Self>,
     ) {
         let label = match rule {
@@ -329,27 +434,41 @@ impl AppShell {
             PrivacyRuleOption::ChargeStars => "Paid (Stars)",
         }
         .to_string();
-        let cat_lower = category.to_ascii_lowercase();
-        let update_calls = cat_lower.contains("call") || category.contains("通话");
+        let exc_key = privacy_category_to_exc_key(category);
+        let sync_p2p = exc_key == "calls_privacy" || exc_key == "p2p_calls_privacy";
         self.settings_router.update(cx, |sr, scx| {
             let sp_ent = sr.ensure_privacy(scx);
             sp_ent.update(scx, |sp, sp_cx| {
-                if cat_lower.contains("phone") || category.contains("手机") {
-                    sp.phone_privacy = label.clone();
-                } else if cat_lower.contains("last") || category.contains("上线") {
-                    sp.last_seen_privacy = label.clone();
-                } else if cat_lower.contains("photo") || category.contains("头像") {
-                    sp.photo_privacy = label.clone();
-                } else if update_calls {
-                    sp.calls_privacy = label.clone();
-                } else if cat_lower.contains("forward") || category.contains("转发") {
-                    sp.forwards_privacy = label.clone();
+                match exc_key {
+                    "phone_privacy" => sp.phone_privacy = label.clone(),
+                    "phone_discovery_privacy" => sp.phone_discovery_privacy = label.clone(),
+                    "last_seen_privacy" => sp.last_seen_privacy = label.clone(),
+                    "photo_privacy" => sp.photo_privacy = label.clone(),
+                    "calls_privacy" => sp.calls_privacy = label.clone(),
+                    "p2p_calls_privacy" => sp.p2p_calls_privacy = label.clone(),
+                    "forwards_privacy" => sp.forwards_privacy = label.clone(),
+                    "voice_messages_privacy" => sp.voice_messages_privacy = label.clone(),
+                    "bio_privacy" => sp.bio_privacy = label.clone(),
+                    "birthday_privacy" => sp.birthday_privacy = label.clone(),
+                    "gifts_privacy" => sp.gifts_privacy = label.clone(),
+                    "saved_music_privacy" => sp.saved_music_privacy = label.clone(),
+                    "messages_privacy" => sp.messages_privacy = label.clone(),
+                    _ => sp.groups_privacy = label.clone(),
+                }
+                if allow_user_ids.is_empty() && deny_user_ids.is_empty() {
+                    sp.privacy_exceptions.remove(exc_key);
                 } else {
-                    sp.groups_privacy = label.clone();
+                    sp.privacy_exceptions.insert(
+                        exc_key.to_string(),
+                        gpui_telegram_proto::contracts::PrivacyExceptionsDto {
+                            allow_user_ids: allow_user_ids.clone(),
+                            deny_user_ids: deny_user_ids.clone(),
+                        },
+                    );
                 }
                 sp_cx.notify();
             });
-            if update_calls {
+            if sync_p2p {
                 let p2p = match rule {
                     PrivacyRuleOption::Everyone => "Everybody",
                     PrivacyRuleOption::Nobody => "Nobody",
@@ -460,6 +579,11 @@ impl AppShell {
                 .wallet_transactions_with_token(&fence.token, fence.client_epoch)
                 .await
                 .unwrap_or_default();
+            let passkeys_res = fence
+                .client
+                .list_passkeys_with_token(&fence.token, fence.client_epoch)
+                .await
+                .ok();
             if !fence.preflight_ui(&weak, app).await {
                 return;
             }
@@ -684,6 +808,16 @@ impl AppShell {
                     });
                 }
 
+                if let Some(passkeys) = passkeys_res {
+                    shell.settings_router.update(cx, |sr, scx| {
+                        let spk = sr.ensure_passkeys(scx);
+                        spk.update(scx, |spk, spk_cx| {
+                            spk.sync_from_server_passkeys(&passkeys);
+                            spk_cx.notify();
+                        });
+                    });
+                }
+
                 if let Some(cfg) = my_settings_res {
                     let inc_muted = cfg.include_muted_in_badge;
                     let cnt_msgs = cfg.badge_count_messages;
@@ -694,20 +828,56 @@ impl AppShell {
                     shell.preferences.notifications.sound_enabled = cfg.notifications_sound;
                     shell.preferences.notifications.include_muted_in_badge = inc_muted;
                     shell.preferences.notifications.badge_count_messages = cnt_msgs;
+                    shell.preferences.connected_website_domains =
+                        cfg.connected_website_domains.clone();
+                    shell.preferences.business_configured_tools =
+                        cfg.business_configured_tools.clone();
+                    shell.preferences.shortcuts_enabled = cfg.shortcuts_enabled;
+                    shell.preferences.shortcuts_filter = cfg.shortcuts_filter.clone();
+                    shell.preferences.folder_tags_enabled = cfg.folder_tags_enabled;
+                    shell.preferences.ask_download_path = cfg.ask_download_path;
+                    if let Some(ref dl_path) = cfg.download_path {
+                        if !dl_path.trim().is_empty() {
+                            shell.preferences.download_path = Some(dl_path.clone());
+                        }
+                    }
+                    shell.preferences.auto_download.photos = cfg.auto_download_photos;
+                    shell.preferences.auto_download.videos = cfg.auto_download_videos;
+                    shell.preferences.auto_download.files = cfg.auto_download_files;
+                    shell.preferences.auto_download.max_file_size_mb = cfg.auto_download_max_mb;
+                    shell.preferences.max_cache_gb = cfg.max_cache_gb;
+                    shell.preferences.retention_weeks = cfg.retention_weeks;
+                    shell.preferences.power_saving_enabled = cfg.power_saving_enabled;
                     let _ = shell.preferences.save_to_dir(&shell.preferences_dir);
+                    let dl_path_clone = shell.preferences.download_path.clone();
                     shell.sidebar.update(cx, |sb, sb_cx| {
                         sb.set_notification_badge_rules(cnt_msgs, inc_muted);
+                        sb.folder_tags_enabled = cfg.folder_tags_enabled;
                         sb_cx.notify();
                     });
                     shell.settings_router.update(cx, |sr, scx| {
                         let sp = sr.ensure_privacy(scx);
                         sp.update(scx, |sp, sp_cx| {
                             sp.phone_privacy = cfg.phone_privacy;
+                            sp.phone_discovery_privacy = cfg.phone_discovery_privacy;
                             sp.last_seen_privacy = cfg.last_seen_privacy;
                             sp.photo_privacy = cfg.photo_privacy;
                             sp.calls_privacy = cfg.calls_privacy;
+                            sp.p2p_calls_privacy = cfg
+                                .p2p_calls_privacy
+                                .clone()
+                                .unwrap_or_else(|| cfg.p2p_mode.clone());
                             sp.forwards_privacy = cfg.forwards_privacy;
                             sp.groups_privacy = cfg.groups_privacy;
+                            sp.voice_messages_privacy = cfg.voice_messages_privacy;
+                            sp.bio_privacy = cfg.bio_privacy;
+                            sp.birthday_privacy = cfg.birthday_privacy;
+                            sp.gifts_privacy = cfg.gifts_privacy;
+                            sp.saved_music_privacy = cfg.saved_music_privacy;
+                            sp.messages_privacy = cfg.messages_privacy;
+                            sp.privacy_exceptions = cfg.exceptions;
+                            sp.hide_read_time = cfg.hide_read_time;
+                            sp.birthday = cfg.birthday;
                             sp.set_ttl_months(cfg.ttl_months);
                             sp.global_ttl_seconds = cfg.global_ttl_seconds;
                             sp.sensitive_content_enabled = cfg.sensitive_content_enabled;
@@ -740,10 +910,64 @@ impl AppShell {
                             sc.accept_calls = cfg.accept_calls;
                             sc_cx.notify();
                         });
+                        if let Some(ref sw) = sr.settings_websites {
+                            sw.update(scx, |sw, sw_cx| {
+                                sw.sync_from_domains(&cfg.connected_website_domains);
+                                sw_cx.notify();
+                            });
+                        }
+                        if let Some(ref sbiz) = sr.settings_business {
+                            sbiz.update(scx, |sbiz, b_cx| {
+                                sbiz.sync_configured_tools(&cfg.business_configured_tools);
+                                b_cx.notify();
+                            });
+                        }
+                        if let Some(ref sshort) = sr.settings_shortcuts {
+                            sshort.update(scx, |ss, ss_cx| {
+                                ss.shortcuts_enabled = cfg.shortcuts_enabled;
+                                ss.search_query = cfg.shortcuts_filter.clone();
+                                ss_cx.notify();
+                            });
+                        }
+                        if let Some(ref sfold) = sr.settings_folders {
+                            sfold.update(scx, |sf, sf_cx| {
+                                sf.tags_enabled = cfg.folder_tags_enabled;
+                                sf_cx.notify();
+                            });
+                        }
+                        if let Some(ref sadv) = sr.settings_advanced {
+                            sadv.update(scx, |sa, sa_cx| {
+                                sa.ask_download_path = cfg.ask_download_path;
+                                if let Some(ref p) = dl_path_clone {
+                                    sa.download_path = p.clone();
+                                }
+                                sa_cx.notify();
+                            });
+                        }
+                        if let Some(ref sls) = sr.settings_local_storage {
+                            sls.update(scx, |ls, ls_cx| {
+                                ls.max_cache_gb = cfg.max_cache_gb;
+                                ls.retention_weeks = cfg.retention_weeks;
+                                ls.auto_download_photos = cfg.auto_download_photos;
+                                ls.auto_download_videos = cfg.auto_download_videos;
+                                ls.auto_download_files = cfg.auto_download_files;
+                                ls.auto_download_max_mb = cfg.auto_download_max_mb;
+                                ls_cx.notify();
+                            });
+                        }
+                        if let Some(ref sps) = sr.settings_power_saving {
+                            sps.update(scx, |ps, ps_cx| {
+                                ps.battery_saver_enabled = cfg.power_saving_enabled;
+                                ps_cx.notify();
+                            });
+                        }
                         if cfg.is_premium {
                             let sprem = sr.ensure_premium(scx);
                             sprem.update(scx, |sprem, sprem_cx| {
                                 sprem.is_premium_active = true;
+                                if cfg.premium_months > 0 {
+                                    sprem.selected_months = cfg.premium_months;
+                                }
                                 sprem_cx.notify();
                             });
                             let sm = sr.ensure_main(scx);

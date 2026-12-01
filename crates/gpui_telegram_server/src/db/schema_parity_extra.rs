@@ -389,4 +389,16 @@ CREATE TABLE IF NOT EXISTS bot_media_previews (
 CREATE INDEX IF NOT EXISTS idx_bot_media_previews_bot ON bot_media_previews(bot_user_id, language_code, sort_order ASC);
 "#;
 
+pub const MIGRATION_V49_CHAT_FOLDER_LINKS: &str = r#"
+CREATE TABLE IF NOT EXISTS chat_folder_links (
+    slug TEXT PRIMARY KEY,
+    owner_user_id INTEGER NOT NULL,
+    folder_id INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    chat_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_folder_links_owner ON chat_folder_links(owner_user_id, folder_id);
+"#;
+
 

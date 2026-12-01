@@ -225,6 +225,63 @@ impl From<gpui_telegram_proto::contracts::AuthResponse> for AuthResponse {
     }
 }
 
+/// Information returned when an authentication step requires a 2FA cloud password challenge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwoFactorChallengeInfo {
+    pub challenge_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<u64>,
+}
+
+/// Outcome of an authentication step that may either succeed immediately or require 2FA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthStepOutcome {
+    Authenticated(AuthResponse),
+    TwoFactorRequired(TwoFactorChallengeInfo),
+}
+
+pub(crate) fn decode_auth_or_2fa_response(
+    status: StatusCode,
+    body: String,
+) -> Result<AuthStepOutcome, HttpClientError> {
+    if !status.is_success() {
+        return Err(crate::net::http_helpers::extract_api_error(status, &body));
+    }
+    let val: serde_json::Value = serde_json::from_str(&body)?;
+    if val
+        .get("requires_2fa")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        let challenge_token = val
+            .get("challenge_token")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if challenge_token.is_empty() {
+            return Err(HttpClientError::Api {
+                status: status.as_u16(),
+                message: "Server requested 2FA without a challenge_token".to_string(),
+            });
+        }
+        let hint = val
+            .get("hint")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let user_id = val.get("user_id").and_then(|v| v.as_u64());
+        return Ok(AuthStepOutcome::TwoFactorRequired(TwoFactorChallengeInfo {
+            challenge_token,
+            hint,
+            user_id,
+        }));
+    }
+    let proto: gpui_telegram_proto::contracts::AuthResponse = serde_json::from_value(val)?;
+    Ok(AuthStepOutcome::Authenticated(AuthResponse::from(proto)))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserMeResponse {
     pub user_id: u64,
@@ -1306,6 +1363,24 @@ impl HttpClient {
                     message: body,
                 })
             }
+        })
+        .await
+    }
+
+    /// Authenticates user credentials via POST /api/v1/auth/login, cleanly returning
+    /// `AuthStepOutcome::TwoFactorRequired` when the account has 2FA enabled.
+    pub async fn login_with_2fa(
+        &self,
+        req: &LoginRequest,
+    ) -> Result<AuthStepOutcome, HttpClientError> {
+        let client = self.client.clone();
+        let url = format!("{}/api/v1/auth/login", self.base_url);
+        let req_owned = req.clone();
+        self.run_on_tokio(async move {
+            let resp = client.post(&url).json(&req_owned).send().await?;
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            decode_auth_or_2fa_response(status, text)
         })
         .await
     }

@@ -90,6 +90,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             48,
             crate::db::atproto_bridge_store::MIGRATION_V47_BLUESKY_ATPROTO_BRIDGE,
         ),
+        (
+            49,
+            crate::db::schema_parity_extra::MIGRATION_V49_CHAT_FOLDER_LINKS,
+        ),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {

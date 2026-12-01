@@ -185,6 +185,136 @@ pub async fn folders_delete(auth: AuthBearer, State(state): State<Arc<AppState>>
     }
 }
 
+pub async fn folder_links_list(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(folder_id): Path<i64>,
+) -> Response {
+    match state.db.get_folder_by_id(auth.user_id, folder_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "not_found", "Folder not found"),
+        Err(e) => return map_telegram_err(e),
+    }
+    let base = state.config.normalized_public_base_url();
+    match state.db.list_folder_links(auth.user_id, folder_id, base) {
+        Ok(links) => (StatusCode::OK, Json(json!({ "links": links }))).into_response(),
+        Err(e) => map_telegram_err(e),
+    }
+}
+
+pub async fn folder_links_create(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(folder_id): Path<i64>,
+    body: Bytes,
+) -> Response {
+    let folder = match state.db.get_folder_by_id(auth.user_id, folder_id) {
+        Ok(Some(f)) => f,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "not_found", "Folder not found"),
+        Err(e) => return map_telegram_err(e),
+    };
+    let payload = if body.is_empty() {
+        json!({})
+    } else {
+        match parse_json_object(&body) {
+            Ok(v) => v,
+            Err(r) => return r,
+        }
+    };
+    let title = payload
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&folder.title);
+    let chat_ids: Vec<i64> = payload
+        .get("chat_ids")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
+        .unwrap_or_else(|| folder.include_chats.clone());
+    let base = state.config.normalized_public_base_url();
+    match state
+        .db
+        .create_folder_link(auth.user_id, folder_id, title, &chat_ids, base)
+    {
+        Ok(link) => (StatusCode::CREATED, Json(link)).into_response(),
+        Err(e) => map_telegram_err(e),
+    }
+}
+
+pub async fn folder_links_delete(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path((folder_id, slug)): Path<(i64, String)>,
+) -> Response {
+    match state.db.delete_folder_link(auth.user_id, folder_id, &slug) {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({ "deleted": true, "folder_id": folder_id, "slug": slug })),
+        )
+            .into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "not_found", "Folder share link not found"),
+        Err(e) => map_telegram_err(e),
+    }
+}
+
+pub async fn folder_link_preview(
+    _auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(slug): Path<String>,
+) -> Response {
+    let base = state.config.normalized_public_base_url();
+    match state.db.get_folder_link_by_slug(&slug, base) {
+        Ok(Some((_owner, link))) => (StatusCode::OK, Json(link)).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "not_found", "Folder share link not found"),
+        Err(e) => map_telegram_err(e),
+    }
+}
+
+pub async fn folder_link_join(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(slug): Path<String>,
+) -> Response {
+    let base = state.config.normalized_public_base_url();
+    let (_owner, link) = match state.db.get_folder_link_by_slug(&slug, base) {
+        Ok(Some(v)) => v,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "not_found", "Folder share link not found"),
+        Err(e) => return map_telegram_err(e),
+    };
+    let joined_chat_ids = match state.db.join_folder_link_chats(auth.user_id, &link.chat_ids) {
+        Ok(ids) => ids,
+        Err(e) => return map_telegram_err(e),
+    };
+    let req = UpsertFolderRequest {
+        id: 0,
+        title: link.title.clone(),
+        emoticon: Some("📁".to_string()),
+        include_chats: joined_chat_ids.clone(),
+        ..Default::default()
+    };
+    match state.db.upsert_folder(auth.user_id, None, &req) {
+        Ok(folder) => {
+            state.gateway_hub.broadcast_to_user(
+                auth.user_id,
+                gpui_telegram_proto::ws::WsServerFrame::Update(UpdateEvent::FolderChanged {
+                    folder: folder.clone(),
+                }),
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "folder": folder,
+                    "joined_chat_ids": joined_chat_ids,
+                    "link": link,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => map_telegram_err(e),
+    }
+}
+
 pub async fn chat_archive(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(chat_id): Path<i64>, body: Bytes) -> Response {
     if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) { return r; }
     let payload = if body.is_empty() { json!({ "archived": true }) } else { match parse_json_object(&body) { Ok(v) => v, Err(r) => return r } };

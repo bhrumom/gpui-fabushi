@@ -111,11 +111,23 @@ pub struct SettingsPrivacySecuritySections {
     pub global_ttl_seconds: u32,
     pub sensitive_content_enabled: bool,
     pub phone_privacy: String,
+    pub phone_discovery_privacy: String,
     pub last_seen_privacy: String,
     pub photo_privacy: String,
     pub calls_privacy: String,
+    pub p2p_calls_privacy: String,
     pub forwards_privacy: String,
     pub groups_privacy: String,
+    pub voice_messages_privacy: String,
+    pub bio_privacy: String,
+    pub birthday_privacy: String,
+    pub gifts_privacy: String,
+    pub saved_music_privacy: String,
+    pub messages_privacy: String,
+    pub privacy_exceptions:
+        std::collections::HashMap<String, gpui_telegram_proto::contracts::PrivacyExceptionsDto>,
+    pub hide_read_time: bool,
+    pub birthday: Option<String>,
     pub two_factor_editing: bool,
     pub two_factor_password_draft: String,
     pub vault_status: VaultCustodyStatus,
@@ -172,11 +184,22 @@ impl SettingsPrivacySecuritySections {
             global_ttl_seconds: 0,
             sensitive_content_enabled: false,
             phone_privacy: "Contacts".into(),
+            phone_discovery_privacy: "Everybody".into(),
             last_seen_privacy: "Everybody".into(),
             photo_privacy: "Everybody".into(),
             calls_privacy: "Contacts".into(),
+            p2p_calls_privacy: "Contacts".into(),
             forwards_privacy: "Everybody".into(),
             groups_privacy: "Contacts".into(),
+            voice_messages_privacy: "Everybody".into(),
+            bio_privacy: "Everybody".into(),
+            birthday_privacy: "Contacts".into(),
+            gifts_privacy: "Everybody".into(),
+            saved_music_privacy: "Everybody".into(),
+            messages_privacy: "Everybody".into(),
+            privacy_exceptions: std::collections::HashMap::new(),
+            hide_read_time: false,
+            birthday: None,
             two_factor_editing: false,
             two_factor_password_draft: String::new(),
             vault_status: VaultCustodyStatus::LockedOrUninitialized,
@@ -1206,17 +1229,36 @@ impl Render for SettingsPrivacySecuritySections {
         ));
 
         let privacy_rows: Vec<AnyElement> = [
-            ("Phone Number", tr_str(&lang, "手机号码", "Phone Number"), self.phone_privacy.clone()),
-            ("Last Seen & Online", tr_str(&lang, "最后上线状态", "Last Seen & Online"), self.last_seen_privacy.clone()),
-            ("Profile Photos", tr_str(&lang, "个人头像", "Profile Photos"), self.photo_privacy.clone()),
-            ("Calls", tr_str(&lang, "语音与视频通话", "Calls"), self.calls_privacy.clone()),
-            ("Forwarded Messages", tr_str(&lang, "转发消息链接", "Forwarded Messages"), self.forwards_privacy.clone()),
-            ("Groups & Channels", tr_str(&lang, "群组与频道邀请", "Groups & Channels"), self.groups_privacy.clone()),
+            ("Phone Number", "phone_privacy", tr_str(&lang, "手机号码", "Phone Number"), self.phone_privacy.clone()),
+            ("Phone Discovery", "phone_discovery_privacy", tr_str(&lang, "通过手机号查找我", "Phone Discovery"), self.phone_discovery_privacy.clone()),
+            ("Last Seen & Online", "last_seen_privacy", tr_str(&lang, "最后上线状态", "Last Seen & Online"), self.last_seen_privacy.clone()),
+            ("Profile Photos", "photo_privacy", tr_str(&lang, "个人头像", "Profile Photos"), self.photo_privacy.clone()),
+            ("Forwarded Messages", "forwards_privacy", tr_str(&lang, "转发消息链接", "Forwarded Messages"), self.forwards_privacy.clone()),
+            ("Calls", "calls_privacy", tr_str(&lang, "语音与视频通话", "Calls"), self.calls_privacy.clone()),
+            ("P2P Calls", "p2p_calls_privacy", tr_str(&lang, "点对点通话 (P2P)", "Peer-to-Peer Calls"), self.p2p_calls_privacy.clone()),
+            ("Groups & Channels", "groups_privacy", tr_str(&lang, "群组与频道邀请", "Groups & Channels"), self.groups_privacy.clone()),
+            ("Voice Messages", "voice_messages_privacy", tr_str(&lang, "语音与视频消息", "Voice & Video Messages"), self.voice_messages_privacy.clone()),
+            ("Bio", "bio_privacy", tr_str(&lang, "个人简介", "Bio"), self.bio_privacy.clone()),
+            ("Birthday", "birthday_privacy", tr_str(&lang, "生日信息", "Date of Birth"), self.birthday_privacy.clone()),
+            ("Gifts", "gifts_privacy", tr_str(&lang, "星币礼物", "Gifts"), self.gifts_privacy.clone()),
+            ("Saved Music", "saved_music_privacy", tr_str(&lang, "收藏音乐", "Saved Music"), self.saved_music_privacy.clone()),
+            ("Messages", "messages_privacy", tr_str(&lang, "私信消息权限", "Messages"), self.messages_privacy.clone()),
         ]
         .into_iter()
-        .map(|(cat_key, label, val)| {
+        .map(|(cat_key, exc_key, label, val)| {
             let cat = cat_key.to_string();
-            let val_loc = Self::localize_privacy_value(&val, &lang).to_string();
+            let base_loc = Self::localize_privacy_value(&val, &lang);
+            let val_loc = if let Some(exc) = self.privacy_exceptions.get(exc_key) {
+                let a = exc.allow_user_ids.len();
+                let d = exc.deny_user_ids.len();
+                if a > 0 || d > 0 {
+                    format!("{} (+{}/-{})", base_loc, a, d)
+                } else {
+                    base_loc.to_string()
+                }
+            } else {
+                base_loc.to_string()
+            };
             settings_action_row(
                 IconName::Lock,
                 label,
@@ -1252,6 +1294,22 @@ impl Render for SettingsPrivacySecuritySections {
                 settings_group_card(
                     pal,
                     vec![
+                        settings_toggle_row(
+                            IconName::ClockSending,
+                            tr_str(&lang, "隐藏已读时间", "Hide Read Time"),
+                            Some(tr_str(
+                                &lang,
+                                "隐藏对方查看您已读私信的具体时间。",
+                                "Hide the exact time when you read private messages.",
+                            )),
+                            self.hide_read_time,
+                            pal,
+                            |this| {
+                                this.hide_read_time = !this.hide_read_time;
+                                this.pending_save_settings = true;
+                            },
+                            cx,
+                        ),
                         settings_action_row(
                             IconName::ClockSending,
                             tr_str(&lang, "账号自毁期限", "If Away For"),

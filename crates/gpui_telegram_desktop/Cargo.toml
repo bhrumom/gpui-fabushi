@@ -40,6 +40,8 @@ tokio = { workspace = true }
 futures = { workspace = true }
 reqwest = { workspace = true }
 sha2 = { workspace = true }
+p256 = { workspace = true }
+getrandom = { workspace = true }
 qrcode = { version = "0.14.1", default-features = false }
 fabushi-messaging-core = { path = "../../inherited/mahayana-messaging" }
 mahayana-node-agent-coordinator = { path = "../../inherited/node-agent-coordinator" }

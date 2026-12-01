@@ -2,8 +2,8 @@ use crate::db::{ServerDatabase, SqliteResultExt};
 use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_core::types::{ChatId, MsgId, UserId};
 use gpui_telegram_proto::contracts::{
-    BlockedUserDto, ContactDto, DraftDto, FolderDto, InviteLinkDto, UpsertFolderRequest,
-    UserPrivacySettingsDto,
+    BlockedUserDto, ContactDto, DraftDto, FolderDto, FolderShareLinkDto, InviteLinkDto,
+    UpsertFolderRequest, UserPrivacySettingsDto,
 };
 use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
@@ -321,6 +321,11 @@ impl ServerDatabase {
                 ).map_db()?;
                 fid = max_id + 1;
             }
+            let sort_order = if req.sort_order != 0 {
+                req.sort_order
+            } else {
+                fid as i32
+            };
             conn.execute(
                 r#"INSERT OR REPLACE INTO chat_folders
                 (user_id, folder_id, title, emoticon, pinned_chat_ids_json, included_chat_ids_json, excluded_chat_ids_json,
@@ -334,7 +339,7 @@ impl ServerDatabase {
                     serde_json::to_string(&req.exclude_chats).unwrap_or_else(|_| "[]".into()),
                     req.include_contacts as i64, req.include_non_contacts as i64, req.include_groups as i64,
                     req.include_channels as i64, req.include_bots as i64, req.exclude_muted as i64,
-                    req.exclude_read as i64, req.exclude_archived as i64, fid as i32, now_ms,
+                    req.exclude_read as i64, req.exclude_archived as i64, sort_order, now_ms,
                 ],
             ).map_db()?;
             Ok(FolderDto {
@@ -344,15 +349,227 @@ impl ServerDatabase {
                 include_non_contacts: req.include_non_contacts, include_groups: req.include_groups,
                 include_channels: req.include_channels, include_bots: req.include_bots,
                 exclude_muted: req.exclude_muted, exclude_read: req.exclude_read,
-                exclude_archived: req.exclude_archived, sort_order: fid as i32,
+                exclude_archived: req.exclude_archived, sort_order,
             })
         })
     }
 
     pub fn delete_folder(&self, user_id: UserId, folder_id: i64) -> Result<bool> {
         self.pool.with_conn(|conn| {
+            let _ = conn.execute(
+                "DELETE FROM chat_folder_links WHERE owner_user_id = ?1 AND folder_id = ?2",
+                params![user_id.0 as i64, folder_id],
+            );
             let n = conn.execute("DELETE FROM chat_folders WHERE user_id = ?1 AND folder_id = ?2", params![user_id.0 as i64, folder_id]).map_db()?;
             Ok(n > 0)
+        })
+    }
+
+    pub fn get_folder_by_id(&self, user_id: UserId, folder_id: i64) -> Result<Option<FolderDto>> {
+        self.pool.with_reader(|conn| {
+            conn.query_row(
+                r#"SELECT folder_id, title, emoticon, pinned_chat_ids_json, included_chat_ids_json, excluded_chat_ids_json,
+                          include_contacts, include_non_contacts, include_groups, include_channels, include_bots,
+                          exclude_muted, exclude_read, exclude_archived, sort_order
+                   FROM chat_folders WHERE user_id = ?1 AND folder_id = ?2"#,
+                params![user_id.0 as i64, folder_id],
+                |r| Ok(FolderDto {
+                    id: r.get(0)?, title: r.get(1)?, emoticon: r.get(2)?,
+                    pinned_chats: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
+                    include_chats: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
+                    exclude_chats: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+                    include_contacts: r.get::<_, i64>(6)? != 0, include_non_contacts: r.get::<_, i64>(7)? != 0,
+                    include_groups: r.get::<_, i64>(8)? != 0, include_channels: r.get::<_, i64>(9)? != 0,
+                    include_bots: r.get::<_, i64>(10)? != 0, exclude_muted: r.get::<_, i64>(11)? != 0,
+                    exclude_read: r.get::<_, i64>(12)? != 0, exclude_archived: r.get::<_, i64>(13)? != 0,
+                    sort_order: r.get(14)?,
+                }),
+            )
+            .optional()
+            .map_db()
+        })
+    }
+
+    pub fn list_folder_links(
+        &self,
+        owner: UserId,
+        folder_id: i64,
+        public_base_url: &str,
+    ) -> Result<Vec<FolderShareLinkDto>> {
+        let base = public_base_url.trim_end_matches('/');
+        self.pool.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT slug, folder_id, title, chat_ids_json, created_at_ms FROM chat_folder_links WHERE owner_user_id = ?1 AND folder_id = ?2 ORDER BY created_at_ms DESC",
+                )
+                .map_db()?;
+            let rows = stmt
+                .query_map(params![owner.0 as i64, folder_id], |r| {
+                    let slug: String = r.get(0)?;
+                    let fid: i64 = r.get(1)?;
+                    let title: String = r.get(2)?;
+                    let chat_ids_raw: String = r.get(3)?;
+                    let created_at_ms: i64 = r.get(4)?;
+                    Ok(FolderShareLinkDto {
+                        url: format!("{}/addlist/{}", base, slug),
+                        slug,
+                        title,
+                        folder_id: fid,
+                        chat_ids: serde_json::from_str(&chat_ids_raw).unwrap_or_default(),
+                        created_at_ms,
+                    })
+                })
+                .map_db()?;
+            rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
+        })
+    }
+
+    pub fn create_folder_link(
+        &self,
+        owner: UserId,
+        folder_id: i64,
+        title: &str,
+        chat_ids: &[i64],
+        public_base_url: &str,
+    ) -> Result<FolderShareLinkDto> {
+        let base = public_base_url.trim_end_matches('/');
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let slug = format!("fl_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let chat_ids_json = serde_json::to_string(chat_ids).unwrap_or_else(|_| "[]".into());
+        self.pool.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO chat_folder_links (slug, owner_user_id, folder_id, title, chat_ids_json, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![slug, owner.0 as i64, folder_id, title.trim(), chat_ids_json, now_ms],
+            )
+            .map_db()?;
+            Ok(FolderShareLinkDto {
+                url: format!("{}/addlist/{}", base, slug),
+                slug,
+                title: title.trim().to_string(),
+                folder_id,
+                chat_ids: chat_ids.to_vec(),
+                created_at_ms: now_ms,
+            })
+        })
+    }
+
+    pub fn delete_folder_link(&self, owner: UserId, folder_id: i64, slug: &str) -> Result<bool> {
+        self.pool.with_conn(|conn| {
+            let deleted = conn
+                .execute(
+                    "DELETE FROM chat_folder_links WHERE owner_user_id = ?1 AND folder_id = ?2 AND slug = ?3",
+                    params![owner.0 as i64, folder_id, slug.trim()],
+                )
+                .map_db()?;
+            Ok(deleted > 0)
+        })
+    }
+
+    pub fn get_folder_link_by_slug(
+        &self,
+        slug: &str,
+        public_base_url: &str,
+    ) -> Result<Option<(UserId, FolderShareLinkDto)>> {
+        let base = public_base_url.trim_end_matches('/');
+        let clean = slug.trim().trim_start_matches('/');
+        let extracted = clean
+            .rsplit("/addlist/")
+            .next()
+            .unwrap_or(clean)
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(clean)
+            .trim();
+        self.pool.with_reader(|conn| {
+            conn.query_row(
+                "SELECT owner_user_id, slug, folder_id, title, chat_ids_json, created_at_ms FROM chat_folder_links WHERE slug = ?1",
+                params![extracted],
+                |r| {
+                    let owner = UserId(r.get::<_, i64>(0)? as u64);
+                    let slug: String = r.get(1)?;
+                    let folder_id: i64 = r.get(2)?;
+                    let title: String = r.get(3)?;
+                    let chat_ids_raw: String = r.get(4)?;
+                    let created_at_ms: i64 = r.get(5)?;
+                    Ok((
+                        owner,
+                        FolderShareLinkDto {
+                            url: format!("{}/addlist/{}", base, slug),
+                            slug,
+                            title,
+                            folder_id,
+                            chat_ids: serde_json::from_str(&chat_ids_raw).unwrap_or_default(),
+                            created_at_ms,
+                        },
+                    ))
+                },
+            )
+            .optional()
+            .map_db()
+        })
+    }
+
+    pub fn join_folder_link_chats(&self, user_id: UserId, chat_ids: &[i64]) -> Result<Vec<i64>> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut joined = Vec::new();
+        self.pool.with_transaction(|tx| {
+            for &cid in chat_ids {
+                if cid <= 0 {
+                    continue;
+                }
+                let chat_info: Option<(i32, Option<String>)> = tx
+                    .query_row(
+                        "SELECT chat_type, username FROM chats WHERE chat_id = ?1",
+                        params![cid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| TelegramError::Database(e.to_string()))?;
+                let Some((chat_type, username)) = chat_info else {
+                    continue;
+                };
+                // Check existing membership or ban status
+                let existing_role: Option<String> = tx
+                    .query_row(
+                        "SELECT role FROM chat_members WHERE chat_id = ?1 AND user_id = ?2",
+                        params![cid, user_id.0 as i64],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| TelegramError::Database(e.to_string()))?;
+                if let Some(ref role) = existing_role {
+                    let rl = role.trim().to_ascii_lowercase();
+                    if rl == "kicked" || rl == "banned" {
+                        continue;
+                    }
+                    if rl != "left" {
+                        joined.push(cid);
+                        continue;
+                    }
+                }
+                // Only auto-join public groups/channels (with username) or non-DM group chats where user isn't banned
+                let is_public_or_group =
+                    username.as_deref().is_some_and(|u| !u.trim().is_empty()) || chat_type == 1 || chat_type == 2;
+                if !is_public_or_group {
+                    continue;
+                }
+                if existing_role.is_some() {
+                    tx.execute(
+                        "UPDATE chat_members SET role = 'member', joined_at_ms = ?3, updated_at_ms = ?3 WHERE chat_id = ?1 AND user_id = ?2",
+                        params![cid, user_id.0 as i64, now_ms],
+                    )
+                    .map_err(|e| TelegramError::Database(e.to_string()))?;
+                } else {
+                    tx.execute(
+                        r#"INSERT INTO chat_members (chat_id, user_id, role, permissions_bitmask, admin_title, admin_rights, banned_rights, until_date_ms, joined_at_ms, invited_by, updated_at_ms)
+                           VALUES (?1, ?2, 'member', 65535, NULL, 0, 0, NULL, ?3, NULL, ?3)"#,
+                        params![cid, user_id.0 as i64, now_ms],
+                    )
+                    .map_err(|e| TelegramError::Database(e.to_string()))?;
+                }
+                joined.push(cid);
+            }
+            Ok(joined)
         })
     }
 

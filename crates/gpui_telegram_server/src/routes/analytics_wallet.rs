@@ -560,3 +560,41 @@ pub async fn wallet_send_stars(auth: AuthBearer, State(state): State<Arc<AppStat
         Err(e) => map_telegram_err(e),
     }
 }
+
+pub async fn wallet_withdraw(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Response {
+    let payload = if body.is_empty() {
+        json!({})
+    } else {
+        match parse_json_object(&body) {
+            Ok(v) => v,
+            Err(r) => return r,
+        }
+    };
+    let amount_stars = payload
+        .get("amount_stars")
+        .or_else(|| payload.get("amount"))
+        .and_then(|v| v.as_i64());
+    let address = payload.get("address").and_then(|v| v.as_str());
+    match state
+        .db
+        .withdraw_wallet_stars(auth.user_id, amount_stars, address)
+    {
+        Ok((balance, tx)) => (
+            StatusCode::OK,
+            Json(json!({
+                "user_id": balance.user_id,
+                "stars_balance": balance.stars_balance,
+                "ton_nano": balance.ton_nano,
+                "updated_at_ms": balance.updated_at_ms,
+                "balance": balance,
+                "transaction": tx,
+            })),
+        )
+            .into_response(),
+        Err(e) => map_telegram_err(e),
+    }
+}

@@ -105,7 +105,7 @@ impl SettingsBusinessSections {
     pub fn lng_business_subtitle_chatbots(&self) -> &'static str { "Automate replies via connected bots" }
     pub fn lng_business_about_opening_hours(&self) -> &'static str { "Set working hours for each day of the week" }
     pub fn lng_business_about_chat_intro(&self) -> &'static str { "Customize the welcome screen before a chat starts" }
-    pub fn lng_business_subtitle_chat_links(&self) -> &'static str { "Create t.me links with pre-filled messages" }
+    pub fn lng_business_subtitle_chat_links(&self) -> &'static str { "Create chat links with pre-filled messages" }
     pub fn show_business(&mut self) { self.business_active = true; }
     pub fn lng_business_about_quick_replies(&self) -> &'static str { "Send saved templates using / commands" }
 }

@@ -14,7 +14,20 @@ pub struct CallLogEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorySlideEntry {
+    pub story_id: String,
+    pub user_id: u64,
+    pub peer_name: String,
+    pub media_id: Option<String>,
+    pub local_media_path: Option<String>,
+    pub media_type: String,
     pub caption: String,
+    pub privacy: String,
+    pub views_count: u32,
+    pub is_viewed: bool,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub is_mine: bool,
+    pub my_reaction: Option<String>,
     pub bg_color: u32,
 }
 
@@ -94,6 +107,7 @@ pub enum ModalDialogKind {
     StoriesViewer {
         peer_name: String,
     },
+    CreateStory,
     ShortcutsLegend,
     AboutTelegram,
     InfoDocument {
@@ -459,6 +473,33 @@ pub enum ModalActionOutcome {
         user_id: u64,
     },
     PickPeerAvatar,
+    // M5 Part 1: Stories E2E & Extended Privacy Exceptions
+    PickStoryMedia,
+    OpenCreateStoryModal,
+    CreateStorySubmitted {
+        media_path: Option<String>,
+        media_type: String,
+        caption: String,
+        privacy: String,
+        ttl_hours: u32,
+        allow_user_ids: Vec<u64>,
+    },
+    ViewStory {
+        story_id: String,
+    },
+    ReactStory {
+        story_id: String,
+        emoji: String,
+    },
+    DeleteStory {
+        story_id: String,
+    },
+    SavePrivacyRuleExtended {
+        category: String,
+        rule: PrivacyRuleOption,
+        allow_user_ids: Vec<u64>,
+        deny_user_ids: Vec<u64>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

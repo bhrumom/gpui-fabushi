@@ -45,6 +45,290 @@ impl AppShell {
         .detach();
     }
 
+    /// Rebuilds the sidebar Stories tray from `session_sync.active_stories` (own user first, then unread, then newest).
+    pub fn rebuild_stories_sidebar_tray(&mut self, cx: &mut Context<Self>) {
+        use crate::views::sidebar::ui::dialogs_stories_list::StoryElement;
+        let my_uid = self.session_sync.user_id.unwrap_or(0);
+        let mut by_user: std::collections::HashMap<u64, Vec<&gpui_telegram_proto::contracts::StoryDto>> =
+            std::collections::HashMap::new();
+        for st in &self.session_sync.active_stories {
+            if st.expires_at_ms > 0 {
+                by_user.entry(st.user_id).or_default().push(st);
+            }
+        }
+        let mut grouped: Vec<(u64, i64, usize, StoryElement)> = Vec::with_capacity(by_user.len());
+        for (uid, items) in by_user {
+            let newest = items.iter().map(|s| s.created_at_ms).max().unwrap_or(0);
+            let unread = items.iter().filter(|s| !s.is_viewed).count();
+            let has_video = items.iter().any(|s| s.media_type == "video");
+            let peer_name = items
+                .first()
+                .map(|s| {
+                    if !s.first_name.trim().is_empty() {
+                        s.first_name.clone()
+                    } else if let Some(ref u) = s.username {
+                        u.clone()
+                    } else {
+                        format!("User {}", uid)
+                    }
+                })
+                .unwrap_or_else(|| format!("User {}", uid));
+            let el = StoryElement {
+                id: uid,
+                peer_name: peer_name.clone(),
+                avatar_initials: derive_initials(&peer_name),
+                avatar_color: peer_avatar_color(uid),
+                story_count: items.len() as u32,
+                unread_count: unread as u32,
+                has_video_stream: has_video,
+            };
+            grouped.push((uid, newest, unread, el));
+        }
+        grouped.sort_by(|a, b| {
+            let a_mine = a.0 == my_uid;
+            let b_mine = b.0 == my_uid;
+            b_mine
+                .cmp(&a_mine)
+                .then_with(|| (b.2 > 0).cmp(&(a.2 > 0)))
+                .then_with(|| b.1.cmp(&a.1))
+        });
+        let elements: Vec<StoryElement> = grouped.into_iter().map(|(_, _, _, el)| el).collect();
+        self.sidebar.update(cx, |sb, sb_cx| {
+            sb.stories.set_elements(elements);
+            sb.stories_tray_enabled = self.is_authenticated;
+            sb_cx.notify();
+        });
+    }
+
+    /// Fetches active stories from backend, caches them in `session_sync.active_stories`, and updates sidebar tray.
+    pub fn refresh_stories(&mut self, cx: &mut Context<Self>) {
+        let Some(fence) = self.capture_client_fence() else {
+            return;
+        };
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            if let Ok(stories) = fence
+                .client
+                .list_stories_with_token(&fence.token, fence.client_epoch)
+                .await
+            {
+                let _ = weak.update(app, |shell, cx| {
+                    if !fence.is_valid(shell) {
+                        return;
+                    }
+                    shell.session_sync.active_stories = stories;
+                    shell.rebuild_stories_sidebar_tray(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Opens the Stories Viewer modal for a clicked peer, marking slide 0 viewed and lazily fetching uncached story media.
+    pub fn open_stories_viewer_for_peer(
+        &mut self,
+        clicked_user_id: Option<u64>,
+        peer_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let my_uid = self.session_sync.user_id.unwrap_or(0);
+        let matching: Vec<gpui_telegram_proto::contracts::StoryDto> = self
+            .session_sync
+            .active_stories
+            .iter()
+            .filter(|s| {
+                if let Some(uid) = clicked_user_id {
+                    s.user_id == uid
+                } else {
+                    s.first_name == peer_name
+                }
+            })
+            .cloned()
+            .collect();
+
+        let mut slides = Vec::with_capacity(matching.len());
+        let mut to_fetch: Vec<(String, String, String)> = Vec::new();
+        for st in &matching {
+            let local_media_path = st
+                .media_id
+                .as_deref()
+                .and_then(crate::views::stage::rich_meta::lookup_local_media_path)
+                .map(|p| p.display().to_string());
+            if local_media_path.is_none() {
+                if let Some(ref mid) = st.media_id {
+                    if !mid.trim().is_empty() {
+                        to_fetch.push((st.story_id.clone(), mid.clone(), st.media_type.clone()));
+                    }
+                }
+            }
+            slides.push(crate::views::boxes::modal_types::StorySlideEntry {
+                story_id: st.story_id.clone(),
+                user_id: st.user_id,
+                peer_name: if st.first_name.trim().is_empty() {
+                    peer_name.clone()
+                } else {
+                    st.first_name.clone()
+                },
+                media_id: st.media_id.clone(),
+                local_media_path,
+                media_type: st.media_type.clone(),
+                caption: st.caption.clone().unwrap_or_default(),
+                privacy: st.privacy.clone(),
+                views_count: st.views_count,
+                is_viewed: st.is_viewed,
+                created_at_ms: st.created_at_ms,
+                expires_at_ms: st.expires_at_ms,
+                is_mine: my_uid > 0 && st.user_id == my_uid,
+                my_reaction: None,
+                bg_color: peer_avatar_color(st.user_id),
+            });
+        }
+
+        let first_unviewed_id = slides
+            .first()
+            .filter(|s| !s.is_viewed)
+            .map(|s| s.story_id.clone());
+
+        self.modal_container.update(cx, |m, mcx| {
+            m.dialog.sync_stories(slides);
+            mcx.notify();
+        });
+        self.open_modal_dialog(
+            peer_name.clone(),
+            ModalDialogKind::StoriesViewer { peer_name },
+            440.0,
+            640.0,
+            cx,
+        );
+
+        if let Some(sid) = first_unviewed_id {
+            self.mark_story_viewed_or_reacted(sid, None, cx);
+        }
+        for (story_id, media_id, media_type) in to_fetch {
+            self.fetch_story_media_if_needed(story_id, media_id, media_type, cx);
+        }
+    }
+
+    pub fn mark_story_viewed_or_reacted(
+        &mut self,
+        story_id: String,
+        reaction: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fence) = self.capture_client_fence() else {
+            return;
+        };
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            if let Ok(views_count) = fence
+                .client
+                .view_story_with_token(
+                    &fence.token,
+                    fence.client_epoch,
+                    &story_id,
+                    reaction.as_deref(),
+                )
+                .await
+            {
+                let _ = weak.update(app, |shell, cx| {
+                    if !fence.is_valid(shell) {
+                        return;
+                    }
+                    for st in &mut shell.session_sync.active_stories {
+                        if st.story_id == story_id {
+                            st.is_viewed = true;
+                            st.views_count = views_count;
+                        }
+                    }
+                    shell.modal_container.update(cx, |m, mcx| {
+                        for sl in &mut m.dialog.stories {
+                            if sl.story_id == story_id {
+                                sl.is_viewed = true;
+                                sl.views_count = views_count;
+                                if reaction.is_some() {
+                                    sl.my_reaction = reaction.clone();
+                                }
+                            }
+                        }
+                        mcx.notify();
+                    });
+                    shell.rebuild_stories_sidebar_tray(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn fetch_story_media_if_needed(
+        &mut self,
+        story_id: String,
+        media_id: String,
+        media_type: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fence) = self.capture_client_fence() else {
+            return;
+        };
+        let cache_dir = self.preferences_dir.join("fabushi_media_cache");
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            if let Ok(bytes) = fence
+                .client
+                .get_media_bytes_with_token(&fence.token, fence.client_epoch, &media_id)
+                .await
+            {
+                if bytes.is_empty() {
+                    return;
+                }
+                let ext = if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+                    "png"
+                } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+                    "webp"
+                } else if media_type == "video" {
+                    "mp4"
+                } else {
+                    "jpg"
+                };
+                let _ = std::fs::create_dir_all(&cache_dir);
+                let safe_id: String = media_id
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                    .collect();
+                let target = cache_dir.join(format!("story_{}.{}", safe_id, ext));
+                if std::fs::write(&target, &bytes).is_ok() {
+                    crate::views::stage::rich_meta::register_local_media_path(
+                        &media_id,
+                        target.clone(),
+                    );
+                    let path_str = target.display().to_string();
+                    let _ = weak.update(app, |shell, cx| {
+                        if !fence.is_valid(shell) {
+                            return;
+                        }
+                        shell.modal_container.update(cx, |m, mcx| {
+                            for sl in &mut m.dialog.stories {
+                                if sl.story_id == story_id {
+                                    sl.local_media_path = Some(path_str.clone());
+                                }
+                            }
+                            mcx.notify();
+                        });
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Fetches user contacts from backend and syncs both shell cache and contacts modal.
     pub fn refresh_contacts(&mut self, cx: &mut Context<Self>) {
         let Some(fence) = self.capture_client_fence() else {

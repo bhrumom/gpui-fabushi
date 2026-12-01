@@ -349,25 +349,32 @@ impl SettingsRouter {
         .detach();
     }
 
-    /// Subscribes to active session termination actions.
+    /// Subscribes to active session termination and QR pairing approval actions.
     pub(super) fn observe_active_sessions(
         ent: &Entity<SettingsActiveSessionsSections>,
         cx: &mut Context<Self>,
     ) {
         cx.observe(
             ent,
-            |_, sas: Entity<SettingsActiveSessionsSections>, cx: &mut Context<SettingsRouter>| {
-                let (term_one, term_all) = sas.update(cx, |s, _| {
+            |router: &mut SettingsRouter,
+             sas: Entity<SettingsActiveSessionsSections>,
+             cx: &mut Context<SettingsRouter>| {
+                let (term_one, term_all, approve_qr) = sas.update(cx, |s, _| {
                     (
                         s.pending_terminate_session_id.take(),
                         std::mem::take(&mut s.pending_terminate_all_other),
+                        s.pending_approve_qr_token.take(),
                     )
                 });
+                router.sync_active_input_key(cx);
                 if let Some(sid) = term_one {
                     cx.emit(SettingsRouterEvent::RevokeSession(sid));
                 }
                 if term_all {
                     cx.emit(SettingsRouterEvent::RevokeOtherSessions);
+                }
+                if let Some(tok) = approve_qr {
+                    cx.emit(SettingsRouterEvent::ApproveQrPairing(tok));
                 }
             },
         )
@@ -525,20 +532,39 @@ impl SettingsRouter {
         .detach();
     }
 
-    /// Subscribes to chat folder creation, deletion, and folder-tags preference toggles.
+    /// Subscribes to chat folder creation, editing, reordering, deletion, share links, and tags toggles.
     pub(super) fn observe_folders(
         ent: &Entity<SettingsFoldersSections>,
         cx: &mut Context<Self>,
     ) {
+        let mut last_selected_fid: Option<i32> = None;
         cx.observe(
             ent,
-            |router: &mut SettingsRouter,
-             sf: Entity<SettingsFoldersSections>,
-             cx: &mut Context<SettingsRouter>| {
-                let (created, deleted, prefs_sync) = sf.update(cx, |s, _| {
+            move |router: &mut SettingsRouter,
+                  sf: Entity<SettingsFoldersSections>,
+                  cx: &mut Context<SettingsRouter>| {
+                let (
+                    created,
+                    updated,
+                    reordered,
+                    deleted,
+                    create_link,
+                    delete_link,
+                    import_link,
+                    copy_text,
+                    sel_fid,
+                    prefs_sync,
+                ) = sf.update(cx, |s, _| {
                     (
                         s.pending_created_folder.take(),
+                        s.pending_update_folder.take(),
+                        s.pending_reorder_folders.take(),
                         s.pending_deleted_folder_id.take(),
+                        s.pending_create_folder_link.take(),
+                        s.pending_delete_folder_link.take(),
+                        s.pending_import_folder_link.take(),
+                        s.pending_copy_text.take(),
+                        s.selected_folder_id,
                         if s.pending_prefs_sync {
                             s.pending_prefs_sync = false;
                             Some(s.tags_enabled)
@@ -548,6 +574,9 @@ impl SettingsRouter {
                     )
                 });
                 router.sync_active_input_key(cx);
+                if let Some(txt) = copy_text {
+                    cx.emit(SettingsRouterEvent::CopyClipboard(txt));
+                }
                 if let Some(tags_enabled) = prefs_sync {
                     router.preferences.folder_tags_enabled = tags_enabled;
                     cx.emit(SettingsRouterEvent::UpdateFolderTags(tags_enabled));
@@ -558,8 +587,29 @@ impl SettingsRouter {
                         title,
                     });
                 }
+                if let Some(dto) = updated {
+                    cx.emit(SettingsRouterEvent::UpdateFolder(dto));
+                }
+                if let Some(dtos) = reordered {
+                    cx.emit(SettingsRouterEvent::ReorderFolders(dtos));
+                }
                 if let Some(fid) = deleted {
                     cx.emit(SettingsRouterEvent::DeleteFolder(fid as u32));
+                }
+                if let Some(fid) = create_link {
+                    cx.emit(SettingsRouterEvent::CreateFolderLink(fid));
+                }
+                if let Some((folder_id, slug)) = delete_link {
+                    cx.emit(SettingsRouterEvent::DeleteFolderLink { folder_id, slug });
+                }
+                if let Some(slug) = import_link {
+                    cx.emit(SettingsRouterEvent::ImportFolderLink(slug));
+                }
+                if sel_fid != last_selected_fid {
+                    last_selected_fid = sel_fid;
+                    if let Some(fid) = sel_fid {
+                        cx.emit(SettingsRouterEvent::RefreshFolderLinks(i64::from(fid)));
+                    }
                 }
             },
         )
@@ -584,6 +634,7 @@ impl SettingsRouter {
                     check_upd,
                     apply_upd,
                     open_whats_new,
+                    pick_dl_path,
                     prefs_sync,
                 ) =
                     sa.update(cx, |s, _| {
@@ -607,6 +658,7 @@ impl SettingsRouter {
                             std::mem::take(&mut s.pending_check_updates),
                             std::mem::take(&mut s.pending_apply_update),
                             std::mem::take(&mut s.pending_open_whats_new),
+                            std::mem::take(&mut s.pending_pick_download_path),
                             prefs_sync,
                         )
                     });
@@ -630,6 +682,9 @@ impl SettingsRouter {
                         tray_icon_enabled,
                         auto_update_enabled,
                     });
+                }
+                if pick_dl_path {
+                    cx.emit(SettingsRouterEvent::PickDownloadPath);
                 }
                 if check_upd {
                     cx.emit(SettingsRouterEvent::CheckForUpdates);
@@ -663,7 +718,7 @@ impl SettingsRouter {
         .detach();
     }
 
-    /// Subscribes to local storage limits and cache cleanup requests.
+    /// Subscribes to local storage limits, auto-download settings, and cache cleanup requests.
     pub(super) fn observe_local_storage(
         ent: &Entity<SettingsLocalStorageSections>,
         cx: &mut Context<Self>,
@@ -678,18 +733,37 @@ impl SettingsRouter {
                         std::mem::take(&mut s.pending_clear_cache),
                         if s.pending_prefs_sync {
                             s.pending_prefs_sync = false;
-                            Some((s.max_cache_gb, s.retention_weeks))
+                            Some((
+                                s.max_cache_gb,
+                                s.retention_weeks,
+                                s.auto_download_photos,
+                                s.auto_download_videos,
+                                s.auto_download_files,
+                                s.auto_download_max_mb,
+                            ))
                         } else {
                             None
                         },
                     )
                 });
-                if let Some((max_gb, retention_weeks)) = prefs_sync {
+                if let Some((max_gb, retention_weeks, photos, videos, files, max_file_size_mb)) =
+                    prefs_sync
+                {
                     router.preferences.max_cache_gb = max_gb;
                     router.preferences.retention_weeks = retention_weeks;
+                    router.preferences.auto_download.photos = photos;
+                    router.preferences.auto_download.videos = videos;
+                    router.preferences.auto_download.files = files;
+                    router.preferences.auto_download.max_file_size_mb = max_file_size_mb;
                     cx.emit(SettingsRouterEvent::UpdateLocalStoragePrefs {
                         max_cache_gb: max_gb as u32,
                         retention_weeks,
+                    });
+                    cx.emit(SettingsRouterEvent::UpdateAutoDownloadPrefs {
+                        photos,
+                        videos,
+                        files,
+                        max_file_size_mb,
                     });
                 }
                 if do_clear {
@@ -826,7 +900,7 @@ impl SettingsRouter {
         .detach();
     }
 
-    /// Subscribes to passkey registration/removal and persists to `AppPreferences`.
+    /// Subscribes to passkey registration/removal (live backend CRUD + legacy preference fallback).
     pub(super) fn observe_passkeys(
         ent: &Entity<SettingsPasskeysSections>,
         cx: &mut Context<Self>,
@@ -836,13 +910,25 @@ impl SettingsRouter {
             |router: &mut SettingsRouter,
              sp: Entity<SettingsPasskeysSections>,
              cx: &mut Context<SettingsRouter>| {
-                let names_opt = sp.update(cx, |s, _| {
-                    if !s.pending_sync {
-                        return None;
-                    }
-                    s.pending_sync = false;
-                    Some(s.passkey_names())
+                let (reg_name, del_cid, names_opt) = sp.update(cx, |s, _| {
+                    let names = if s.pending_sync {
+                        s.pending_sync = false;
+                        Some(s.passkey_names())
+                    } else {
+                        None
+                    };
+                    (
+                        s.pending_register_device_name.take(),
+                        s.pending_delete_credential_id.take(),
+                        names,
+                    )
                 });
+                if let Some(device_name) = reg_name {
+                    cx.emit(SettingsRouterEvent::RegisterPasskey(device_name));
+                }
+                if let Some(cid) = del_cid {
+                    cx.emit(SettingsRouterEvent::DeletePasskey(cid));
+                }
                 if let Some(names) = names_opt {
                     router.preferences.passkey_names = names.clone();
                     cx.emit(SettingsRouterEvent::UpdatePasskeysPrefs(names));

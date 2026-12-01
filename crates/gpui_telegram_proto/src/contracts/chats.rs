@@ -145,6 +145,18 @@ pub type FolderDto = ChatFolderDto;
 pub type UpsertFolderRequest = ChatFolderDto;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FolderShareLinkDto {
+    pub slug: String,
+    pub url: String,
+    pub title: String,
+    pub folder_id: i64,
+    #[serde(default)]
+    pub chat_ids: Vec<i64>,
+    #[serde(default)]
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DraftDto {
     pub chat_id: i64,
     pub text: String,

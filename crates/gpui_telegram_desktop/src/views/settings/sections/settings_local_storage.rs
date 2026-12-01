@@ -1,10 +1,11 @@
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use crate::i18n::tr_str;
+use crate::theme::assets::IconName;
 use crate::theme::palette::{TdesktopThemeMode, TdesktopThemePalette};
 use crate::views::settings::settings_theme_ui::{
     settings_card, settings_container, settings_group_card, settings_section_block,
-    settings_static_row,
+    settings_static_row, settings_toggle_row,
 };
 
 pub const K_MEGABYTE: u64 = 1024 * 1024;
@@ -22,6 +23,10 @@ pub struct SettingsLocalStorageSections {
     pub categories: [StorageCategorySize; 6],
     pub max_cache_gb: u64,
     pub retention_weeks: u32,
+    pub auto_download_photos: bool,
+    pub auto_download_videos: bool,
+    pub auto_download_files: bool,
+    pub auto_download_max_mb: i64,
     pub is_clearing: bool,
     pub is_visible: bool,
     pub content_ready: bool,
@@ -64,6 +69,10 @@ impl SettingsLocalStorageSections {
             ],
             max_cache_gb: 16,
             retention_weeks: 4,
+            auto_download_photos: true,
+            auto_download_videos: true,
+            auto_download_files: false,
+            auto_download_max_mb: 10,
             is_clearing: false,
             is_visible: false,
             content_ready: false,
@@ -86,6 +95,10 @@ impl SettingsLocalStorageSections {
             ],
             max_cache_gb: 16,
             retention_weeks: 4,
+            auto_download_photos: true,
+            auto_download_videos: true,
+            auto_download_files: false,
+            auto_download_max_mb: 10,
             is_clearing: false,
             is_visible: true,
             content_ready: true,
@@ -293,6 +306,37 @@ impl Render for SettingsLocalStorageSections {
                     .child(if lang.starts_with("zh") { format!("{wk} 周") } else { format!("{wk} wk") })
             }));
 
+        let max_dl_pills = div()
+            .p(px(2.0))
+            .rounded(px(8.0))
+            .bg(ob.bg_control())
+            .border_1()
+            .border_color(ob.border_hairline())
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .children([1_i64, 5, 10, 25, 50].into_iter().map(|mb| {
+                let active = self.auto_download_max_mb == mb;
+                div()
+                    .cursor_pointer()
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .when(active, |el| el.bg(ob.surface_light()))
+                    .when(!active, |el| el.hover(move |s| s.bg(hover_ctrl)))
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.5))
+                    .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                    .text_color(if active { ob.text_on_light() } else { ob.text_secondary() })
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        this.auto_download_max_mb = mb;
+                        this.pending_prefs_sync = true;
+                        cx.notify();
+                    }))
+                    .child(format!("{mb}MB"))
+            }));
+
         settings_container(pal)
             .child(settings_section_block(tr_str(&lang, "缓存概览", "Cache Overview"), None, pal, summary_card))
             .child(settings_section_block(tr_str(&lang, "分类占用", "Storage Breakdown"), None, pal, settings_group_card(pal, breakdown_rows)))
@@ -305,6 +349,62 @@ impl Render for SettingsLocalStorageSections {
                     vec![
                         settings_static_row(tr_str(&lang, "最大缓存上限", "Maximum cache size"), None, size_limit_pills, pal),
                         settings_static_row(tr_str(&lang, "自动清理周期", "Auto-cleanup retention"), None, retention_pills, pal),
+                    ],
+                ),
+            ))
+            .child(settings_section_block(
+                tr_str(&lang, "自动下载媒体", "Auto-Download Media"),
+                Some(tr_str(
+                    &lang,
+                    "控制接收照片、视频与文件时是否自动缓存到本地。",
+                    "Control automatic local caching for incoming photos, videos, and files.",
+                )),
+                pal,
+                settings_group_card(
+                    pal,
+                    vec![
+                        settings_toggle_row(
+                            IconName::Camera,
+                            tr_str(&lang, "自动下载照片", "Auto-download photos"),
+                            None,
+                            self.auto_download_photos,
+                            pal,
+                            |this| {
+                                this.auto_download_photos = !this.auto_download_photos;
+                                this.pending_prefs_sync = true;
+                            },
+                            cx,
+                        ),
+                        settings_toggle_row(
+                            IconName::VideoCall,
+                            tr_str(&lang, "自动下载视频", "Auto-download videos"),
+                            None,
+                            self.auto_download_videos,
+                            pal,
+                            |this| {
+                                this.auto_download_videos = !this.auto_download_videos;
+                                this.pending_prefs_sync = true;
+                            },
+                            cx,
+                        ),
+                        settings_toggle_row(
+                            IconName::FileDoc,
+                            tr_str(&lang, "自动下载文件", "Auto-download files"),
+                            None,
+                            self.auto_download_files,
+                            pal,
+                            |this| {
+                                this.auto_download_files = !this.auto_download_files;
+                                this.pending_prefs_sync = true;
+                            },
+                            cx,
+                        ),
+                        settings_static_row(
+                            tr_str(&lang, "单文件自动下载上限", "Max auto-download file size"),
+                            None,
+                            max_dl_pills,
+                            pal,
+                        ),
                     ],
                 ),
             ))

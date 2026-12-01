@@ -1551,7 +1551,23 @@ impl AppShell {
             } => {
                 self.apply_call_updated_event(call_id, state, signal, cx);
             }
-            UpdateEvent::StoryUpdated { .. } => {
+            UpdateEvent::StoryUpdated { story } => {
+                if story.expires_at_ms <= 0 {
+                    self.session_sync
+                        .active_stories
+                        .retain(|s| s.story_id != story.story_id);
+                } else if let Some(existing) = self
+                    .session_sync
+                    .active_stories
+                    .iter_mut()
+                    .find(|s| s.story_id == story.story_id)
+                {
+                    *existing = story;
+                } else {
+                    self.session_sync.active_stories.insert(0, story);
+                }
+                self.rebuild_stories_sidebar_tray(cx);
+                self.refresh_stories(cx);
                 cx.notify();
             }
             UpdateEvent::ForumTopicChanged {

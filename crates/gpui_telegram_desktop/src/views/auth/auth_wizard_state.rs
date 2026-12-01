@@ -51,6 +51,7 @@ pub enum LoginWizardStep {
     Phone,
     QrCode,
     Code,
+    TwoFactorPassword,
 }
 
 /// Multi-tab navigation modes for the Login Wizard card.
@@ -125,4 +126,34 @@ pub fn has_network_error(err: Option<&str>) -> bool {
             || e.contains("timed out")
             || e.contains("Connection refused")
     })
+}
+
+/// Extracts a clean QR pairing token (`pair_...`) from either a raw token string
+/// or a full `tg://login?token=pair_...` URI.
+pub fn extract_qr_pair_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(q_idx) = trimmed.find("token=") {
+        let rest = &trimmed[q_idx + "token=".len()..];
+        let token = rest
+            .split(['&', '#', ' '])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !token.is_empty() {
+            return Some(token.to_string());
+        }
+        return None;
+    }
+    if trimmed.contains("://") {
+        return None;
+    }
+    let clean = trimmed.split_whitespace().next().unwrap_or("").trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_string())
+    }
 }

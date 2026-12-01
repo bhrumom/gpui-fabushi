@@ -1,9 +1,10 @@
 use crate::cache::sqlite_cache::sha256_hex;
 use crate::client::TelegramClient;
 use crate::net::{
-    CallInviteRequest, CallRecordDto, CallSignalRequest, ChannelStatisticsDto, GifResultDto,
-    HttpClientError, MediaUploadCompleteResponse, SearchResponse, StarGiftRequest, StickerSetDto,
-    StoryDto, WalletBalanceDto, WalletTransactionDto,
+    CallInviteRequest, CallRecordDto, CallSignalRequest, ChannelStatisticsDto,
+    CreateStoryExtendedBody, GifResultDto, HttpClientError, MediaUploadCompleteResponse,
+    SearchResponse, StarGiftRequest, StickerSetDto, StoryDto, WalletBalanceDto,
+    WalletTransactionDto,
 };
 use gpui_telegram_proto::ws::WsClientFrame;
 use std::path::PathBuf;
@@ -219,9 +220,17 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client.list_stories(&token).await
+            self.list_stories_with_token(&token, expected_epoch).await
         }
+    }
+
+    pub async fn list_stories_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+    ) -> std::result::Result<Vec<StoryDto>, HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client.list_stories(token).await
     }
 
     pub fn create_story<'a>(
@@ -242,6 +251,87 @@ impl TelegramClient {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_story_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        media_id: Option<&str>,
+        media_url: Option<&str>,
+        media_type: &str,
+        caption: Option<&str>,
+        privacy: &str,
+        allow_user_ids: &[u64],
+        ttl_hours: u32,
+    ) -> std::result::Result<StoryDto, HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        let privacy_val = if allow_user_ids.is_empty() {
+            serde_json::Value::String(privacy.to_string())
+        } else {
+            serde_json::json!({
+                "mode": privacy,
+                "allow_user_ids": allow_user_ids,
+            })
+        };
+        let body = CreateStoryExtendedBody {
+            media_id: media_id.map(str::to_string),
+            media_url: media_url.map(str::to_string),
+            media_type: media_type.to_string(),
+            caption: caption.map(str::to_string),
+            privacy: privacy_val,
+            ttl_hours: Some(ttl_hours.clamp(1, 48)),
+        };
+        self.http_client.create_story_extended(token, &body).await
+    }
+
+    pub fn view_story<'a>(
+        &'a self,
+        story_id: &'a str,
+        reaction: Option<&'a str>,
+    ) -> impl std::future::Future<Output = std::result::Result<u32, HttpClientError>> + Send + 'a {
+        let pinned = self.snapshot_pinned_session();
+        async move {
+            let (expected_epoch, token) = pinned?;
+            self.view_story_with_token(&token, expected_epoch, story_id, reaction)
+                .await
+        }
+    }
+
+    pub async fn view_story_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        story_id: &str,
+        reaction: Option<&str>,
+    ) -> std::result::Result<u32, HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client.view_story(token, story_id, reaction).await
+    }
+
+    pub fn react_story<'a>(
+        &'a self,
+        story_id: &'a str,
+        emoji: &'a str,
+    ) -> impl std::future::Future<Output = std::result::Result<u32, HttpClientError>> + Send + 'a {
+        let pinned = self.snapshot_pinned_session();
+        async move {
+            let (expected_epoch, token) = pinned?;
+            self.react_story_with_token(&token, expected_epoch, story_id, emoji)
+                .await
+        }
+    }
+
+    pub async fn react_story_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        story_id: &str,
+        emoji: &str,
+    ) -> std::result::Result<u32, HttpClientError> {
+        self.view_story_with_token(token, expected_epoch, story_id, Some(emoji))
+            .await
+    }
+
     pub fn delete_story<'a>(
         &'a self,
         story_id: &'a str,
@@ -249,9 +339,19 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client.delete_story(&token, story_id).await
+            self.delete_story_with_token(&token, expected_epoch, story_id)
+                .await
         }
+    }
+
+    pub async fn delete_story_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        story_id: &str,
+    ) -> std::result::Result<(), HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client.delete_story(token, story_id).await
     }
 
     pub fn list_calls(
@@ -624,5 +724,33 @@ impl TelegramClient {
     ) -> std::result::Result<WalletBalanceDto, HttpClientError> {
         self.ensure_pinned_session(expected_epoch, token)?;
         self.http_client.wallet_gift_stars(token, req).await
+    }
+
+    pub fn wallet_withdraw<'a>(
+        &'a self,
+        amount_stars: Option<i64>,
+        address: Option<&'a str>,
+    ) -> impl std::future::Future<Output = std::result::Result<WalletBalanceDto, HttpClientError>>
+           + Send
+           + 'a {
+        let pinned = self.snapshot_pinned_session();
+        async move {
+            let (expected_epoch, token) = pinned?;
+            self.wallet_withdraw_with_token(&token, expected_epoch, amount_stars, address)
+                .await
+        }
+    }
+
+    pub async fn wallet_withdraw_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        amount_stars: Option<i64>,
+        address: Option<&str>,
+    ) -> std::result::Result<WalletBalanceDto, HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client
+            .wallet_withdraw(token, amount_stars, address)
+            .await
     }
 }

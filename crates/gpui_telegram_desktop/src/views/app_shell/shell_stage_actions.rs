@@ -4803,7 +4803,14 @@ impl AppShell {
             })
             .detach();
         } else {
-            let target_dir = resolve_default_downloads_dir(&self.app_root_dir);
+            let target_dir = self
+                .preferences
+                .download_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| resolve_default_downloads_dir(&self.app_root_dir));
             self.start_chunked_download_to_dir(file_id_or_url, safe_name, target_dir, origin_msg, cx);
         }
     }

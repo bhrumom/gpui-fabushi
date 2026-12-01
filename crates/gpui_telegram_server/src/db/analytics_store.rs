@@ -88,6 +88,82 @@ impl ServerDatabase {
         })
     }
 
+    pub fn withdraw_wallet_stars(
+        &self,
+        user_id: UserId,
+        amount_stars: Option<i64>,
+        address: Option<&str>,
+    ) -> Result<(WalletBalanceDto, WalletTransactionDto)> {
+        const MIN_WITHDRAW_STARS: i64 = 1000;
+        const TON_NANO_PER_STAR: i64 = 10_000_000;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let tx_id = uuid::Uuid::new_v4().to_string();
+        let desc = match address.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(addr) => format!("Stars Withdrawal to {}", addr),
+            None => "Stars Withdrawal to TON".to_string(),
+        };
+        self.pool.with_transaction(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO wallet_balances (user_id, stars_balance, ton_nano, updated_at_ms) VALUES (?1, 0, 0, ?2)",
+                params![user_id.0 as i64, now_ms],
+            )
+            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            let current: i64 = tx
+                .query_row(
+                    "SELECT stars_balance FROM wallet_balances WHERE user_id = ?1",
+                    params![user_id.0 as i64],
+                    |r| r.get(0),
+                )
+                .map_err(|e| TelegramError::Database(e.to_string()))?;
+            let withdraw_amt = amount_stars.unwrap_or(current);
+            if withdraw_amt < MIN_WITHDRAW_STARS {
+                return Err(TelegramError::Validation(format!(
+                    "Minimum withdrawal is {} Stars",
+                    MIN_WITHDRAW_STARS
+                )));
+            }
+            if current < withdraw_amt {
+                return Err(TelegramError::Validation(
+                    "Insufficient Stars balance for withdrawal".into(),
+                ));
+            }
+            let ton_credit = withdraw_amt.saturating_mul(TON_NANO_PER_STAR);
+            tx.execute(
+                "UPDATE wallet_balances SET stars_balance = stars_balance - ?1, ton_nano = ton_nano + ?2, updated_at_ms = ?3 WHERE user_id = ?4",
+                params![withdraw_amt, ton_credit, now_ms, user_id.0 as i64],
+            )
+            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            tx.execute(
+                "INSERT INTO wallet_transactions (tx_id, user_id, peer_user_id, kind, amount_stars, description, created_at_ms) VALUES (?1, ?2, NULL, 'withdraw', ?3, ?4, ?5)",
+                params![tx_id, user_id.0 as i64, -withdraw_amt, desc, now_ms],
+            )
+            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            let bal = tx
+                .query_row(
+                    "SELECT user_id, stars_balance, ton_nano, updated_at_ms FROM wallet_balances WHERE user_id = ?1",
+                    params![user_id.0 as i64],
+                    |r| {
+                        Ok(WalletBalanceDto {
+                            user_id: r.get::<_, i64>(0)? as u64,
+                            stars_balance: r.get(1)?,
+                            ton_nano: r.get(2)?,
+                            updated_at_ms: r.get(3)?,
+                        })
+                    },
+                )
+                .map_err(|e| TelegramError::Database(e.to_string()))?;
+            let entry = WalletTransactionDto {
+                tx_id,
+                peer_user_id: None,
+                kind: "withdraw".into(),
+                amount_stars: -withdraw_amt,
+                description: desc,
+                created_at_ms: now_ms,
+            };
+            Ok((bal, entry))
+        })
+    }
+
     pub fn list_wallet_transactions(&self, user_id: UserId) -> Result<Vec<WalletTransactionDto>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn.prepare("SELECT tx_id, peer_user_id, kind, amount_stars, description, created_at_ms FROM wallet_transactions WHERE user_id = ?1 ORDER BY created_at_ms DESC LIMIT 100").map_db()?;

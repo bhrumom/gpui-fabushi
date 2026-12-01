@@ -76,6 +76,7 @@ pub enum SettingsRouterEvent {
     PushUserSettings,
     RevokeSession(String),
     RevokeOtherSessions,
+    ApproveQrPairing(String),
     UnblockPeer {
         user_id: u64,
         remaining: usize,
@@ -112,7 +113,16 @@ pub enum SettingsRouterEvent {
         id: u32,
         title: String,
     },
+    UpdateFolder(gpui_telegram_proto::contracts::ChatFolderDto),
+    ReorderFolders(Vec<gpui_telegram_proto::contracts::ChatFolderDto>),
     DeleteFolder(u32),
+    RefreshFolderLinks(i64),
+    CreateFolderLink(i64),
+    DeleteFolderLink {
+        folder_id: i64,
+        slug: String,
+    },
+    ImportFolderLink(String),
     UpdateAdvancedPrefs {
         ask_download_path: bool,
         opengl_enabled: bool,
@@ -120,10 +130,17 @@ pub enum SettingsRouterEvent {
         tray_icon_enabled: bool,
         auto_update_enabled: bool,
     },
+    PickDownloadPath,
     OpenExportDataModal,
     UpdateLocalStoragePrefs {
         max_cache_gb: u32,
         retention_weeks: u32,
+    },
+    UpdateAutoDownloadPrefs {
+        photos: bool,
+        videos: bool,
+        files: bool,
+        max_file_size_mb: i64,
     },
     ClearLocalCache,
     UpdateCallPrefs {
@@ -144,6 +161,8 @@ pub enum SettingsRouterEvent {
     TopupStars(u32),
     WithdrawStars,
     ActivatePremium(u32),
+    RegisterPasskey(String),
+    DeletePasskey(String),
     UpdatePasskeysPrefs(Vec<String>),
     UpdateWebsitesPrefs(Vec<String>),
     UpdateShortcutsPrefs {
@@ -175,7 +194,9 @@ pub enum PrivacyEditField {
 pub enum SettingsActiveInputKey {
     Information(ProfileEditField),
     Privacy(PrivacyEditField),
+    ActiveSessionsQrToken,
     FoldersTitle,
+    FoldersImportLink,
     ComputersCloudForm {
         field: CloudFormField,
         form_gen: u64,
@@ -767,6 +788,11 @@ impl SettingsRouter {
 
     fn hydrate_advanced(prefs: &AppPreferences, sa: &mut SettingsAdvancedSections) {
         sa.ask_download_path = prefs.ask_download_path;
+        if let Some(ref p) = prefs.download_path {
+            if !p.trim().is_empty() {
+                sa.download_path = p.clone();
+            }
+        }
         sa.opengl_enabled = prefs.opengl_enabled;
         sa.native_window_frame = prefs.native_window_frame;
         sa.tray_icon_enabled = prefs.tray_icon_enabled;
@@ -776,6 +802,10 @@ impl SettingsRouter {
     fn hydrate_local_storage(prefs: &AppPreferences, ls: &mut SettingsLocalStorageSections) {
         ls.max_cache_gb = prefs.max_cache_gb;
         ls.retention_weeks = prefs.retention_weeks;
+        ls.auto_download_photos = prefs.auto_download.photos;
+        ls.auto_download_videos = prefs.auto_download.videos;
+        ls.auto_download_files = prefs.auto_download.files;
+        ls.auto_download_max_mb = prefs.auto_download.max_file_size_mb;
     }
 
     fn hydrate_power_saving(prefs: &AppPreferences, ps: &mut SettingsPowerSaving) {
@@ -1470,11 +1500,21 @@ impl SettingsRouter {
                     None
                 }
             }),
-            SettingsSectionType::Folders => self
-                .settings_folders
+            SettingsSectionType::ActiveSessions => self
+                .settings_active_sessions
                 .as_ref()
-                .filter(|sf| sf.read(cx).is_editing_title)
-                .map(|_| SettingsActiveInputKey::FoldersTitle),
+                .filter(|sas| sas.read(cx).qr_pair_input_focused)
+                .map(|_| SettingsActiveInputKey::ActiveSessionsQrToken),
+            SettingsSectionType::Folders => self.settings_folders.as_ref().and_then(|sf| {
+                let r = sf.read(cx);
+                if r.is_editing_title {
+                    Some(SettingsActiveInputKey::FoldersTitle)
+                } else if r.is_editing_import_link {
+                    Some(SettingsActiveInputKey::FoldersImportLink)
+                } else {
+                    None
+                }
+            }),
             SettingsSectionType::Computers => self.settings_computers.as_ref().and_then(|sc| {
                 let r = sc.read(cx);
                 if r.page == SettingsComputersPage::CloudForm
@@ -1554,10 +1594,22 @@ impl SettingsRouter {
                     }
                 })
                 .unwrap_or_default(),
+            SettingsSectionType::ActiveSessions => self
+                .settings_active_sessions
+                .as_ref()
+                .map(|sas| sas.read(cx).qr_pair_input.clone())
+                .unwrap_or_default(),
             SettingsSectionType::Folders => self
                 .settings_folders
                 .as_ref()
-                .map(|sf| sf.read(cx).new_folder_title.clone())
+                .map(|sf| {
+                    let r = sf.read(cx);
+                    if r.is_editing_import_link {
+                        r.import_link_input.clone()
+                    } else {
+                        r.new_folder_title.clone()
+                    }
+                })
                 .unwrap_or_default(),
             SettingsSectionType::Computers => self
                 .settings_computers
@@ -1603,6 +1655,15 @@ impl SettingsRouter {
                 si.update(cx, |si, si_cx| {
                     si.ime_preedit = normalized;
                     si_cx.notify();
+                });
+                cx.notify();
+                true
+            }
+            SettingsSectionType::ActiveSessions => {
+                let sas = self.ensure_active_sessions(cx);
+                sas.update(cx, |sas, sas_cx| {
+                    sas.qr_pair_preedit = normalized;
+                    sas_cx.notify();
                 });
                 cx.notify();
                 true
@@ -1665,6 +1726,15 @@ impl SettingsRouter {
                 si.update(cx, |si, si_cx| {
                     si.ime_preedit = None;
                     si_cx.notify();
+                });
+                changed = true;
+            }
+        }
+        if let Some(sas) = self.settings_active_sessions.clone() {
+            if sas.read(cx).qr_pair_preedit.is_some() {
+                sas.update(cx, |sas, sas_cx| {
+                    sas.qr_pair_preedit = None;
+                    sas_cx.notify();
                 });
                 changed = true;
             }
@@ -1755,10 +1825,21 @@ impl SettingsRouter {
                     sp_cx.notify();
                 });
             }
+            SettingsSectionType::ActiveSessions => {
+                let sas = self.ensure_active_sessions(cx);
+                sas.update(cx, |sas, sas_cx| {
+                    sas.qr_pair_input.clear();
+                    sas_cx.notify();
+                });
+            }
             SettingsSectionType::Folders => {
                 let sf = self.ensure_folders(cx);
                 sf.update(cx, |sf, sf_cx| {
-                    sf.new_folder_title.clear();
+                    if sf.is_editing_import_link {
+                        sf.import_link_input.clear();
+                    } else {
+                        sf.new_folder_title.clear();
+                    }
                     sf_cx.notify();
                 });
             }
@@ -1818,10 +1899,21 @@ impl SettingsRouter {
                     sp_cx.notify();
                 });
             }
+            SettingsSectionType::ActiveSessions => {
+                let sas = self.ensure_active_sessions(cx);
+                sas.update(cx, |sas, sas_cx| {
+                    sas.qr_pair_input.push_str(text);
+                    sas_cx.notify();
+                });
+            }
             SettingsSectionType::Folders => {
                 let sf = self.ensure_folders(cx);
                 sf.update(cx, |sf, sf_cx| {
-                    sf.new_folder_title.push_str(text);
+                    if sf.is_editing_import_link {
+                        sf.import_link_input.push_str(text);
+                    } else {
+                        sf.new_folder_title.push_str(text);
+                    }
                     sf_cx.notify();
                 });
             }
@@ -1973,14 +2065,64 @@ impl SettingsRouter {
                 });
                 true
             }
+            SettingsSectionType::ActiveSessions => {
+                if !matches!(key, "backspace" | "enter" | "escape") {
+                    return Some(false);
+                }
+                let sas = self.ensure_active_sessions(cx);
+                sas.update(cx, |sas, sas_cx| {
+                    match key {
+                        "backspace" => {
+                            sas.qr_pair_input.pop();
+                            sas_cx.notify();
+                        }
+                        "escape" => {
+                            sas.qr_pair_input_focused = false;
+                            sas_cx.notify();
+                        }
+                        "enter" => {
+                            sas.submit_qr_pair_approval();
+                            sas_cx.notify();
+                        }
+                        _ => {}
+                    }
+                });
+                true
+            }
             SettingsSectionType::Folders => {
-                if !matches!(key, "backspace" | "enter") {
+                if !matches!(key, "backspace" | "enter" | "escape") {
                     return Some(false);
                 }
                 let sf = self.ensure_folders(cx);
                 sf.update(cx, |sf, sf_cx| {
+                    if sf.is_editing_import_link {
+                        match key {
+                            "backspace" => {
+                                sf.import_link_input.pop();
+                                sf_cx.notify();
+                            }
+                            "escape" => {
+                                sf.is_editing_import_link = false;
+                                sf_cx.notify();
+                            }
+                            "enter" => {
+                                let raw = sf.import_link_input.trim().to_string();
+                                if !raw.is_empty() {
+                                    sf.pending_import_folder_link = Some(raw);
+                                    sf.import_link_input.clear();
+                                    sf.is_editing_import_link = false;
+                                }
+                                sf_cx.notify();
+                            }
+                            _ => {}
+                        }
+                        return;
+                    }
                     if key == "backspace" {
                         sf.new_folder_title.pop();
+                        sf_cx.notify();
+                    } else if key == "escape" {
+                        sf.is_editing_title = false;
                         sf_cx.notify();
                     } else if !sf.new_folder_title.trim().is_empty() {
                         let next_id = sf.folders.iter().map(|f| f.id).max().unwrap_or(0) + 1;

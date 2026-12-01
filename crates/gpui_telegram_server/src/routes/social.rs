@@ -235,7 +235,32 @@ pub async fn stories_create(auth: AuthBearer, State(state): State<Arc<AppState>>
     let ttl_secs = payload.get("ttl_hours").and_then(|v| v.as_i64()).unwrap_or(24).clamp(1, 48) * 3600;
     match state.db.create_story(auth.user_id, media_id, media_url, media_type, caption, &privacy_storage, ttl_secs) {
         Ok(story) => {
-            state.gateway_hub.broadcast_to_user(auth.user_id, WsServerFrame::Update(UpdateEvent::StoryUpdated { story: story.clone() }));
+            let mut recipients = std::collections::HashSet::new();
+            recipients.insert(auth.user_id.0);
+            if let Ok(contacts) = state.db.list_contacts(auth.user_id) {
+                for c in contacts {
+                    if state
+                        .db
+                        .can_viewer_see_story(&story.story_id, UserId(c.user_id))
+                        .unwrap_or(false)
+                    {
+                        recipients.insert(c.user_id);
+                    }
+                }
+            }
+            for uid in allow_ids {
+                if state
+                    .db
+                    .can_viewer_see_story(&story.story_id, UserId(uid))
+                    .unwrap_or(false)
+                {
+                    recipients.insert(uid);
+                }
+            }
+            let frame = WsServerFrame::Update(UpdateEvent::StoryUpdated { story: story.clone() });
+            for uid in recipients {
+                state.gateway_hub.broadcast_to_user(UserId(uid), frame.clone());
+            }
             (StatusCode::CREATED, Json(story)).into_response()
         }
         Err(e) => map_telegram_err(e),
@@ -252,7 +277,30 @@ pub async fn stories_view(auth: AuthBearer, State(state): State<Arc<AppState>>, 
 
 pub async fn stories_delete(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(story_id): Path<String>) -> Response {
     match state.db.delete_story(&story_id, auth.user_id) {
-        Ok(true) => (StatusCode::OK, Json(json!({ "deleted": true, "story_id": story_id }))).into_response(),
+        Ok(true) => {
+            let deleted_sentinel = gpui_telegram_proto::contracts::StoryDto {
+                story_id: story_id.clone(),
+                user_id: auth.user_id.0,
+                username: None,
+                first_name: String::new(),
+                media_id: None,
+                media_type: "photo".to_string(),
+                caption: None,
+                privacy: "nobody".to_string(),
+                views_count: 0,
+                is_viewed: true,
+                created_at_ms: 0,
+                expires_at_ms: 0,
+            };
+            let frame = WsServerFrame::Update(UpdateEvent::StoryUpdated { story: deleted_sentinel });
+            state.gateway_hub.broadcast_to_user(auth.user_id, frame.clone());
+            if let Ok(contacts) = state.db.list_contacts(auth.user_id) {
+                for c in contacts {
+                    state.gateway_hub.broadcast_to_user(UserId(c.user_id), frame.clone());
+                }
+            }
+            (StatusCode::OK, Json(json!({ "deleted": true, "story_id": story_id }))).into_response()
+        }
         Ok(false) => err_resp(StatusCode::NOT_FOUND, "not_found", "Story not found or not owned by user"),
         Err(e) => map_telegram_err(e),
     }

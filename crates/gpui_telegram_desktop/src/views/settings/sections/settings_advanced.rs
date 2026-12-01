@@ -44,6 +44,7 @@ pub struct SettingsAdvancedSections {
     pub pending_check_updates: bool,
     pub pending_apply_update: bool,
     pub pending_open_whats_new: bool,
+    pub pending_pick_download_path: bool,
 }
 
 impl SettingsAdvancedSections {
@@ -76,6 +77,7 @@ impl SettingsAdvancedSections {
             pending_check_updates: false,
             pending_apply_update: false,
             pending_open_whats_new: false,
+            pending_pick_download_path: false,
         }
     }
 
@@ -260,7 +262,17 @@ impl Render for SettingsAdvancedSections {
                             |this| this.pending_open_power_saving = true,
                             cx,
                         ),
-                        settings_info_row(tr_str(&lang, "下载目录", "Download Path"), &self.download_path, pal),
+                        settings_action_row(
+                            IconName::FolderChat,
+                            tr_str(&lang, "下载目录", "Download Path"),
+                            &self.download_path,
+                            pal,
+                            false,
+                            |this| {
+                                this.pending_pick_download_path = true;
+                            },
+                            cx,
+                        ),
                         settings_toggle_row(
                             IconName::Paperclip,
                             tr_str(&lang, "每次下载询问保存路径", "Ask download path for each file"),

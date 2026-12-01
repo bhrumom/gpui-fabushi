@@ -1,7 +1,7 @@
 use crate::client::TelegramClient;
 use crate::net::{
     AddContactHttpRequest, AddContactHttpResponse, AuthCustodyUpdateResponse, AuthResponse,
-    BlockedUserDto, ChangePasswordRequest, ContactDto, EmailRegisterRequest,
+    AuthStepOutcome, BlockedUserDto, ChangePasswordRequest, ContactDto, EmailRegisterRequest,
     EmailSendCodeResponse, HttpClientError, KdfParamsResponse, LoginRequest, PhoneSendCodeRequest,
     PhoneSendCodeResponse, PhoneVerifyRequest, ProtoAuthResponse, ProtoUpdateProfileRequest,
     QrPairInitResponse, QrPairPollResponse, RegisterRequest, SessionDto,
@@ -27,6 +27,28 @@ impl TelegramClient {
         let auth = self.http_client.login(req).await?;
         self.set_auth_session(auth.clone());
         Ok(auth)
+    }
+
+    pub async fn login_with_2fa(
+        &self,
+        req: &LoginRequest,
+    ) -> std::result::Result<AuthStepOutcome, HttpClientError> {
+        let outcome = self.http_client.login_with_2fa(req).await?;
+        if let AuthStepOutcome::Authenticated(ref auth) = outcome {
+            self.set_auth_session(auth.clone());
+        }
+        Ok(outcome)
+    }
+
+    pub async fn login_split_key_with_2fa(
+        &self,
+        req: &SplitKeyLoginRequest,
+    ) -> std::result::Result<AuthStepOutcome, HttpClientError> {
+        let outcome = self.http_client.login_split_key_with_2fa(req).await?;
+        if let AuthStepOutcome::Authenticated(ref auth) = outcome {
+            self.set_auth_session(auth.clone());
+        }
+        Ok(outcome)
     }
 
     pub async fn register(
@@ -67,6 +89,17 @@ impl TelegramClient {
         let auth = auth_from_proto(self.http_client.phone_verify(req).await?);
         self.set_auth_session(auth.clone());
         Ok(auth)
+    }
+
+    pub async fn phone_verify_with_2fa(
+        &self,
+        req: &PhoneVerifyRequest,
+    ) -> std::result::Result<AuthStepOutcome, HttpClientError> {
+        let outcome = self.http_client.phone_verify_with_2fa(req).await?;
+        if let AuthStepOutcome::Authenticated(ref auth) = outcome {
+            self.set_auth_session(auth.clone());
+        }
+        Ok(outcome)
     }
 
     pub async fn email_send_code(
@@ -193,9 +226,19 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client.qr_pair_accept(&token, pair_token).await
+            self.qr_pair_accept_with_token(&token, expected_epoch, pair_token)
+                .await
         }
+    }
+
+    pub async fn qr_pair_accept_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        pair_token: &str,
+    ) -> std::result::Result<(), HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client.qr_pair_accept(token, pair_token).await
     }
 
     pub async fn qr_pair_verify(
@@ -313,9 +356,17 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client.list_passkeys(&token).await
+            self.list_passkeys_with_token(&token, expected_epoch).await
         }
+    }
+
+    pub async fn list_passkeys_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+    ) -> std::result::Result<Vec<serde_json::Value>, HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client.list_passkeys(token).await
     }
 
     pub fn register_passkey<'a>(
@@ -327,9 +378,19 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client.register_passkey(&token, body).await
+            self.register_passkey_with_token(&token, expected_epoch, body)
+                .await
         }
+    }
+
+    pub async fn register_passkey_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        body: &serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client.register_passkey(token, body).await
     }
 
     pub fn delete_passkey<'a>(
@@ -339,9 +400,19 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client.delete_passkey(&token, passkey_id).await
+            self.delete_passkey_with_token(&token, expected_epoch, passkey_id)
+                .await
         }
+    }
+
+    pub async fn delete_passkey_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        passkey_id: &str,
+    ) -> std::result::Result<(), HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client.delete_passkey(token, passkey_id).await
     }
 
     pub fn get_me(

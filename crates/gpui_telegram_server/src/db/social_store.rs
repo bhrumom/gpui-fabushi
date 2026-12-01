@@ -101,6 +101,21 @@ impl ServerDatabase {
             if in_creations {
                 return Ok(true);
             }
+            // Stories rule: allow viewers authorized by active story privacy policy.
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let mut story_stmt = conn
+                .prepare("SELECT user_id, privacy FROM stories WHERE media_id = ?1 AND expires_at_ms > ?2")
+                .map_db()?;
+            let story_rows: Vec<(i64, String)> = story_stmt
+                .query_map(params![media_id, now_ms], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_db()?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_db()?;
+            for (author_raw, privacy_raw) in story_rows {
+                if Self::can_viewer_see_story_conn(conn, UserId(author_raw as u64), user_id, &privacy_raw)? {
+                    return Ok(true);
+                }
+            }
             // Public stickers & GIFs catalog media are readable by authenticated users.
             conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM stickers WHERE file_id = ?1) OR EXISTS(SELECT 1 FROM gifs_catalog WHERE file_id = ?1)",

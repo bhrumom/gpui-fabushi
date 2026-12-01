@@ -465,8 +465,11 @@ pub fn render_edit_privacy<V: 'static>(
         (PrivacyRuleOption::Nobody, tr_str(lang, "不允许任何人", "Nobody")),
         (PrivacyRuleOption::Premium, tr_str(lang, "仅限 Premium", "Premium Only")),
     ];
+    let contacts = dlg.contacts_meta.clone();
+    let allow_ids = dlg.privacy_allow_user_ids.clone();
+    let deny_ids = dlg.privacy_deny_user_ids.clone();
 
-    modal_card(400.0, pal)
+    modal_card(440.0, pal)
         .child(modal_header(
             IconName::Lock,
             &format!("{} — {}", tr_str(lang, "隐私规则", "Privacy Rule"), category),
@@ -503,6 +506,108 @@ pub fn render_edit_privacy<V: 'static>(
                     if active { pal.accent } else { pal.text_secondary },
                 ))
         }))
+        .when(!contacts.is_empty(), |el| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(pal.input_bg))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal.text_secondary))
+                            .child(format!(
+                                "{} (+{} / -{})",
+                                tr_str(lang, "例外名单（始终允许 / 永不允许）", "Exceptions (Always Allow / Never Allow)"),
+                                allow_ids.len(),
+                                deny_ids.len()
+                            )),
+                    )
+                    .children(contacts.into_iter().take(6).map(|c| {
+                        let uid = c.user_id;
+                        let is_allow = allow_ids.contains(&uid);
+                        let is_deny = deny_ids.contains(&uid);
+                        let name = if c.last_name.is_empty() {
+                            c.first_name
+                        } else {
+                            format!("{} {}", c.first_name, c.last_name)
+                        };
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .py(px(2.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(pal.text_primary))
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .cursor_pointer()
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(6.0))
+                                            .bg(if is_allow { rgb(pal.accent) } else { rgb(pal.hover_bg) })
+                                            .text_size(px(11.0))
+                                            .text_color(if is_allow {
+                                                rgb(pal.active_button_fg)
+                                            } else {
+                                                rgb(pal.text_secondary)
+                                            })
+                                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _e, _w, cx| {
+                                                let d = access(this);
+                                                d.privacy_deny_user_ids.retain(|&x| x != uid);
+                                                if let Some(pos) = d.privacy_allow_user_ids.iter().position(|&x| x == uid) {
+                                                    d.privacy_allow_user_ids.remove(pos);
+                                                } else {
+                                                    d.privacy_allow_user_ids.push(uid);
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(tr_str(lang, "允许", "Allow")),
+                                    )
+                                    .child(
+                                        div()
+                                            .cursor_pointer()
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(6.0))
+                                            .bg(if is_deny { rgb(pal.danger) } else { rgb(pal.hover_bg) })
+                                            .text_size(px(11.0))
+                                            .text_color(if is_deny {
+                                                rgb(0xFFFFFF)
+                                            } else {
+                                                rgb(pal.text_secondary)
+                                            })
+                                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _e, _w, cx| {
+                                                let d = access(this);
+                                                d.privacy_allow_user_ids.retain(|&x| x != uid);
+                                                if let Some(pos) = d.privacy_deny_user_ids.iter().position(|&x| x == uid) {
+                                                    d.privacy_deny_user_ids.remove(pos);
+                                                } else {
+                                                    d.privacy_deny_user_ids.push(uid);
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(tr_str(lang, "禁止", "Never")),
+                                    ),
+                            )
+                    })),
+            )
+        })
         .child(
             div()
                 .flex()
@@ -523,9 +628,11 @@ pub fn render_edit_privacy<V: 'static>(
                             MouseButton::Left,
                             cx.listener(move |this, _e, _w, cx| {
                                 let d = access(this);
-                                d.pending_outcome = Some(ModalActionOutcome::SavePrivacyRule {
+                                d.pending_outcome = Some(ModalActionOutcome::SavePrivacyRuleExtended {
                                     category: category.clone(),
                                     rule: d.selected_privacy_rule,
+                                    allow_user_ids: d.privacy_allow_user_ids.clone(),
+                                    deny_user_ids: d.privacy_deny_user_ids.clone(),
                                 });
                                 on_close(this);
                                 cx.notify();

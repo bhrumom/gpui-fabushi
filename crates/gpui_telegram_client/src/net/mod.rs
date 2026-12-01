@@ -23,6 +23,7 @@ pub mod ws_channel;
 pub mod ws_transport;
 
 pub use api_chats::SendAsPeerDto;
+pub use api_features::CreateStoryExtendedBody;
 pub use api_creations::{BotInlineQueryResponse, BotInlineQueryResultDto};
 pub use gpui_telegram_proto::creations::{
     AppStoreCatalogResponse, AppStoreMiniAppEntry, BotRecommendationItem, CatalogQueryResponse,
@@ -108,11 +109,12 @@ pub use gpui_telegram_proto::contracts::{
     CallSignalRequest, ChannelStatisticsDto, ChatDetailDto, ChatFolderDto, ChunkedUploadInitRequest,
     ChunkedUploadStatusResponse, ContactDto,
     CreateChatRequest, CreatePollHttpRequest, DailyStatPoint, DraftDto, EditMessageHttpRequest,
-    ForumTopicDto, GifResultDto, InlineKeyboardButton, InviteLinkDto, MediaUploadCompleteResponse,
-    MediaUploadInitResponse, MemberDto, PhoneSendCodeRequest, PhoneSendCodeResponse,
-    PhoneVerifyRequest, PinnedMessageDto, PollHttpResponse, QrPairAcceptRequest,
-    QrPairInitResponse, QrPairPollResponse, ReactionHttpRequest, ReactionHttpResponse,
-    ReadChatHttpRequest, ReadChatHttpResponse, SearchHitDto, SearchResponse,
+    FolderShareLinkDto, ForumTopicDto, GifResultDto, InlineKeyboardButton, InviteLinkDto,
+    MediaUploadCompleteResponse, MediaUploadInitResponse, MemberDto, PhoneSendCodeRequest,
+    PhoneSendCodeResponse, PhoneVerifyRequest, PinnedMessageDto, PollHttpResponse,
+    PrivacyExceptionsDto, QrPairAcceptRequest, QrPairInitResponse, QrPairPollResponse,
+    ReactionHttpRequest, ReactionHttpResponse, ReadChatHttpRequest, ReadChatHttpResponse,
+    SearchHitDto, SearchResponse,
     SendMessageHttpRequest as RichSendMessageRequest,
     SendMessageHttpResponse as RichSendMessageResponse, SessionDto, StarGiftRequest,
     StatusResponse, StickerItemDto, StickerSetDto, StoryDto, TwoFactorSetRequest,
@@ -122,12 +124,13 @@ pub use gpui_telegram_proto::contracts::{
 };
 pub use http_client::{
     AddContactHttpRequest, AddContactHttpResponse, AgentRunRequest, AgentRunResponse,
-    AlipayPollResponse, AlipayStartResponse, AlipayUserDto, AuthResponse, ChatDetails,
-    ChatMemberItem, ChatSummary, CreateChatPayload, CreateChatResponse, EmailRegisterRequest,
-    EmailSendCodeRequest, EmailSendCodeResponse, ForumTopicItem, HistoricalMessage,
-    HistoricalMessageItem, HttpClient, HttpClientError, LoginRequest, RegisterRequest,
-    SearchResultItemDto, SendMessageHttpRequest, SendMessageHttpResponse, SendMessageResponse,
-    ServerStatusResponse, SyncDifferenceResponse, UpdateProfileRequest, UserDto, UserMeResponse,
+    AlipayPollResponse, AlipayStartResponse, AlipayUserDto, AuthResponse, AuthStepOutcome,
+    ChatDetails, ChatMemberItem, ChatSummary, CreateChatPayload, CreateChatResponse,
+    EmailRegisterRequest, EmailSendCodeRequest, EmailSendCodeResponse, ForumTopicItem,
+    HistoricalMessage, HistoricalMessageItem, HttpClient, HttpClientError, LoginRequest,
+    RegisterRequest, SearchResultItemDto, SendMessageHttpRequest, SendMessageHttpResponse,
+    SendMessageResponse, ServerStatusResponse, SyncDifferenceResponse, TwoFactorChallengeInfo,
+    UpdateProfileRequest, UserDto, UserMeResponse,
 };
 pub use hermes_client::{
     HermesAgentUsageDto, HermesApprovalDecisionRequest, HermesApprovalDto,

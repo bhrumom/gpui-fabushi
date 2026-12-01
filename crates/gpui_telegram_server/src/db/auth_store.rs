@@ -276,6 +276,18 @@ impl ServerDatabase {
         })
     }
 
+    pub fn delete_passkey_credential(&self, user_id: UserId, credential_id: &str) -> Result<bool> {
+        self.pool.with_conn(|conn| {
+            let deleted = conn
+                .execute(
+                    "DELETE FROM passkey_credentials WHERE credential_id = ?1 AND user_id = ?2",
+                    params![credential_id, user_id.0 as i64],
+                )
+                .map_db()?;
+            Ok(deleted > 0)
+        })
+    }
+
     pub fn create_qr_session(&self, pair_token: &str, expires_at_ms: i64) -> Result<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {

@@ -20,7 +20,6 @@ use cef::{
     wrap_resource_request_handler,
 };
 
-use crate::cdp_ledger::CdpPending;
 use crate::wire::{CursorKind, EngineMsg, MOD_ALT, MOD_CMD, MOD_CTRL, MOD_SHIFT, TabSnapshot};
 
 #[cfg(target_os = "macos")]

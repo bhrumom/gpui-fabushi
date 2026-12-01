@@ -1189,6 +1189,9 @@ impl TirPolicy {
                 PathBuf::from("/etc/shadow"),
                 PathBuf::from("/etc/sudoers"),
                 PathBuf::from("/etc/master.passwd"),
+                PathBuf::from("/private/etc/shadow"),
+                PathBuf::from("/private/etc/sudoers"),
+                PathBuf::from("/private/etc/master.passwd"),
                 PathBuf::from("/System"),
             ],
             max_argument_bytes: 2 * 1024 * 1024,
@@ -1283,10 +1286,15 @@ pub fn validate_path_within_workspace(
         .unwrap_or_else(|| PathBuf::from("."));
     let resolved = resolve_safe_target_path(raw_path, &base_root);
 
-    // Always block hard OS credential paths
+    // Always block hard OS credential paths (resolve symlinked ancestors like macOS `/etc` -> `/private/etc`)
     for blocked in &policy.blocked_system_paths {
-        let blocked_norm = std::fs::canonicalize(blocked).unwrap_or_else(|_| normalize_lexical_path(blocked));
-        if resolved == blocked_norm || resolved.starts_with(&blocked_norm) {
+        let blocked_resolved = resolve_safe_target_path(blocked, &base_root);
+        let blocked_lex = normalize_lexical_path(blocked);
+        if resolved == blocked_resolved
+            || resolved.starts_with(&blocked_resolved)
+            || resolved == blocked_lex
+            || resolved.starts_with(&blocked_lex)
+        {
             return Err(format!(
                 "TIR blocked access to restricted system path '{}'",
                 resolved.display()

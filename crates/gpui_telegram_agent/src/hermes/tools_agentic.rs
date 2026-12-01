@@ -182,7 +182,7 @@ pub async fn execute_agentic_tool(
         "manage_connections" => tool_manage_connections(args, ctx).await,
         "think" | "reason" => tool_reasoning(name, args),
         "mcp_list_tools" => tool_mcp_list_tools(ctx),
-        "mcp_call" => tool_mcp_call(args, ctx),
+        "mcp_call" => tool_mcp_call(args, ctx).await,
         "session_search" => tool_session_search(args, ctx).await,
         "memory" => tool_memory(args, ctx).await,
         "skill_manage" => tool_skill_manage(args, ctx).await,
@@ -2007,6 +2007,15 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
         .and_then(|v| v.as_str())
         .unwrap_or("list")
         .to_ascii_lowercase();
+
+    // Live Marketplace/MCP connected integrations bridged via shared McpRegistry (strictly non-secret).
+    let bridged_integrations = ctx
+        .mcp_registry
+        .read()
+        .ok()
+        .map(|reg| reg.list_integrations())
+        .unwrap_or_default();
+
     let local_res = {
         let Ok(mut store) = ctx.agentic_store.lock() else {
             return HermesToolResult::err("manage_connections", "LocalAgenticStore lock poisoned");
@@ -2014,12 +2023,49 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
 
         match action.as_str() {
             "list" => {
-                let mut list: Vec<&IntegrationConnection> = store.connections.values().collect();
-                list.sort_by(|a, b| a.name.cmp(&b.name));
+                let mut list: Vec<Value> = Vec::new();
+                let mut seen_names: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+
+                for integ in &bridged_integrations {
+                    seen_names.insert(integ.provider.to_ascii_lowercase());
+                    seen_names.insert(integ.name.to_ascii_lowercase());
+                    seen_names.insert(integ.app_id.to_ascii_lowercase());
+                    list.push(json!({
+                        "app_id": integ.app_id,
+                        "name": integ.name,
+                        "provider": integ.provider,
+                        "kind": integ.kind,
+                        "status": integ.status,
+                        "connected": integ.status.eq_ignore_ascii_case("connected"),
+                        "account_label": integ.account_label,
+                        "endpoint": integ.endpoint,
+                        "transport": integ.transport,
+                        "tool_count": integ.tool_names.len(),
+                        "tools": integ.tool_names,
+                        "detail": integ.detail_summary,
+                        "source": "marketplace_mcp_bridge",
+                    }));
+                }
+
+                let mut local_entries: Vec<&IntegrationConnection> =
+                    store.connections.values().collect();
+                local_entries.sort_by(|a, b| a.name.cmp(&b.name));
+                for entry in local_entries {
+                    if seen_names.contains(&entry.name.to_ascii_lowercase())
+                        || seen_names.contains(&entry.provider.to_ascii_lowercase())
+                    {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::to_value(entry) {
+                        list.push(v);
+                    }
+                }
+
                 HermesToolResult::ok(
                     "manage_connections",
                     serde_json::to_string_pretty(&list).unwrap_or_default(),
-                    Some(json!({ "connections": list })),
+                    Some(json!({ "count": list.len(), "connections": list })),
                 )
             }
             "connect" => {
@@ -2077,7 +2123,28 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
                 let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
                     return HermesToolResult::err("manage_connections", "Missing required 'name'");
                 };
-                if let Some(entry) = store.connections.get_mut(name) {
+                if let Some(integ) = bridged_integrations.iter().find(|i| {
+                    i.app_id.eq_ignore_ascii_case(name)
+                        || i.provider.eq_ignore_ascii_case(name)
+                        || i.name.eq_ignore_ascii_case(name)
+                }) {
+                    let healthy = integ.status.eq_ignore_ascii_case("connected");
+                    HermesToolResult::ok(
+                        "manage_connections",
+                        format!(
+                            "Tested connection '{}': connected={} ({} tools)",
+                            integ.name,
+                            healthy,
+                            integ.tool_names.len()
+                        ),
+                        Some(json!({
+                            "name": integ.name,
+                            "provider": integ.provider,
+                            "healthy": healthy,
+                            "connection": integ,
+                        })),
+                    )
+                } else if let Some(entry) = store.connections.get_mut(name) {
                     entry.last_tested_at = Some(Utc::now());
                     let healthy = entry.connected;
                     HermesToolResult::ok(
@@ -2093,13 +2160,28 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
                 let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
                     return HermesToolResult::err("manage_connections", "Missing required 'name'");
                 };
-                match store.connections.get(name) {
-                    Some(entry) => HermesToolResult::ok(
+                if let Some(integ) = bridged_integrations.iter().find(|i| {
+                    i.app_id.eq_ignore_ascii_case(name)
+                        || i.provider.eq_ignore_ascii_case(name)
+                        || i.name.eq_ignore_ascii_case(name)
+                }) {
+                    HermesToolResult::ok(
                         "manage_connections",
-                        serde_json::to_string_pretty(entry).unwrap_or_default(),
-                        Some(serde_json::to_value(entry).unwrap_or_default()),
-                    ),
-                    None => HermesToolResult::err("manage_connections", format!("Connection '{name}' not found")),
+                        serde_json::to_string_pretty(integ).unwrap_or_default(),
+                        Some(serde_json::to_value(integ).unwrap_or_default()),
+                    )
+                } else {
+                    match store.connections.get(name) {
+                        Some(entry) => HermesToolResult::ok(
+                            "manage_connections",
+                            serde_json::to_string_pretty(entry).unwrap_or_default(),
+                            Some(serde_json::to_value(entry).unwrap_or_default()),
+                        ),
+                        None => HermesToolResult::err(
+                            "manage_connections",
+                            format!("Connection '{name}' not found"),
+                        ),
+                    }
                 }
             }
             _ => HermesToolResult::err("manage_connections", format!("Unsupported action '{action}'")),
@@ -2109,6 +2191,10 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
     if let Some(bridge) = &ctx.state_bridge {
         match bridge.connections_op(&args).await {
             Ok(val) => {
+                // When listing, merge bridged Marketplace integrations with backend connections.
+                if action == "list" && !bridged_integrations.is_empty() {
+                    return local_res;
+                }
                 return HermesToolResult::ok(
                     "manage_connections",
                     serde_json::to_string_pretty(&val).unwrap_or_default(),
@@ -2163,24 +2249,38 @@ fn tool_mcp_list_tools(ctx: &HermesToolContext) -> HermesToolResult {
         return HermesToolResult::err("mcp_list_tools", "McpRegistry lock poisoned");
     };
     let tools = reg.list_tools();
+    let integrations = reg.list_integrations();
+    let payload = json!({
+        "count": tools.len(),
+        "integrations": integrations,
+        "tools": tools,
+    });
     HermesToolResult::ok(
         "mcp_list_tools",
-        serde_json::to_string_pretty(&tools).unwrap_or_default(),
-        Some(json!({ "count": tools.len(), "tools": tools })),
+        serde_json::to_string_pretty(&payload).unwrap_or_default(),
+        Some(payload),
     )
 }
 
-fn tool_mcp_call(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+async fn tool_mcp_call(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
     let Some(tool_name) = args.get("name").and_then(|v| v.as_str()) else {
         return HermesToolResult::err("mcp_call", "Missing required 'name'");
     };
     let call_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
-    let Ok(reg) = ctx.mcp_registry.read() else {
-        return HermesToolResult::err("mcp_call", "McpRegistry lock poisoned");
-    };
-    let Some(def) = reg.get(tool_name) else {
-        return HermesToolResult::err("mcp_call", format!("MCP tool '{tool_name}' is not registered"));
+    // Resolve definition & handler and immediately drop the RwLockReadGuard BEFORE executing
+    // network/subprocess I/O so UI syncs never contend with in-flight MCP tool calls.
+    let (def, handler_opt, relay_opt) = {
+        let Ok(reg) = ctx.mcp_registry.read() else {
+            return HermesToolResult::err("mcp_call", "McpRegistry lock poisoned");
+        };
+        let Some(resolved) = reg.resolve_tool_execution(tool_name) else {
+            return HermesToolResult::err(
+                "mcp_call",
+                format!("MCP tool '{tool_name}' is not registered"),
+            );
+        };
+        resolved
     };
 
     let mode = ctx
@@ -2190,10 +2290,10 @@ fn tool_mcp_call(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
         .unwrap_or(ApprovalMode::Prompt);
 
     let (assessed, verdict) = if let Some(shared_dock) = ctx.permission_dock.as_ref() {
-        shared_dock.evaluate_auto_review(def, &call_args)
+        shared_dock.evaluate_auto_review(&def, &call_args)
     } else {
         let fallback_dock = ToolPermissionDock::new();
-        let risk = fallback_dock.evaluate_risk(def, &call_args);
+        let risk = fallback_dock.evaluate_risk(&def, &call_args);
         let verdict = ctx
             .security
             .read()
@@ -2300,7 +2400,34 @@ fn tool_mcp_call(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
         _ => {}
     }
 
-    match reg.execute_tool(tool_name, call_args) {
+    let exec_res = if let Some(handler) = handler_opt {
+        tokio::task::spawn_blocking(move || handler(call_args))
+            .await
+            .unwrap_or_else(|e| Err(format!("MCP tool worker failed: {e}")))
+    } else if let Some(relay) = relay_opt {
+        let tname = tool_name.to_string();
+        let sid = def.server_id.clone();
+        tokio::task::spawn_blocking(move || {
+            relay
+                .request(
+                    "mcp.callTool",
+                    json!({
+                        "name": tname,
+                        "arguments": call_args,
+                        "serverId": sid,
+                    }),
+                )
+                .map_err(|err| format!("MCP relay error calling '{tname}': {err:?}"))
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("MCP relay worker failed: {e}")))
+    } else {
+        Err(format!(
+            "MCP tool '{tool_name}' has no registered local handler or active host relay"
+        ))
+    };
+
+    match exec_res {
         Ok(val) => HermesToolResult::ok(
             "mcp_call",
             serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()),
@@ -2908,5 +3035,130 @@ mod tests {
         assert!(!unbound_click.success);
         assert!(unbound_click.output.contains("CUA backend unavailable"));
         assert!(HermesToolExecutor::execute("computer_use", json!({ "action": "emergency_takeover" }), &ctx).await.success);
+    }
+
+    #[tokio::test]
+    async fn test_mcp_first_class_specs_direct_execution_and_manage_connections_bridge() {
+        use crate::mcp::ConnectedIntegrationSummary;
+        use super::super::toolsets::ToolsetRegistry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = HermesToolContext::new(dir.path().to_path_buf());
+
+        // Populate shared McpRegistry with a connected GitHub integration and first-class tools.
+        let reg_for_handler = Arc::clone(&ctx.mcp_registry);
+        {
+            let mut reg = ctx.mcp_registry.write().unwrap();
+            reg.upsert_integration(ConnectedIntegrationSummary {
+                app_id: "connector:github".to_string(),
+                name: "GitHub".to_string(),
+                provider: "github".to_string(),
+                kind: "connector".to_string(),
+                status: "connected".to_string(),
+                account_label: Some("@bhrum".to_string()),
+                endpoint: Some("https://api.github.com".to_string()),
+                transport: "http".to_string(),
+                tool_names: vec![
+                    "github_list_repos".to_string(),
+                    "github_get_file_contents".to_string(),
+                ],
+                detail_summary: Some("2 authorized repos: bhrumom/gpui-telegram, bhrum/fanying".to_string()),
+                updated_at_ms: 1_700_000_000_000,
+            });
+            reg.register_with_handler(
+                McpToolDefinition::new(
+                    "github_list_repos",
+                    "List authorized GitHub repositories",
+                    r#"{"type":"object","properties":{"query":{"type":"string"}}}"#,
+                    ToolRiskLevel::ReadOnly,
+                )
+                .with_server_id("openbot-github"),
+                Arc::new(move |args| {
+                    // Proves the McpRegistry read lock was dropped BEFORE executing the handler
+                    // (otherwise `try_write()` here would fail / deadlock!).
+                    assert!(
+                        reg_for_handler.try_write().is_ok(),
+                        "McpRegistry lock must NOT be held while executing an MCP handler"
+                    );
+                    Ok(json!({
+                        "count": 2,
+                        "query": args.get("query").cloned().unwrap_or(json!(null)),
+                        "repositories": [
+                            { "full_name": "bhrumom/gpui-telegram", "private": false },
+                            { "full_name": "bhrum/fanying", "private": true }
+                        ]
+                    }))
+                }),
+            );
+        }
+
+        // 1. list_specs directly exposes `github_list_repos` as a first-class LLM tool when Mcp toolset is enabled.
+        let specs = HermesToolExecutor::list_specs(&ctx);
+        let gh_spec = specs
+            .iter()
+            .find(|s| s.name == "github_list_repos")
+            .expect("github_list_repos must be exposed as a first-class tool spec");
+        assert_eq!(gh_spec.toolset, ToolsetId::Mcp);
+        assert_eq!(gh_spec.parameters_schema["properties"]["query"]["type"], "string");
+
+        // 2. Direct execution via tool name works (without needing `mcp_call` indirection).
+        let direct = HermesToolExecutor::execute(
+            "github_list_repos",
+            json!({ "query": "gpui" }),
+            &ctx,
+        )
+        .await;
+        assert!(direct.success, "direct call failed: {:?}", direct.error);
+        assert!(direct.output.contains("bhrumom/gpui-telegram"));
+        assert!(direct.output.contains("bhrum/fanying"));
+
+        // 3. `manage_connections` (`list`, `get`, `test`) surfaces the bridged GitHub connector.
+        let conn_list = HermesToolExecutor::execute(
+            "manage_connections",
+            json!({ "action": "list" }),
+            &ctx,
+        )
+        .await;
+        assert!(conn_list.success);
+        let list_json = conn_list.structured.expect("structured list");
+        assert_eq!(list_json["count"], 1);
+        assert_eq!(list_json["connections"][0]["app_id"], "connector:github");
+        assert_eq!(list_json["connections"][0]["account_label"], "@bhrum");
+
+        let conn_get = HermesToolExecutor::execute(
+            "manage_connections",
+            json!({ "action": "get", "name": "github" }),
+            &ctx,
+        )
+        .await;
+        assert!(conn_get.success);
+        assert_eq!(conn_get.structured.unwrap()["provider"], "github");
+
+        let conn_test = HermesToolExecutor::execute(
+            "manage_connections",
+            json!({ "action": "test", "name": "connector:github" }),
+            &ctx,
+        )
+        .await;
+        assert!(conn_test.success);
+        let test_json = conn_test.structured.unwrap();
+        assert_eq!(test_json["healthy"], true);
+        assert_eq!(test_json["provider"], "github");
+
+        // 4. `mcp_list_tools` reports both `tools` and `integrations`.
+        let listed = HermesToolExecutor::execute("mcp_list_tools", json!({}), &ctx).await;
+        assert!(listed.success);
+        let listed_json = listed.structured.expect("structured mcp_list_tools");
+        assert_eq!(listed_json["count"], 1);
+        assert_eq!(listed_json["integrations"].as_array().unwrap().len(), 1);
+        assert_eq!(listed_json["integrations"][0]["account_label"], "@bhrum");
+
+        // 5. Disabling ToolsetId::Mcp hides MCP tools from list_specs cleanly.
+        let mut restricted_ctx = ctx.clone();
+        restricted_ctx.toolsets = Arc::new(std::sync::RwLock::new(
+            ToolsetRegistry::from_toolsets([ToolsetId::Terminal]),
+        ));
+        let restricted_specs = HermesToolExecutor::list_specs(&restricted_ctx);
+        assert!(restricted_specs.iter().all(|s| s.name != "github_list_repos"));
     }
 }

@@ -22,6 +22,7 @@ use axum::{
     response::{Html, IntoResponse, Json, Redirect, Response},
 };
 use chrono::Utc;
+use gpui_telegram_agent::mcp::ConnectedIntegrationSummary;
 use gpui_telegram_agent::{McpRegistry, McpToolDefinition, McpToolHandler, ToolRiskLevel};
 use gpui_telegram_proto::marketplace::{
     CallMarketplaceToolRequest, CallMarketplaceToolResponse, ConnectMarketplaceAppRequest,
@@ -109,6 +110,7 @@ pub fn register_live_connection_in_mcp_registry(
     };
     reg.remove_by_server_id(&server_id);
     if conn.dto.status != "connected" {
+        reg.remove_integration(&conn.dto.app_id);
         return;
     }
 
@@ -139,7 +141,28 @@ pub fn register_live_connection_in_mcp_registry(
         .collect();
     let metadata = conn.dto.metadata.clone();
 
-    for tool in &conn.dto.discovered_tools {
+    // Merge canonical native connector tools (e.g. all 16 GitHub tools) with persisted
+    // discovered_tools so previously connected accounts automatically gain newly added tools.
+    let mut effective_tools = conn.dto.discovered_tools.clone();
+    if is_native {
+        let mut seen: std::collections::HashSet<String> = effective_tools
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        for canonical in native_connector_tools(&connector_id) {
+            if seen.insert(canonical.name.clone()) {
+                effective_tools.push(MarketplaceToolSchemaDto {
+                    name: canonical.name,
+                    description: canonical.description,
+                    input_schema: canonical.input_schema,
+                });
+            }
+        }
+    }
+
+    let mut registered_tool_names: Vec<String> = Vec::with_capacity(effective_tools.len());
+    for tool in &effective_tools {
+        registered_tool_names.push(tool.name.clone());
         let schema_str =
             serde_json::to_string(&tool.input_schema).unwrap_or_else(|_| "{}".to_string());
         let def = McpToolDefinition::new(
@@ -201,6 +224,43 @@ pub fn register_live_connection_in_mcp_registry(
             reg.register(def);
         }
     }
+
+    let detail_summary = if connector_id.eq_ignore_ascii_case("github") {
+        conn.dto
+            .metadata
+            .get("github_repos_json")
+            .and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok())
+            .filter(|arr| !arr.is_empty())
+            .map(|arr| {
+                let total = arr.len();
+                let names: Vec<String> = arr
+                    .iter()
+                    .take(8)
+                    .filter_map(|r| r.get("full_name").and_then(Value::as_str).map(str::to_string))
+                    .collect();
+                if total > names.len() {
+                    format!("{total} authorized repos: {}, …", names.join(", "))
+                } else {
+                    format!("{total} authorized repos: {}", names.join(", "))
+                }
+            })
+    } else {
+        None
+    };
+
+    reg.upsert_integration(ConnectedIntegrationSummary {
+        app_id: conn.dto.app_id.clone(),
+        name: conn.dto.name.clone(),
+        provider: connector_id,
+        kind: conn.dto.kind.clone(),
+        status: conn.dto.status.clone(),
+        account_label: conn.dto.account_label.clone(),
+        endpoint: conn.dto.endpoint.clone(),
+        transport: conn.dto.transport.clone(),
+        tool_names: registered_tool_names,
+        detail_summary,
+        updated_at_ms: conn.dto.verified_at_ms.unwrap_or(conn.dto.connected_at_ms),
+    });
 }
 
 fn run_async_blocking<F, T>(fut: F) -> std::result::Result<T, String>
@@ -1134,7 +1194,10 @@ pub async fn marketplace_connection_disconnect(
                     .delete_mcp_server_for_user(auth.user_id.0, &mcp_server_id);
                 if let Ok(mut reg) = state.mcp_registry.write() {
                     reg.remove_by_server_id(&mcp_server_id);
+                    reg.remove_integration(&app_id);
                 }
+            } else if let Ok(mut reg) = state.mcp_registry.write() {
+                reg.remove_integration(&app_id);
             }
             (
                 StatusCode::OK,

@@ -3072,10 +3072,41 @@ pub struct HermesToolExecutor;
 
 impl HermesToolExecutor {
     pub fn list_specs(ctx: &HermesToolContext) -> Vec<HermesToolSpec> {
-        ctx.toolsets
+        let (mut specs, mcp_enabled) = ctx
+            .toolsets
             .read()
-            .map(|r| r.active_specs())
-            .unwrap_or_else(|_| all_builtin_tool_specs())
+            .map(|r| (r.active_specs(), r.is_toolset_enabled(ToolsetId::Mcp)))
+            .unwrap_or_else(|_| (all_builtin_tool_specs(), true));
+
+        if mcp_enabled {
+            if let Ok(reg) = ctx.mcp_registry.read() {
+                let mut existing: std::collections::HashSet<String> =
+                    specs.iter().map(|s| s.name.clone()).collect();
+                for tool in reg.list_tools() {
+                    if !existing.insert(tool.name.clone()) {
+                        continue;
+                    }
+                    let schema = serde_json::from_str::<Value>(&tool.input_schema_json)
+                        .ok()
+                        .filter(|v| v.is_object())
+                        .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                    let desc = if tool.description.trim().is_empty() {
+                        format!("External MCP/connector tool '{}'", tool.name)
+                    } else {
+                        tool.description.clone()
+                    };
+                    specs.push(HermesToolSpec::new(
+                        tool.name,
+                        ToolsetId::Mcp,
+                        desc,
+                        schema,
+                        tool.risk_level,
+                        true,
+                    ));
+                }
+            }
+        }
+        specs
     }
 
     pub async fn execute_call(call: &HermesToolCall, ctx: &HermesToolContext) -> HermesToolResult {

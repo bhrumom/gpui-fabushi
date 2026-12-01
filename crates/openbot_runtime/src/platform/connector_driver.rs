@@ -213,27 +213,174 @@ pub fn native_connector_tools(connector_id: &str) -> Vec<McpDiscoveredTool> {
         "github" => vec![
             McpDiscoveredTool {
                 name: "github_get_user".into(),
-                description: "Fetch authenticated GitHub user profile.".into(),
+                description: "Fetch the authenticated GitHub user profile (login, name, avatar, html_url).".into(),
                 input_schema: json!({ "type": "object", "properties": {} }),
             },
             McpDiscoveredTool {
                 name: "github_list_repos".into(),
-                description: "List GitHub repositories accessible to the connected account.".into(),
+                description: "List GitHub repositories accessible to the connected account (merges GitHub App authorized installation repositories and /user/repos).".into(),
                 input_schema: json!({
                     "type": "object",
-                    "properties": { "per_page": { "type": "integer" } }
+                    "properties": {
+                        "per_page": { "type": "integer", "description": "Maximum repositories to return (1-100, default 50)" },
+                        "query": { "type": "string", "description": "Optional case-insensitive substring filter on owner/repo" }
+                    }
                 }),
             },
             McpDiscoveredTool {
-                name: "github_list_issues".into(),
-                description: "List open issues or pull requests for owner/repo.".into(),
+                name: "github_get_repo".into(),
+                description: "Get repository metadata (default_branch, description, private, permissions, html_url, clone_url).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["owner", "repo"],
+                    "properties": {
+                        "owner": { "type": "string" },
+                        "repo": { "type": "string" }
+                    }
+                }),
+            },
+            McpDiscoveredTool {
+                name: "github_get_file_contents".into(),
+                description: "Read a file (UTF-8 decoded content + blob sha) or list a directory inside owner/repo at path (empty string lists repo root).".into(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["owner", "repo"],
                     "properties": {
                         "owner": { "type": "string" },
                         "repo": { "type": "string" },
-                        "state": { "type": "string" }
+                        "path": { "type": "string", "description": "File or directory path inside the repository (omit or '' for root)" },
+                        "ref": { "type": "string", "description": "Optional branch, tag, or commit SHA" }
+                    }
+                }),
+            },
+            McpDiscoveredTool {
+                name: "github_list_branches".into(),
+                description: "List branches in owner/repo.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["owner", "repo"],
+                    "properties": {
+                        "owner": { "type": "string" },
+                        "repo": { "type": "string" },
+                        "per_page": { "type": "integer" }
+                    }
+                }),
+            },
+            McpDiscoveredTool {
+                name: "github_create_branch".into(),
+                description: "Create a new git branch in owner/repo from a base branch (default branch if omitted) or commit SHA.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["owner", "repo", "branch"],
+                    "properties": {
+                        "owner": { "type": "string" },
+                        "repo": { "type": "string" },
+                        "branch": { "type": "string", "description": "New branch name (without refs/heads/)" },
+                        "from_branch": { "type": "string", "description": "Optional base branch name (defaults to repository default branch)" },
+                        "sha": { "type": "string", "description": "Optional explicit base commit SHA" }
+                    }
+                }),
+            },
+            McpDiscoveredTool {
+                name: "github_create_or_update_file".into(),
+                description: "Create a new file or update an existing file in owner/repo with a commit message (automatically resolves existing file sha if omitted).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["owner", "repo", "path", "content", "message"],
+                    "properties": {
+                        "owner": { "type": "string" },
+                        "repo": { "type": "string" },
+                        "path": { "type": "string" },
+                        "content": { "type": "string", "description": "Plain UTF-8 file content" },
+                        "message": { "type": "string", "description": "Git commit message" },
+                        "branch": { "type": "string", "description": "Target branch (defaults to repository default branch)" },
+                        "sha": { "type": "string", "description": "Optional blob SHA of the file being replaced" }
+                    }
+                }),
+            },
+            McpDiscoveredTool {
+                name: "github_list_commits".into(),
+                description: "List recent commits on a branch or path in owner/repo.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["owner", "repo"],
+                    "properties": {
+                        "owner": { "type": "string" },
+                        "repo": { "type": "string" },
+                        "sha": { "type": "string", "description": "Optional branch name or commit SHA" },
+                        "path": { "type": "string", "description": "Optional file path filter" },
+                        "per_page": { "type": "integer" }
+                    }
+                }),
+            },
+            McpDiscoveredTool {
+                name: "github_get_commit".into(),
+                description: "Inspect a commit's metadata, stats, and changed file patches in owner/repo.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["owner", "repo", "ref"],
+                    "properties": {
+                        "owner": { "type": "string" },
+                        "repo": { "type": "string" },
+                        "ref": { "type": "string", "description": "Commit SHA, branch, or tag" }
+                    }
+                }),
+            },
+            McpDiscoveredTool {
+                name: "github_list_pull_requests".into(),
+                description: "List pull requests in owner/repo.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["owner", "repo"],
+                    "properties": {
+                        "owner": { "type": "string" },
+                        "repo": { "type": "string" },
+                        "state": { "type": "string", "description": "open, closed, or all (default open)" },
+                        "per_page": { "type": "integer" }
+                    }
+                }),
+            },
+            McpDiscoveredTool {
+                name: "github_get_pull_request".into(),
+                description: "Get pull request details, status, and changed files in owner/repo.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["owner", "repo", "pull_number"],
+                    "properties": {
+                        "owner": { "type": "string" },
+                        "repo": { "type": "string" },
+                        "pull_number": { "type": "integer" }
+                    }
+                }),
+            },
+            McpDiscoveredTool {
+                name: "github_create_pull_request".into(),
+                description: "Create a new pull request in owner/repo.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["owner", "repo", "title", "head", "base"],
+                    "properties": {
+                        "owner": { "type": "string" },
+                        "repo": { "type": "string" },
+                        "title": { "type": "string" },
+                        "head": { "type": "string", "description": "Source branch name" },
+                        "base": { "type": "string", "description": "Target branch name (e.g. main)" },
+                        "body": { "type": "string" },
+                        "draft": { "type": "boolean" }
+                    }
+                }),
+            },
+            McpDiscoveredTool {
+                name: "github_list_issues".into(),
+                description: "List issues or pull requests for owner/repo.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["owner", "repo"],
+                    "properties": {
+                        "owner": { "type": "string" },
+                        "repo": { "type": "string" },
+                        "state": { "type": "string" },
+                        "per_page": { "type": "integer" }
                     }
                 }),
             },
@@ -252,12 +399,29 @@ pub fn native_connector_tools(connector_id: &str) -> Vec<McpDiscoveredTool> {
                 }),
             },
             McpDiscoveredTool {
+                name: "github_add_comment".into(),
+                description: "Add a comment to an issue or pull request in owner/repo.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["owner", "repo", "issue_number", "body"],
+                    "properties": {
+                        "owner": { "type": "string" },
+                        "repo": { "type": "string" },
+                        "issue_number": { "type": "integer" },
+                        "body": { "type": "string" }
+                    }
+                }),
+            },
+            McpDiscoveredTool {
                 name: "github_search_code".into(),
-                description: "Search source code across GitHub repositories.".into(),
+                description: "Search source code across GitHub repositories (e.g. 'repo:owner/name query').".into(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["q"],
-                    "properties": { "q": { "type": "string" } }
+                    "properties": {
+                        "q": { "type": "string" },
+                        "per_page": { "type": "integer" }
+                    }
                 }),
             },
         ],
@@ -963,44 +1127,8 @@ pub async fn execute_native_connector_tool(
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
             resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
         }
-        ("github", "github_get_user") => {
-            let base = api_base(metadata, "https://api.github.com");
-            let resp = http.get(format!("{base}/user")).bearer_auth(credential).header("User-Agent", "Fabushi").send().await
-                .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
-        }
-        ("github", "github_list_repos") => {
-            let base = api_base(metadata, "https://api.github.com");
-            let per_page = args.get("per_page").and_then(JsonValue::as_u64).unwrap_or(30).clamp(1, 100);
-            let resp = http.get(format!("{base}/user/repos?per_page={per_page}&sort=updated")).bearer_auth(credential).header("User-Agent", "Fabushi").send().await
-                .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
-        }
-        ("github", "github_list_issues") => {
-            let base = api_base(metadata, "https://api.github.com");
-            let owner = args.get("owner").and_then(JsonValue::as_str).ok_or_else(|| OpenBotRuntimeError::Validation("owner is required".into()))?;
-            let repo = args.get("repo").and_then(JsonValue::as_str).ok_or_else(|| OpenBotRuntimeError::Validation("repo is required".into()))?;
-            let state = args.get("state").and_then(JsonValue::as_str).unwrap_or("open");
-            let resp = http.get(format!("{base}/repos/{owner}/{repo}/issues?state={state}")).bearer_auth(credential).header("User-Agent", "Fabushi").send().await
-                .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
-        }
-        ("github", "github_create_issue") => {
-            let base = api_base(metadata, "https://api.github.com");
-            let owner = args.get("owner").and_then(JsonValue::as_str).ok_or_else(|| OpenBotRuntimeError::Validation("owner is required".into()))?;
-            let repo = args.get("repo").and_then(JsonValue::as_str).ok_or_else(|| OpenBotRuntimeError::Validation("repo is required".into()))?;
-            let title = args.get("title").and_then(JsonValue::as_str).ok_or_else(|| OpenBotRuntimeError::Validation("title is required".into()))?;
-            let body = args.get("body").and_then(JsonValue::as_str).unwrap_or("");
-            let resp = http.post(format!("{base}/repos/{owner}/{repo}/issues")).bearer_auth(credential).header("User-Agent", "Fabushi").json(&json!({ "title": title, "body": body })).send().await
-                .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
-        }
-        ("github", "github_search_code") => {
-            let base = api_base(metadata, "https://api.github.com");
-            let q = args.get("q").and_then(JsonValue::as_str).ok_or_else(|| OpenBotRuntimeError::Validation("q is required".into()))?;
-            let resp = http.get(format!("{base}/search/code")).query(&[("q", q)]).bearer_auth(credential).header("User-Agent", "Fabushi").send().await
-                .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
+        ("github", gh_tool) => {
+            execute_github_connector_tool(http, credential, metadata, gh_tool, args).await
         }
         ("x", "x_search_recent_posts") => {
             let base = api_base(metadata, "https://api.x.com/2");
@@ -1076,6 +1204,898 @@ pub async fn execute_native_connector_tool(
         }
         _ => Err(OpenBotRuntimeError::NotFound(format!(
             "Unknown native connector tool '{tool_name}' for connector '{connector_id}'."
+        ))),
+    }
+}
+
+fn encode_github_path_segment(segment: &str) -> String {
+    url::form_urlencoded::byte_serialize(segment.as_bytes()).collect()
+}
+
+fn encode_github_repo_path(path: &str) -> String {
+    path.trim()
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .map(encode_github_path_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn github_api_request(
+    builder: reqwest::RequestBuilder,
+    credential: &str,
+) -> reqwest::RequestBuilder {
+    builder
+        .bearer_auth(credential)
+        .header("User-Agent", "Fabushi")
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+}
+
+/// Formats GitHub REST errors with OpenBot-aligned remediation hints (`github-mcp-proxy.ts`).
+fn format_github_api_error(
+    status: reqwest::StatusCode,
+    repo_hint: Option<&str>,
+    body: &JsonValue,
+) -> OpenBotRuntimeError {
+    let raw_msg = body
+        .get("message")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("GitHub API request failed");
+    let lower = raw_msg.to_ascii_lowercase();
+    let base_err = format!("GitHub API HTTP {}: {}", status.as_u16(), redact_secrets(raw_msg));
+
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return OpenBotRuntimeError::Unauthorized(format!(
+            "{base_err}. GitHub token expired or revoked — reconnect GitHub in Marketplace > Apps > GitHub."
+        ));
+    }
+    if lower.contains("saml enforcement") {
+        let owner = repo_hint
+            .and_then(|r| r.split('/').next())
+            .unwrap_or("the organization");
+        return OpenBotRuntimeError::Forbidden(format!(
+            "{base_err}. Organization '{owner}' requires SAML SSO. Complete SSO in your browser and reconnect GitHub in Marketplace > Apps > GitHub."
+        ));
+    }
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::NOT_FOUND {
+        let repo_label = repo_hint.unwrap_or("this repository");
+        let hint = if lower.contains("rate limit") {
+            "GitHub API rate limit reached; wait briefly and retry."
+        } else if lower.contains("resource not accessible by integration")
+            || lower.contains("not found")
+            || status == reqwest::StatusCode::FORBIDDEN
+        {
+            "Verify owner/repo name; if it is a private repository or missing write permission, open Marketplace > Apps > GitHub > Choose repositories to grant Fabushi AI GitHub App access."
+        } else {
+            ""
+        };
+        let detail = if hint.is_empty() {
+            base_err
+        } else {
+            format!("{base_err} ({repo_label}). {hint}")
+        };
+        return if status == reqwest::StatusCode::FORBIDDEN {
+            OpenBotRuntimeError::Forbidden(detail)
+        } else {
+            OpenBotRuntimeError::NotFound(detail)
+        };
+    }
+    OpenBotRuntimeError::Execution(base_err)
+}
+
+async fn parse_github_response(
+    resp: reqwest::Response,
+    repo_hint: Option<&str>,
+) -> RuntimeResult<JsonValue> {
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
+    let val: JsonValue = serde_json::from_str(&text)
+        .unwrap_or_else(|_| json!({ "raw": redact_secrets(&text) }));
+    if !status.is_success() {
+        return Err(format_github_api_error(status, repo_hint, &val));
+    }
+    Ok(val)
+}
+
+fn require_gh_owner_repo<'a>(args: &'a JsonValue) -> RuntimeResult<(&'a str, &'a str, String)> {
+    let owner = args
+        .get("owner")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| OpenBotRuntimeError::Validation("owner is required".into()))?;
+    let repo = args
+        .get("repo")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| OpenBotRuntimeError::Validation("repo is required".into()))?;
+    let full = format!("{owner}/{repo}");
+    Ok((owner, repo, full))
+}
+
+async fn execute_github_connector_tool(
+    http: &reqwest::Client,
+    credential: &str,
+    metadata: &BTreeMap<String, String>,
+    tool_name: &str,
+    args: &JsonValue,
+) -> RuntimeResult<JsonValue> {
+    let base = api_base(metadata, "https://api.github.com");
+    let tok = credential.trim();
+    if tok.is_empty() {
+        return Err(OpenBotRuntimeError::Unauthorized(
+            "GitHub connector access token is missing. Connect GitHub in Marketplace > Apps > GitHub.".into(),
+        ));
+    }
+
+    match tool_name {
+        "github_get_user" => {
+            let resp = github_api_request(http.get(format!("{base}/user")), tok)
+                .send()
+                .await
+                .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
+            let val = parse_github_response(resp, None).await?;
+            Ok(json!({
+                "login": val.get("login").and_then(JsonValue::as_str).unwrap_or(""),
+                "id": val.get("id").and_then(JsonValue::as_u64),
+                "name": val.get("name").and_then(JsonValue::as_str),
+                "html_url": val.get("html_url").and_then(JsonValue::as_str),
+                "avatar_url": val.get("avatar_url").and_then(JsonValue::as_str),
+                "public_repos": val.get("public_repos").and_then(JsonValue::as_u64),
+                "total_private_repos": val.get("total_private_repos").and_then(JsonValue::as_u64),
+            }))
+        }
+        "github_list_repos" => {
+            let per_page = args
+                .get("per_page")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(50)
+                .clamp(1, 100) as usize;
+            let query_filter = args
+                .get("query")
+                .and_then(JsonValue::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+
+            // 1. Collect GitHub App installation repos (works reliably for `ghu_` App tokens)
+            //    and also query `/user/repos` for rich metadata (description, default_branch, url).
+            let inst_res = fetch_github_repositories_from_base(http, &base, tok).await;
+            let inst_repos = inst_res.as_ref().cloned().unwrap_or_default();
+
+            let mut meta_by_name: BTreeMap<String, JsonValue> = BTreeMap::new();
+            let user_repos_res = github_api_request(
+                http.get(format!("{base}/user/repos?per_page=100&sort=updated")),
+                tok,
+            )
+            .send()
+            .await;
+
+            let mut user_repos_err: Option<OpenBotRuntimeError> = None;
+            match user_repos_res {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(JsonValue::Array(arr)) = resp.json::<JsonValue>().await {
+                        for item in arr {
+                            if let Some(full) = item.get("full_name").and_then(JsonValue::as_str) {
+                                meta_by_name.insert(full.to_ascii_lowercase(), item);
+                            }
+                        }
+                    }
+                }
+                Ok(resp) => {
+                    if let Err(err) = parse_github_response(resp, None).await {
+                        user_repos_err = Some(err);
+                    }
+                }
+                Err(e) => {
+                    user_repos_err = Some(OpenBotRuntimeError::Http(redact_secrets(&e.to_string())));
+                }
+            }
+
+            if inst_repos.is_empty() && meta_by_name.is_empty() {
+                if let Some(err) = user_repos_err {
+                    if inst_res.is_err() {
+                        return Err(err);
+                    }
+                } else if let Err(err) = inst_res {
+                    return Err(err);
+                }
+            }
+
+            let mut merged: Vec<JsonValue> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for r in inst_repos {
+                let key = r.full_name.to_ascii_lowercase();
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                let mut parts = r.full_name.splitn(2, '/');
+                let owner = parts.next().unwrap_or("");
+                let repo = parts.next().unwrap_or("");
+                let rich = meta_by_name.get(&key);
+                merged.push(json!({
+                    "full_name": r.full_name,
+                    "owner": owner,
+                    "repo": repo,
+                    "private": r.private,
+                    "default_branch": rich.and_then(|v| v.get("default_branch")).and_then(JsonValue::as_str),
+                    "description": rich.and_then(|v| v.get("description")).and_then(JsonValue::as_str),
+                    "language": rich.and_then(|v| v.get("language")).and_then(JsonValue::as_str),
+                    "html_url": rich
+                        .and_then(|v| v.get("html_url"))
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("https://github.com/{}", r.full_name)),
+                    "updated_at": rich.and_then(|v| v.get("updated_at")).and_then(JsonValue::as_str),
+                }));
+            }
+            for (key, item) in meta_by_name {
+                if !seen.insert(key) {
+                    continue;
+                }
+                let full_name = item
+                    .get("full_name")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                let mut parts = full_name.splitn(2, '/');
+                let owner = parts.next().unwrap_or("");
+                let repo = parts.next().unwrap_or("");
+                merged.push(json!({
+                    "full_name": full_name,
+                    "owner": owner,
+                    "repo": repo,
+                    "private": item.get("private").and_then(JsonValue::as_bool).unwrap_or(false),
+                    "default_branch": item.get("default_branch").and_then(JsonValue::as_str),
+                    "description": item.get("description").and_then(JsonValue::as_str),
+                    "language": item.get("language").and_then(JsonValue::as_str),
+                    "html_url": item.get("html_url").and_then(JsonValue::as_str),
+                    "updated_at": item.get("updated_at").and_then(JsonValue::as_str),
+                }));
+            }
+
+            if let Some(ref q) = query_filter {
+                merged.retain(|item| {
+                    item.get("full_name")
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(q))
+                });
+            }
+            let total = merged.len();
+            merged.truncate(per_page);
+            Ok(json!({
+                "total": total,
+                "returned": merged.len(),
+                "repositories": merged,
+            }))
+        }
+        "github_get_repo" => {
+            let (owner, repo, full) = require_gh_owner_repo(args)?;
+            let url = format!(
+                "{base}/repos/{}/{}",
+                encode_github_path_segment(owner),
+                encode_github_path_segment(repo)
+            );
+            let resp = github_api_request(http.get(&url), tok)
+                .send()
+                .await
+                .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
+            let val = parse_github_response(resp, Some(&full)).await?;
+            Ok(json!({
+                "full_name": val.get("full_name").and_then(JsonValue::as_str),
+                "private": val.get("private").and_then(JsonValue::as_bool),
+                "default_branch": val.get("default_branch").and_then(JsonValue::as_str),
+                "description": val.get("description").and_then(JsonValue::as_str),
+                "language": val.get("language").and_then(JsonValue::as_str),
+                "html_url": val.get("html_url").and_then(JsonValue::as_str),
+                "clone_url": val.get("clone_url").and_then(JsonValue::as_str),
+                "permissions": val.get("permissions").cloned(),
+                "open_issues_count": val.get("open_issues_count").and_then(JsonValue::as_u64),
+                "updated_at": val.get("updated_at").and_then(JsonValue::as_str),
+            }))
+        }
+        "github_get_file_contents" => {
+            let (owner, repo, full) = require_gh_owner_repo(args)?;
+            let raw_path = args.get("path").and_then(JsonValue::as_str).unwrap_or("");
+            let encoded_path = encode_github_repo_path(raw_path);
+            let mut url = format!(
+                "{base}/repos/{}/{}/contents",
+                encode_github_path_segment(owner),
+                encode_github_path_segment(repo)
+            );
+            if !encoded_path.is_empty() {
+                url.push('/');
+                url.push_str(&encoded_path);
+            }
+            let mut req = github_api_request(http.get(&url), tok);
+            if let Some(git_ref) = args
+                .get("ref")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                req = req.query(&[("ref", git_ref)]);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
+            let val = parse_github_response(resp, Some(&full)).await?;
+            if let JsonValue::Array(items) = val {
+                let entries: Vec<JsonValue> = items
+                    .into_iter()
+                    .map(|it| {
+                        json!({
+                            "name": it.get("name").and_then(JsonValue::as_str),
+                            "path": it.get("path").and_then(JsonValue::as_str),
+                            "type": it.get("type").and_then(JsonValue::as_str),
+                            "size": it.get("size").and_then(JsonValue::as_u64),
+                            "sha": it.get("sha").and_then(JsonValue::as_str),
+                        })
+                    })
+                    .collect();
+                return Ok(json!({
+                    "type": "dir",
+                    "repository": full,
+                    "path": raw_path.trim_start_matches('/'),
+                    "count": entries.len(),
+                    "entries": entries,
+                }));
+            }
+            let encoding = val
+                .get("encoding")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            let decoded_content = if encoding.eq_ignore_ascii_case("base64") {
+                use base64::Engine as _;
+                let b64_clean: String = val
+                    .get("content")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64_clean.as_bytes())
+                    .ok()
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            } else {
+                val.get("content")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string)
+            };
+            Ok(json!({
+                "type": val.get("type").and_then(JsonValue::as_str).unwrap_or("file"),
+                "repository": full,
+                "name": val.get("name").and_then(JsonValue::as_str),
+                "path": val.get("path").and_then(JsonValue::as_str),
+                "sha": val.get("sha").and_then(JsonValue::as_str),
+                "size": val.get("size").and_then(JsonValue::as_u64),
+                "html_url": val.get("html_url").and_then(JsonValue::as_str),
+                "content": decoded_content,
+            }))
+        }
+        "github_list_branches" => {
+            let (owner, repo, full) = require_gh_owner_repo(args)?;
+            let per_page = args
+                .get("per_page")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(50)
+                .clamp(1, 100);
+            let url = format!(
+                "{base}/repos/{}/{}/branches?per_page={per_page}",
+                encode_github_path_segment(owner),
+                encode_github_path_segment(repo)
+            );
+            let resp = github_api_request(http.get(&url), tok)
+                .send()
+                .await
+                .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
+            let val = parse_github_response(resp, Some(&full)).await?;
+            let branches: Vec<JsonValue> = val
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|b| {
+                            json!({
+                                "name": b.get("name").and_then(JsonValue::as_str),
+                                "sha": b.pointer("/commit/sha").and_then(JsonValue::as_str),
+                                "protected": b.get("protected").and_then(JsonValue::as_bool),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!({ "repository": full, "branches": branches }))
+        }
+        "github_create_branch" => {
+            let (owner, repo, full) = require_gh_owner_repo(args)?;
+            let branch = args
+                .get("branch")
+                .and_then(JsonValue::as_str)
+                .map(|s| s.trim().trim_start_matches("refs/heads/"))
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| OpenBotRuntimeError::Validation("branch is required".into()))?;
+
+            let mut target_sha = args
+                .get("sha")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            if target_sha.is_none() {
+                let from_branch = match args
+                    .get("from_branch")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(b) => b.to_string(),
+                    None => {
+                        let repo_url = format!(
+                            "{base}/repos/{}/{}",
+                            encode_github_path_segment(owner),
+                            encode_github_path_segment(repo)
+                        );
+                        let r = github_api_request(http.get(&repo_url), tok)
+                            .send()
+                            .await
+                            .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
+                        let rv = parse_github_response(r, Some(&full)).await?;
+                        rv.get("default_branch")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("main")
+                            .to_string()
+                    }
+                };
+                let ref_url = format!(
+                    "{base}/repos/{}/{}/git/ref/heads/{}",
+                    encode_github_path_segment(owner),
+                    encode_github_path_segment(repo),
+                    encode_github_repo_path(&from_branch)
+                );
+                let ref_resp = github_api_request(http.get(&ref_url), tok)
+                    .send()
+                    .await
+                    .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
+                let ref_val = parse_github_response(ref_resp, Some(&full)).await?;
+                target_sha = ref_val
+                    .pointer("/object/sha")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string);
+            }
+            let sha = target_sha.ok_or_else(|| {
+                OpenBotRuntimeError::Execution("Could not resolve base branch commit SHA.".into())
+            })?;
+
+            let create_url = format!(
+                "{base}/repos/{}/{}/git/refs",
+                encode_github_path_segment(owner),
+                encode_github_path_segment(repo)
+            );
+            let resp = github_api_request(http.post(&create_url), tok)
+                .json(&json!({
+                    "ref": format!("refs/heads/{branch}"),
+                    "sha": sha,
+                }))
+                .send()
+                .await
+                .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
+            parse_github_response(resp, Some(&full)).await
+        }
+        "github_create_or_update_file" => {
+            use base64::Engine as _;
+            let (owner, repo, full) = require_gh_owner_repo(args)?;
+            let raw_path = args
+                .get("path")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| OpenBotRuntimeError::Validation("path is required".into()))?;
+            let content = args
+                .get("content")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| OpenBotRuntimeError::Validation("content is required".into()))?;
+            let message = args
+                .get("message")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| OpenBotRuntimeError::Validation("message is required".into()))?;
+            let branch = args
+                .get("branch")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let encoded_path = encode_github_repo_path(raw_path);
+            let url = format!(
+                "{base}/repos/{}/{}/contents/{encoded_path}",
+                encode_github_path_segment(owner),
+                encode_github_path_segment(repo)
+            );
+
+            // Auto-resolve existing blob SHA if caller didn't provide it so updates succeed smoothly.
+            let mut sha = args
+                .get("sha")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if sha.is_none() {
+                let mut probe_req = github_api_request(http.get(&url), tok);
+                if let Some(br) = branch {
+                    probe_req = probe_req.query(&[("ref", br)]);
+                }
+                if let Ok(r) = probe_req.send().await {
+                    if r.status().is_success() {
+                        if let Ok(existing) = r.json::<JsonValue>().await {
+                            sha = existing
+                                .get("sha")
+                                .and_then(JsonValue::as_str)
+                                .map(str::to_string);
+                        }
+                    }
+                }
+            }
+
+            let encoded_content =
+                base64::engine::general_purpose::STANDARD.encode(content.as_bytes());
+            let mut payload = json!({
+                "message": message,
+                "content": encoded_content,
+            });
+            if let Some(br) = branch {
+                payload["branch"] = JsonValue::String(br.to_string());
+            }
+            if let Some(ref s) = sha {
+                payload["sha"] = JsonValue::String(s.clone());
+            }
+
+            let resp = github_api_request(http.put(&url), tok)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
+            let val = parse_github_response(resp, Some(&full)).await?;
+            Ok(json!({
+                "repository": full,
+                "path": val.pointer("/content/path").and_then(JsonValue::as_str).unwrap_or(raw_path),
+                "sha": val.pointer("/content/sha").and_then(JsonValue::as_str),
+                "commit_sha": val.pointer("/commit/sha").and_then(JsonValue::as_str),
+                "commit_url": val.pointer("/commit/html_url").and_then(JsonValue::as_str),
+                "message": val.pointer("/commit/message").and_then(JsonValue::as_str).unwrap_or(message),
+            }))
+        }
+        "github_list_commits" => {
+            let (owner, repo, full) = require_gh_owner_repo(args)?;
+            let per_page = args
+                .get("per_page")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(20)
+                .clamp(1, 100);
+            let url = format!(
+                "{base}/repos/{}/{}/commits",
+                encode_github_path_segment(owner),
+                encode_github_path_segment(repo)
+            );
+            let mut params: Vec<(&str, String)> = vec![("per_page", per_page.to_string())];
+            if let Some(sha) = args
+                .get("sha")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                params.push(("sha", sha.to_string()));
+            }
+            if let Some(path) = args
+                .get("path")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                params.push(("path", path.to_string()));
+            }
+            let resp = github_api_request(http.get(&url), tok)
+                .query(&params)
+                .send()
+                .await
+                .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
+            let val = parse_github_response(resp, Some(&full)).await?;
+            let commits: Vec<JsonValue> = val
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|c| {
+                            json!({
+                                "sha": c.get("sha").and_then(JsonValue::as_str),
+                                "message": c.pointer("/commit/message").and_then(JsonValue::as_str),
+                                "author": c.pointer("/commit/author/name").and_then(JsonValue::as_str),
+                                "date": c.pointer("/commit/author/date").and_then(JsonValue::as_str),
+                                "html_url": c.get("html_url").and_then(JsonValue::as_str),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!({ "repository": full, "commits": commits }))
+        }
+        "github_get_commit" => {
+            let (owner, repo, full) = require_gh_owner_repo(args)?;
+            let git_ref = args
+                .get("ref")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| OpenBotRuntimeError::Validation("ref is required".into()))?;
+            let url = format!(
+                "{base}/repos/{}/{}/commits/{}",
+                encode_github_path_segment(owner),
+                encode_github_path_segment(repo),
+                encode_github_repo_path(git_ref)
+            );
+            let resp = github_api_request(http.get(&url), tok)
+                .send()
+                .await
+                .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
+            let val = parse_github_response(resp, Some(&full)).await?;
+            let files: Vec<JsonValue> = val
+                .get("files")
+                .and_then(JsonValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .take(50)
+                        .map(|f| {
+                            json!({
+                                "filename": f.get("filename").and_then(JsonValue::as_str),
+                                "status": f.get("status").and_then(JsonValue::as_str),
+                                "additions": f.get("additions").and_then(JsonValue::as_u64),
+                                "deletions": f.get("deletions").and_then(JsonValue::as_u64),
+                                "patch": f.get("patch").and_then(JsonValue::as_str),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!({
+                "sha": val.get("sha").and_then(JsonValue::as_str),
+                "message": val.pointer("/commit/message").and_then(JsonValue::as_str),
+                "author": val.pointer("/commit/author/name").and_then(JsonValue::as_str),
+                "date": val.pointer("/commit/author/date").and_then(JsonValue::as_str),
+                "stats": val.get("stats").cloned(),
+                "files": files,
+                "html_url": val.get("html_url").and_then(JsonValue::as_str),
+            }))
+        }
+        "github_list_pull_requests" => {
+            let (owner, repo, full) = require_gh_owner_repo(args)?;
+            let state = args.get("state").and_then(JsonValue::as_str).unwrap_or("open");
+            let per_page = args
+                .get("per_page")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(30)
+                .clamp(1, 100);
+            let url = format!(
+                "{base}/repos/{}/{}/pulls",
+                encode_github_path_segment(owner),
+                encode_github_path_segment(repo)
+            );
+            let resp = github_api_request(http.get(&url), tok)
+                .query(&[("state", state), ("per_page", &per_page.to_string())])
+                .send()
+                .await
+                .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
+            let val = parse_github_response(resp, Some(&full)).await?;
+            let pulls: Vec<JsonValue> = val
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|p| {
+                            json!({
+                                "number": p.get("number").and_then(JsonValue::as_u64),
+                                "title": p.get("title").and_then(JsonValue::as_str),
+                                "state": p.get("state").and_then(JsonValue::as_str),
+                                "draft": p.get("draft").and_then(JsonValue::as_bool),
+                                "head": p.pointer("/head/ref").and_then(JsonValue::as_str),
+                                "base": p.pointer("/base/ref").and_then(JsonValue::as_str),
+                                "user": p.pointer("/user/login").and_then(JsonValue::as_str),
+                                "html_url": p.get("html_url").and_then(JsonValue::as_str),
+                                "updated_at": p.get("updated_at").and_then(JsonValue::as_str),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!({ "repository": full, "pull_requests": pulls }))
+        }
+        "github_get_pull_request" => {
+            let (owner, repo, full) = require_gh_owner_repo(args)?;
+            let pull_number = args
+                .get("pull_number")
+                .and_then(JsonValue::as_u64)
+                .ok_or_else(|| OpenBotRuntimeError::Validation("pull_number is required".into()))?;
+            let url = format!(
+                "{base}/repos/{}/{}/pulls/{pull_number}",
+                encode_github_path_segment(owner),
+                encode_github_path_segment(repo)
+            );
+            let resp = github_api_request(http.get(&url), tok)
+                .send()
+                .await
+                .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
+            let val = parse_github_response(resp, Some(&full)).await?;
+
+            // Also fetch changed files summary when available
+            let files_url = format!("{url}/files?per_page=50");
+            let files: Vec<JsonValue> = match github_api_request(http.get(&files_url), tok).send().await {
+                Ok(r) if r.status().is_success() => r
+                    .json::<JsonValue>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|f| {
+                        json!({
+                            "filename": f.get("filename").and_then(JsonValue::as_str),
+                            "status": f.get("status").and_then(JsonValue::as_str),
+                            "additions": f.get("additions").and_then(JsonValue::as_u64),
+                            "deletions": f.get("deletions").and_then(JsonValue::as_u64),
+                        })
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            Ok(json!({
+                "number": val.get("number").and_then(JsonValue::as_u64),
+                "title": val.get("title").and_then(JsonValue::as_str),
+                "body": val.get("body").and_then(JsonValue::as_str),
+                "state": val.get("state").and_then(JsonValue::as_str),
+                "merged": val.get("merged").and_then(JsonValue::as_bool),
+                "mergeable_state": val.get("mergeable_state").and_then(JsonValue::as_str),
+                "head": val.pointer("/head/ref").and_then(JsonValue::as_str),
+                "base": val.pointer("/base/ref").and_then(JsonValue::as_str),
+                "html_url": val.get("html_url").and_then(JsonValue::as_str),
+                "changed_files": files,
+            }))
+        }
+        "github_create_pull_request" => {
+            let (owner, repo, full) = require_gh_owner_repo(args)?;
+            let title = args
+                .get("title")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| OpenBotRuntimeError::Validation("title is required".into()))?;
+            let head = args
+                .get("head")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| OpenBotRuntimeError::Validation("head is required".into()))?;
+            let base_branch = args
+                .get("base")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| OpenBotRuntimeError::Validation("base is required".into()))?;
+            let body = args.get("body").and_then(JsonValue::as_str).unwrap_or("");
+            let draft = args.get("draft").and_then(JsonValue::as_bool).unwrap_or(false);
+            let url = format!(
+                "{base}/repos/{}/{}/pulls",
+                encode_github_path_segment(owner),
+                encode_github_path_segment(repo)
+            );
+            let resp = github_api_request(http.post(&url), tok)
+                .json(&json!({
+                    "title": title,
+                    "head": head,
+                    "base": base_branch,
+                    "body": body,
+                    "draft": draft,
+                }))
+                .send()
+                .await
+                .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
+            let val = parse_github_response(resp, Some(&full)).await?;
+            Ok(json!({
+                "number": val.get("number").and_then(JsonValue::as_u64),
+                "title": val.get("title").and_then(JsonValue::as_str),
+                "state": val.get("state").and_then(JsonValue::as_str),
+                "html_url": val.get("html_url").and_then(JsonValue::as_str),
+            }))
+        }
+        "github_list_issues" => {
+            let (owner, repo, full) = require_gh_owner_repo(args)?;
+            let state = args.get("state").and_then(JsonValue::as_str).unwrap_or("open");
+            let per_page = args
+                .get("per_page")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(30)
+                .clamp(1, 100);
+            let url = format!(
+                "{base}/repos/{}/{}/issues",
+                encode_github_path_segment(owner),
+                encode_github_path_segment(repo)
+            );
+            let resp = github_api_request(http.get(&url), tok)
+                .query(&[("state", state), ("per_page", &per_page.to_string())])
+                .send()
+                .await
+                .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
+            parse_github_response(resp, Some(&full)).await
+        }
+        "github_create_issue" => {
+            let (owner, repo, full) = require_gh_owner_repo(args)?;
+            let title = args
+                .get("title")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| OpenBotRuntimeError::Validation("title is required".into()))?;
+            let body = args.get("body").and_then(JsonValue::as_str).unwrap_or("");
+            let url = format!(
+                "{base}/repos/{}/{}/issues",
+                encode_github_path_segment(owner),
+                encode_github_path_segment(repo)
+            );
+            let resp = github_api_request(http.post(&url), tok)
+                .json(&json!({ "title": title, "body": body }))
+                .send()
+                .await
+                .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
+            parse_github_response(resp, Some(&full)).await
+        }
+        "github_add_comment" => {
+            let (owner, repo, full) = require_gh_owner_repo(args)?;
+            let issue_number = args
+                .get("issue_number")
+                .and_then(JsonValue::as_u64)
+                .ok_or_else(|| OpenBotRuntimeError::Validation("issue_number is required".into()))?;
+            let body = args
+                .get("body")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| OpenBotRuntimeError::Validation("body is required".into()))?;
+            let url = format!(
+                "{base}/repos/{}/{}/issues/{issue_number}/comments",
+                encode_github_path_segment(owner),
+                encode_github_path_segment(repo)
+            );
+            let resp = github_api_request(http.post(&url), tok)
+                .json(&json!({ "body": body }))
+                .send()
+                .await
+                .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
+            parse_github_response(resp, Some(&full)).await
+        }
+        "github_search_code" => {
+            let q = args
+                .get("q")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| OpenBotRuntimeError::Validation("q is required".into()))?;
+            let per_page = args
+                .get("per_page")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(20)
+                .clamp(1, 50);
+            let resp = github_api_request(http.get(format!("{base}/search/code")), tok)
+                .query(&[("q", q), ("per_page", &per_page.to_string())])
+                .send()
+                .await
+                .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
+            parse_github_response(resp, None).await
+        }
+        _ => Err(OpenBotRuntimeError::NotFound(format!(
+            "Unknown native connector tool '{tool_name}' for connector 'github'."
         ))),
     }
 }
@@ -2400,5 +3420,251 @@ mod openbot_connector_redirect_tests {
         );
         assert!(repos[0].private);
         assert!(!repos[1].private);
+    }
+
+    #[test]
+    fn test_github_16_tools_catalog_and_smart_error_hints() {
+        let tools = native_connector_tools("github");
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        for expected in [
+            "github_get_user",
+            "github_list_repos",
+            "github_get_repo",
+            "github_get_file_contents",
+            "github_list_branches",
+            "github_create_branch",
+            "github_create_or_update_file",
+            "github_list_commits",
+            "github_get_commit",
+            "github_list_pull_requests",
+            "github_get_pull_request",
+            "github_create_pull_request",
+            "github_list_issues",
+            "github_create_issue",
+            "github_add_comment",
+            "github_search_code",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "missing GitHub native connector tool: {expected}"
+            );
+        }
+        assert_eq!(tools.len(), 16);
+
+        let err_401 = format_github_api_error(
+            reqwest::StatusCode::UNAUTHORIZED,
+            None,
+            &json!({ "message": "Bad credentials" }),
+        );
+        assert!(matches!(err_401, OpenBotRuntimeError::Unauthorized(_)));
+        assert!(err_401.to_string().contains("Marketplace > Apps > GitHub"));
+
+        let err_404 = format_github_api_error(
+            reqwest::StatusCode::NOT_FOUND,
+            Some("bhrum/private-repo"),
+            &json!({ "message": "Not Found" }),
+        );
+        assert!(err_404.to_string().contains("Choose repositories"));
+        assert!(err_404.to_string().contains("bhrum/private-repo"));
+
+        let err_sso = format_github_api_error(
+            reqwest::StatusCode::FORBIDDEN,
+            Some("acme/secret"),
+            &json!({ "message": "Resource protected by organization SAML enforcement. You must grant your OAuth token access." }),
+        );
+        assert!(err_sso.to_string().contains("SAML SSO"));
+    }
+
+    #[tokio::test]
+    async fn test_github_connector_tools_read_edit_branch_pr_end_to_end() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status, body) = if first_line.starts_with("GET /user/installations?") {
+                        (
+                            "200 OK",
+                            r#"{"total_count":1,"installations":[{"id":77,"account":{"login":"bhrum"}}]}"#,
+                        )
+                    } else if first_line.starts_with("GET /user/installations/77/repositories?") {
+                        (
+                            "200 OK",
+                            r#"{"total_count":2,"repositories":[{"full_name":"bhrumom/gpui-telegram","private":false},{"full_name":"bhrum/fanying","private":true}]}"#,
+                        )
+                    } else if first_line.starts_with("GET /user/repos?") {
+                        (
+                            "200 OK",
+                            r#"[{"full_name":"bhrumom/gpui-telegram","private":false,"default_branch":"main","html_url":"https://github.com/bhrumom/gpui-telegram","description":"Fabushi Desktop"}]"#,
+                        )
+                    } else if first_line.starts_with("GET /repos/bhrumom/gpui-telegram/contents/README.md") {
+                        // Base64("Hello Fabushi!\n") = "SGVsbG8gRmFidXNoaSEK"
+                        (
+                            "200 OK",
+                            r#"{"type":"file","name":"README.md","path":"README.md","sha":"sha-old-readme","size":15,"encoding":"base64","content":"SGVsbG8gRmFidXNoaSEK","html_url":"https://github.com/bhrumom/gpui-telegram/blob/main/README.md"}"#,
+                        )
+                    } else if first_line.starts_with("GET /repos/bhrumom/gpui-telegram/contents ") {
+                        (
+                            "200 OK",
+                            r#"[{"type":"file","name":"Cargo.toml","path":"Cargo.toml","size":1200,"sha":"sha-cargo"},{"type":"dir","name":"crates","path":"crates","size":0,"sha":"sha-crates"}]"#,
+                        )
+                    } else if first_line.starts_with("GET /repos/bhrumom/gpui-telegram ") {
+                        (
+                            "200 OK",
+                            r#"{"full_name":"bhrumom/gpui-telegram","default_branch":"main","private":false}"#,
+                        )
+                    } else if first_line.starts_with("GET /repos/bhrumom/gpui-telegram/git/ref/heads/main ") {
+                        (
+                            "200 OK",
+                            r#"{"ref":"refs/heads/main","object":{"sha":"deadbeef1234567890"}}"#,
+                        )
+                    } else if first_line.starts_with("POST /repos/bhrumom/gpui-telegram/git/refs ") {
+                        assert!(req.contains("refs/heads/feat/github-bridge"));
+                        assert!(req.contains("deadbeef1234567890"));
+                        (
+                            "201 Created",
+                            r#"{"ref":"refs/heads/feat/github-bridge","object":{"sha":"deadbeef1234567890"}}"#,
+                        )
+                    } else if first_line.starts_with("PUT /repos/bhrumom/gpui-telegram/contents/README.md ") {
+                        assert!(req.contains("sha-old-readme"), "PUT should auto-include existing file SHA");
+                        assert!(req.contains("feat/github-bridge"));
+                        (
+                            "200 OK",
+                            r#"{"content":{"path":"README.md","sha":"sha-new-readme"},"commit":{"sha":"commit-sha-1"}}"#,
+                        )
+                    } else if first_line.starts_with("POST /repos/bhrumom/gpui-telegram/pulls ") {
+                        assert!(req.contains("feat/github-bridge"));
+                        (
+                            "201 Created",
+                            r#"{"number":42,"title":"Update README","html_url":"https://github.com/bhrumom/gpui-telegram/pull/42","state":"open"}"#,
+                        )
+                    } else {
+                        ("404 Not Found", r#"{"message":"Not Found"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let http = reqwest::Client::new();
+        let mut meta = BTreeMap::new();
+        meta.insert("api_base_url".to_string(), format!("http://{addr}"));
+
+        // 1. github_list_repos merges GitHub App installation repos + /user/repos metadata
+        let repos_val = execute_native_connector_tool(
+            &http,
+            "github",
+            "ghu_mock_token",
+            &meta,
+            "github_list_repos",
+            &json!({}),
+        )
+        .await
+        .expect("github_list_repos");
+        assert_eq!(repos_val["total"], 2);
+        assert_eq!(repos_val["returned"], 2);
+        let listed: Vec<&str> = repos_val["repositories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["full_name"].as_str())
+            .collect();
+        assert!(listed.contains(&"bhrumom/gpui-telegram"));
+        assert!(listed.contains(&"bhrum/fanying"));
+
+        // 2. github_get_file_contents decodes Base64 file and lists directories
+        let file_val = execute_native_connector_tool(
+            &http,
+            "github",
+            "ghu_mock_token",
+            &meta,
+            "github_get_file_contents",
+            &json!({ "owner": "bhrumom", "repo": "gpui-telegram", "path": "README.md" }),
+        )
+        .await
+        .expect("github_get_file_contents file");
+        assert_eq!(file_val["type"], "file");
+        assert_eq!(file_val["sha"], "sha-old-readme");
+        assert_eq!(file_val["content"], "Hello Fabushi!\n");
+
+        let dir_val = execute_native_connector_tool(
+            &http,
+            "github",
+            "ghu_mock_token",
+            &meta,
+            "github_get_file_contents",
+            &json!({ "owner": "bhrumom", "repo": "gpui-telegram", "path": "" }),
+        )
+        .await
+        .expect("github_get_file_contents dir");
+        assert_eq!(dir_val["type"], "dir");
+        assert_eq!(dir_val["count"], 2);
+
+        // 3. github_create_branch auto-resolves default branch HEAD SHA
+        let br_val = execute_native_connector_tool(
+            &http,
+            "github",
+            "ghu_mock_token",
+            &meta,
+            "github_create_branch",
+            &json!({ "owner": "bhrumom", "repo": "gpui-telegram", "branch": "feat/github-bridge" }),
+        )
+        .await
+        .expect("github_create_branch");
+        assert_eq!(br_val["ref"], "refs/heads/feat/github-bridge");
+
+        // 4. github_create_or_update_file auto-resolves existing SHA & updates file
+        let upd_val = execute_native_connector_tool(
+            &http,
+            "github",
+            "ghu_mock_token",
+            &meta,
+            "github_create_or_update_file",
+            &json!({
+                "owner": "bhrumom",
+                "repo": "gpui-telegram",
+                "path": "README.md",
+                "branch": "feat/github-bridge",
+                "message": "docs: update README",
+                "content": "Updated README\n"
+            }),
+        )
+        .await
+        .expect("github_create_or_update_file");
+        assert_eq!(upd_val["sha"], "sha-new-readme");
+        assert_eq!(upd_val["commit_sha"], "commit-sha-1");
+
+        // 5. github_create_pull_request opens PR
+        let pr_val = execute_native_connector_tool(
+            &http,
+            "github",
+            "ghu_mock_token",
+            &meta,
+            "github_create_pull_request",
+            &json!({
+                "owner": "bhrumom",
+                "repo": "gpui-telegram",
+                "title": "Update README",
+                "head": "feat/github-bridge",
+                "base": "main",
+                "body": "Automated test PR"
+            }),
+        )
+        .await
+        .expect("github_create_pull_request");
+        assert_eq!(pr_val["number"], 42);
     }
 }

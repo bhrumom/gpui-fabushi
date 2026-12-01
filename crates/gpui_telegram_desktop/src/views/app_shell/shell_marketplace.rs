@@ -12,23 +12,30 @@
 //! - Live agent provisioning & per-agent skill installation synchronized with Bot Inspector.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use gpui::{AsyncApp, ClipboardItem, Context, WeakEntity};
+use gpui_telegram_agent::mcp::{
+    ConnectedIntegrationSummary, McpRegistry, McpToolDefinition, McpToolHandler, ToolRiskLevel,
+};
+use gpui_telegram_client::TelegramClient;
 use gpui_telegram_proto::marketplace::{
-    ConnectMarketplaceAppRequest, MarketplaceAppListingDto, MarketplaceEnvPairDto,
-    MarketplaceToolSchemaDto, PublishMarketplaceAppRequest, StartConnectorOAuthRequest,
+    CallMarketplaceToolRequest, ConnectMarketplaceAppRequest, MarketplaceAppListingDto,
+    MarketplaceConnectionDto, MarketplaceEnvPairDto, MarketplaceToolSchemaDto,
+    PublishMarketplaceAppRequest, StartConnectorOAuthRequest,
 };
 use gpui_telegram_proto::miniapp_contracts::CreateFabushiBotRequest;
 use openbot_contracts::avatar::AvatarHue;
 use openbot_contracts::routines::{
     RoutineLimitPolicy, RoutineMissedPolicy, RoutineRunPlace, RoutineSchedule,
 };
+use openbot_runtime::OpenBotHostRuntime;
 use openbot_runtime::agent_lifecycle::CreateAgentRequest;
 use openbot_runtime::platform::connector_driver::{
-    poll_github_device_token, probe_vault_cli_status, request_github_device_code,
-    run_proton_pass_browser_login,
+    execute_native_connector_tool, native_connector_tools, poll_github_device_token,
+    probe_vault_cli_status, request_github_device_code, run_proton_pass_browser_login,
 };
 use openbot_runtime::platform::marketplace::{
     MarketplaceTab, OpenBotAgentRoutineSpec, openbot_marketplace_catalog,
@@ -37,7 +44,10 @@ use openbot_runtime::platform::routines::RoutineSaveRequest;
 use openbot_runtime::skill_mcp_service::{
     McpDiscoveredTool, RegisterMcpServerInput, SaveSkillInput, probe_http_mcp_endpoint,
 };
-use openbot_storage::{McpKeyValue, McpServerConfig, McpTransport, mcp_config_errors};
+use openbot_storage::{
+    GITHUB_CONNECTOR_MCP_SERVER_ID, GITHUB_CONNECTOR_MCP_SERVER_NAME, McpKeyValue, McpServerConfig,
+    McpTransport, mcp_config_errors, redact_secrets,
+};
 
 use crate::i18n::tr_str;
 use crate::views::apple_sidebar::AppleSidebarSection;
@@ -119,7 +129,641 @@ fn build_probe_http_client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
+/// Optional authenticated cloud client handle used by desktop `McpToolHandler`s when a
+/// Marketplace connector's OAuth credentials are stored encrypted on `gpui_telegram_server`
+/// (or when a local token expires and needs cloud fallback).
+#[derive(Clone)]
+pub struct DesktopMarketplaceCallContext {
+    pub client: Arc<TelegramClient>,
+    pub token: String,
+    pub epoch: u64,
+    pub runtime: Arc<tokio::runtime::Runtime>,
+}
+
+fn desktop_mcp_tool_risk(name: &str) -> ToolRiskLevel {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("delete") || lower.contains("remove") || lower.contains("destroy") {
+        ToolRiskLevel::High
+    } else if lower.contains("post")
+        || lower.contains("send")
+        || lower.contains("create")
+        || lower.contains("update")
+        || lower.contains("write")
+        || lower.contains("comment")
+    {
+        ToolRiskLevel::Medium
+    } else {
+        ToolRiskLevel::ReadOnly
+    }
+}
+
+fn run_desktop_mcp_async<F, T>(
+    runtime_opt: Option<Arc<tokio::runtime::Runtime>>,
+    fut: F,
+) -> std::result::Result<T, String>
+where
+    F: std::future::Future<Output = std::result::Result<T, String>> + Send + 'static,
+    T: Send + 'static,
+{
+    // `McpToolHandler` is invoked synchronously (normally inside `tokio::task::spawn_blocking`),
+    // where calling `Runtime::block_on` directly would panic with "Cannot start a runtime from
+    // within a runtime". Spawning onto the existing Tokio runtime and awaiting via `sync_channel`
+    // (or falling back to a dedicated OS thread with a fresh current_thread runtime) is safe from
+    // every thread type.
+    if let Some(rt) = runtime_opt {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        rt.spawn(async move {
+            let _ = tx.send(fut.await);
+        });
+        return rx
+            .recv()
+            .map_err(|_| "Desktop MCP tool async task cancelled".to_string())?;
+    }
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("Failed to construct runtime for MCP tool call: {e}"))?;
+        rt.block_on(fut)
+    })
+    .join()
+    .map_err(|_| "Desktop MCP tool worker thread panicked".to_string())?
+}
+
+fn extract_local_connector_credential(
+    rt: &OpenBotHostRuntime,
+    connector_id: &str,
+    mcp_server_id: Option<&str>,
+) -> Option<String> {
+    let cid = connector_id.trim().to_ascii_lowercase();
+    let srv = mcp_server_id
+        .and_then(|sid| rt.mcp().get_server(sid).ok().flatten())
+        .or_else(|| {
+            if cid == "github" {
+                rt.mcp()
+                    .get_server(GITHUB_CONNECTOR_MCP_SERVER_ID)
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        rt.mcp()
+                            .get_server(GITHUB_CONNECTOR_MCP_SERVER_NAME)
+                            .ok()
+                            .flatten()
+                    })
+            } else {
+                rt.mcp()
+                    .get_server(&format!("connector-{cid}"))
+                    .ok()
+                    .flatten()
+                    .or_else(|| rt.mcp().get_server(&cid).ok().flatten())
+            }
+        })?;
+
+    match cid.as_str() {
+        "onepassword" => srv
+            .env
+            .iter()
+            .find(|e| e.key.eq_ignore_ascii_case("OP_SERVICE_ACCOUNT_TOKEN"))
+            .map(|e| e.value.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        "bitwarden" => srv
+            .env
+            .iter()
+            .find(|e| e.key.eq_ignore_ascii_case("BW_SESSION"))
+            .map(|e| e.value.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        "protonpass" => Some(String::new()),
+        _ => srv
+            .headers
+            .iter()
+            .find(|h| h.key.eq_ignore_ascii_case("Authorization"))
+            .map(|h| {
+                let raw = h.value.trim();
+                raw.strip_prefix("Bearer ")
+                    .or_else(|| raw.strip_prefix("bearer "))
+                    .or_else(|| raw.strip_prefix("Bot "))
+                    .unwrap_or(raw)
+                    .trim()
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty()),
+    }
+}
+
+fn github_detail_summary_from_metadata(metadata: &BTreeMap<String, String>) -> Option<String> {
+    let raw = metadata.get("github_repos_json")?;
+    let arr = serde_json::from_str::<Vec<serde_json::Value>>(raw).ok()?;
+    if arr.is_empty() {
+        return None;
+    }
+    let total = arr.len();
+    let names: Vec<String> = arr
+        .iter()
+        .take(8)
+        .filter_map(|r| {
+            r.get("full_name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    if names.is_empty() {
+        return Some(format!("{total} authorized repos"));
+    }
+    if total > names.len() {
+        Some(format!("{total} authorized repos: {}, …", names.join(", ")))
+    } else {
+        Some(format!("{total} authorized repos: {}", names.join(", ")))
+    }
+}
+
+#[derive(Clone)]
+struct MergedDesktopConnection {
+    app_id: String,
+    name: String,
+    kind: String,
+    status: String,
+    account_label: Option<String>,
+    endpoint: Option<String>,
+    transport: String,
+    mcp_server_id: Option<String>,
+    metadata: BTreeMap<String, String>,
+    discovered_tools: Vec<McpDiscoveredTool>,
+    updated_at_ms: i64,
+}
+
+/// Bridges all connected local `OpenBotHostRuntime` connectors/MCP servers AND server-synced
+/// `MarketplaceConnectionDto`s into the shared `McpRegistry` used by every in-process desktop
+/// `FabushiBotHost` bot (matching OpenBot's `McpGateway` + `GitHubConnectorService`).
+///
+/// Also synchronizes OpenBot-style `0600` GitHub `git`/`gh` CLI auth files under `github_tool_dir`
+/// whenever GitHub is connected with a local access token.
+pub fn sync_openbot_marketplace_into_mcp_registry(
+    registry: &Arc<RwLock<McpRegistry>>,
+    rt_opt: Option<Arc<OpenBotHostRuntime>>,
+    server_connections: &BTreeMap<String, MarketplaceConnectionDto>,
+    server_call_ctx: Option<DesktopMarketplaceCallContext>,
+    github_tool_dir: Option<&Path>,
+) -> usize {
+    let mut merged: BTreeMap<String, MergedDesktopConnection> = BTreeMap::new();
+
+    if let Some(ref rt) = rt_opt {
+        for rec in rt.marketplace().list_connected_apps() {
+            if !rec.status.eq_ignore_ascii_case("connected") {
+                continue;
+            }
+            let transport = rec
+                .mcp_server_id
+                .as_deref()
+                .and_then(|sid| rt.mcp().get_server(sid).ok().flatten())
+                .map(|s| match s.transport {
+                    McpTransport::Stdio => "stdio".to_string(),
+                    McpTransport::Http => "http".to_string(),
+                })
+                .unwrap_or_else(|| "http".to_string());
+            merged.insert(
+                rec.app_id.clone(),
+                MergedDesktopConnection {
+                    app_id: rec.app_id,
+                    name: rec.name,
+                    kind: rec.kind,
+                    status: rec.status,
+                    account_label: rec.account_label,
+                    endpoint: rec.endpoint,
+                    transport,
+                    mcp_server_id: rec.mcp_server_id,
+                    metadata: rec.metadata,
+                    discovered_tools: rec.discovered_tools,
+                    updated_at_ms: rec
+                        .verified_at
+                        .as_deref()
+                        .or(Some(rec.connected_at.as_str()))
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| dt.timestamp_millis())
+                        .unwrap_or(0),
+                },
+            );
+        }
+    }
+
+    for sc in server_connections.values() {
+        if !sc.status.eq_ignore_ascii_case("connected") {
+            continue;
+        }
+        let sc_updated_at_ms = sc.verified_at_ms.unwrap_or(sc.connected_at_ms);
+        let server_tools: Vec<McpDiscoveredTool> = sc
+            .discovered_tools
+            .iter()
+            .map(|t| McpDiscoveredTool {
+                name: t.name.clone(),
+                description: t.description.clone(),
+                input_schema: t.input_schema.clone(),
+            })
+            .collect();
+        if let Some(existing) = merged.get_mut(&sc.app_id) {
+            if existing.account_label.as_deref().unwrap_or("").is_empty() {
+                existing.account_label = sc.account_label.clone();
+            }
+            if existing.endpoint.as_deref().unwrap_or("").is_empty() {
+                existing.endpoint = sc.endpoint.clone();
+            }
+            for (k, v) in &sc.metadata {
+                existing.metadata.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            let mut seen_t: HashSet<String> = existing
+                .discovered_tools
+                .iter()
+                .map(|t| t.name.clone())
+                .collect();
+            for t in server_tools {
+                if seen_t.insert(t.name.clone()) {
+                    existing.discovered_tools.push(t);
+                }
+            }
+            existing.updated_at_ms = existing.updated_at_ms.max(sc_updated_at_ms);
+        } else {
+            merged.insert(
+                sc.app_id.clone(),
+                MergedDesktopConnection {
+                    app_id: sc.app_id.clone(),
+                    name: sc.name.clone(),
+                    kind: sc.kind.clone(),
+                    status: sc.status.clone(),
+                    account_label: sc.account_label.clone(),
+                    endpoint: sc.endpoint.clone(),
+                    transport: sc.transport.clone(),
+                    mcp_server_id: sc.mcp_server_id.clone(),
+                    metadata: sc.metadata.clone(),
+                    discovered_tools: server_tools,
+                    updated_at_ms: sc_updated_at_ms,
+                },
+            );
+        }
+    }
+
+    // OpenBot parity: sync or clear local `0600` GitHub token & `gh/hosts.yml` for terminal `git`/`gh`.
+    if let Some(tool_dir) = github_tool_dir {
+        let gh_conn = merged.get("connector:github");
+        let gh_token = gh_conn.and_then(|c| {
+            rt_opt.as_ref().and_then(|rt| {
+                extract_local_connector_credential(rt, "github", c.mcp_server_id.as_deref())
+            })
+        });
+        if let (Some(conn), Some(tok)) = (gh_conn, gh_token.filter(|t| !t.is_empty())) {
+            let login = conn
+                .metadata
+                .get("github_login")
+                .map(String::as_str)
+                .or(conn.account_label.as_deref());
+            let _ = gpui_telegram_core::shell_env::sync_github_cli_auth_files(tool_dir, &tok, login);
+        } else if gh_conn.is_none() {
+            gpui_telegram_core::shell_env::clear_github_cli_auth_files(tool_dir);
+        }
+    }
+
+    let Ok(mut reg) = registry.write() else {
+        return 0;
+    };
+    reg.clear_tools_and_integrations();
+
+    let mut covered_server_ids: HashSet<String> = HashSet::new();
+    let mut total_tools = 0usize;
+
+    for conn in merged.values() {
+        let is_native = conn.kind == "connector" || conn.app_id.starts_with("connector:");
+        let connector_id = conn
+            .metadata
+            .get("connector_id")
+            .cloned()
+            .unwrap_or_else(|| {
+                conn.app_id
+                    .strip_prefix("connector:")
+                    .unwrap_or(&conn.app_id)
+                    .to_string()
+            });
+        let server_id = conn
+            .mcp_server_id
+            .clone()
+            .unwrap_or_else(|| format!("desktop:{}", conn.app_id));
+        covered_server_ids.insert(server_id.clone());
+
+        let mut tools = conn.discovered_tools.clone();
+        if is_native {
+            let mut seen: HashSet<String> = tools.iter().map(|t| t.name.clone()).collect();
+            for canonical in native_connector_tools(&connector_id) {
+                if seen.insert(canonical.name.clone()) {
+                    tools.push(canonical);
+                }
+            }
+        }
+
+        let local_cred = if is_native {
+            rt_opt.as_ref().and_then(|rt| {
+                extract_local_connector_credential(
+                    rt,
+                    &connector_id,
+                    conn.mcp_server_id.as_deref(),
+                )
+            })
+        } else {
+            None
+        };
+        let is_local_cli_vault = matches!(
+            connector_id.as_str(),
+            "onepassword" | "bitwarden" | "protonpass"
+        );
+        let is_x_assistant = connector_id == "x"
+            && conn.metadata.get("mode").map(String::as_str) == Some("agent_assistant");
+        let can_exec_native_locally =
+            local_cred.is_some() || is_local_cli_vault || is_x_assistant;
+
+        let local_mcp_server_id = if !is_native {
+            rt_opt.as_ref().and_then(|rt| {
+                conn.mcp_server_id
+                    .as_deref()
+                    .and_then(|sid| rt.mcp().get_server(sid).ok().flatten())
+                    .or_else(|| rt.mcp().get_server(&conn.name).ok().flatten())
+                    .filter(|s| s.enabled)
+                    .map(|s| s.id)
+            })
+        } else {
+            None
+        };
+        if let Some(ref sid) = local_mcp_server_id {
+            covered_server_ids.insert(sid.clone());
+        }
+
+        let mut tool_names: Vec<String> = Vec::with_capacity(tools.len());
+        for tool in &tools {
+            tool_names.push(tool.name.clone());
+            let schema_str = serde_json::to_string(&tool.input_schema)
+                .unwrap_or_else(|_| "{}".to_string());
+            let def = McpToolDefinition::new(
+                tool.name.clone(),
+                tool.description.clone(),
+                schema_str,
+                desktop_mcp_tool_risk(&tool.name),
+            )
+            .with_server_id(server_id.clone());
+
+            if is_native {
+                let cid = connector_id.clone();
+                let app_id = conn.app_id.clone();
+                let meta = conn.metadata.clone();
+                let tname = tool.name.clone();
+                let local_cred_opt = local_cred.clone();
+                let can_local = can_exec_native_locally;
+                let server_ctx = server_call_ctx.clone();
+                let runtime_opt = server_ctx.as_ref().map(|c| Arc::clone(&c.runtime));
+                let handler: McpToolHandler = Arc::new(move |args: serde_json::Value| {
+                    let cid = cid.clone();
+                    let app_id = app_id.clone();
+                    let meta = meta.clone();
+                    let tname = tname.clone();
+                    let local_cred_opt = local_cred_opt.clone();
+                    let server_ctx = server_ctx.clone();
+                    let rt_handle = runtime_opt.clone();
+                    run_desktop_mcp_async(rt_handle, async move {
+                        if can_local {
+                            let cred = local_cred_opt.as_deref().unwrap_or("");
+                            let http = build_probe_http_client();
+                            match execute_native_connector_tool(
+                                &http, &cid, cred, &meta, &tname, &args,
+                            )
+                            .await
+                            {
+                                Ok(val) => return Ok(val),
+                                Err(openbot_runtime::OpenBotRuntimeError::Unauthorized(err_msg)) => {
+                                    // Local token may be stale; transparently fall back to cloud server if connected.
+                                    if let Some(ref sc) = server_ctx {
+                                        let req = CallMarketplaceToolRequest {
+                                            tool_name: tname.clone(),
+                                            arguments: args.clone(),
+                                        };
+                                        if let Ok(resp) = sc
+                                            .client
+                                            .call_marketplace_tool_with_token(
+                                                &sc.token, sc.epoch, &app_id, &req,
+                                            )
+                                            .await
+                                        {
+                                            if !resp.is_error {
+                                                return Ok(resp.result);
+                                            }
+                                        }
+                                    }
+                                    return Err(redact_secrets(&err_msg));
+                                }
+                                Err(err) => return Err(redact_secrets(&err.to_string())),
+                            }
+                        }
+
+                        if let Some(sc) = server_ctx {
+                            let req = CallMarketplaceToolRequest {
+                                tool_name: tname.clone(),
+                                arguments: args,
+                            };
+                            let resp = sc
+                                .client
+                                .call_marketplace_tool_with_token(
+                                    &sc.token, sc.epoch, &app_id, &req,
+                                )
+                                .await
+                                .map_err(|e| redact_secrets(&e.to_string()))?;
+                            if resp.is_error {
+                                let msg = resp
+                                    .result
+                                    .get("error")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| resp.result.to_string());
+                                return Err(redact_secrets(&msg));
+                            }
+                            return Ok(resp.result);
+                        }
+
+                        Err(format!(
+                            "Connector '{cid}' has no active local credentials or cloud session. Refresh or reconnect it in Marketplace > Apps."
+                        ))
+                    })
+                });
+                reg.register_with_handler(def, handler);
+                total_tools += 1;
+            } else if let (Some(rt), Some(sid)) = (rt_opt.clone(), local_mcp_server_id.clone()) {
+                let tname = tool.name.clone();
+                let app_id = conn.app_id.clone();
+                let server_ctx = server_call_ctx.clone();
+                let runtime_opt = server_ctx.as_ref().map(|c| Arc::clone(&c.runtime));
+                let handler: McpToolHandler = Arc::new(move |args: serde_json::Value| {
+                    let rt = Arc::clone(&rt);
+                    let sid = sid.clone();
+                    let tname = tname.clone();
+                    let app_id = app_id.clone();
+                    let server_ctx = server_ctx.clone();
+                    let rt_handle = runtime_opt.clone();
+                    run_desktop_mcp_async(rt_handle, async move {
+                        match rt.mcp().execute_mcp_tool(&sid, &tname, args.clone(), None).await {
+                            Ok(outcome) => {
+                                if outcome.is_error {
+                                    Err(redact_secrets(&outcome.content.to_string()))
+                                } else {
+                                    Ok(outcome.structured_content.unwrap_or(outcome.content))
+                                }
+                            }
+                            Err(local_err) => {
+                                if let Some(sc) = server_ctx {
+                                    let req = CallMarketplaceToolRequest {
+                                        tool_name: tname.clone(),
+                                        arguments: args,
+                                    };
+                                    if let Ok(resp) = sc
+                                        .client
+                                        .call_marketplace_tool_with_token(
+                                            &sc.token, sc.epoch, &app_id, &req,
+                                        )
+                                        .await
+                                    {
+                                        if !resp.is_error {
+                                            return Ok(resp.result);
+                                        }
+                                    }
+                                }
+                                Err(redact_secrets(&local_err.to_string()))
+                            }
+                        }
+                    })
+                });
+                reg.register_with_handler(def, handler);
+                total_tools += 1;
+            } else if let Some(server_ctx) = server_call_ctx.clone() {
+                let tname = tool.name.clone();
+                let app_id = conn.app_id.clone();
+                let runtime_opt = Some(Arc::clone(&server_ctx.runtime));
+                let handler: McpToolHandler = Arc::new(move |args: serde_json::Value| {
+                    let tname = tname.clone();
+                    let app_id = app_id.clone();
+                    let sc = server_ctx.clone();
+                    let rt_handle = runtime_opt.clone();
+                    run_desktop_mcp_async(rt_handle, async move {
+                        let req = CallMarketplaceToolRequest {
+                            tool_name: tname,
+                            arguments: args,
+                        };
+                        let resp = sc
+                            .client
+                            .call_marketplace_tool_with_token(&sc.token, sc.epoch, &app_id, &req)
+                            .await
+                            .map_err(|e| redact_secrets(&e.to_string()))?;
+                        if resp.is_error {
+                            let msg = resp
+                                .result
+                                .get("error")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| resp.result.to_string());
+                            return Err(redact_secrets(&msg));
+                        }
+                        Ok(resp.result)
+                    })
+                });
+                reg.register_with_handler(def, handler);
+                total_tools += 1;
+            } else {
+                reg.register(def);
+                total_tools += 1;
+            }
+        }
+
+        let detail_summary = if connector_id.eq_ignore_ascii_case("github") {
+            github_detail_summary_from_metadata(&conn.metadata)
+        } else {
+            None
+        };
+
+        reg.upsert_integration(ConnectedIntegrationSummary {
+            app_id: conn.app_id.clone(),
+            name: conn.name.clone(),
+            provider: connector_id,
+            kind: conn.kind.clone(),
+            status: conn.status.clone(),
+            account_label: conn.account_label.clone(),
+            endpoint: conn.endpoint.clone(),
+            transport: conn.transport.clone(),
+            tool_names,
+            detail_summary,
+            updated_at_ms: conn.updated_at_ms,
+        });
+    }
+
+    // Also surface any manually registered enabled MCP servers in `openbot.db` not covered above.
+    if let Some(ref rt) = rt_opt {
+        for srv in rt.mcp().list_servers().unwrap_or_default() {
+            if !srv.enabled || covered_server_ids.contains(&srv.id) {
+                continue;
+            }
+            if srv.id == GITHUB_CONNECTOR_MCP_SERVER_ID && merged.contains_key("connector:github") {
+                continue;
+            }
+            let transport = match srv.transport {
+                McpTransport::Stdio => "stdio".to_string(),
+                McpTransport::Http => "http".to_string(),
+            };
+            let endpoint = match srv.transport {
+                McpTransport::Http => (!srv.url.trim().is_empty()).then(|| srv.url.clone()),
+                McpTransport::Stdio => (!srv.command.trim().is_empty()).then(|| srv.command.clone()),
+            };
+            reg.upsert_integration(ConnectedIntegrationSummary {
+                app_id: format!("mcp:{}", srv.id),
+                name: srv.name.clone(),
+                provider: srv.name.clone(),
+                kind: "mcp_server".to_string(),
+                status: "connected".to_string(),
+                account_label: None,
+                endpoint,
+                transport,
+                tool_names: Vec::new(),
+                detail_summary: None,
+                updated_at_ms: 0,
+            });
+        }
+    }
+
+    total_tools
+}
+
 impl AppShell {
+    /// Synchronizes all connected Marketplace connectors & MCP servers (merging local `openbot.db`
+    /// and server-synced `server_connections`) into `self.bot_browser.shared_mcp_registry` and
+    /// attaches that registry to the in-process desktop `FabushiBotHost`, matching OpenBot's
+    /// always-on `McpGateway` + `GitHubConnectorService`.
+    pub fn sync_marketplace_connections_to_local_fabushi(&mut self, cx: &mut Context<Self>) {
+        let rt_opt = self.ensure_native_openbot_runtime();
+        let server_connections = self
+            .content_hub
+            .read(cx)
+            .marketplace
+            .server_connections
+            .clone();
+        let server_call_ctx = self.capture_client_fence().map(|fence| {
+            DesktopMarketplaceCallContext {
+                client: Arc::clone(&fence.client),
+                token: fence.token,
+                epoch: fence.client_epoch,
+                runtime: Arc::clone(self.client.runtime()),
+            }
+        });
+        let github_tool_dir = self.openbot_data_dir().join("tools");
+        let _ = sync_openbot_marketplace_into_mcp_registry(
+            &self.bot_browser.shared_mcp_registry,
+            rt_opt,
+            &server_connections,
+            server_call_ctx,
+            Some(&github_tool_dir),
+        );
+        if let Some(ref host) = self.bot_browser.local_fabushi {
+            host.set_mcp_registry(Arc::clone(&self.bot_browser.shared_mcp_registry));
+        }
+    }
+
     /// Opens the unified OpenBot Marketplace (`市场`) directly on `tab` (`应用`, `助手`, `技能`,
     /// `小程序应用`, `图书`, or `游戏`) and synchronizes live connector/agent/skill runtime &
     /// cloud backend state.
@@ -265,6 +909,7 @@ impl AppShell {
                             h.marketplace.server_sync_loading = false;
                             hcx.notify();
                         });
+                        shell.sync_marketplace_connections_to_local_fabushi(cx);
                     }
                     Ok((Err(_), oauth_cfg)) => {
                         shell.content_hub.update(cx, |h, hcx| {
@@ -368,6 +1013,7 @@ impl AppShell {
             h.marketplace.added_agent_slugs = added_agent_slugs;
             hcx.notify();
         });
+        self.sync_marketplace_connections_to_local_fabushi(cx);
     }
 
     /// Real live MCP verification for an upstream OpenBot plugin (`initialize` + `Mcp-Session-Id` +
@@ -534,6 +1180,7 @@ impl AppShell {
                                 }
                                 hcx.notify();
                             });
+                            shell.sync_marketplace_connections_to_local_fabushi(cx);
                             shell.show_non_chat_toast(msg, 3000, cx);
                             cx.notify();
                         });
@@ -832,6 +1479,7 @@ impl AppShell {
                             }
                             hcx.notify();
                         });
+                        shell.sync_marketplace_connections_to_local_fabushi(cx);
                         if is_connected {
                             shell.show_non_chat_toast(msg, 3000, cx);
                         }
@@ -1170,6 +1818,7 @@ impl AppShell {
                                     }
                                     hcx.notify();
                                 });
+                                shell.sync_marketplace_connections_to_local_fabushi(cx);
                                 shell.show_non_chat_toast(msg, 3200, cx);
                                 cx.notify();
                             });
@@ -1405,6 +2054,7 @@ impl AppShell {
                             h.marketplace.close_wizard_modal();
                             hcx.notify();
                         });
+                        shell.sync_marketplace_connections_to_local_fabushi(cx);
                         shell.show_non_chat_toast(msg, 3000, cx);
                         cx.notify();
                     });
@@ -1587,6 +2237,7 @@ impl AppShell {
                             }
                             hcx.notify();
                         });
+                        shell.sync_marketplace_connections_to_local_fabushi(cx);
                         cx.notify();
                     });
                     return;
@@ -1792,14 +2443,14 @@ impl AppShell {
         }
 
         let msg = format!("{} {}", tr_str(&lang, "已断开连接：", "Disconnected "), label);
-        self.sync_marketplace_runtime_state(cx);
-        self.refresh_active_bot_fusion_snapshot(cx);
         self.content_hub.update(cx, |h, hcx| {
             h.marketplace.server_connections.remove(&app_id);
             h.marketplace.error_banner = None;
             h.marketplace.notice_banner = Some(msg.clone());
             hcx.notify();
         });
+        self.sync_marketplace_runtime_state(cx);
+        self.refresh_active_bot_fusion_snapshot(cx);
         self.show_non_chat_toast(msg, 2400, cx);
         cx.notify();
     }
@@ -3261,6 +3912,7 @@ impl AppShell {
                             }
                             hcx.notify();
                         });
+                        shell.sync_marketplace_connections_to_local_fabushi(cx);
                         shell.show_non_chat_toast(msg, 3200, cx);
                         cx.notify();
                     });
@@ -3690,6 +4342,7 @@ impl AppShell {
                                 }
                                 hcx.notify();
                             });
+                            shell.sync_marketplace_connections_to_local_fabushi(cx);
                             shell.show_non_chat_toast(msg, 3200, cx);
                             cx.notify();
                         });
@@ -3946,6 +4599,104 @@ impl AppShell {
             meta,
             cx,
         );
+    }
+}
+
+#[cfg(test)]
+mod desktop_marketplace_mcp_bridge_tests {
+    use super::*;
+
+    #[test]
+    fn test_sync_openbot_marketplace_into_mcp_registry_bridges_github_and_cli_auth() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let rt = Arc::new(
+            OpenBotHostRuntime::open(tmp.path().join("openbot_data"))
+                .expect("open openbot runtime"),
+        );
+
+        let mut meta = BTreeMap::new();
+        meta.insert("github_login".to_string(), "bhrum".to_string());
+        meta.insert(
+            "github_repos_json".to_string(),
+            serde_json::json!([
+                { "full_name": "bhrumom/gpui-telegram", "private": false },
+                { "full_name": "bhrum/fanying", "private": true }
+            ])
+            .to_string(),
+        );
+        rt.marketplace()
+            .connect_native_connector(
+                rt.mcp(),
+                "github",
+                "@bhrum",
+                Some("ghu_test_desktop_bridge_token_999"),
+                meta,
+            )
+            .expect("connect github locally");
+
+        let registry = Arc::new(RwLock::new(McpRegistry::new()));
+        let tool_dir = tmp.path().join("tools");
+        let registered = sync_openbot_marketplace_into_mcp_registry(
+            &registry,
+            Some(Arc::clone(&rt)),
+            &BTreeMap::new(),
+            None,
+            Some(&tool_dir),
+        );
+        assert_eq!(registered, 16, "all 16 GitHub tools must be bridged into desktop McpRegistry");
+
+        {
+            let reg = registry.read().unwrap();
+            assert!(reg.get("github_list_repos").is_some());
+            assert!(reg.get("github_get_file_contents").is_some());
+            assert!(reg.get("github_create_or_update_file").is_some());
+            assert!(reg.get("github_create_pull_request").is_some());
+            assert!(reg.resolve_tool_execution("github_list_repos").is_some());
+
+            let integrations = reg.list_integrations();
+            assert_eq!(integrations.len(), 1);
+            let gh = &integrations[0];
+            assert_eq!(gh.app_id, "connector:github");
+            assert_eq!(gh.provider, "github");
+            assert_eq!(gh.account_label.as_deref(), Some("@bhrum"));
+            let summary = gh.detail_summary.as_deref().unwrap_or("");
+            assert!(summary.contains("bhrumom/gpui-telegram"));
+            assert!(summary.contains("bhrum/fanying"));
+            // Never leak token into integration summaries!
+            assert!(!gh.render_prompt_line().contains("ghu_test_desktop_bridge_token_999"));
+        }
+
+        // OpenBot-style `0600` token + `gh/hosts.yml` created and env pairs do not contain raw token
+        let token_file = tool_dir.join("github").join("token");
+        let hosts_file = tool_dir.join("github").join("gh").join("hosts.yml");
+        assert!(token_file.is_file());
+        assert!(hosts_file.is_file());
+        let auth_cfg = gpui_telegram_core::shell_env::current_github_cli_auth()
+            .expect("github cli auth config should be synced");
+        let env_pairs = gpui_telegram_core::shell_env::github_cli_auth_env_pairs(&auth_cfg);
+        assert!(env_pairs.iter().any(|(k, _)| k == "GH_CONFIG_DIR"));
+        assert!(env_pairs.iter().any(|(k, _)| k == "GIT_CONFIG_COUNT"));
+        assert!(env_pairs
+            .iter()
+            .all(|(_, v)| !v.to_string_lossy().contains("ghu_test_desktop_bridge_token_999")));
+
+        // Disconnecting GitHub clears McpRegistry and deletes token files cleanly
+        rt.marketplace()
+            .disconnect_app_via_mcp(rt.mcp(), "connector:github")
+            .expect("disconnect github");
+        let after_disconnect = sync_openbot_marketplace_into_mcp_registry(
+            &registry,
+            Some(Arc::clone(&rt)),
+            &BTreeMap::new(),
+            None,
+            Some(&tool_dir),
+        );
+        assert_eq!(after_disconnect, 0);
+        assert!(registry.read().unwrap().list_tools().is_empty());
+        assert!(registry.read().unwrap().list_integrations().is_empty());
+        assert!(gpui_telegram_core::shell_env::current_github_cli_auth().is_none());
+        assert!(!token_file.exists());
+        assert!(!hosts_file.exists());
     }
 }
 

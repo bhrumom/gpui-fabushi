@@ -519,3 +519,171 @@ fn test_custom_bot_inherits_desktop_terminal_and_keeps_terminal_for_gcloud_promp
         );
     }
 }
+
+#[test]
+fn test_fabushi_bot_host_propagates_shared_github_mcp_prompt_tier3_and_adaptive_toolsets() {
+    use gpui_telegram_agent::hermes::context::{
+        PromptBuildInput, PromptBuilder, VolatileRuntimeContext,
+    };
+    use gpui_telegram_agent::hermes::toolsets::ToolsetId;
+    use gpui_telegram_agent::mcp::{ConnectedIntegrationSummary, McpRegistry, McpToolDefinition};
+    use gpui_telegram_agent::ToolRiskLevel;
+    use std::sync::RwLock;
+
+    let root = TempDir::new().expect("temp dir");
+    let host_cfg = HermesEngineConfig {
+        workspace_root: root.path().join("workspace"),
+        data_dir: Some(root.path().join("host_hermes")),
+        default_model: "gpt-6.2-sol".to_string(),
+        ..Default::default()
+    };
+    let host_hermes = Arc::new(HermesEngine::new(host_cfg).expect("init host hermes"));
+    let fabushi_host = FabushiBotHost::new_with_dir(root.path().join("agents"), host_hermes)
+        .expect("init fabushi host");
+
+    // Provision a custom bot BEFORE attaching the shared MCP registry to confirm live propagation.
+    let existing_bot = fabushi_host
+        .provision_or_sync_bot(FabushiBotProvisionSpec {
+            bot_user_id: 700_001,
+            owner_user_id: 100_001,
+            username: "github_bot".to_string(),
+            display_name: "github".to_string(),
+            description: "GitHub coding assistant".to_string(),
+            title: "GitHub Bot".to_string(),
+            agent_id: Some("github_bot".to_string()),
+            avatar_shape: None,
+            avatar_color: None,
+            preferred_model: Some("gpt-6.2-sol".to_string()),
+            thinking_level: None,
+            approval_mode: None,
+            toolset_preset: None,
+            commands: vec![],
+            inline_mode_enabled: false,
+        })
+        .expect("provision bot");
+
+    let shared_mcp = Arc::new(RwLock::new(McpRegistry::new()));
+    {
+        let mut reg = shared_mcp.write().unwrap();
+        reg.upsert_integration(ConnectedIntegrationSummary {
+            app_id: "connector:github".to_string(),
+            name: "GitHub".to_string(),
+            provider: "github".to_string(),
+            kind: "connector".to_string(),
+            status: "connected".to_string(),
+            account_label: Some("@bhrum".to_string()),
+            endpoint: Some("https://api.github.com".to_string()),
+            transport: "http".to_string(),
+            tool_names: vec!["github_list_repos".to_string()],
+            detail_summary: Some("2 authorized repos: bhrumom/gpui-telegram, bhrum/fanying".to_string()),
+            updated_at_ms: 1_700_000_000_000,
+        });
+        reg.register(McpToolDefinition::new(
+            "github_list_repos",
+            "List authorized GitHub repos",
+            "{}",
+            ToolRiskLevel::ReadOnly,
+        ));
+    }
+
+    fabushi_host.set_mcp_registry(Arc::clone(&shared_mcp));
+
+    // Existing bot immediately sees the attached shared MCP registry!
+    assert_eq!(
+        existing_bot.hermes().effective_mcp_registry().read().unwrap().list_tools().len(),
+        1
+    );
+    assert_eq!(
+        existing_bot
+            .hermes()
+            .effective_mcp_registry()
+            .read()
+            .unwrap()
+            .list_integrations()
+            .len(),
+        1
+    );
+
+    // Newly provisioned bot ALSO inherits the same shared MCP registry automatically!
+    let new_bot = fabushi_host
+        .provision_or_sync_bot(FabushiBotProvisionSpec {
+            bot_user_id: 700_002,
+            owner_user_id: 100_001,
+            username: "coder_bot".to_string(),
+            display_name: "coder".to_string(),
+            description: "Coder".to_string(),
+            title: "Coder".to_string(),
+            agent_id: Some("coder_bot".to_string()),
+            avatar_shape: None,
+            avatar_color: None,
+            preferred_model: Some("gpt-6.2-sol".to_string()),
+            thinking_level: None,
+            approval_mode: None,
+            toolset_preset: None,
+            commands: vec![],
+            inline_mode_enabled: false,
+        })
+        .expect("provision second bot");
+    assert_eq!(
+        new_bot
+            .hermes()
+            .effective_mcp_registry()
+            .read()
+            .unwrap()
+            .list_integrations()[0]
+            .account_label
+            .as_deref(),
+        Some("@bhrum")
+    );
+
+    // PromptBuilder places connected integrations into Tier 3 while preserving Tier 1 byte stability.
+    let base_prompt = PromptBuilder::new().build(PromptBuildInput {
+        volatile: VolatileRuntimeContext::default(),
+        ..Default::default()
+    });
+    let summary_lines: Vec<String> = shared_mcp
+        .read()
+        .unwrap()
+        .list_integrations()
+        .iter()
+        .map(ConnectedIntegrationSummary::render_prompt_line)
+        .collect();
+    let mut with_gh_volatile = VolatileRuntimeContext::default();
+    with_gh_volatile.connected_integrations = summary_lines;
+    let gh_prompt = PromptBuilder::new().build(PromptBuildInput {
+        volatile: with_gh_volatile,
+        ..Default::default()
+    });
+
+    assert_eq!(
+        base_prompt.tier1_hash, gh_prompt.tier1_hash,
+        "Connected integrations must live in Tier 3 so Tier 1 prompt cache hash remains byte-stable"
+    );
+    assert!(gh_prompt.tier3_volatile.content.contains("Connected Integrations & MCP"));
+    assert!(gh_prompt.tier3_volatile.content.contains("GitHub"));
+    assert!(gh_prompt.tier3_volatile.content.contains("@bhrum"));
+    assert!(gh_prompt.tier3_volatile.content.contains("bhrumom/gpui-telegram"));
+
+    // Adaptive classifier must keep Mcp & Connections enabled for short Chinese/English repo & connector queries!
+    for prompt in [
+        "你可以看到我的仓库内容吗",
+        "github 连接器你可以看到吗",
+        "请帮我查看 bhrumom/gpui-telegram 仓库并创建一个 PR",
+    ] {
+        let profile = FabushiBotHost::classify_adaptive_turn(
+            prompt,
+            "gpt-6.2-sol",
+            "medium",
+            false,
+            false,
+        );
+        assert_ne!(profile.tier, "fast", "prompt '{prompt}' must not downgrade to fast");
+        if let Some(ref sets) = profile.toolsets {
+            assert!(
+                sets.contains(&ToolsetId::Mcp) && sets.contains(&ToolsetId::Connections),
+                "prompt '{prompt}' must retain Mcp and Connections toolsets, got: {:?}",
+                sets
+            );
+        }
+    }
+}

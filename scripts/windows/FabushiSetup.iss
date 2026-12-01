@@ -2,7 +2,7 @@
 ; Invoked by scripts/package_windows.py with /DAppVersion, /DStageDir, /DOutDir, /DOutBaseFilename, /DIconPath
 
 #ifndef AppVersion
-  #define AppVersion "2.1.15"
+  #define AppVersion "2.1.16"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\dist\windows-stage"

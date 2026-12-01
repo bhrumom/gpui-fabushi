@@ -105,8 +105,8 @@ pub use hermes::{
     QueuedMessage, RecordedToolStep, SessionRuntimeSettings,
 };
 pub use mcp::{
-    McpRegistry, McpToolDefinition, McpToolHandler, ToolPermissionDock, ToolPermissionRequest,
-    ToolRiskLevel,
+    ConnectedIntegrationSummary, McpRegistry, McpToolDefinition, McpToolHandler,
+    ToolPermissionDock, ToolPermissionRequest, ToolRiskLevel,
 };
 pub use talk::{TalkCoordinator, TalkSessionState, VadBargeInDetector, MAX_AUDIO_BUFFER_CHUNKS};
 pub use tasks::{

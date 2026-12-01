@@ -1,5 +1,50 @@
 [
   {
+    "version": "2.1.16",
+    "date": "2026-11-30",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.16",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面对标 OpenBot `McpGateway` 与 `GitHubConnectorService` 架构，新增桌面端市场（Marketplace）连接器与本地 `FabushiBotHost` 的共享 `McpRegistry` 实时桥接：登录后自动同步本地 `openbot.db` 与云端已连接的应用与 MCP 服务器，无需手动打开市场页即可让所有桌面 Bot 立即看到并调用已连接的外部集成。",
+            "GitHub 原生连接器工具集从 5 个扩展为 16 个完整读写与协作能力（账号、仓库枚举/详情、文件与目录读取、分支列表/创建、文件创建与更新、提交列表/详情、PR 列表/详情/创建、Issue 列表/创建、评论、代码搜索），支持 GitHub App 安装仓库与 `/user/repos` 元数据聚合，并内置 OpenBot 同款 401/403/404（引导 `Choose repositories`）与 SAML SSO 智能提示。",
+            "新增 OpenBot 同款 `0600` 权限本地 GitHub 令牌与 `gh/hosts.yml` 自动同步（`gpui_telegram_core::shell_env`）：仅为终端与编码代理注入 `GH_CONFIG_DIR` 与 `GIT_CONFIG_*` 凭据助手，原始 token 永不进入环境变量，支持终端直接使用已认证的 `git` 与 `gh` 克隆、提交与提 PR。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "从根本上修复已配置 GitHub 连接器后机器人仍提示“外部连接列表为空 / 可用的 MCP 工具列表为空”的问题：将 `McpRegistry` 动态工具作为一等 LLM Tool Schema 直接下发并支持按名直调，`tool_manage_connections` 与 `tool_mcp_list_tools` 统一合并实时桥接的 Marketplace/MCP 连接，并在调用前释放注册表读锁消除阻塞竞争。",
+            "将已连接集成与已授权仓库预览安全注入 Tier-3 运行时上下文（保持 Tier-1 Prompt 缓存哈希字节稳定），并完善 `FabushiBotHost::classify_adaptive_turn` 自适应工具集分类，确保中英文仓库/GitHub/PR/连接器类问题始终保留 `Mcp` 与 `Connections` 工具集。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Modeled on OpenBot's `McpGateway` and `GitHubConnectorService`, added a live shared `McpRegistry` bridge between Desktop Marketplace connectors/MCP servers and in-process `FabushiBotHost` bots: automatically syncs local `openbot.db` and server-verified connections on startup and after every connect/probe/disconnect without requiring users to open the Marketplace tab first.",
+            "Expanded the native GitHub connector from 5 basic tools to 16 full read/edit/branch/PR tools (`github_get_user`, `github_list_repos`, `github_get_repo`, `github_get_file_contents`, `github_list_branches`, `github_create_branch`, `github_create_or_update_file`, `github_list_commits`, `github_get_commit`, `github_list_pull_requests`, `github_get_pull_request`, `github_create_pull_request`, `github_list_issues`, `github_create_issue`, `github_add_comment`, `github_search_code`), merging GitHub App installation repositories with `/user/repos` metadata and OpenBot-style 401/403/404 (`Choose repositories`) and SAML SSO hints.",
+            "Added OpenBot-style `0600` GitHub CLI auth synchronization (`gpui_telegram_core::shell_env`), writing `tools/github/token` and `gh/hosts.yml` and injecting only `GH_CONFIG_DIR` and `GIT_CONFIG_*` credential helper configuration into terminal/coding-agent environments without ever exposing raw tokens in environment variables."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Root-cause fix for desktop bots reporting empty external connections and empty MCP tools even after connecting GitHub in Marketplace: `HermesToolExecutor::list_specs` now exposes registered MCP tools as first-class LLM tools, `manage_connections` and `mcp_list_tools` surface live bridged integrations, and `mcp_call` drops the `McpRegistry` read lock before running handlers inside `spawn_blocking`.",
+            "Surfaced non-secret connected integration and authorized repository summaries in Tier-3 volatile runtime context (preserving Tier-1 prompt cache hash stability) and updated `FabushiBotHost::classify_adaptive_turn` so repository, GitHub, PR, connector, and MCP prompts always retain `ToolsetId::Mcp` and `ToolsetId::Connections`."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.15",
     "date": "2026-11-30",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.15",

@@ -6266,6 +6266,18 @@ impl HermesEngine {
             .then(|| gpui_telegram_core::shell_env::resolve_local_exec_shell().program);
         let workspace_root = local_desktop_mode
             .then(|| self.inner.config.workspace_root.display().to_string());
+        let connected_integrations: Vec<String> = self
+            .effective_mcp_registry()
+            .read()
+            .ok()
+            .map(|reg| {
+                reg.list_integrations()
+                    .into_iter()
+                    .filter(|item| item.status.eq_ignore_ascii_case("connected"))
+                    .map(|item| item.render_prompt_line())
+                    .collect()
+            })
+            .unwrap_or_default();
 
         PromptBuilder::new().build(PromptBuildInput {
             soul: Some(&soul),
@@ -6288,6 +6300,7 @@ impl HermesEngine {
                 local_desktop_mode,
                 host_shell,
                 workspace_root,
+                connected_integrations,
                 ephemeral_prefetch: ephemeral_prefetch.to_vec(),
             },
             enable_prompt_caching: self.inner.config.enable_prompt_caching,

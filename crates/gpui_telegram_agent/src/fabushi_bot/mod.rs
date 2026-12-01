@@ -962,6 +962,25 @@ impl FabushiBotHost {
                 "编译",
                 "本地",
                 "本机",
+                "github",
+                "repo",
+                "repository",
+                "pull request",
+                "issue",
+                "commit",
+                "branch",
+                "mcp",
+                "connector",
+                "仓库",
+                "代码库",
+                "连接器",
+                "分支",
+                "提交",
+                "合并请求",
+                "修改代码",
+                "改代码",
+                "看代码",
+                "读代码",
             ]
             .iter()
             .any(|kw| lower.contains(kw) || trimmed.contains(kw));
@@ -1041,6 +1060,8 @@ impl FabushiBotHost {
                 ToolsetId::Browser,
                 ToolsetId::Todo,
                 ToolsetId::Reasoning,
+                ToolsetId::Mcp,
+                ToolsetId::Connections,
             ];
             if has_online_computer
                 && (lower.contains("computer") || trimmed.contains("电脑") || trimmed.contains("桌面"))

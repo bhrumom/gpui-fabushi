@@ -44,6 +44,7 @@ use gpui_telegram_agent::hermes::progress::{
 use gpui_telegram_agent::hermes::security::ApprovalMode;
 use gpui_telegram_agent::hermes::toolsets::ToolsetPreset;
 use gpui_telegram_agent::hermes::{HermesEngineConfig, HermesEvent, HermesTurnRequest};
+use gpui_telegram_agent::mcp::McpRegistry;
 use gpui_telegram_client::AccountScopeKey;
 use gpui_telegram_core::types::ChatId;
 use gpui_telegram_proto::miniapp_contracts::BOTFATHER_USER_ID;
@@ -113,6 +114,7 @@ pub struct ShellBotBrowserState {
     pub browser_registry: Arc<BrowserSessionRegistry>,
     pub local_fabushi: Option<Arc<FabushiBotHost>>,
     pub shared_local_fabushi: Arc<SyncRwLock<Option<Arc<FabushiBotHost>>>>,
+    pub shared_mcp_registry: Arc<std::sync::RwLock<McpRegistry>>,
     pub unlocked_vault_key: Option<Arc<UnlockedUserVaultKey>>,
     pub vault_sync_revision: i64,
     pub vault_locked_needs_passphrase: bool,
@@ -158,6 +160,7 @@ impl ShellBotBrowserState {
             browser_registry: Arc::new(BrowserSessionRegistry::new()),
             local_fabushi: None,
             shared_local_fabushi: Arc::new(SyncRwLock::new(None)),
+            shared_mcp_registry: Arc::new(std::sync::RwLock::new(McpRegistry::new())),
             unlocked_vault_key: None,
             vault_sync_revision: 0,
             vault_locked_needs_passphrase: false,
@@ -199,6 +202,10 @@ impl ShellBotBrowserState {
         self.browser_registry = Arc::new(BrowserSessionRegistry::new());
         self.local_fabushi = None;
         *self.shared_local_fabushi.write() = None;
+        if let Ok(mut reg) = self.shared_mcp_registry.write() {
+            reg.clear_tools_and_integrations();
+        }
+        gpui_telegram_core::shell_env::set_github_cli_auth(None);
         self.unlocked_vault_key = None;
         self.vault_sync_revision = 0;
         self.vault_locked_needs_passphrase = false;
@@ -1351,9 +1358,11 @@ impl AppShell {
         self.spawn_bot_browser_registry_listener(listener_gen, cx);
     }
 
-    /// Attaches an in-process `FabushiBotHost`, immediately wiring the active `BotBrowserOrchestrator` if attached.
+    /// Attaches an in-process `FabushiBotHost`, immediately wiring the active `BotBrowserOrchestrator`
+    /// and shared desktop `McpRegistry` (Marketplace connectors + MCP tools) if attached.
     pub fn attach_local_fabushi_host(&mut self, host: Arc<FabushiBotHost>) {
         host.set_browser_registry(Arc::clone(&self.bot_browser.browser_registry));
+        host.set_mcp_registry(Arc::clone(&self.bot_browser.shared_mcp_registry));
         if let Some(ref orch) = self.bot_browser.orchestrator {
             host.set_bot_browser(Arc::clone(orch));
         }
@@ -1383,7 +1392,7 @@ impl AppShell {
     }
 
     /// Attaches an in-process `FabushiBotHost` and immediately synchronizes it into any
-    /// already-open `BrowserWorkspace` instance.
+    /// already-open `BrowserWorkspace` instance plus live Marketplace connectors & MCP tools.
     pub fn attach_local_fabushi_host_with_cx(
         &mut self,
         host: Arc<FabushiBotHost>,
@@ -1391,6 +1400,14 @@ impl AppShell {
     ) {
         self.attach_local_fabushi_host(host);
         self.sync_local_fabushi_to_browser_workspace(cx);
+        self.sync_marketplace_connections_to_local_fabushi(cx);
+        let needs_server_sync = {
+            let mp = &self.content_hub.read(cx).marketplace;
+            !mp.server_synced && !mp.server_sync_loading
+        };
+        if needs_server_sync {
+            self.refresh_marketplace_from_server(cx);
+        }
     }
 
     /// Propagates the current `local_fabushi` pointer unconditionally (`!Arc::ptr_eq`)

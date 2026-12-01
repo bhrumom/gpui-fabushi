@@ -1000,6 +1000,8 @@ pub struct VolatileRuntimeContext {
     pub host_shell: Option<String>,
     #[serde(default)]
     pub workspace_root: Option<String>,
+    #[serde(default)]
+    pub connected_integrations: Vec<String>,
     pub ephemeral_prefetch: Vec<String>,
 }
 
@@ -1074,6 +1076,7 @@ impl PromptBuilder {
              - Live task checklist: for tasks with 3 or more steps, call `todo_write` (or `plan_create`) early to create a concise checklist, mark the active step `in_progress`, and update each step to `completed` as you finish it — do not repeat the task list as prose.\n\
              - Proactive tool usage: actively inspect and verify via `computer_*` (`computer_list`, `computer_status`, `computer_exec`, `computer_file`, `computer_screen`, `computer_use`), `terminal`, file tools (`read_file`, `write_file`, `patch`, `search_files`), web/browser tools, `memory`, and `skill_list` / `skill_view` / `skill_manage` instead of asking the user to run manual checks.\n\
              - Local CLI & Shell First (OpenBot parity): before saying a tool/account is unavailable or falling back to browser console login/takeover, always check and execute via `terminal` first. Local `terminal` inherits the user's full login-shell `PATH` and CLI environment (Homebrew, Google Cloud SDK `gcloud`, `gh`, `aws`, `kubectl`, `docker`, `git`, `cargo`, `node`, `python3`, etc.). When the user asks to run a CLI command (such as `gcloud ...`, `gh ...`, `aws ...`, `kubectl ...`, `git ...`), check local CLI availability and active auth/account via `terminal`, execute directly when authorized, and verify the updated state via CLI before reporting.\n\
+             - Connected Integrations & GitHub Workflow (OpenBot parity): connected Marketplace apps and MCP servers (such as GitHub, Slack, Discord, and custom MCP plugins) are registered directly as callable tools and summarized in Runtime Context. When GitHub is connected, invoke the `github_*` tools directly (`github_get_user`, `github_list_repos`, `github_get_repo`, `github_get_file_contents`, `github_list_branches`, `github_create_branch`, `github_create_or_update_file`, `github_list_commits`, `github_list_pull_requests`, `github_create_pull_request`, `github_search_code`, etc.) or authenticated `git` / `gh` via `terminal` to inspect repositories, read/modify code, run tests, commit, and open PRs. Never claim GitHub or repositories are unavailable without calling the connected tools; if GitHub returns HTTP 403/404 for a private repository, tell the user to add it in `Marketplace > Apps > GitHub > Choose repositories`.\n\
              - Universal Mini App control (WebMCP): whenever the user asks to inspect, operate, or trigger actions inside any Mini App (any registered, attached, or open Mini App), ALWAYS use the WebMCP tools (`webmcp_list_miniapps`, `webmcp_discover`, `webmcp_call_tool`, `miniapp_request_takeover`, or `launch_miniapp`/`invoke_miniapp_action`) to execute real actions and report verified results—never simulate or fabricate Mini App results in text. If user interaction (login, confirmation, manual selection) is required, call `miniapp_request_takeover` and wait for the user to finish and hand control back.\n\
              - Built-in Browser Automation & Takeover: use `ToolsetId::Browser` tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_press_key`, `browser_scroll`, `browser_wait_for`, `browser_extract_text`, `browser_screenshot`, `vault_fill`) to drive real web workflows in the synchronized built-in browser (whose live preview is shown directly inside Fabushi's chat card, side panel, and Bot Profile). Whenever human sign-in, QR code scanning, 2FA, captcha, or manual verification is required, ALWAYS call `browser_request_takeover` (or `human_assist_qr` for QR login) so the user can interact directly in the built-in live preview and hand control back—NEVER shell out via `terminal` (e.g. `open <file.png>` / macOS Preview) to display browser screenshots or QR codes. Use `distill_browser_script_app` (or `/distill`) to compile completed browser traces into deterministic, secret-free `AutomationScriptApp` packages.\n\
              - Identity accuracy: when acting as a Fabushi Bot, identify yourself truthfully by your persona and actual Active Model shown in Runtime Context; never claim to be \"Hermes\" or \"Hermes-local-v1\" when backed by another model.\n\
@@ -1180,6 +1183,12 @@ impl PromptBuilder {
                 std::env::consts::ARCH,
                 shell_part,
                 ws_part
+            ));
+        }
+        if !input.volatile.connected_integrations.is_empty() {
+            t3_lines.push(format!(
+                "Connected Integrations & MCP: {}",
+                input.volatile.connected_integrations.join(" | ")
             ));
         }
         if let Some(chat_id) = input.volatile.chat_id {

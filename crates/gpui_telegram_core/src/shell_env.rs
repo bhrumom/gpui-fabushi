@@ -20,7 +20,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 const LOGIN_SHELL_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -944,10 +944,197 @@ pub fn resolved_launch_path_string(
         .unwrap_or_default()
 }
 
+/// Runtime configuration for OpenBot-aligned GitHub `git` and `gh` CLI authentication.
+///
+/// Mirrors OpenBot's `GitHubConnectorService.agentEnvironment`: raw access tokens are stored
+/// ONLY in `0600` files under `tool_dir/github/`, never placed directly in child process
+/// environment variables; spawned `git` and `gh` commands read them on demand via `GH_CONFIG_DIR`
+/// and a `credential.https://github.com.helper` script configured via `GIT_CONFIG_COUNT`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubCliAuthConfig {
+    pub gh_config_dir: PathBuf,
+    pub token_file: PathBuf,
+}
+
+static GITHUB_CLI_AUTH: OnceLock<RwLock<Option<GitHubCliAuthConfig>>> = OnceLock::new();
+
+fn github_cli_auth_lock() -> &'static RwLock<Option<GitHubCliAuthConfig>> {
+    GITHUB_CLI_AUTH.get_or_init(|| RwLock::new(None))
+}
+
+/// Registers or clears the active GitHub CLI/git auth directories for all spawned local processes.
+pub fn set_github_cli_auth(config: Option<GitHubCliAuthConfig>) {
+    if let Ok(mut guard) = github_cli_auth_lock().write() {
+        *guard = config;
+    }
+}
+
+/// Returns the currently active GitHub CLI/git auth configuration, if connected.
+pub fn current_github_cli_auth() -> Option<GitHubCliAuthConfig> {
+    github_cli_auth_lock()
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
+#[cfg(unix)]
+fn write_private_file(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(content.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_private_file(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, content)
+}
+
+fn sanitize_yaml_scalar(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Writes `0600` GitHub token and `gh` CLI `hosts.yml` files under `tool_dir/github/` (matching
+/// OpenBot's `GitHubConnectorService.#writeToolFilesEffect`) and activates automatic `git`/`gh`
+/// authentication for all subsequently spawned local shell and coding commands.
+pub fn sync_github_cli_auth_files(
+    tool_dir: &Path,
+    access_token: &str,
+    github_login: Option<&str>,
+) -> std::io::Result<GitHubCliAuthConfig> {
+    let clean_token = sanitize_yaml_scalar(access_token);
+    if clean_token.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "GitHub access token must not be empty",
+        ));
+    }
+    let clean_login = github_login
+        .map(|s| sanitize_yaml_scalar(s.trim().trim_start_matches('@')))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "x-access-token".to_string());
+
+    let github_dir = tool_dir.join("github");
+    let gh_config_dir = github_dir.join("gh");
+    let token_file = github_dir.join("token");
+    let hosts_yml = gh_config_dir.join("hosts.yml");
+
+    std::fs::create_dir_all(&gh_config_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&github_dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(&gh_config_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    write_private_file(&token_file, &clean_token)?;
+    let hosts_content = format!(
+        "github.com:\n    oauth_token: \"{}\"\n    user: \"{}\"\n    git_protocol: https\n",
+        clean_token.replace('\\', "\\\\").replace('"', "\\\""),
+        clean_login.replace('\\', "\\\\").replace('"', "\\\""),
+    );
+    write_private_file(&hosts_yml, &hosts_content)?;
+
+    let cfg = GitHubCliAuthConfig {
+        gh_config_dir,
+        token_file,
+    };
+    set_github_cli_auth(Some(cfg.clone()));
+    Ok(cfg)
+}
+
+/// Removes written GitHub CLI auth files under `tool_dir/github/` and clears active runtime auth.
+pub fn clear_github_cli_auth_files(tool_dir: &Path) {
+    set_github_cli_auth(None);
+    let github_dir = tool_dir.join("github");
+    let _ = std::fs::remove_file(github_dir.join("token"));
+    let _ = std::fs::remove_file(github_dir.join("gh").join("hosts.yml"));
+}
+
+fn posix_shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\"'\"'"))
+}
+
+/// Builds OpenBot-style `GH_CONFIG_DIR` + `GIT_CONFIG_COUNT`/`KEY`/`VALUE` env pairs so `git`
+/// and `gh` automatically authenticate against `github.com` without putting the raw token into
+/// process environment variables.
+pub fn github_cli_auth_env_pairs(cfg: &GitHubCliAuthConfig) -> Vec<(String, OsString)> {
+    if !cfg.token_file.is_file() {
+        return Vec::new();
+    }
+    let mut pairs = Vec::new();
+
+    if std::env::var_os("GH_CONFIG_DIR").is_none() && cfg.gh_config_dir.is_dir() {
+        pairs.push((
+            "GH_CONFIG_DIR".to_string(),
+            cfg.gh_config_dir.as_os_str().to_os_string(),
+        ));
+    }
+
+    let existing_count = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+
+    let token_path_norm = cfg.token_file.to_string_lossy().replace('\\', "/");
+    let helper = {
+        let quoted_token = posix_shell_single_quote(&token_path_norm);
+        // Try any pre-existing user git credential first (outside our injected config), then fall
+        // back to the connected Fabushi GitHub OAuth/App token stored in the 0600 file.
+        format!(
+            "!f() {{ test \"$1\" = get || exit 0; s=; h=; p=; u=; \
+             while IFS='=' read -r k v; do case $k in (protocol) s=$v;; (host) h=$v;; (path) p=$v;; (username) u=$v;; esac; done; \
+             o=$({{ printf 'protocol=%s\\nhost=%s\\n' \"$s\" \"$h\"; test -z \"$p\" || printf 'path=%s\\n' \"$p\"; test -z \"$u\" || printf 'username=%s\\n' \"$u\"; echo; }} | (GIT_CONFIG_COUNT={existing_count} GIT_ASKPASS= SSH_ASKPASS= GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never exec git credential fill) 2>/dev/null) || o=; \
+             c=$(printf '%s\\n' \"$o\" | while IFS= read -r l; do case $l in (username=?*|password=?*) printf '%s\\n' \"$l\";; esac; done); \
+             case $c in (*password=*) printf '%s\\n' \"$c\"; exit 0;; esac; \
+             echo username=x-access-token; printf 'password='; cat {quoted_token}; echo; }}; f"
+        )
+    };
+
+    let settings = [
+        ("credential.https://github.com.helper", String::new()),
+        ("credential.https://github.com.helper", helper),
+        ("credential.https://github.com.useHttpPath", "true".to_string()),
+    ];
+    pairs.push((
+        "GIT_CONFIG_COUNT".to_string(),
+        OsString::from((existing_count + settings.len()).to_string()),
+    ));
+    for (offset, (key, val)) in settings.into_iter().enumerate() {
+        let idx = existing_count + offset;
+        pairs.push((format!("GIT_CONFIG_KEY_{idx}"), OsString::from(key)));
+        pairs.push((format!("GIT_CONFIG_VALUE_{idx}"), OsString::from(val)));
+    }
+    pairs
+}
+
 /// Returns `(key, value)` environment overrides to apply to spawned local processes:
 /// - Always sets `PATH` to the fully hydrated launch path.
 /// - Fills in any missing CLI/cloud/toolchain/proxy environment variables captured from the user's
 ///   login shell (without overwriting variables already explicitly present in the current process).
+/// - When GitHub is connected in Fabushi Marketplace, injects OpenBot-style `GH_CONFIG_DIR` and
+///   `GIT_CONFIG_*` credential helper settings pointing to the `0600` token file (never the raw token).
 pub fn launch_env_pairs(
     executable_hint: Option<&Path>,
     extra_dirs: &[PathBuf],
@@ -961,6 +1148,9 @@ pub fn launch_env_pairs(
         if std::env::var_os(&k).is_none() {
             pairs.push((k, OsString::from(v)));
         }
+    }
+    if let Some(gh_auth) = current_github_cli_auth() {
+        pairs.extend(github_cli_auth_env_pairs(&gh_auth));
     }
     if let Some(path_os) = resolved_launch_path_os(executable_hint, extra_dirs) {
         pairs.push(("PATH".to_string(), path_os));
@@ -1266,5 +1456,42 @@ HKEY_CURRENT_USER\\Environment\n\
         let sh_cands = login_shell_probe_candidates("/bin/sh", false);
         assert_eq!(sh_cands[0].0, "/bin/sh");
         assert_eq!(sh_cands[0].1[0], "-lc");
+    }
+
+    #[test]
+    fn github_cli_auth_sync_and_env_pairs_do_not_leak_raw_token() {
+        let tmp = std::env::temp_dir().join(format!(
+            "fabushi_gh_auth_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let fake_tok = "ghu_TestSecretToken1234567890";
+        let cfg = sync_github_cli_auth_files(&tmp, fake_tok, Some("@bhrum"))
+            .expect("sync github cli auth files");
+        assert!(cfg.token_file.is_file());
+        assert!(cfg.gh_config_dir.join("hosts.yml").is_file());
+
+        let hosts = std::fs::read_to_string(cfg.gh_config_dir.join("hosts.yml")).unwrap();
+        assert!(hosts.contains("user: \"bhrum\""));
+        assert!(hosts.contains("git_protocol: https"));
+
+        let env_pairs = github_cli_auth_env_pairs(&cfg);
+        assert!(env_pairs.iter().any(|(k, _)| k == "GH_CONFIG_DIR"));
+        assert!(env_pairs.iter().any(|(k, _)| k == "GIT_CONFIG_COUNT"));
+        assert!(env_pairs
+            .iter()
+            .any(|(k, v)| k.starts_with("GIT_CONFIG_KEY_")
+                && v.to_string_lossy() == "credential.https://github.com.helper"));
+        // Raw token MUST NEVER appear directly in any env var value
+        for (k, v) in &env_pairs {
+            assert!(
+                !v.to_string_lossy().contains(fake_tok),
+                "env var {k} leaked raw GitHub token!"
+            );
+        }
+
+        clear_github_cli_auth_files(&tmp);
+        assert!(current_github_cli_auth().is_none());
+        assert!(!cfg.token_file.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

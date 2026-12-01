@@ -68,6 +68,64 @@ impl McpToolDefinition {
     }
 }
 
+/// Non-secret runtime metadata describing a live connected external integration or MCP server
+/// (e.g. GitHub, Slack, Discord, or an MCP plugin) bridged into `McpRegistry`.
+///
+/// Exposed to `manage_connections(action="list")`, `mcp_list_tools`, and Tier-3 runtime prompt
+/// context so every local & cloud bot immediately sees active integrations without leaking secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectedIntegrationSummary {
+    pub app_id: String,
+    pub name: String,
+    pub provider: String,
+    pub kind: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub tool_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_summary: Option<String>,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+impl ConnectedIntegrationSummary {
+    /// Formats a concise one-line prompt summary (strictly non-secret) for Tier-3 runtime context.
+    pub fn render_prompt_line(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(acct) = self.account_label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(acct.to_string());
+        }
+        if let Some(detail) = self.detail_summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(detail.to_string());
+        }
+        if !self.tool_names.is_empty() {
+            let preview: Vec<&str> = self.tool_names.iter().take(6).map(String::as_str).collect();
+            let suffix = if self.tool_names.len() > 6 {
+                format!(", … +{} more", self.tool_names.len() - 6)
+            } else {
+                String::new()
+            };
+            parts.push(format!(
+                "{} tools: {}{}",
+                self.tool_names.len(),
+                preview.join(", "),
+                suffix
+            ));
+        }
+        if parts.is_empty() {
+            format!("{} ({})", self.name, self.status)
+        } else {
+            format!("{} ({}; {})", self.name, self.status, parts.join("; "))
+        }
+    }
+}
+
 pub type McpToolHandler =
     Arc<dyn Fn(Value) -> std::result::Result<Value, String> + Send + Sync>;
 
@@ -76,6 +134,7 @@ pub struct McpRegistry {
     bridge: RoutedMcpProtocolBridge,
     relay: Option<Arc<CoordinatorMcpLifecycleRelay>>,
     handlers: HashMap<String, McpToolHandler>,
+    integrations: HashMap<String, ConnectedIntegrationSummary>,
 }
 
 impl std::fmt::Debug for McpRegistry {
@@ -85,6 +144,7 @@ impl std::fmt::Debug for McpRegistry {
             .field("bridge", &self.bridge)
             .field("relay", &self.relay.is_some())
             .field("handlers", &self.handlers.len())
+            .field("integrations", &self.integrations.len())
             .finish()
     }
 }
@@ -102,6 +162,7 @@ impl McpRegistry {
             bridge: RoutedMcpProtocolBridge::new(),
             relay: None,
             handlers: HashMap::new(),
+            integrations: HashMap::new(),
         }
     }
 
@@ -111,6 +172,7 @@ impl McpRegistry {
             bridge: RoutedMcpProtocolBridge::new(),
             relay: Some(relay),
             handlers: HashMap::new(),
+            integrations: HashMap::new(),
         }
     }
 
@@ -125,6 +187,22 @@ impl McpRegistry {
 
     pub fn register_handler(&mut self, name: impl Into<String>, handler: McpToolHandler) {
         self.handlers.insert(name.into(), handler);
+    }
+
+    /// Resolves a cloned tool definition, optional local handler, and optional relay so callers
+    /// can drop the `RwLock` read guard BEFORE executing blocking/network MCP calls.
+    pub fn resolve_tool_execution(
+        &self,
+        name: &str,
+    ) -> Option<(
+        McpToolDefinition,
+        Option<McpToolHandler>,
+        Option<Arc<CoordinatorMcpLifecycleRelay>>,
+    )> {
+        let def = self.tools.get(name)?.clone();
+        let handler = self.handlers.get(name).cloned();
+        let relay = self.relay.clone();
+        Some((def, handler, relay))
     }
 
     pub fn execute_tool(&self, name: &str, args: Value) -> std::result::Result<Value, String> {
@@ -206,6 +284,44 @@ impl McpRegistry {
             self.handlers.remove(&name);
         }
         count
+    }
+
+    pub fn clear_tools_and_integrations(&mut self) {
+        self.tools.clear();
+        self.handlers.clear();
+        self.integrations.clear();
+    }
+
+    pub fn upsert_integration(&mut self, summary: ConnectedIntegrationSummary) {
+        self.integrations.insert(summary.app_id.clone(), summary);
+    }
+
+    pub fn remove_integration(&mut self, app_id: &str) -> Option<ConnectedIntegrationSummary> {
+        self.integrations.remove(app_id)
+    }
+
+    pub fn replace_integrations(&mut self, items: Vec<ConnectedIntegrationSummary>) {
+        self.integrations.clear();
+        for item in items {
+            self.integrations.insert(item.app_id.clone(), item);
+        }
+    }
+
+    pub fn list_integrations(&self) -> Vec<ConnectedIntegrationSummary> {
+        let mut list: Vec<ConnectedIntegrationSummary> = self.integrations.values().cloned().collect();
+        list.sort_by(|a, b| a.provider.cmp(&b.provider).then_with(|| a.app_id.cmp(&b.app_id)));
+        list
+    }
+
+    pub fn get_integration(&self, query: &str) -> Option<&ConnectedIntegrationSummary> {
+        let q = query.trim();
+        self.integrations.get(q).or_else(|| {
+            self.integrations.values().find(|item| {
+                item.app_id.eq_ignore_ascii_case(q)
+                    || item.provider.eq_ignore_ascii_case(q)
+                    || item.name.eq_ignore_ascii_case(q)
+            })
+        })
     }
 
     pub fn bridge(&mut self) -> &mut RoutedMcpProtocolBridge {

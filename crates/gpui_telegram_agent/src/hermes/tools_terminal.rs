@@ -469,7 +469,11 @@ fn is_safe_user_cli_config_var(upper: &str) -> bool {
             | "SSL_CERT_DIR"
             | "REQUESTS_CA_BUNDLE"
             | "NODE_EXTRA_CA_CERTS"
-    )
+            | "GH_CONFIG_DIR"
+            | "GIT_CONFIG_COUNT"
+            | "GIT_CONFIG_PARAMETERS"
+    ) || upper.starts_with("GIT_CONFIG_KEY_")
+        || upper.starts_with("GIT_CONFIG_VALUE_")
 }
 
 /// Internal host/LLM/database secret env vars scrubbed in ALL modes (including local desktop).
@@ -1989,6 +1993,24 @@ mod tests {
             assert!(
                 is_sensitive_env_var(user_cli_auth, false),
                 "{user_cli_auth} must be scrubbed in server mode"
+            );
+        }
+
+        // OpenBot-style GitHub CLI/git credential helper config vars (non-secret file pointers)
+        for github_cli_var in [
+            "GH_CONFIG_DIR",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+        ] {
+            assert!(
+                !is_sensitive_env_var(github_cli_var, true),
+                "{github_cli_var} must be preserved in local desktop mode"
+            );
+            assert!(
+                !is_sensitive_env_var(github_cli_var, false),
+                "{github_cli_var} is non-secret CLI config and should not be scrubbed"
             );
         }
 

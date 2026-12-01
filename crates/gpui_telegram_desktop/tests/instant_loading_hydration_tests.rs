@@ -59,6 +59,7 @@ fn sample_msg(id: u64, sender_id: u64, text: &str, is_outgoing: bool) -> Histori
         expires_at_ms: None,
         send_as_peer_id: None,
         reactions_authoritative: false,
+        ..Default::default()
     }
 }
 

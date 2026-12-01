@@ -12,7 +12,9 @@ pub mod api_miniapps;
 pub mod api_user_vault;
 pub mod hermes_client;
 pub mod http_client;
+pub mod http_client_m2_parity;
 pub mod http_helpers;
+pub mod m2_dtos;
 pub mod orca_client;
 pub mod proxy;
 pub mod tailnet;
@@ -144,6 +146,7 @@ pub use gpui_telegram_proto::automation_apps::{
     RecordAutomationRunRequest, RecordAutomationRunResponse, UninstallAutomationAppResponse,
     AUTOMATION_APP_SCHEMA_VERSION_V1,
 };
+pub use m2_dtos::*;
 pub use orca_client::{OrcaClient, OrcaClientError};
 pub use ws_channel::WsChannel;
 pub use ws_transport::{connect_ws_with_proxy, ConnectionStatus, WsConnectError, WsTransport};

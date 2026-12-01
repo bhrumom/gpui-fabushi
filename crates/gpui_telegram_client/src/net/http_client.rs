@@ -63,11 +63,23 @@ impl From<HttpClientError> for gpui_telegram_core::error::TelegramError {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ServerStatusResponse {
     pub server: String,
     pub status: String,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_api_base: Option<String>,
+    #[serde(default)]
+    pub turn_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_upload_bytes: Option<u64>,
+    #[serde(default)]
+    pub auth_methods: Vec<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 /// Standardized User Data Transfer Object across auth and profile responses.
@@ -496,6 +508,10 @@ pub struct HistoricalReaction {
     pub user_ids: Vec<u64>,
 }
 
+fn is_false_flag(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Deserialize)]
 struct HistoricalMessageWire {
     message_id: u64,
@@ -521,6 +537,32 @@ struct HistoricalMessageWire {
     expires_at_ms: Option<i64>,
     #[serde(default)]
     send_as_peer_id: Option<u64>,
+    #[serde(default)]
+    grouped_id: Option<i64>,
+    #[serde(default)]
+    media_spoiler: bool,
+    #[serde(default)]
+    invert_caption: bool,
+    #[serde(default)]
+    reply_markup: Option<gpui_telegram_proto::message::ReplyMarkup>,
+    #[serde(default)]
+    inline_keyboard: Option<Vec<Vec<gpui_telegram_proto::message::InlineKeyboardButton>>>,
+    #[serde(default)]
+    entities: Vec<gpui_telegram_proto::message::MessageEntity>,
+    #[serde(default)]
+    topic_id: Option<i64>,
+    #[serde(default)]
+    edit_date_ms: Option<i64>,
+    #[serde(default)]
+    forward_from_chat_id: Option<i64>,
+    #[serde(default)]
+    forward_from_msg_id: Option<i64>,
+    #[serde(default)]
+    via_bot_id: Option<i64>,
+    #[serde(default)]
+    views: Option<u64>,
+    #[serde(default)]
+    post_author: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -547,6 +589,32 @@ pub struct HistoricalMessage {
     pub expires_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_as_peer_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grouped_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_false_flag")]
+    pub media_spoiler: bool,
+    #[serde(default, skip_serializing_if = "is_false_flag")]
+    pub invert_caption: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_markup: Option<gpui_telegram_proto::message::ReplyMarkup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_keyboard: Option<Vec<Vec<gpui_telegram_proto::message::InlineKeyboardButton>>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entities: Vec<gpui_telegram_proto::message::MessageEntity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_date_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_from_chat_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_from_msg_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_bot_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub views: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_author: Option<String>,
     #[serde(skip)]
     pub reactions_authoritative: bool,
 }
@@ -576,6 +644,19 @@ impl From<HistoricalMessageWire> for HistoricalMessage {
             ttl_seconds: wire.ttl_seconds,
             expires_at_ms: wire.expires_at_ms,
             send_as_peer_id: wire.send_as_peer_id,
+            grouped_id: wire.grouped_id,
+            media_spoiler: wire.media_spoiler,
+            invert_caption: wire.invert_caption,
+            reply_markup: wire.reply_markup,
+            inline_keyboard: wire.inline_keyboard,
+            entities: wire.entities,
+            topic_id: wire.topic_id,
+            edit_date_ms: wire.edit_date_ms,
+            forward_from_chat_id: wire.forward_from_chat_id,
+            forward_from_msg_id: wire.forward_from_msg_id,
+            via_bot_id: wire.via_bot_id,
+            views: wire.views,
+            post_author: wire.post_author,
             reactions_authoritative,
         }
     }
@@ -749,7 +830,7 @@ pub struct CheckMembershipResponse {
     pub username: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatDetails {
     pub chat_id: i64,
     pub title: String,
@@ -764,6 +845,24 @@ pub struct ChatDetails {
     pub members_count: usize,
     #[serde(default)]
     pub pts: u64,
+    #[serde(default)]
+    pub slowmode_seconds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_chat_id: Option<i64>,
+    #[serde(default)]
+    pub no_forwards: bool,
+    #[serde(default)]
+    pub default_banned_rights: u32,
+    #[serde(default)]
+    pub join_to_send: bool,
+    #[serde(default)]
+    pub join_by_request: bool,
+    #[serde(default)]
+    pub boost_level: u32,
+    #[serde(default)]
+    pub boost_count: u32,
+    #[serde(default)]
+    pub marked_unread: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -772,8 +871,14 @@ pub struct ChatMemberItem {
     pub role: String,
     #[serde(default)]
     pub admin_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_title: Option<String>,
     #[serde(default)]
     pub admin_rights: u32,
+    #[serde(default)]
+    pub banned_rights: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_date_ms: Option<i64>,
     #[serde(default)]
     pub permissions_bitmask: u32,
     #[serde(default)]

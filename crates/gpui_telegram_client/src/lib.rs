@@ -6,6 +6,7 @@ pub mod client_dialogs;
 pub mod client_dispatch;
 pub mod client_e2ee;
 pub mod client_features;
+pub mod client_m2_parity;
 pub mod client_messaging;
 pub mod community_runtime;
 pub mod config;
@@ -88,6 +89,7 @@ pub use net::{
     RecordAutomationRunRequest, RecordAutomationRunResponse, UninstallAutomationAppResponse,
     AUTOMATION_APP_SCHEMA_VERSION_V1, OrcaClient, OrcaClientError,
 };
+pub use net::m2_dtos::*;
 pub use session_persistence::{
     AccountSessionRecord, ActiveDeviceSession, PersistedClientState, ProxyEndpointRecord,
     SessionPersistenceBridge, WalletTransactionRecord,

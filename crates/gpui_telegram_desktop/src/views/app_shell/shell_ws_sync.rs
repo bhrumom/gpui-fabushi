@@ -512,6 +512,7 @@ impl AppShell {
                         expires_at_ms: None,
                         send_as_peer_id: None,
                         reactions_authoritative: false,
+                        ..Default::default()
                     },
                 );
                 self.client.local_store.update_cached_dialog_preview(

@@ -79,11 +79,75 @@ pub(crate) fn preview_from_request(req: &RichSendMessageRequest) -> String {
         Some(MessageContent::Text { text, .. }) => text.trim().chars().take(120).collect(),
         Some(MessageContent::Encrypted(_)) => "[Encrypted message]".to_string(),
         Some(MessageContent::Poll(p)) => format!("[Poll: {}]", p.question),
+        Some(MessageContent::Todo(t)) => format!("[Checklist: {}]", t.title),
+        Some(MessageContent::Invoice(i)) => format!("[Invoice: {}]", i.title),
         Some(MessageContent::GenerativeCard(g)) => format!("[Card: {}]", g.title),
-        Some(MessageContent::Photo { .. }) => "[Photo]".to_string(),
-        Some(MessageContent::Video { .. }) => "[Video]".to_string(),
+        Some(MessageContent::Photo { caption, .. }) => caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|c| format!("[Photo] {}", c.chars().take(100).collect::<String>()))
+            .unwrap_or_else(|| "[Photo]".to_string()),
+        Some(MessageContent::Video { caption, .. }) => caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|c| format!("[Video] {}", c.chars().take(100).collect::<String>()))
+            .unwrap_or_else(|| "[Video]".to_string()),
+        Some(MessageContent::Audio { title, .. }) => match title.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(t) => format!("[Audio: {t}]"),
+            None => "[Audio]".to_string(),
+        },
+        Some(MessageContent::Voice(v)) => format!("[Voice {}s]", v.duration_seconds),
+        Some(MessageContent::VideoNote(v)) => format!("[Video Note {}s]", v.duration_seconds),
         Some(MessageContent::Document { file_name, .. }) => format!("[File: {file_name}]"),
-        Some(_) => "[Media]".to_string(),
+        Some(MessageContent::Media(m)) => m
+            .caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|c| format!("[Media] {}", c.chars().take(100).collect::<String>()))
+            .or_else(|| m.file_name.as_ref().map(|n| format!("[File: {n}]")))
+            .unwrap_or_else(|| "[Media]".to_string()),
+        Some(MessageContent::Sticker(s)) => match s.emoji.as_deref().filter(|e| !e.trim().is_empty()) {
+            Some(e) => format!("[Sticker {e}]"),
+            None => "[Sticker]".to_string(),
+        },
+        Some(MessageContent::Animation(a)) => a
+            .caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|c| format!("[GIF] {}", c.chars().take(100).collect::<String>()))
+            .unwrap_or_else(|| "[GIF]".to_string()),
+        Some(MessageContent::Contact(c)) => format!("[Contact: {}]", c.first_name),
+        Some(MessageContent::Location(l)) => {
+            format!("[Location: {:.4}, {:.4}]", l.latitude, l.longitude)
+        }
+        Some(MessageContent::LiveLocation(l)) => {
+            format!("[Live Location: {:.4}, {:.4}]", l.latitude, l.longitude)
+        }
+        Some(MessageContent::Venue(v)) => format!("[Venue: {}]", v.title),
+        Some(MessageContent::WebPage(w)) => match w.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            Some(t) => format!("[Link: {t}]"),
+            None => format!("[Link: {}]", w.url),
+        },
+        Some(MessageContent::Dice(d)) => format!("[Dice {} {}]", d.emoji, d.value),
+        Some(MessageContent::Call(c)) => {
+            if c.is_video {
+                "[Video Call]".to_string()
+            } else {
+                "[Voice Call]".to_string()
+            }
+        }
+        Some(MessageContent::ServiceAction(s)) => {
+            if s.text.trim().is_empty() {
+                format!("[{}]", s.action)
+            } else {
+                s.text.trim().chars().take(120).collect()
+            }
+        }
+        Some(MessageContent::HtmlWidget(w)) => format!("[Widget: {}]", w.title),
         None => String::new(),
     }
 }

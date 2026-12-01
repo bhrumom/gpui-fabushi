@@ -263,9 +263,14 @@ impl WsTransport {
                                 inbound_msg = ws_read.next() => {
                                     match inbound_msg {
                                         Some(Ok(Message::Text(text))) => {
-                                            if let Ok(frame) = serde_json::from_str::<WsServerFrame>(&text) {
-                                                let _ = inbound_tx.send(frame.clone());
-                                                ws_channel.dispatch_inbound(frame);
+                                            match serde_json::from_str::<WsServerFrame>(&text) {
+                                                Ok(frame) => {
+                                                    let _ = inbound_tx.send(frame.clone());
+                                                    ws_channel.dispatch_inbound(frame);
+                                                }
+                                                Err(e) => {
+                                                    warn!("Failed to decode WsServerFrame: {e}");
+                                                }
                                             }
                                         }
                                         Some(Ok(Message::Ping(_))) => {}

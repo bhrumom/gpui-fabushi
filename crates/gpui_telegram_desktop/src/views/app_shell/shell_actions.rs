@@ -301,6 +301,7 @@ mod tests {
             is_forum: false,
             photo_file_id: None,
             pts: 0,
+            ..Default::default()
         };
         let channel = ChatDetails {
             chat_type: 3,

@@ -25,6 +25,7 @@ pub(crate) fn extract_api_error(status: StatusCode, body: &str) -> HttpClientErr
         .ok()
         .and_then(|v| {
             v.get("message")
+                .or_else(|| v.get("description"))
                 .or_else(|| v.get("error"))
                 .and_then(|s| s.as_str())
                 .map(|s| s.to_string())

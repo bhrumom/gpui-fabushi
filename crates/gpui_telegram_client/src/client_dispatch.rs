@@ -588,14 +588,28 @@ pub(crate) fn apply_ws_frame(
             }
         },
         WsServerFrame::SyncDiff(diff) => {
-            store.upsert_messages(diff.new_messages);
+            let new_messages = diff.new_messages;
+            store.upsert_messages(new_messages.clone());
+            let mut emitted_msg_ids: std::collections::HashSet<(ChatId, MessageId)> =
+                std::collections::HashSet::new();
             for ev in diff.other_updates {
+                if let UpdateEvent::NewMessage(ref msg) = ev {
+                    emitted_msg_ids.insert((msg.chat_id, msg.id));
+                }
                 apply_update_event(store, Some(diff.chat_id), viewer_user_id, ev, out_events);
             }
             for pts_up in diff.updates {
                 let cid = pts_up.chat_id;
+                if let UpdateEvent::NewMessage(ref msg) = pts_up.event {
+                    emitted_msg_ids.insert((msg.chat_id, msg.id));
+                }
                 let _ = sync.apply_update(pts_up.clone());
                 apply_update_event(store, Some(cid), viewer_user_id, pts_up.event, out_events);
+            }
+            for msg in new_messages {
+                if emitted_msg_ids.insert((msg.chat_id, msg.id)) {
+                    out_events.push(ClientDomainEvent::NewMessage(msg));
+                }
             }
             let target_pts = diff.pts.max(diff.current_pts);
             if target_pts > sync.last_pts(diff.chat_id) {

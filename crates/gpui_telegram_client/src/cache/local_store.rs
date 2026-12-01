@@ -901,6 +901,42 @@ impl LocalStore {
         self.state.read().read_outbox_max.get(&chat_id).copied()
     }
 
+    pub fn set_chat_unread_count(&self, chat_id: ChatId, unread_count: u32) {
+        let cid_u64 = u64::try_from(chat_id.0).ok().filter(|&id| id > 0);
+        let (chat_opt, summaries_opt) = {
+            let mut guard = self.state.write();
+            let chat_opt = guard.chats.get_mut(&chat_id).map(|c| {
+                c.unread_count = unread_count;
+                c.clone()
+            });
+            let summaries_opt = if let Some(cid) = cid_u64 {
+                let mut changed = false;
+                for s in &mut guard.cached_dialog_summaries {
+                    if s.chat_id == cid {
+                        s.unread_count = unread_count;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    Some(guard.cached_dialog_summaries.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (chat_opt, summaries_opt)
+        };
+        if let Some(db) = &self.sqlite {
+            if let Some(c) = chat_opt {
+                db.upsert_chat(&c);
+            }
+            if let Some(summaries) = summaries_opt {
+                db.replace_cached_dialog_summaries(&summaries);
+            }
+        }
+    }
+
     pub fn media_cas_path(&self, file_id: &str) -> Option<PathBuf> {
         self.state
             .read()

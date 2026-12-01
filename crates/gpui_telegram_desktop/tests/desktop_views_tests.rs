@@ -1803,6 +1803,7 @@ fn test_group_vs_bot_vs_user_profile_branching_and_no_duplicate_bio() {
         is_forum: false,
         photo_file_id: None,
         pts: 0,
+        ..Default::default()
     };
     let facts_zh = build_chat_profile_facts(&group_details, "zh-CN");
     assert!(

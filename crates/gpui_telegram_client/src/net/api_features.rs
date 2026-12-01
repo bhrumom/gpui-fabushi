@@ -26,6 +26,7 @@ struct WalletTopupBody {
 
 #[derive(Serialize)]
 struct StickerInstallBody {
+    install: bool,
     installed: bool,
 }
 
@@ -105,8 +106,14 @@ impl HttpClient {
         set_id: &str,
         installed: bool,
     ) -> Result<(), HttpClientError> {
-        let path = format!("/api/v1/stickers/sets/{}", percent_encode_rfc3986(set_id));
-        let body = StickerInstallBody { installed };
+        let path = format!(
+            "/api/v1/stickers/sets/{}/install",
+            percent_encode_rfc3986(set_id)
+        );
+        let body = StickerInstallBody {
+            install: installed,
+            installed,
+        };
         self.request_empty(Method::POST, &path, Some(token), Some(&body))
             .await
     }

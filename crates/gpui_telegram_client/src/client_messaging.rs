@@ -16,6 +16,9 @@ use gpui_telegram_proto::ws::{WsClientFrame, WsServerFrame};
 
 impl TelegramClient {
     fn stage_provisional_message(&self, req: &RichSendMessageRequest, nonce: u64) {
+        if req.scheduled_at_ms.is_some() {
+            return;
+        }
         let chat_id = ChatId(req.chat_id);
         let sender_id = UserId(self.current_user_id().unwrap_or(0));
         let content = req.content.clone().unwrap_or_else(|| {
@@ -33,6 +36,12 @@ impl TelegramClient {
         )
         .with_client_nonce(nonce);
         provisional.topic_id = req.topic_id.map(TopicId);
+        provisional.grouped_id = req.grouped_id;
+        provisional.media_spoiler = req.media_spoiler;
+        provisional.invert_caption = req.invert_caption;
+        provisional.ttl_seconds = req.ttl_seconds;
+        provisional.reply_markup = req.reply_markup.clone();
+        provisional.inline_keyboard = req.inline_keyboard.clone();
         if let Some(reply_id) = req.reply_to {
             let mut rh = ReplyHeader::new(MessageId(reply_id));
             if let Some(ref qt) = req.quote_text {

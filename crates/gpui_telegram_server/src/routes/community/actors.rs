@@ -1,5 +1,12 @@
 //! Community identity, actor profile, follow graph, and mute/block endpoints.
 
+use crate::atproto_bridge::identity::{
+    ensure_actor_atproto_identity, ensure_bot_atproto_identity, sync_actor_profile_and_declaration,
+};
+use crate::atproto_bridge::projector::{
+    enrich_actor_profile_response_value, enrich_actor_value, enrich_identities_response_value,
+    sync_block_to_pds, sync_follow_to_pds, sync_mute_to_appview,
+};
 use crate::db::ServerDatabase;
 use crate::routes::community::{
     authorized_media_user_ids_for_auth, broadcast_community_event, map_community_err,
@@ -33,13 +40,16 @@ use std::sync::Arc;
 
 pub async fn get_identities(auth: ActorAuth, State(state): State<Arc<AppState>>) -> Response {
     if auth.mode == ActorAuthMode::DirectBotToken {
+        let _ = ensure_actor_atproto_identity(&state, &auth.actor).await;
         let resp = CommunityIdentitiesResponse {
             active_actor_id: auth.actor_id.clone(),
             human_actor: None,
             bot_actors: vec![auth.actor.clone()],
             all_actors: vec![auth.actor],
         };
-        return (StatusCode::OK, Json(resp)).into_response();
+        let mut val = serde_json::to_value(resp).unwrap_or_default();
+        enrich_identities_response_value(&state.db, &mut val);
+        return (StatusCode::OK, Json(val)).into_response();
     }
 
     let owner_uid = auth.owner_user_id.unwrap_or(0);
@@ -50,6 +60,9 @@ pub async fn get_identities(auth: ActorAuth, State(state): State<Arc<AppState>>)
         .with_reader(|conn| ops::list_identities_for_user_conn(conn, owner_uid))
     {
         Ok(all_actors) => {
+            for actor in &all_actors {
+                let _ = ensure_actor_atproto_identity(&state, actor).await;
+            }
             let human_actor = all_actors
                 .iter()
                 .find(|a| a.actor_id == human_id)
@@ -65,7 +78,9 @@ pub async fn get_identities(auth: ActorAuth, State(state): State<Arc<AppState>>)
                 bot_actors,
                 all_actors,
             };
-            (StatusCode::OK, Json(resp)).into_response()
+            let mut val = serde_json::to_value(resp).unwrap_or_default();
+            enrich_identities_response_value(&state.db, &mut val);
+            (StatusCode::OK, Json(val)).into_response()
         }
         Err(e) => map_community_err(e),
     }
@@ -220,7 +235,10 @@ pub async fn register_human_identity(
             if handle_changed {
                 reindex_actor_posts_in_search(&state, &persisted.actor_id);
             }
-            (StatusCode::CREATED, Json(persisted)).into_response()
+            let _ = sync_actor_profile_and_declaration(&state, &persisted).await;
+            let mut val = serde_json::to_value(&persisted).unwrap_or_default();
+            enrich_actor_value(&state.db, &mut val);
+            (StatusCode::CREATED, Json(val)).into_response()
         }
         Err(e) => map_community_err(e),
     }
@@ -470,16 +488,31 @@ pub async fn register_bot_identity(
                 &state.fabushi_bots,
                 &bot_rec,
             );
-            (
-                StatusCode::CREATED,
-                Json(json!({
-                    "actor": persisted,
-                    "bot_token": bot_rec.bot_token,
-                    "bot_user_id": bot_rec.bot_user_id,
-                    "username": bot_rec.username,
-                })),
-            )
-                .into_response()
+            // Provision ATProto identity ONLY AFTER legacy SQLite TX succeeded (zero orphan PDS repos on 409)
+            let atp_link = if req.bot_user_id.is_some() {
+                sync_actor_profile_and_declaration(&state, &persisted)
+                    .await
+                    .ok()
+            } else {
+                ensure_bot_atproto_identity(&state, bot_rec.bot_user_id)
+                    .await
+                    .ok()
+            };
+            let mut actor_val = serde_json::to_value(&persisted).unwrap_or_default();
+            enrich_actor_value(&state.db, &mut actor_val);
+            let mut resp_json = json!({
+                "actor": actor_val,
+                "bot_token": bot_rec.bot_token,
+                "bot_user_id": bot_rec.bot_user_id,
+                "username": bot_rec.username,
+            });
+            if let Some(link) = atp_link
+                && let Some(obj) = resp_json.as_object_mut()
+            {
+                obj.insert("did".to_owned(), json!(link.did));
+                obj.insert("atproto_handle".to_owned(), json!(link.atproto_handle));
+            }
+            (StatusCode::CREATED, Json(resp_json)).into_response()
         }
         Err(e) => map_community_err(e),
     }
@@ -611,7 +644,12 @@ pub async fn get_actor_profile(
     });
 
     match res {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(resp) => {
+            let _ = ensure_actor_atproto_identity(&state, &resp.actor).await;
+            let mut val = serde_json::to_value(&resp).unwrap_or_default();
+            enrich_actor_profile_response_value(&state.db, &mut val);
+            (StatusCode::OK, Json(val)).into_response()
+        }
         Err(e) => map_community_err(e),
     }
 }
@@ -669,7 +707,12 @@ pub async fn patch_actor_profile(
         .pool()
         .with_transaction(|tx| ops::update_actor_tx(tx, &target.actor_id, &req, now_ms))
     {
-        Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
+        Ok(updated) => {
+            let _ = sync_actor_profile_and_declaration(&state, &updated).await;
+            let mut val = serde_json::to_value(&updated).unwrap_or_default();
+            enrich_actor_value(&state.db, &mut val);
+            (StatusCode::OK, Json(val)).into_response()
+        }
         Err(e) => map_community_err(e),
     }
 }
@@ -695,6 +738,7 @@ pub async fn follow_actor(
 
     match res {
         Ok(resp) => {
+            sync_follow_to_pds(&state, &auth.actor, &resp.actor_id, true).await;
             broadcast_community_event(
                 &state,
                 "actor_followed",
@@ -729,7 +773,10 @@ pub async fn unfollow_actor(
     });
 
     match res {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(resp) => {
+            sync_follow_to_pds(&state, &auth.actor, &resp.actor_id, false).await;
+            (StatusCode::OK, Json(resp)).into_response()
+        }
         Err(e) => map_community_err(e),
     }
 }
@@ -745,18 +792,73 @@ pub async fn list_mutes_blocks(auth: ActorAuth, State(state): State<Arc<AppState
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct ShorthandMuteBlockRequest {
+    target_actor_id: String,
+    kind: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
 pub async fn set_mute_block(
     auth: ActorAuth,
     State(state): State<Arc<AppState>>,
-    Json(req): Json<MuteBlockRequest>,
+    body: Bytes,
 ) -> Response {
+    let req: MuteBlockRequest = match serde_json::from_slice::<MuteBlockRequest>(&body) {
+        Ok(r) => r,
+        Err(_) => match serde_json::from_slice::<ShorthandMuteBlockRequest>(&body) {
+            Ok(sh) => {
+                let Some(action) = MuteBlockActionKind::parse(sh.kind.trim()) else {
+                    return err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "validation_error",
+                        "kind must be 'mute' or 'block'",
+                    );
+                };
+                let target_val = sh.target_actor_id.trim();
+                if target_val.is_empty() {
+                    return err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "validation_error",
+                        "target_actor_id cannot be empty",
+                    );
+                }
+                MuteBlockRequest {
+                    target_kind: MuteBlockTargetKind::Actor,
+                    target_value: target_val.to_owned(),
+                    action,
+                    reason: sh.reason,
+                }
+            }
+            Err(e) => {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_json",
+                    &format!("Invalid mute/block payload: {e}"),
+                );
+            }
+        },
+    };
     let now_ms = Utc::now().timestamp_millis();
     match state
         .db
         .pool()
         .with_transaction(|tx| ops::set_mute_block_tx(tx, &auth.actor_id, &req, now_ms))
     {
-        Ok(saved) => (StatusCode::OK, Json(saved)).into_response(),
+        Ok(saved) => {
+            if saved.target_kind == MuteBlockTargetKind::Actor {
+                match saved.action {
+                    MuteBlockActionKind::Block => {
+                        sync_block_to_pds(&state, &auth.actor, &saved.target_value, true).await;
+                    }
+                    MuteBlockActionKind::Mute => {
+                        sync_mute_to_appview(&state, &auth.actor, &saved.target_value, true).await;
+                    }
+                }
+            }
+            (StatusCode::OK, Json(saved)).into_response()
+        }
         Err(e) => map_community_err(e),
     }
 }
@@ -834,19 +936,31 @@ pub async fn delete_mute_block(
     match state.db.pool().with_transaction(|tx| {
         ops::remove_mute_block_tx(tx, &auth.actor_id, target_kind, &target_value, action)
     }) {
-        Ok(deleted) => (
-            StatusCode::OK,
-            Json(DeleteEntityResponse {
-                id: format!(
-                    "{}:{}:{}",
-                    target_kind.as_str(),
-                    action.as_str(),
-                    target_value
-                ),
-                deleted,
-            }),
-        )
-            .into_response(),
+        Ok(deleted) => {
+            if deleted && target_kind == MuteBlockTargetKind::Actor {
+                match action {
+                    MuteBlockActionKind::Block => {
+                        sync_block_to_pds(&state, &auth.actor, &target_value, false).await;
+                    }
+                    MuteBlockActionKind::Mute => {
+                        sync_mute_to_appview(&state, &auth.actor, &target_value, false).await;
+                    }
+                }
+            }
+            (
+                StatusCode::OK,
+                Json(DeleteEntityResponse {
+                    id: format!(
+                        "{}:{}:{}",
+                        target_kind.as_str(),
+                        action.as_str(),
+                        target_value
+                    ),
+                    deleted,
+                }),
+            )
+                .into_response()
+        }
         Err(e) => map_community_err(e),
     }
 }

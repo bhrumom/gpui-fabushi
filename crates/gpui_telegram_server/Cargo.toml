@@ -15,6 +15,12 @@ orca_core = { workspace = true }
 orca_bots = { workspace = true }
 orca_ide = { workspace = true }
 gpui_telegram_community = { workspace = true, features = ["storage"] }
+atproto_core = { workspace = true }
+atproto_pds = { workspace = true }
+atproto_relay = { workspace = true }
+bsky_appview = { workspace = true }
+bsky_feedgen = { workspace = true }
+bsky_ozone = { workspace = true }
 gpui_telegram_media = { workspace = true }
 gpui_telegram_webrtc = { workspace = true }
 gpui_telegram_agent = { workspace = true }

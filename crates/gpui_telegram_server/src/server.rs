@@ -27,6 +27,7 @@ use uuid::Uuid;
 struct AppShutdownGuard {
     gateway_hub: std::sync::Weak<GatewayHub>,
     bot_event_hub: std::sync::Weak<crate::ws::bot_event_hub::BotEventHub>,
+    atproto_relay: atproto_relay::RelayService,
 }
 
 impl Drop for AppShutdownGuard {
@@ -37,6 +38,7 @@ impl Drop for AppShutdownGuard {
         if let Some(bot_hub) = self.bot_event_hub.upgrade() {
             bot_hub.shutdown_all();
         }
+        self.atproto_relay.shutdown();
     }
 }
 
@@ -311,6 +313,7 @@ pub struct AppState {
     pub orca_webhook_calls: Arc<RwLock<HashMap<String, Vec<orca_bots::WebhookCallRecord>>>>,
     pub orca_telegram_links: Arc<RwLock<HashMap<String, i64>>>,
     pub marketplace_oauth_broker: Arc<crate::routes::marketplace::MarketplaceOAuthBroker>,
+    pub atproto: Arc<crate::atproto_bridge::AtprotoStack>,
     _orca_temp_dir: Option<Arc<tempfile::TempDir>>,
 }
 
@@ -337,7 +340,7 @@ impl AppState {
             crate::db::ServerDatabase::open(&path)
                 .map_err(|e| format!("Failed to open SQLite database at '{}': {}", path, e))?
         };
-        Ok(Self::with_db(config, Arc::new(db)))
+        Self::try_with_db(config, Arc::new(db))
     }
 
     pub fn fabushi_core(&self) -> Arc<gpui_telegram_agent::hermes::HermesEngine> {
@@ -471,6 +474,16 @@ impl AppState {
     }
 
     pub fn with_db(config: ServerConfig, db: Arc<crate::db::ServerDatabase>) -> Self {
+        Self::try_with_db(config, db).expect("Failed to initialize AppState")
+    }
+
+    pub fn try_with_db(
+        mut config: ServerConfig,
+        db: Arc<crate::db::ServerDatabase>,
+    ) -> Result<Self, String> {
+        if std::env::var("GPUI_OFFLINE_TEST").as_deref() == Ok("1") {
+            config.allow_deterministic_bot_fallback = true;
+        }
         let session_manager = Arc::new(SessionManager::new());
         let gateway_hub = Arc::new(GatewayHub::new());
 
@@ -1115,9 +1128,17 @@ impl AppState {
         let orca_telegram_links = Arc::new(RwLock::new(HashMap::new()));
 
         let bot_event_hub = Arc::new(crate::ws::bot_event_hub::BotEventHub::new());
+        let atproto = Arc::new(crate::atproto_bridge::AtprotoStack::try_new(
+            &config,
+            db.clone(),
+            session_store.clone(),
+            session_manager.clone(),
+        )?);
+
         let _shutdown_guard = Arc::new(AppShutdownGuard {
             gateway_hub: Arc::downgrade(&gateway_hub),
             bot_event_hub: Arc::downgrade(&bot_event_hub),
+            atproto_relay: atproto.relay.clone(),
         });
         let metrics = Arc::new(ServerMetrics::default());
         let rate_limiter = Arc::new(crate::security::rate_limit::IpRateLimiter::new(
@@ -1125,7 +1146,7 @@ impl AppState {
             config.rate_limit_burst,
         ));
         let started_at = std::time::Instant::now();
-        Self {
+        Ok(Self {
             _shutdown_guard,
             config,
             metrics,
@@ -1190,8 +1211,9 @@ impl AppState {
             orca_webhook_calls,
             orca_telegram_links,
             marketplace_oauth_broker: Arc::new(crate::routes::marketplace::MarketplaceOAuthBroker::new()),
+            atproto,
             _orca_temp_dir,
-        }
+        })
     }
 
     pub fn set_event_bus(&mut self, bus: Arc<dyn crate::bus::CrossNodeEventBus>) {
@@ -1208,6 +1230,7 @@ impl AppState {
     pub fn shutdown(&self) {
         self.gateway_hub.shutdown();
         self.bot_event_hub.shutdown_all();
+        self.atproto.relay.shutdown();
     }
 
     fn open_database(config: &ServerConfig) -> crate::db::ServerDatabase {
@@ -1479,9 +1502,13 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         }
     }
 
+    // Register ATProto -> Legacy Community projector and spawn Jetstream AI Bot runner ONCE
+    crate::atproto_bridge::projector::register_legacy_jetstream_projector(&state);
+    crate::atproto_bridge::bot_runner::spawn_jetstream_bot_runner(&state);
+
     let max_upload = state.config.max_upload_bytes.max(1024 * 1024);
 
-    Router::new()
+    let main_router: Router = Router::new()
         .merge(routes::community::router())
         .merge(routes::orca_router())
         .merge(routes::im_parity::router())
@@ -2312,14 +2339,29 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         )
         // --- WebSocket Upgrade Route ---
         .route("/api/v1/ws", get(ws_upgrade_handler))
+        .with_state(state.clone());
+
+    let atproto_router = crate::atproto_bridge::router::build_atproto_router(state.clone());
+
+    atproto_router
+        .merge(main_router)
         // --- Tower Middleware Stack ---
         .layer(
             CompressionLayer::new().gzip(true).compress_when(
                 tower_http::compression::predicate::Predicate::and(
                     tower_http::compression::DefaultPredicate::new(),
                     tower_http::compression::predicate::Predicate::and(
-                        tower_http::compression::predicate::NotForContentType::new("text/event-stream"),
-                        tower_http::compression::predicate::NotForContentType::new("application/octet-stream"),
+                        tower_http::compression::predicate::NotForContentType::new(
+                            "text/event-stream",
+                        ),
+                        tower_http::compression::predicate::Predicate::and(
+                            tower_http::compression::predicate::NotForContentType::new(
+                                "application/octet-stream",
+                            ),
+                            tower_http::compression::predicate::NotForContentType::new(
+                                "application/vnd.ipld.car",
+                            ),
+                        ),
                     ),
                 ),
             ),
@@ -2329,14 +2371,20 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
                 axum::http::HeaderName::from_static("mcp-protocol-version"),
                 axum::http::HeaderName::from_static("mcp-session-id"),
                 axum::http::header::WWW_AUTHENTICATE,
+                axum::http::HeaderName::from_static("atproto-repo-rev"),
+                axum::http::HeaderName::from_static("atproto-content-labelers"),
+                axum::http::HeaderName::from_static("dpop-nonce"),
+                axum::http::HeaderName::from_static("ratelimit-limit"),
+                axum::http::HeaderName::from_static("ratelimit-remaining"),
+                axum::http::HeaderName::from_static("ratelimit-reset"),
+                axum::http::header::CONTENT_DISPOSITION,
             ]),
         )
         .layer(TraceLayer::new_for_http())
         .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
+            state,
             http_metrics_and_rate_limit_middleware,
         ))
-        .with_state(state)
 }
 
 // ============================================================================
@@ -2389,7 +2437,11 @@ async fn http_metrics_and_rate_limit_middleware(
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     let path = req.uri().path();
-    if path != "/health" && path != "/ready" && state.rate_limiter.is_enabled() {
+    let rate_limit_exempt = matches!(
+        path,
+        "/health" | "/ready" | "/xrpc/_health" | "/_health" | "/tls-check"
+    );
+    if !rate_limit_exempt && state.rate_limiter.is_enabled() {
         let client_ip = extract_client_ip(&req);
         let decision = state.rate_limiter.check(&client_ip);
         if !decision.allowed {
@@ -2461,6 +2513,14 @@ async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
         0
     };
 
+    let relay_hosts = state.atproto.relay.store().count_hosts().unwrap_or(0);
+    let relay_repos = state.atproto.relay.store().count_repos().unwrap_or(0);
+    let relay_prom = state
+        .atproto
+        .relay
+        .metrics()
+        .render_prometheus(relay_hosts, relay_repos);
+
     let body = format!(
         "# HELP gpui_telegram_http_requests_total Total HTTP requests handled by the server\n\
          # TYPE gpui_telegram_http_requests_total counter\n\
@@ -2476,7 +2536,8 @@ async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
          gpui_telegram_db_healthy {db_healthy}\n\
          # HELP gpui_telegram_rate_limited_total Total HTTP requests rejected with 429 Too Many Requests\n\
          # TYPE gpui_telegram_rate_limited_total counter\n\
-         gpui_telegram_rate_limited_total {rate_limited}\n"
+         gpui_telegram_rate_limited_total {rate_limited}\n\
+         {relay_prom}"
     );
 
     Response::builder()
@@ -2511,7 +2572,9 @@ async fn server_status(State(state): State<Arc<AppState>>) -> Json<Value> {
             "statistics", "export", "wallet_stars", "acp_durable",
             "hermes_agent", "hermes_gateway", "openai_compat", "acp_json_rpc",
             "auto_update_relay", "official_mcp_oauth21", "remote_control",
-            "remote_assist", "community", "orca"
+            "remote_assist", "community", "orca",
+            "atproto", "bluesky", "atproto_pds", "atproto_relay",
+            "bsky_appview", "bsky_feedgen", "bsky_ozone", "jetstream"
         ]
     }))
 }
@@ -2771,20 +2834,30 @@ async fn auth_register(
             if req.auto_welcome {
                 let _ = ensure_user_welcome_bot(&state, user.user_id, Some(&user.first_name));
             }
-
-            (
-                StatusCode::CREATED,
-                Json(json!({
-                    "user_id": user.user_id.raw(),
-                    "username": user.username,
-                    "first_name": user.first_name,
-                    "session_id": sess_rec.session_id,
-                    "token": persistent_token,
-                    "created_at": user.created_at,
-                    "auth_version": resolved_auth.auth_version,
-                })),
+            let atp_link = crate::atproto_bridge::identity::ensure_human_atproto_identity(
+                &state,
+                user.user_id.raw() as i64,
             )
-                .into_response()
+            .await
+            .ok();
+
+            let mut resp_json = json!({
+                "user_id": user.user_id.raw(),
+                "username": user.username,
+                "first_name": user.first_name,
+                "session_id": sess_rec.session_id,
+                "token": persistent_token,
+                "created_at": user.created_at,
+                "auth_version": resolved_auth.auth_version,
+            });
+            if let Some(link) = atp_link
+                && let Some(obj) = resp_json.as_object_mut()
+            {
+                obj.insert("did".to_owned(), json!(link.did));
+                obj.insert("handle".to_owned(), json!(link.atproto_handle));
+            }
+
+            (StatusCode::CREATED, Json(resp_json)).into_response()
         }
         Err(AuthError::UserAlreadyExists(msg)) => (
             StatusCode::CONFLICT,
@@ -2882,19 +2955,29 @@ async fn auth_login(State(state): State<Arc<AppState>>, Json(req): Json<LoginReq
                     Ok((sess_rec, raw_token)) => {
                         let expires_at = chrono::DateTime::from_timestamp_millis(sess_rec.expires_at_ms)
                             .unwrap_or_else(Utc::now);
-                        return (
-                            StatusCode::OK,
-                            Json(json!({
-                                "user_id": db_user.user_id.raw(),
-                                "username": username,
-                                "first_name": db_user.first_name,
-                                "session_id": sess_rec.session_id,
-                                "token": raw_token,
-                                "expires_at": expires_at,
-                                "auth_version": db_user.auth_version,
-                            })),
-                        )
-                            .into_response();
+                        let atp_link =
+                            crate::atproto_bridge::identity::ensure_human_atproto_identity(
+                                &state,
+                                db_user.user_id.raw() as i64,
+                            )
+                            .await
+                            .ok();
+                        let mut resp_json = json!({
+                            "user_id": db_user.user_id.raw(),
+                            "username": username,
+                            "first_name": db_user.first_name,
+                            "session_id": sess_rec.session_id,
+                            "token": raw_token,
+                            "expires_at": expires_at,
+                            "auth_version": db_user.auth_version,
+                        });
+                        if let Some(link) = atp_link
+                            && let Some(obj) = resp_json.as_object_mut()
+                        {
+                            obj.insert("did".to_owned(), json!(link.did));
+                            obj.insert("handle".to_owned(), json!(link.atproto_handle));
+                        }
+                        return (StatusCode::OK, Json(resp_json)).into_response();
                     }
                     Err(e) => {
                         return (
@@ -2960,19 +3043,28 @@ async fn auth_login(State(state): State<Arc<AppState>>, Json(req): Json<LoginReq
                         .into_response();
                 }
             }
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "user_id": user.user_id.raw(),
-                    "username": user.username,
-                    "first_name": user.first_name,
-                    "session_id": session.session_id,
-                    "token": token,
-                    "expires_at": session.expires_at,
-                    "auth_version": 1,
-                })),
+            let atp_link = crate::atproto_bridge::identity::ensure_human_atproto_identity(
+                &state,
+                user.user_id.raw() as i64,
             )
-                .into_response()
+            .await
+            .ok();
+            let mut resp_json = json!({
+                "user_id": user.user_id.raw(),
+                "username": user.username,
+                "first_name": user.first_name,
+                "session_id": session.session_id,
+                "token": token,
+                "expires_at": session.expires_at,
+                "auth_version": 1,
+            });
+            if let Some(link) = atp_link
+                && let Some(obj) = resp_json.as_object_mut()
+            {
+                obj.insert("did".to_owned(), json!(link.did));
+                obj.insert("handle".to_owned(), json!(link.atproto_handle));
+            }
+            (StatusCode::OK, Json(resp_json)).into_response()
         }
         Err(_) => (
             StatusCode::UNAUTHORIZED,

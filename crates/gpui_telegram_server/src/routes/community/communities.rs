@@ -1,5 +1,6 @@
 //! Community (`c/<slug>`) CRUD, join/leave, versioned wiki, mod queue, mod actions, and mod logs endpoints.
 
+use crate::atproto_bridge::projector::sync_mod_action_to_ozone;
 use crate::routes::community::{
     broadcast_community_event, delete_post_in_search, ensure_post_mod_target_allowed_conn,
     is_post_publicly_interactable, map_community_err, sanitize_post_embedded_refs_conn,
@@ -307,6 +308,15 @@ pub async fn apply_mod_action(
                     _ => {}
                 }
             }
+            sync_mod_action_to_ozone(
+                &state,
+                &auth.actor,
+                req.action,
+                &target_kind,
+                &req.target_id,
+                req.reason.as_deref(),
+            )
+            .await;
             broadcast_community_event(
                 &state,
                 "mod_action",

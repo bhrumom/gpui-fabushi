@@ -1,5 +1,10 @@
 //! Community post CRUD, voting, engagement, polls, awards, and summon-bot endpoints.
 
+use crate::atproto_bridge::projector::{
+    enrich_comment_value, enrich_create_post_response_value, enrich_post_detail_value,
+    enrich_post_value, sync_bookmark_to_appview, sync_comment_to_pds, sync_delete_post_to_pds,
+    sync_like_to_pds, sync_post_to_pds, sync_repost_to_pds,
+};
 use crate::routes::community::bot_dispatch::{
     backfill_post_mention_notifications_tx, check_bot_comment_loop_guard,
     check_bot_comment_loop_guard_tx, dispatch_post_bot_effects, enqueue_bot_mention_updates,
@@ -325,9 +330,11 @@ pub async fn create_post(
         Ok(created) => {
             if created.post.status == PostStatus::Published && !created.post.is_removed {
                 let _ = state.community_search_indexer.index_post(&created.post);
+                let _ = sync_post_to_pds(&state, &auth.actor, &created.post).await;
                 for tp in &created.thread_posts {
                     if tp.status == PostStatus::Published && !tp.is_removed {
                         let _ = state.community_search_indexer.index_post(tp);
+                        let _ = sync_post_to_pds(&state, &auth.actor, tp).await;
                     }
                 }
                 let _ = state.community_search_indexer.commit();
@@ -355,7 +362,9 @@ pub async fn create_post(
                 );
                 dispatch_post_bot_effects(&state, &created.post, &auth.actor, now_ms);
             }
-            (StatusCode::CREATED, Json(created)).into_response()
+            let mut val = serde_json::to_value(&created).unwrap_or_default();
+            enrich_create_post_response_value(&state.db, &mut val);
+            (StatusCode::CREATED, Json(val)).into_response()
         }
         Err(e) => map_community_err(e),
     }
@@ -379,7 +388,11 @@ pub async fn get_post(
             limit,
         )
     }) {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(resp) => {
+            let mut val = serde_json::to_value(resp).unwrap_or_default();
+            enrich_post_detail_value(&state.db, &mut val);
+            (StatusCode::OK, Json(val)).into_response()
+        }
         Err(e) => map_community_err(e),
     }
 }
@@ -420,6 +433,9 @@ pub async fn update_post(
         Ok((updated, was_public)) => {
             sync_post_in_search(&state, &updated);
             if is_post_publicly_interactable(&updated) {
+                if !was_public {
+                    let _ = sync_post_to_pds(&state, &auth.actor, &updated).await;
+                }
                 broadcast_community_event(
                     &state,
                     "post_updated",
@@ -438,7 +454,9 @@ pub async fn update_post(
                     dispatch_post_bot_effects(&state, &updated, &auth.actor, now_ms);
                 }
             }
-            (StatusCode::OK, Json(updated)).into_response()
+            let mut val = serde_json::to_value(&updated).unwrap_or_default();
+            enrich_post_value(&state.db, &mut val);
+            (StatusCode::OK, Json(val)).into_response()
         }
         Err(e) => map_community_err(e),
     }
@@ -475,6 +493,9 @@ pub async fn delete_post(
     }) {
         Ok((deleted, was_public, community_id)) => {
             delete_post_in_search(&state, &post_id);
+            if deleted {
+                sync_delete_post_to_pds(&state, &post_id).await;
+            }
             if deleted && was_public {
                 broadcast_community_event(
                     &state,
@@ -546,6 +567,7 @@ pub async fn like_post(
         Ok((resp, comm_id))
     }) {
         Ok((resp, comm_id)) => {
+            sync_like_to_pds(&state, &auth.actor, "post", &post_id, resp.active).await;
             broadcast_community_event(
                 &state,
                 "like_updated",
@@ -588,6 +610,7 @@ pub async fn repost_post(
         Ok((resp, comm_id))
     }) {
         Ok((resp, comm_id)) => {
+            sync_repost_to_pds(&state, &auth.actor, &post_id, resp.reposted).await;
             broadcast_community_event(
                 &state,
                 "post_reposted",
@@ -646,7 +669,10 @@ pub async fn bookmark_post(
             now_ms,
         )
     }) {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(resp) => {
+            sync_bookmark_to_appview(&state, &auth.actor, &post_id, resp.bookmarked).await;
+            (StatusCode::OK, Json(resp)).into_response()
+        }
         Err(e) => map_community_err(e),
     }
 }
@@ -944,6 +970,7 @@ pub async fn summon_bot_on_post(
 
     match commit_res {
         Ok((created, tx_now_ms)) => {
+            let _ = sync_comment_to_pds(&state, &target_bot, &post, &created.comment).await;
             enqueue_bot_mention_updates(
                 &state,
                 &trigger_text,
@@ -968,16 +995,17 @@ pub async fn summon_bot_on_post(
                     "summoned_by": auth.actor_id,
                 }),
             );
-            (
-                StatusCode::OK,
-                Json(SummonBotResponse {
-                    summoned_bot_actor_id: target_bot.actor_id,
-                    triggered: true,
-                    reason: "Summoned bot replied".into(),
-                    created_comment: Some(created.comment),
-                }),
-            )
-                .into_response()
+            let mut val = serde_json::to_value(SummonBotResponse {
+                summoned_bot_actor_id: target_bot.actor_id,
+                triggered: true,
+                reason: "Summoned bot replied".into(),
+                created_comment: Some(created.comment),
+            })
+            .unwrap_or_default();
+            if let Some(cmt) = val.get_mut("created_comment") {
+                enrich_comment_value(&state.db, cmt);
+            }
+            (StatusCode::OK, Json(val)).into_response()
         }
         Err(e) => map_community_err(e),
     }

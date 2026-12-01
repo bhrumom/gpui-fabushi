@@ -1,5 +1,6 @@
 //! Community feed, algorithm preferences, and engagement signal endpoints.
 
+use crate::atproto_bridge::projector::{enrich_feed_response_value, sync_report_to_ozone};
 use crate::routes::community::{
     ensure_post_publicly_interactable_conn, map_community_err, sanitize_post_embedded_refs_conn,
     ActorAuth,
@@ -29,7 +30,11 @@ pub async fn get_feed(
         }
         Ok(resp)
     }) {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(resp) => {
+            let mut val = serde_json::to_value(resp).unwrap_or_default();
+            enrich_feed_response_value(&state.db, &mut val);
+            (StatusCode::OK, Json(val)).into_response()
+        }
         Err(e) => map_community_err(e),
     }
 }
@@ -74,7 +79,13 @@ pub async fn record_signal(
         }
         ops::record_signal_tx(tx, &auth.actor_id, &req, now_ms)
     }) {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(resp) => {
+            if req.kind == EngagementSignalKind::Report {
+                sync_report_to_ozone(&state, &auth.actor, &req.post_id, req.reason.as_deref())
+                    .await;
+            }
+            (StatusCode::OK, Json(resp)).into_response()
+        }
         Err(e) => map_community_err(e),
     }
 }

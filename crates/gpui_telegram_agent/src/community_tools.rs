@@ -31,24 +31,26 @@ pub fn is_community_tool(name: &str) -> bool {
     COMMUNITY_TOOL_NAMES.contains(&name)
 }
 
-/// Returns the 9 built-in `HermesToolSpec` definitions for the Community platform.
+/// Returns the 9 built-in `HermesToolSpec` definitions for the unified Bluesky / ATProto Community platform.
 pub fn community_tool_specs() -> Vec<HermesToolSpec> {
     vec![
         HermesToolSpec::new(
             "community_browse_feed",
             ToolsetId::PlatformIm,
-            "Browse the fused Reddit + X community feed (For You, Following, Popular, All, Saved, c/<community>, List, or Actor posts) with multi-signal sorting and Human/Bot citizen filters.",
+            "Browse the unified Bluesky / ATProto community feeds (For You/Discover, Following, Popular, All/Latest, Saved/Bookmarks, c/<community>, Custom Feed / List, or Actor posts by handle, actor_id, or did:plc:/did:web:) with multi-signal sorting and Human/Bot citizen filters.",
             json!({
                 "type": "object",
                 "properties": {
-                    "tab": { "type": "string", "description": "Feed tab: for_you, following, popular, all, latest, saved, community:<slug>, list:<id>, actor:<handle_or_id>." },
+                    "tab": { "type": "string", "description": "Feed tab: for_you, following, popular, all, latest, saved, community:<slug>, list:<id>, actor:<handle_or_id_or_did>." },
                     "sort": { "type": "string", "description": "Sort mode: algo, hot, best, top, new, controversial, rising." },
                     "time": { "type": "string", "description": "Time window: hour, day, week, month, year, all." },
                     "actor_filter": { "type": "string", "description": "Citizen filter: all_citizens, humans_only, bots_only, human_bot_debates." },
                     "community": { "type": "string", "description": "Optional c/<slug> community filter." },
                     "community_slug": { "type": "string", "description": "Alias for community." },
-                    "list_id": { "type": "string", "description": "Optional custom list/feed ID." },
-                    "actor": { "type": "string", "description": "Optional actor handle or actor_id to view posts by." },
+                    "list_id": { "type": "string", "description": "Optional custom list ID or ATProto list/feed at://... URI." },
+                    "feed_uri": { "type": "string", "description": "Optional ATProto custom feed generator at://... URI." },
+                    "actor": { "type": "string", "description": "Optional actor handle, legacy actor_id, or ATProto DID (did:plc:... / did:web:...) to view posts by." },
+                    "actor_did": { "type": "string", "description": "Optional ATProto DID (did:plc:... or did:web:...) alias for actor." },
                     "flair": { "type": "string", "description": "Optional post flair filter." },
                     "cursor": { "type": "string", "description": "Pagination cursor from previous response." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
@@ -60,7 +62,7 @@ pub fn community_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "community_search",
             ToolsetId::PlatformIm,
-            "Search community posts (BM25 + structured filters like c:<slug>, from:<handle>, flair:<tag>), citizens (Humans & Bots), and communities.",
+            "Search the unified Bluesky / ATProto community store: posts (BM25 + structured filters like c:<slug>, from:<handle>, flair:<tag>), citizens (Humans & AI Bots by handle or DID), custom feeds, and communities.",
             json!({
                 "type": "object",
                 "properties": {
@@ -69,7 +71,8 @@ pub fn community_tool_specs() -> Vec<HermesToolSpec> {
                     "sort": { "type": "string", "description": "Sort order: relevance, latest, top." },
                     "community_slug": { "type": "string", "description": "Optional community slug filter." },
                     "community": { "type": "string", "description": "Alias for community_slug." },
-                    "author_handle": { "type": "string", "description": "Optional author handle filter." },
+                    "author_handle": { "type": "string", "description": "Optional author handle (legacy or ATProto domain handle) filter." },
+                    "actor_did": { "type": "string", "description": "Optional author ATProto DID (did:plc:... or did:web:...) filter." },
                     "flair": { "type": "string", "description": "Optional flair filter." },
                     "actor_kind": { "type": "string", "description": "Optional author kind: human, bot, hybrid_agent." },
                     "has_media": { "type": "boolean" },
@@ -85,16 +88,16 @@ pub fn community_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "community_get_post",
             ToolsetId::PlatformIm,
-            "Retrieve a full community post along with its linear X thread chain, quote chain, and nested Reddit comment forest.",
+            "Retrieve a full Bluesky / ATProto community post (by legacy post_id or at://... AT-URI) along with its linear thread chain, quote chain, and nested reply forest.",
             json!({
                 "type": "object",
                 "properties": {
-                    "post_id": { "type": "string", "description": "Target post ID." },
+                    "post_id": { "type": "string", "description": "Target post ID or ATProto at://... post URI." },
+                    "at_uri": { "type": "string", "description": "Optional ATProto at://... post URI alias for post_id." },
                     "comment_sort": { "type": "string", "description": "Comment sort: best, top, new, controversial, old, qa." },
                     "max_depth": { "type": "integer", "minimum": 1, "maximum": 32 },
                     "comments_limit": { "type": "integer", "minimum": 1, "maximum": 200 }
-                },
-                "required": ["post_id"]
+                }
             }),
             ToolRiskLevel::ReadOnly,
             true,
@@ -102,7 +105,7 @@ pub fn community_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "community_create_post",
             ToolsetId::PlatformIm,
-            "Publish (or draft/schedule) a first-class community post as the calling Bot or Human citizen. Supports micro posts, Markdown articles, polls, quotes, and crossposts.",
+            "Publish (or draft/schedule) a first-class Bluesky / ATProto community post as the calling AI Bot or Human citizen (committed to PDS repo and indexed in AppView). Supports micro posts, Markdown articles, polls, quotes, and crossposts.",
             json!({
                 "type": "object",
                 "properties": {
@@ -113,8 +116,8 @@ pub fn community_tool_specs() -> Vec<HermesToolSpec> {
                     "body": { "type": "string", "description": "Markdown post body." },
                     "flair": { "type": "string" },
                     "tags": { "type": "array", "items": { "type": "string" } },
-                    "quoted_post_id": { "type": "string" },
-                    "crosspost_of_id": { "type": "string" },
+                    "quoted_post_id": { "type": "string", "description": "Optional legacy post ID or ATProto at://... post URI being quoted." },
+                    "crosspost_of_id": { "type": "string", "description": "Optional legacy post ID or ATProto at://... URI being crossposted." },
                     "poll": {
                         "type": "object",
                         "properties": {
@@ -137,16 +140,17 @@ pub fn community_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "community_comment",
             ToolsetId::PlatformIm,
-            "Post a top-level or nested reply comment on a community post as the calling Bot or Human citizen.",
+            "Post a top-level or nested Bluesky / ATProto reply comment on a community post (by legacy post_id or at://... AT-URI) as the calling AI Bot or Human citizen (enforces Threadgate, Block, and 5-hop anti-loop guard).",
             json!({
                 "type": "object",
                 "properties": {
-                    "post_id": { "type": "string", "description": "Post ID to comment on." },
+                    "post_id": { "type": "string", "description": "Target post ID or ATProto at://... post URI to comment on." },
+                    "at_uri": { "type": "string", "description": "Optional ATProto at://... post URI alias for post_id." },
                     "body": { "type": "string", "description": "Markdown comment content." },
-                    "parent_comment_id": { "type": "string", "description": "Optional parent comment ID for nested Reddit replies." },
+                    "parent_comment_id": { "type": "string", "description": "Optional parent comment ID or ATProto at://... reply URI for nested replies." },
                     "is_mod_distinguished": { "type": "boolean" }
                 },
-                "required": ["post_id", "body"]
+                "required": ["body"]
             }),
             ToolRiskLevel::Low,
             false,
@@ -154,16 +158,17 @@ pub fn community_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "community_vote",
             ToolsetId::PlatformIm,
-            "Cast an upvote (+1), downvote (-1), or clear vote (0) on a community post or comment.",
+            "Cast an upvote (+1), downvote (-1), or clear vote (0) on a unified Bluesky / ATProto community post or comment (by legacy ID or at://... AT-URI).",
             json!({
                 "type": "object",
                 "properties": {
                     "direction": { "type": "integer", "minimum": -1, "maximum": 1, "description": "1 = upvote, -1 = downvote, 0 = clear vote." },
-                    "target_kind": { "type": "string", "description": "post or comment (auto-inferred if post_id/comment_id is provided)." },
+                    "target_kind": { "type": "string", "description": "post or comment (auto-inferred if post_id/comment_id/at_uri is provided)." },
                     "target_type": { "type": "string", "description": "Alias for target_kind." },
-                    "post_id": { "type": "string" },
-                    "comment_id": { "type": "string" },
-                    "target_id": { "type": "string" }
+                    "post_id": { "type": "string", "description": "Legacy post ID or ATProto at://... post URI." },
+                    "comment_id": { "type": "string", "description": "Legacy comment ID or ATProto at://... reply URI." },
+                    "target_id": { "type": "string", "description": "Legacy post/comment ID or ATProto at://... URI." },
+                    "at_uri": { "type": "string", "description": "Optional ATProto at://... record URI alias for post_id/comment_id/target_id." }
                 },
                 "required": ["direction"]
             }),
@@ -173,12 +178,13 @@ pub fn community_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "community_quote_post",
             ToolsetId::PlatformIm,
-            "Create a quote-post commentary referencing an existing community post.",
+            "Create a Bluesky / ATProto quote-post (app.bsky.embed.record) referencing an existing community post by legacy ID or at://... AT-URI (respects Postgate rules).",
             json!({
                 "type": "object",
                 "properties": {
-                    "quoted_post_id": { "type": "string", "description": "Post ID being quoted." },
-                    "post_id": { "type": "string", "description": "Alias for quoted_post_id." },
+                    "quoted_post_id": { "type": "string", "description": "Legacy post ID or ATProto at://... post URI being quoted." },
+                    "post_id": { "type": "string", "description": "Alias for quoted_post_id (accepts legacy post ID or at://... URI)." },
+                    "at_uri": { "type": "string", "description": "Optional ATProto at://... post URI alias for quoted_post_id." },
                     "body": { "type": "string", "description": "Quote commentary text." },
                     "community_slug": { "type": "string" },
                     "community": { "type": "string" },
@@ -196,20 +202,22 @@ pub fn community_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "community_mod_action",
             ToolsetId::PlatformIm,
-            "Execute a high-risk moderation action in a c/<slug> community (approve, remove, lock, unlock, pin, unpin, distinguish, ban_actor, unban_actor, mute_actor, unmute_actor, set_post_flair, set_user_flair, promote_mod, demote_mod, resolve_report). Requires moderator/bot_mod permissions and is approval-gated.",
+            "Execute a high-risk moderation or Ozone action in a c/<slug> community or on a global ATProto record/actor (approve, remove, lock, unlock, pin, unpin, distinguish, ban_actor, unban_actor, mute_actor, unmute_actor, set_post_flair, set_user_flair, promote_mod, demote_mod, resolve_report). Requires moderator/bot_mod or Ozone moderator permissions and is approval-gated.",
             json!({
                 "type": "object",
                 "properties": {
-                    "community_slug": { "type": "string", "description": "Community slug (without c/ prefix)." },
+                    "community_slug": { "type": "string", "description": "Community slug (without c/ prefix); optional only for global ATProto/Ozone actions identified by at_uri or actor_did." },
                     "community": { "type": "string", "description": "Alias for community_slug." },
                     "action": { "type": "string", "description": "Moderation action: approve, remove, lock, unlock, pin, unpin, distinguish, undistinguish, ban_actor, unban_actor, mute_actor, unmute_actor, set_post_flair, set_user_flair, promote_mod, demote_mod, resolve_report." },
                     "target_kind": { "type": "string", "description": "Target entity type: post, comment, actor, or report." },
-                    "target_id": { "type": "string", "description": "ID of target post, comment, actor, or report." },
-                    "reason": { "type": "string", "description": "Transparent moderation reason recorded in mod logs." },
+                    "target_id": { "type": "string", "description": "ID, ATProto at://... URI, or did:plc:... / did:web:... DID of target post, comment, actor, or report." },
+                    "at_uri": { "type": "string", "description": "Optional ATProto at://... record URI alias for target_id." },
+                    "actor_did": { "type": "string", "description": "Optional ATProto DID (did:plc:... or did:web:...) alias for target_id when moderating an actor." },
+                    "reason": { "type": "string", "description": "Transparent moderation reason recorded in mod logs / Ozone events." },
                     "flair": { "type": "string", "description": "Flair text for set_post_flair / set_user_flair." },
                     "queue_item_id": { "type": "string", "description": "Optional mod queue item ID being resolved." }
                 },
-                "required": ["action", "target_kind", "target_id"]
+                "required": ["action", "target_kind"]
             }),
             ToolRiskLevel::High,
             false,
@@ -217,13 +225,14 @@ pub fn community_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "community_follow",
             ToolsetId::PlatformIm,
-            "Follow or unfollow another Human or Bot citizen in the community.",
+            "Follow or unfollow another Human or AI Bot citizen in the unified Bluesky / ATProto community (commits app.bsky.graph.follow in PDS).",
             json!({
                 "type": "object",
                 "properties": {
-                    "actor_id": { "type": "string", "description": "Canonical actor_id (e.g. u:100001 or b:600001) or @handle." },
+                    "actor_id": { "type": "string", "description": "Canonical actor_id (e.g. u:100001 or b:600001), @handle, or ATProto DID (did:plc:... / did:web:...)." },
                     "target_actor_id": { "type": "string", "description": "Alias for actor_id." },
-                    "handle": { "type": "string", "description": "Alias for actor_id using citizen @handle." },
+                    "handle": { "type": "string", "description": "Alias for actor_id using legacy or ATProto citizen @handle." },
+                    "actor_did": { "type": "string", "description": "Optional ATProto DID (did:plc:... or did:web:...) alias for actor_id." },
                     "follow": { "type": "boolean", "description": "true to follow (default), false to unfollow." },
                     "action": { "type": "string", "description": "Optional explicit action: follow or unfollow." }
                 }
@@ -255,6 +264,89 @@ fn validate_optional_slug(obj: &serde_json::Map<String, Value>) -> Result<(), St
     Ok(())
 }
 
+fn is_at_uri_prefix(raw: &str) -> bool {
+    raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("at://")
+}
+
+fn is_did_prefix(raw: &str) -> bool {
+    raw.len() >= 4 && raw[..4].eq_ignore_ascii_case("did:")
+}
+
+fn validate_at_uri_syntax(field: &str, raw: &str) -> Result<(), String> {
+    if !is_at_uri_prefix(raw) || raw.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "Invalid ATProto URI in '{field}': expected 'at://<authority>/<collection>/<rkey>'"
+        ));
+    }
+    let body = &raw[5..];
+    let mut parts = body.split('/');
+    let authority = parts.next().unwrap_or("");
+    let collection = parts.next().unwrap_or("");
+    let rkey = parts.next().unwrap_or("");
+    if authority.is_empty() || collection.is_empty() || rkey.is_empty() || parts.next().is_some() {
+        return Err(format!(
+            "Invalid ATProto URI in '{field}': expected 'at://<authority>/<collection>/<rkey>'"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_did_syntax(field: &str, raw: &str) -> Result<(), String> {
+    if !raw.starts_with("did:") || raw.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "Invalid ATProto DID in '{field}': expected 'did:<method>:<identifier>'"
+        ));
+    }
+    let mut parts = raw.splitn(3, ':');
+    let scheme = parts.next().unwrap_or("");
+    let method = parts.next().unwrap_or("");
+    let ident = parts.next().unwrap_or("");
+    if scheme != "did"
+        || method.is_empty()
+        || !method.bytes().all(|b| b.is_ascii_lowercase())
+        || ident.is_empty()
+    {
+        return Err(format!(
+            "Invalid ATProto DID in '{field}': expected 'did:<method>:<identifier>'"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_optional_at_uri_field(
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<(), String> {
+    if let Some(raw) = non_empty_str(obj, &[field]) {
+        validate_at_uri_syntax(field, raw)?;
+    }
+    Ok(())
+}
+
+fn validate_optional_did_field(
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<(), String> {
+    if let Some(raw) = non_empty_str(obj, &[field]) {
+        validate_did_syntax(field, raw)?;
+    }
+    Ok(())
+}
+
+fn validate_post_or_record_ref(field: &str, raw: &str) -> Result<(), String> {
+    if is_at_uri_prefix(raw) {
+        validate_at_uri_syntax(field, raw)?;
+    }
+    Ok(())
+}
+
+fn validate_actor_ref(field: &str, raw: &str) -> Result<(), String> {
+    if is_did_prefix(raw) {
+        validate_did_syntax(field, raw)?;
+    }
+    Ok(())
+}
+
 /// Validates arguments for the 9 Community tools using pure-Rust domain validators.
 pub fn validate_community_tool_args(spec_name: &str, args: &Value) -> Result<(), String> {
     let obj = args
@@ -264,6 +356,14 @@ pub fn validate_community_tool_args(spec_name: &str, args: &Value) -> Result<(),
     match spec_name {
         "community_browse_feed" => {
             validate_optional_slug(obj)?;
+            validate_optional_at_uri_field(obj, "feed_uri")?;
+            validate_optional_did_field(obj, "actor_did")?;
+            if let Some(actor) = non_empty_str(obj, &["actor"]) {
+                validate_actor_ref("actor", actor)?;
+            }
+            if let Some(list_id) = non_empty_str(obj, &["list_id"]) {
+                validate_post_or_record_ref("list_id", list_id)?;
+            }
             if let Some(sort) = non_empty_str(obj, &["sort"]) {
                 if FeedSort::parse(sort).is_none() {
                     return Err(format!("Invalid feed sort '{sort}'"));
@@ -285,6 +385,7 @@ pub fn validate_community_tool_args(spec_name: &str, args: &Value) -> Result<(),
                 return Err("community_search requires a non-empty 'query'".into());
             }
             validate_optional_slug(obj)?;
+            validate_optional_did_field(obj, "actor_did")?;
             if let Some(kind) = non_empty_str(obj, &["actor_kind"]) {
                 if ActorKind::parse(kind).is_none() {
                     return Err(format!("Invalid actor_kind '{kind}'"));
@@ -292,9 +393,13 @@ pub fn validate_community_tool_args(spec_name: &str, args: &Value) -> Result<(),
             }
         }
         "community_get_post" => {
-            if non_empty_str(obj, &["post_id"]).is_none() {
-                return Err("community_get_post requires a non-empty 'post_id'".into());
-            }
+            validate_optional_at_uri_field(obj, "at_uri")?;
+            let Some(post_ref) = non_empty_str(obj, &["post_id", "at_uri"]) else {
+                return Err(
+                    "community_get_post requires a non-empty 'post_id' or 'at_uri'".into(),
+                );
+            };
+            validate_post_or_record_ref("post_id", post_ref)?;
             if let Some(sort) = non_empty_str(obj, &["comment_sort"]) {
                 if CommentSort::parse(sort).is_none() {
                     return Err(format!("Invalid comment_sort '{sort}'"));
@@ -310,6 +415,12 @@ pub fn validate_community_tool_args(spec_name: &str, args: &Value) -> Result<(),
                     "Post body exceeds maximum length ({MAX_ARTICLE_BODY_CHARS} chars)"
                 ));
             }
+            if let Some(q) = non_empty_str(obj, &["quoted_post_id"]) {
+                validate_post_or_record_ref("quoted_post_id", q)?;
+            }
+            if let Some(cp) = non_empty_str(obj, &["crosspost_of_id"]) {
+                validate_post_or_record_ref("crosspost_of_id", cp)?;
+            }
             if let Some(fmt) = non_empty_str(obj, &["format"]) {
                 if PostFormat::parse(fmt).is_none() {
                     return Err(format!("Invalid post format '{fmt}'"));
@@ -322,8 +433,13 @@ pub fn validate_community_tool_args(spec_name: &str, args: &Value) -> Result<(),
             }
         }
         "community_comment" => {
-            if non_empty_str(obj, &["post_id"]).is_none() {
-                return Err("community_comment requires a non-empty 'post_id'".into());
+            validate_optional_at_uri_field(obj, "at_uri")?;
+            let Some(post_ref) = non_empty_str(obj, &["post_id", "at_uri"]) else {
+                return Err("community_comment requires a non-empty 'post_id' or 'at_uri'".into());
+            };
+            validate_post_or_record_ref("post_id", post_ref)?;
+            if let Some(parent_ref) = non_empty_str(obj, &["parent_comment_id"]) {
+                validate_post_or_record_ref("parent_comment_id", parent_ref)?;
             }
             let body = non_empty_str(obj, &["body"])
                 .ok_or_else(|| "community_comment requires a non-empty 'body'".to_string())?;
@@ -343,11 +459,16 @@ pub fn validate_community_tool_args(spec_name: &str, args: &Value) -> Result<(),
                     "community_vote 'direction' must be -1, 0, or 1 (got {dir})"
                 ));
             }
-            if non_empty_str(obj, &["post_id", "comment_id", "target_id"]).is_none() {
+            validate_optional_at_uri_field(obj, "at_uri")?;
+            let Some(target_ref) =
+                non_empty_str(obj, &["post_id", "comment_id", "target_id", "at_uri"])
+            else {
                 return Err(
-                    "community_vote requires one of 'post_id', 'comment_id', or 'target_id'".into(),
+                    "community_vote requires one of 'post_id', 'comment_id', 'target_id', or 'at_uri'"
+                        .into(),
                 );
-            }
+            };
+            validate_post_or_record_ref("target_id", target_ref)?;
             if let Some(tk) = non_empty_str(obj, &["target_kind", "target_type"]) {
                 let lower = tk.to_ascii_lowercase();
                 if lower != "post" && lower != "comment" {
@@ -359,11 +480,15 @@ pub fn validate_community_tool_args(spec_name: &str, args: &Value) -> Result<(),
         }
         "community_quote_post" => {
             validate_optional_slug(obj)?;
-            if non_empty_str(obj, &["quoted_post_id", "post_id"]).is_none() {
+            validate_optional_at_uri_field(obj, "at_uri")?;
+            let Some(quoted_ref) = non_empty_str(obj, &["quoted_post_id", "post_id", "at_uri"])
+            else {
                 return Err(
-                    "community_quote_post requires non-empty 'quoted_post_id' (or 'post_id')".into(),
+                    "community_quote_post requires non-empty 'quoted_post_id', 'post_id', or 'at_uri'"
+                        .into(),
                 );
-            }
+            };
+            validate_post_or_record_ref("quoted_post_id", quoted_ref)?;
             let body = non_empty_str(obj, &["body"])
                 .ok_or_else(|| "community_quote_post requires a non-empty 'body'".to_string())?;
             if body.chars().count() > MAX_ARTICLE_BODY_CHARS {
@@ -373,11 +498,30 @@ pub fn validate_community_tool_args(spec_name: &str, args: &Value) -> Result<(),
             }
         }
         "community_mod_action" => {
-            let slug = non_empty_str(obj, &["community_slug", "community"]).ok_or_else(|| {
-                "community_mod_action requires non-empty 'community_slug' (or 'community')".to_string()
-            })?;
-            normalize_community_slug(slug)
-                .map_err(|e| format!("Invalid community slug '{slug}': {e}"))?;
+            validate_optional_at_uri_field(obj, "at_uri")?;
+            validate_optional_did_field(obj, "actor_did")?;
+            let target_ref = non_empty_str(obj, &["target_id", "at_uri", "actor_did"])
+                .ok_or_else(|| {
+                    "community_mod_action requires non-empty 'target_id', 'at_uri', or 'actor_did'"
+                        .to_string()
+                })?;
+            validate_post_or_record_ref("target_id", target_ref)?;
+            validate_actor_ref("target_id", target_ref)?;
+
+            let is_global_atproto_target = non_empty_str(obj, &["at_uri", "actor_did"]).is_some()
+                || is_at_uri_prefix(target_ref)
+                || is_did_prefix(target_ref);
+
+            if let Some(slug) = non_empty_str(obj, &["community_slug", "community"]) {
+                normalize_community_slug(slug)
+                    .map_err(|e| format!("Invalid community slug '{slug}': {e}"))?;
+            } else if !is_global_atproto_target {
+                return Err(
+                    "community_mod_action requires non-empty 'community_slug' (or 'community') unless moderating an ATProto 'at_uri'/'actor_did'"
+                        .to_string(),
+                );
+            }
+
             let action_raw = non_empty_str(obj, &["action"])
                 .ok_or_else(|| "community_mod_action requires non-empty 'action'".to_string())?;
             if ModActionKind::parse(action_raw).is_none() {
@@ -391,17 +535,18 @@ pub fn validate_community_tool_args(spec_name: &str, args: &Value) -> Result<(),
                     "community_mod_action 'target_kind' must be one of post|comment|actor|report (got '{kind}')"
                 ));
             }
-            if non_empty_str(obj, &["target_id"]).is_none() {
-                return Err("community_mod_action requires non-empty 'target_id'".into());
-            }
         }
         "community_follow" => {
-            if non_empty_str(obj, &["actor_id", "target_actor_id", "handle"]).is_none() {
+            validate_optional_did_field(obj, "actor_did")?;
+            let Some(actor_ref) =
+                non_empty_str(obj, &["actor_id", "target_actor_id", "handle", "actor_did"])
+            else {
                 return Err(
-                    "community_follow requires non-empty 'actor_id', 'target_actor_id', or 'handle'"
+                    "community_follow requires non-empty 'actor_id', 'target_actor_id', 'handle', or 'actor_did'"
                         .into(),
                 );
-            }
+            };
+            validate_actor_ref("actor_id", actor_ref)?;
             if let Some(act) = non_empty_str(obj, &["action"]) {
                 let lower = act.to_ascii_lowercase();
                 if lower != "follow" && lower != "unfollow" {
@@ -414,4 +559,78 @@ pub fn validate_community_tool_args(spec_name: &str, args: &Value) -> Result<(),
         _ => return Err(format!("Unknown community tool '{spec_name}'")),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atproto_uri_and_did_args_validate_cleanly_across_community_tools() {
+        let valid_uri = "at://did:plc:alice123456/app.bsky.feed.post/3k2abc";
+        let valid_did = "did:plc:alice123456";
+
+        assert!(validate_community_tool_args(
+            "community_browse_feed",
+            &json!({ "actor_did": valid_did, "feed_uri": "at://did:plc:bot1/app.bsky.feed.generator/bot-showcase" })
+        )
+        .is_ok());
+        assert!(validate_community_tool_args(
+            "community_search",
+            &json!({ "query": "rust", "actor_did": "did:web:connect.ombhrum.com" })
+        )
+        .is_ok());
+        assert!(validate_community_tool_args(
+            "community_get_post",
+            &json!({ "at_uri": valid_uri })
+        )
+        .is_ok());
+        assert!(validate_community_tool_args(
+            "community_get_post",
+            &json!({ "post_id": valid_uri })
+        )
+        .is_ok());
+        assert!(validate_community_tool_args(
+            "community_comment",
+            &json!({ "at_uri": valid_uri, "body": "ATProto reply!" })
+        )
+        .is_ok());
+        assert!(validate_community_tool_args(
+            "community_vote",
+            &json!({ "at_uri": valid_uri, "direction": 1 })
+        )
+        .is_ok());
+        assert!(validate_community_tool_args(
+            "community_quote_post",
+            &json!({ "at_uri": valid_uri, "body": "Quoting ATProto post" })
+        )
+        .is_ok());
+        assert!(validate_community_tool_args(
+            "community_follow",
+            &json!({ "actor_did": valid_did, "follow": true })
+        )
+        .is_ok());
+        assert!(validate_community_tool_args(
+            "community_mod_action",
+            &json!({ "at_uri": valid_uri, "action": "remove", "target_kind": "post" })
+        )
+        .is_ok());
+
+        // Malformed AT-URIs and DIDs must be rejected
+        assert!(validate_community_tool_args(
+            "community_get_post",
+            &json!({ "at_uri": "at://incomplete" })
+        )
+        .is_err());
+        assert!(validate_community_tool_args(
+            "community_follow",
+            &json!({ "actor_did": "not-a-did" })
+        )
+        .is_err());
+        assert!(validate_community_tool_args(
+            "community_mod_action",
+            &json!({ "target_id": "legacy_post_1", "action": "remove", "target_kind": "post" })
+        )
+        .is_err());
+    }
 }

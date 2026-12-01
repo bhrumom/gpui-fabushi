@@ -2224,6 +2224,22 @@ fn handle_review_decision_reply(
         .review_creation_decision(creation_id, sender_id, &req, now_ms)
     {
         Ok(res) => {
+            if res.creation.review_status == CreationReviewStatus::Published
+                && res.creation.visibility == CreationVisibility::Public
+                && let Ok(rt) = tokio::runtime::Handle::try_current()
+            {
+                let weak_st = Arc::downgrade(state);
+                let creation_cl = res.creation.clone();
+                rt.spawn(async move {
+                    if let Some(st) = weak_st.upgrade() {
+                        let _ = crate::atproto_bridge::creations_bridge::on_creation_approved(
+                            &st,
+                            &creation_cl,
+                        )
+                        .await;
+                    }
+                });
+            }
             emit_user_creation_changed_to_hub(&state.gateway_hub, &res.creation);
             emit_public_catalog_changed_to_hub(
                 &state.gateway_hub,

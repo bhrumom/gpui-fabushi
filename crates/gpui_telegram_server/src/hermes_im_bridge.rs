@@ -1417,7 +1417,8 @@ impl PlatformImBridge for ServerPlatformImBridge {
                 };
                 return crate::routes::community::hermes_bridge::execute_community_im_tool(
                     &ctx, tool_name, args, &caller, now_ms,
-                );
+                )
+                .await;
             }
 
             let caller_uid = self.resolve_caller_user(&caller)?;

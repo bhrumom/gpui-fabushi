@@ -1,12 +1,22 @@
+use crate::atproto_bridge::auth_bridge::verify_legacy_human_session;
+use crate::atproto_bridge::creations_bridge::{
+    on_creation_approved, on_creation_unpublished_or_deleted,
+};
 use crate::db::CreationOpError;
+use crate::routes::creator_bot::{
+    build_default_book_payload, build_default_game_payload, build_default_music_payload,
+    resolve_owner_display_name,
+};
 use crate::routes::hermes::caller_is_admin;
 use crate::routes::{err_resp, map_telegram_err};
 use crate::search::PublicCatalogSearchService;
 use crate::server::{AppState, AuthBearer};
+use atproto_core::lexicon::tools_ozone::team::TeamRole;
+use atproto_relay::verify_admin_basic_auth;
 use axum::{
     body::Bytes,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Json, Response},
 };
 use chrono::Utc;
@@ -14,13 +24,15 @@ use gpui_telegram_core::types::UserId;
 use gpui_telegram_proto::sync::UpdateEvent;
 use gpui_telegram_proto::ws::WsServerFrame;
 use gpui_telegram_proto::{
-    AppStoreCatalogResponse, AppStoreMiniAppEntry, CatalogSortMode, CreateCreationRequest,
-    CreateCreationReviewRequest, CreationKind, CreationReviewStatus, PublicCatalogItemDto,
-    ReviewDecisionRequest, SubmitGameScoreRequest, SubmitReviewRequest, SubmitReviewResponse,
-    UpdateCreationRequest, UpsertCreationStateRequest, UserCreationDto,
+    AppStoreCatalogResponse, AppStoreListingPayload, AppStoreMiniAppEntry, BookRichBlock,
+    CatalogSortMode, CoverArtwork, CreateCreationRequest, CreateCreationReviewRequest,
+    CreationKind, CreationPayload, CreationReviewStatus, CreationVisibility, GameCategory,
+    GameEngineKind, PublicCatalogItemDto, ReviewDecisionRequest, SubmitGameScoreRequest,
+    SubmitReviewRequest, SubmitReviewResponse, UpdateCreationRequest, UpsertCreationStateRequest,
+    UserCreationDto,
 };
 use serde::de::DeserializeOwned;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -226,12 +238,258 @@ fn emit_public_catalog_changed(
 // User Cloud Creations & Review FSM Handlers (/api/v1/creations/*)
 // ============================================================================
 
+#[derive(Debug, serde::Deserialize)]
+struct ShorthandCreateCreationRequest {
+    kind: CreationKind,
+    title: String,
+    #[serde(default)]
+    subtitle: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    content_markdown: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    genres: Vec<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    author_display_name: Option<String>,
+    #[serde(default)]
+    visibility: CreationVisibility,
+}
+
+fn parse_create_creation_request(
+    state: &AppState,
+    user_id: UserId,
+    body: &Bytes,
+) -> Result<CreateCreationRequest, Response> {
+    if body.is_empty() {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "empty_body",
+            "Request body cannot be empty",
+        ));
+    }
+    if let Ok(canonical) = serde_json::from_slice::<CreateCreationRequest>(body) {
+        return Ok(canonical);
+    }
+    let sh: ShorthandCreateCreationRequest = serde_json::from_slice(body).map_err(|e| {
+        err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_json",
+            &format!("Malformed JSON payload: {e}"),
+        )
+    })?;
+    let title = sh.title.trim().to_owned();
+    let summary = if sh.summary.trim().is_empty() {
+        title.clone()
+    } else {
+        sh.summary.trim().to_owned()
+    };
+    let author_display_name = sh
+        .author_display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| resolve_owner_display_name(&state.db, user_id));
+    let language = sh
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("en")
+        .to_owned();
+    let content_md = sh
+        .content_markdown
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let payload = match sh.kind {
+        CreationKind::Book => {
+            let mut book = build_default_book_payload(&title, &summary, &author_display_name, &language);
+            if let Some(md) = content_md
+                && let Some(ch1) = book.chapters.first_mut()
+                && let Some(p1) = ch1.pages.first_mut()
+            {
+                let mut blocks = Vec::new();
+                for line in md.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(h) = trimmed.strip_prefix("# ") {
+                        blocks.push(BookRichBlock::Heading {
+                            level: 1,
+                            text: h.trim().to_owned(),
+                        });
+                    } else {
+                        blocks.push(BookRichBlock::Paragraph {
+                            text: trimmed.to_owned(),
+                        });
+                    }
+                }
+                if !blocks.is_empty() {
+                    p1.blocks = blocks;
+                }
+            }
+            CreationPayload::Book(book)
+        }
+        CreationKind::Music => CreationPayload::Music(build_default_music_payload(
+            &title,
+            &summary,
+            &author_display_name,
+            110,
+            None,
+            sh.genres.first().map(String::as_str),
+            &language,
+            user_id.0,
+        )),
+        CreationKind::Game => CreationPayload::Game(build_default_game_payload(
+            &title,
+            &summary,
+            &author_display_name,
+            GameCategory::Puzzle,
+            GameEngineKind::GridPuzzle,
+            &language,
+        )),
+        CreationKind::App => CreationPayload::App(AppStoreListingPayload {
+            developer_name: author_display_name.clone(),
+            version_string: "1.0.0".to_owned(),
+            release_notes: "Initial release".to_owned(),
+            category: sh
+                .genres
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "Utilities".to_owned()),
+            long_description: content_md.unwrap_or(&summary).to_owned(),
+            screenshots: Vec::new(),
+            size_label: "1.2 MB".to_owned(),
+            price_label: "Free".to_owned(),
+            permissions: Vec::new(),
+            linked_miniapp: None,
+            ui_schema_json: None,
+        }),
+    };
+
+    Ok(CreateCreationRequest {
+        kind: sh.kind,
+        title,
+        subtitle: sh.subtitle,
+        summary,
+        author_display_name,
+        language,
+        genres: sh.genres,
+        tags: sh.tags,
+        cover: CoverArtwork::default(),
+        age_rating: "4+".to_owned(),
+        visibility: sh.visibility,
+        creator_bot_user_id: None,
+        creator_chat_id: None,
+        payload,
+    })
+}
+
+fn authenticate_creation_reviewer(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<UserId, Response> {
+    let raw = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            err_resp(
+                StatusCode::UNAUTHORIZED,
+                "missing_authorization",
+                "Missing Authorization header",
+            )
+        })?;
+
+    // Path (b): Admin Basic Auth against Ozone / PDS admin password
+    if raw.len() >= 6 && raw[..6].eq_ignore_ascii_case("basic ") {
+        let ozone_pwd = &state.atproto.ozone.config().admin_password;
+        let pds_pwd = &state.atproto.pds.config().admin_password;
+        if verify_admin_basic_auth(Some(raw), ozone_pwd).is_ok()
+            || verify_admin_basic_auth(Some(raw), pds_pwd).is_ok()
+        {
+            return Ok(UserId(1));
+        }
+        return Err(err_resp(
+            StatusCode::UNAUTHORIZED,
+            "invalid_credentials",
+            "Invalid admin Basic credentials",
+        ));
+    }
+
+    // Path (a) & (c): Bearer token (legacy human admin OR Ozone moderator/admin JWT)
+    let token = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            err_resp(
+                StatusCode::UNAUTHORIZED,
+                "invalid_authorization",
+                "Authorization must use Bearer or Basic scheme",
+            )
+        })?;
+
+    if let Some(uid) = verify_legacy_human_session(&state.session_store, &state.session_manager, token)
+    {
+        if caller_is_admin(state, uid) {
+            return Ok(uid);
+        }
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Admin reviewer privilege required",
+        ));
+    }
+
+    match state.atproto.ozone.authenticate_header(Some(raw), None) {
+        Ok(caller) => {
+            if matches!(
+                caller.role,
+                Some(TeamRole::RoleAdmin | TeamRole::RoleModerator)
+            ) {
+                let mapped_uid = state
+                    .db
+                    .get_atproto_actor_link_by_did(caller.did.as_str())
+                    .ok()
+                    .flatten()
+                    .and_then(|l| l.user_id)
+                    .filter(|&id| id > 0)
+                    .map(|id| UserId(id as u64))
+                    .unwrap_or(UserId(1));
+                Ok(mapped_uid)
+            } else {
+                Err(err_resp(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "Ozone moderator or admin privilege required",
+                ))
+            }
+        }
+        Err(_) => Err(err_resp(
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "Invalid or expired authorization token",
+        )),
+    }
+}
+
 pub async fn creations_create(
     auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let req: CreateCreationRequest = match parse_required_json(&body) {
+    let req = match parse_create_creation_request(&state, auth.user_id, &body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -291,16 +549,12 @@ pub async fn creations_sync(
 }
 
 pub async fn creations_review_queue(
-    auth: AuthBearer,
+    headers: HeaderMap,
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if !caller_is_admin(&state, auth.user_id) {
-        return err_resp(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Admin reviewer privilege required",
-        );
+    if let Err(resp) = authenticate_creation_reviewer(&state, &headers) {
+        return resp;
     }
     let status = match parse_optional_status(&params, Some(CreationReviewStatus::PendingReview)) {
         Ok(s) => s,
@@ -365,6 +619,7 @@ pub async fn creations_delete(
         .soft_delete_creation(&creation_id, auth.user_id, now_ms)
     {
         Ok(res) => {
+            on_creation_unpublished_or_deleted(&state, &creation_id).await;
             emit_user_creation_changed(&state, &res.creation);
             emit_public_catalog_changed(
                 &state,
@@ -448,6 +703,7 @@ pub async fn creations_unpublish(
         .unpublish_creation(&creation_id, auth.user_id, is_admin, now_ms)
     {
         Ok(res) => {
+            on_creation_unpublished_or_deleted(&state, &creation_id).await;
             emit_user_creation_changed(&state, &res.creation);
             emit_public_catalog_changed(
                 &state,
@@ -477,28 +733,54 @@ pub async fn creations_audit_list(
 }
 
 pub async fn creations_review_decide(
-    auth: AuthBearer,
+    headers: HeaderMap,
     State(state): State<Arc<AppState>>,
     Path(creation_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    if !caller_is_admin(&state, auth.user_id) {
-        return err_resp(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Admin reviewer privilege required",
-        );
-    }
-    let req: ReviewDecisionRequest = match parse_required_json(&body) {
-        Ok(r) => r,
+    let reviewer_uid = match authenticate_creation_reviewer(&state, &headers) {
+        Ok(uid) => uid,
         Err(resp) => return resp,
+    };
+    let mut raw_val: Value = match parse_required_json(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if let Some(obj) = raw_val.as_object_mut()
+        && !obj.contains_key("notes")
+        && let Some(note_val) = obj.get("note").cloned()
+    {
+        obj.insert("notes".to_owned(), note_val);
+    }
+    let req: ReviewDecisionRequest = match serde_json::from_value(raw_val) {
+        Ok(r) => r,
+        Err(e) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                &format!("Malformed review decision payload: {e}"),
+            );
+        }
     };
     let now_ms = Utc::now().timestamp_millis();
     match state
         .db
-        .review_creation_decision(&creation_id, auth.user_id, &req, now_ms)
+        .review_creation_decision(&creation_id, reviewer_uid, &req, now_ms)
     {
         Ok(res) => {
+            if res.creation.review_status == CreationReviewStatus::Published
+                && res.creation.visibility == CreationVisibility::Public
+            {
+                if let Err(err) = on_creation_approved(&state, &res.creation).await {
+                    tracing::warn!(
+                        creation_id = %res.creation.creation_id,
+                        error = %err,
+                        "Failed publishing approved creation to ATProto/Ozone"
+                    );
+                }
+            } else {
+                on_creation_unpublished_or_deleted(&state, &creation_id).await;
+            }
             emit_user_creation_changed(&state, &res.creation);
             emit_public_catalog_changed(
                 &state,

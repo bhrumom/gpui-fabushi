@@ -1,5 +1,6 @@
 //! Community Bot reactive turns, webhook/update dispatch, 5-hop anti-loop guard, and 5s background scheduler.
 
+use crate::atproto_bridge::projector::{sync_comment_to_pds, sync_post_to_pds};
 use crate::routes::community::{broadcast_community_event, sync_post_in_search};
 use crate::server::AppState;
 use chrono::Utc;
@@ -71,7 +72,22 @@ fn check_bot_comment_loop_guard_conn(
         }
     }
 
-    if parent_hops >= max_hops || consecutive_bots >= DEFAULT_BOT_MAX_LOOP_HOPS as usize {
+    // Also include unified ATProto thread hops recorded across XRPC + Jetstream bot replies
+    let atproto_hops: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(h.hop_count), 0)
+             FROM atproto_record_links l
+             JOIN atproto_bot_thread_hops h ON h.root_at_uri = l.at_uri
+             WHERE l.entity_kind = 'post' AND l.entity_id = ?1",
+            params![post_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0);
+
+    if parent_hops >= max_hops
+        || consecutive_bots >= DEFAULT_BOT_MAX_LOOP_HOPS as usize
+        || atproto_hops >= max_hops
+    {
         return Err(TelegramError::Validation(format!(
             "bot_loop_budget_exceeded: maximum {} consecutive bot hops reached on post '{}'",
             DEFAULT_BOT_MAX_LOOP_HOPS, post_id
@@ -627,6 +643,7 @@ async fn run_reactive_bots_for_event(
         });
 
         if let Ok((resp, tx_now_ms)) = created {
+            let _ = sync_comment_to_pds(&state, &bot, &post, &resp.comment).await;
             broadcast_community_event(
                 &state,
                 "comment_created",
@@ -767,6 +784,7 @@ pub async fn run_community_background_tick(state: &Arc<AppState>) {
                     .pool()
                     .with_reader(|conn| ops::get_actor_conn(conn, &post.author_actor_id, None))
                 {
+                    let _ = sync_post_to_pds(state, &author, &post).await;
                     if !author.actor_kind.is_bot_like() {
                         state.community_bot_guard.reset_on_human_turn(&post.post_id);
                     }

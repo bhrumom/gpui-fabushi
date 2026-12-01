@@ -129,13 +129,48 @@ export function decodeBasicAuth(authHeader) {
   }
 }
 
+const REQUIRED_CORS_EXPOSE_HEADERS = [
+  "Mcp-Protocol-Version",
+  "Mcp-Session-Id",
+  "WWW-Authenticate",
+  "Atproto-Repo-Rev",
+  "Atproto-Content-Labelers",
+  "DPoP-Nonce",
+  "RateLimit-Limit",
+  "RateLimit-Remaining",
+  "RateLimit-Reset",
+];
+
+function mergeExposeHeaders(existingRaw) {
+  const merged = [];
+  const seen = new Set();
+  const pushToken = (raw) => {
+    const token = raw.trim();
+    if (!token) return;
+    const lower = token.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      merged.push(token);
+    }
+  };
+  if (typeof existingRaw === "string" && existingRaw.trim()) {
+    for (const part of existingRaw.split(",")) {
+      pushToken(part);
+    }
+  }
+  for (const required of REQUIRED_CORS_EXPOSE_HEADERS) {
+    pushToken(required);
+  }
+  return merged.join(",");
+}
+
 function corsHeaders(extra = {}) {
   return {
     "access-control-allow-origin": "*",
     "access-control-allow-methods": "GET,POST,PUT,PATCH,DELETE,HEAD,OPTIONS",
     "access-control-allow-headers":
-      "Authorization,Content-Type,Accept,Mcp-Protocol-Version,Mcp-Session-Id,Last-Event-ID,X-Requested-With",
-    "access-control-expose-headers": "Mcp-Protocol-Version,Mcp-Session-Id,WWW-Authenticate",
+      "Authorization,Content-Type,Accept,Mcp-Protocol-Version,Mcp-Session-Id,Last-Event-ID,X-Requested-With,Atproto-Proxy,Atproto-Accept-Labelers,DPoP,X-Community-Actor-Id",
+    "access-control-expose-headers": REQUIRED_CORS_EXPOSE_HEADERS.join(","),
     ...extra,
   };
 }
@@ -174,12 +209,7 @@ function buildBaseResponseHeaders(upstreamHeaders, publicHost, { hardenCookies =
     respHeaders.set("access-control-allow-origin", "*");
   }
   const existingExpose = respHeaders.get("access-control-expose-headers") || "";
-  if (!existingExpose.toLowerCase().includes("www-authenticate")) {
-    respHeaders.set(
-      "access-control-expose-headers",
-      "Mcp-Protocol-Version,Mcp-Session-Id,WWW-Authenticate",
-    );
-  }
+  respHeaders.set("access-control-expose-headers", mergeExposeHeaders(existingExpose));
   const wwwAuth = respHeaders.get("www-authenticate");
   if (wwwAuth) {
     respHeaders.set("www-authenticate", upgradeHttpOriginRefs(wwwAuth, publicHost));
@@ -219,6 +249,21 @@ export async function handleRequest(request, fetchImpl = fetch, originBase = ORI
 
   if (request.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: corsHeaders() });
+  }
+
+  // Transparent WebSocket 101 Switching Protocols passthrough for Jetstream (/subscribe),
+  // ATProto firehose (/xrpc/com.atproto.sync.subscribeRepos), Ozone labels
+  // (/xrpc/com.atproto.label.subscribeLabels), /api/v1/ws, and /api/v1/tailnet/derp.
+  // Must return fetchImpl(...) directly without re-wrapping in new Response(...).
+  const isWebSocketUpgrade =
+    (request.headers.get("upgrade") || "").toLowerCase() === "websocket";
+  if (isWebSocketUpgrade) {
+    const fwdHeaders = buildForwardHeaders(request.headers, publicHost);
+    return fetchImpl(`${originBase}${pathname}${search}`, {
+      method: request.method,
+      headers: fwdHeaders,
+      redirect: "manual",
+    });
   }
 
   // Direct HTTPS -> desktop loopback relay so MCP OAuth callbacks complete even during VM restarts.
@@ -367,6 +412,31 @@ export async function handleRequest(request, fetchImpl = fetch, originBase = ORI
     respHeaders.delete("content-length");
     respHeaders.set("content-type", "application/json; charset=utf-8");
     respHeaders.set("cache-control", "no-store");
+    return new Response(bodyText, {
+      status: upstream.status,
+      statusText: upstream.statusText,
+      headers: respHeaders,
+    });
+  }
+
+  // ATProto & Ozone discovery documents: upgrade http://<publicHost> refs to https://<publicHost>
+  // while preserving JSON content-type and CORS headers (MCP OAuth discovery stays untouched above).
+  if (
+    request.method === "GET" &&
+    (pathname === "/.well-known/did.json" || pathname === "/.well-known/ozone-metadata.json")
+  ) {
+    const upstream = await fetchImpl(`${originBase}${pathname}${search}`, {
+      method: "GET",
+      headers: buildForwardHeaders(request.headers, publicHost),
+      redirect: "manual",
+    });
+    const bodyText = upgradeHttpOriginRefs(await upstream.text(), publicHost);
+    const respHeaders = buildBaseResponseHeaders(upstream.headers, publicHost);
+    respHeaders.delete("content-length");
+    const ct = (respHeaders.get("content-type") || "").toLowerCase();
+    if (upstream.ok && !ct.includes("application/json")) {
+      respHeaders.set("content-type", "application/json; charset=utf-8");
+    }
     return new Response(bodyText, {
       status: upstream.status,
       statusText: upstream.statusText,

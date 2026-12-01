@@ -576,3 +576,269 @@ test("legacy VM v1.6.x OAuth login & consent HTML transparently upgrade to Fabus
   assert.ok(upgradedConsent.includes('name="csrf_token" value="csrf_next"'));
 });
 
+test("WebSocket upgrades pass through directly with 101 response untouched for Jetstream, Firehose, Ozone, and /api/v1/ws", async () => {
+  const wsPaths = [
+    "/subscribe?wantedCollections=app.bsky.feed.post&cursor=1700000000",
+    "/xrpc/com.atproto.sync.subscribeRepos?cursor=42",
+    "/xrpc/com.atproto.label.subscribeLabels?cursor=7",
+    "/api/v1/ws?token=sess_tok_123",
+    "/api/v1/tailnet/derp",
+  ];
+
+  for (const wsPath of wsPaths) {
+    const fakeWebSocket = { readyState: 1, marker: wsPath };
+    const fake101Response = {
+      status: 101,
+      statusText: "Switching Protocols",
+      headers: new Headers({ upgrade: "websocket", connection: "Upgrade" }),
+      webSocket: fakeWebSocket,
+    };
+
+    let capturedUrl = null;
+    let capturedInit = null;
+    const mockFetch = async (url, init) => {
+      capturedUrl = url;
+      capturedInit = init;
+      return fake101Response;
+    };
+
+    const req = new Request(`https://connect.ombhrum.com${wsPath}`, {
+      method: "GET",
+      headers: {
+        upgrade: "WebSocket",
+        connection: "Upgrade",
+        "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+        "sec-websocket-version": "13",
+        "atproto-accept-labelers": "did:web:connect.ombhrum.com;redact",
+        "x-community-actor-id": "b:600001",
+        "cf-ray": "should-be-stripped",
+      },
+    });
+
+    const resp = await handleRequest(req, mockFetch);
+    // Must return upstream 101 object directly without re-wrapping in new Response(...)
+    assert.strictEqual(resp, fake101Response, `WS path ${wsPath} must not re-wrap 101 response`);
+    assert.strictEqual(resp.webSocket, fakeWebSocket);
+    assert.equal(capturedInit.redirect, "manual");
+    assert.equal(capturedUrl, `http://133.77.46.34.bc.googleusercontent.com:8080${wsPath}`);
+    assert.equal(capturedInit.headers.get("upgrade"), "WebSocket");
+    assert.equal(capturedInit.headers.get("sec-websocket-key"), "dGhlIHNhbXBsZSBub25jZQ==");
+    assert.equal(capturedInit.headers.get("x-forwarded-proto"), "https");
+    assert.equal(capturedInit.headers.get("x-forwarded-host"), "connect.ombhrum.com");
+    assert.equal(
+      capturedInit.headers.get("atproto-accept-labelers"),
+      "did:web:connect.ombhrum.com;redact",
+    );
+    assert.equal(capturedInit.headers.get("x-community-actor-id"), "b:600001");
+    assert.equal(capturedInit.headers.get("cf-ray"), null);
+  }
+});
+
+test("ATProto CORS allow/expose headers are advertised on OPTIONS and merged non-destructively on responses", async () => {
+  const { mockFetch } = makeLegacyHttpOriginMock();
+  const optResp = await handleRequest(
+    new Request("https://connect.ombhrum.com/xrpc/app.bsky.feed.getAuthorFeed", {
+      method: "OPTIONS",
+    }),
+    mockFetch,
+  );
+  assert.equal(optResp.status, 204);
+  const allowHeaders = (optResp.headers.get("access-control-allow-headers") || "")
+    .split(",")
+    .map((h) => h.trim().toLowerCase());
+  for (const expected of [
+    "authorization",
+    "atproto-proxy",
+    "atproto-accept-labelers",
+    "dpop",
+    "x-community-actor-id",
+    "mcp-protocol-version",
+  ]) {
+    assert.ok(allowHeaders.includes(expected), `missing allow header: ${expected}`);
+  }
+
+  const exposeHeaders = (optResp.headers.get("access-control-expose-headers") || "")
+    .split(",")
+    .map((h) => h.trim().toLowerCase());
+  for (const expected of [
+    "mcp-protocol-version",
+    "mcp-session-id",
+    "www-authenticate",
+    "atproto-repo-rev",
+    "atproto-content-labelers",
+    "dpop-nonce",
+    "ratelimit-limit",
+    "ratelimit-remaining",
+    "ratelimit-reset",
+  ]) {
+    assert.ok(exposeHeaders.includes(expected), `missing expose header: ${expected}`);
+  }
+
+  // Upstream custom expose headers must be preserved alongside required MCP + ATProto headers without duplicates.
+  const customFetch = async () =>
+    new Response(JSON.stringify({ feed: [] }), {
+      status: 200,
+      headers: {
+        "content-type": "application/json",
+        "access-control-expose-headers": "X-Custom-Trace, Atproto-Repo-Rev",
+        "atproto-repo-rev": "3k2abc1234567",
+        "atproto-content-labelers": "did:web:connect.ombhrum.com",
+      },
+    });
+  const feedResp = await handleRequest(
+    new Request("https://connect.ombhrum.com/xrpc/app.bsky.feed.getAuthorFeed?actor=alice"),
+    customFetch,
+  );
+  assert.equal(feedResp.status, 200);
+  assert.equal(feedResp.headers.get("atproto-repo-rev"), "3k2abc1234567");
+  assert.equal(feedResp.headers.get("atproto-content-labelers"), "did:web:connect.ombhrum.com");
+  const mergedExpose = (feedResp.headers.get("access-control-expose-headers") || "")
+    .split(",")
+    .map((h) => h.trim());
+  const lowerMerged = mergedExpose.map((h) => h.toLowerCase());
+  assert.ok(lowerMerged.includes("x-custom-trace"), "upstream custom expose header was overwritten");
+  assert.ok(lowerMerged.includes("atproto-repo-rev"));
+  assert.ok(lowerMerged.includes("atproto-content-labelers"));
+  assert.ok(lowerMerged.includes("dpop-nonce"));
+  assert.ok(lowerMerged.includes("ratelimit-limit"));
+  assert.ok(lowerMerged.includes("www-authenticate"));
+  assert.equal(
+    lowerMerged.filter((h) => h === "atproto-repo-rev").length,
+    1,
+    "atproto-repo-rev should not be duplicated",
+  );
+});
+
+test("ATProto discovery docs (/.well-known/did.json and ozone-metadata.json) upgrade http refs to https while keeping MCP OAuth untouched", async () => {
+  const atprotoFetch = async (url, init) => {
+    const parsed = new URL(url);
+    const host = new Headers(init.headers).get("x-forwarded-host") || "connect.ombhrum.com";
+    const insecureBase = `http://${host}`;
+    if (parsed.pathname === "/.well-known/did.json") {
+      return new Response(
+        JSON.stringify({
+          id: `did:web:${host}`,
+          service: [
+            { id: "#atproto_pds", type: "AtprotoPersonalDataServer", serviceEndpoint: insecureBase },
+            { id: "#bsky_appview", type: "BskyAppView", serviceEndpoint: insecureBase },
+            { id: "#bsky_fg", type: "BskyFeedGenerator", serviceEndpoint: insecureBase },
+            { id: "#atproto_labeler", type: "AtprotoLabeler", serviceEndpoint: insecureBase },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (parsed.pathname === "/.well-known/ozone-metadata.json") {
+      return new Response(
+        JSON.stringify({
+          did: `did:web:${host}`,
+          url: insecureBase,
+          publicKey: "zQ3shOzoneLabelKey123",
+        }),
+        { status: 200, headers: { "content-type": "application/json; charset=utf-8" } },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const didResp = await handleRequest(
+    new Request("https://connect.ombhrum.com/.well-known/did.json"),
+    atprotoFetch,
+  );
+  assert.equal(didResp.status, 200);
+  assert.match(didResp.headers.get("content-type"), /application\/json/);
+  assert.equal(didResp.headers.get("access-control-allow-origin"), "*");
+  const didDoc = await didResp.json();
+  assert.equal(didDoc.id, "did:web:connect.ombhrum.com");
+  for (const svc of didDoc.service) {
+    assert.equal(svc.serviceEndpoint, "https://connect.ombhrum.com");
+  }
+
+  const ozoneResp = await handleRequest(
+    new Request("https://connect.ombhrum.com/.well-known/ozone-metadata.json"),
+    atprotoFetch,
+  );
+  assert.equal(ozoneResp.status, 200);
+  assert.match(ozoneResp.headers.get("content-type"), /application\/json/);
+  const ozoneMeta = await ozoneResp.json();
+  assert.equal(ozoneMeta.url, "https://connect.ombhrum.com");
+  assert.equal(ozoneMeta.publicKey, "zQ3shOzoneLabelKey123");
+});
+
+test("ATProto CARv1 binaries, blob CSP sandbox headers, 302 redirects, and well-known text endpoints stream transparently", async () => {
+  const carBytes = new Uint8Array([0x0a, 0xa2, 0x65, 0x72, 0x6f, 0x6f, 0x74, 0x73, 0x00, 0xff]);
+  const passthroughFetch = async (url, init) => {
+    assert.equal(init.redirect, "manual");
+    const parsed = new URL(url);
+    if (parsed.pathname === "/xrpc/com.atproto.sync.getRepo") {
+      return new Response(carBytes, {
+        status: 200,
+        headers: { "content-type": "application/vnd.ipld.car" },
+      });
+    }
+    if (parsed.pathname === "/xrpc/com.atproto.sync.getBlob") {
+      return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
+        status: 200,
+        headers: {
+          "content-type": "image/png",
+          "content-security-policy": "default-src 'none'; sandbox",
+          "x-content-type-options": "nosniff",
+        },
+      });
+    }
+    if (parsed.pathname === "/.well-known/atproto-did") {
+      return new Response("did:plc:alice1234567890", {
+        status: 200,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
+    if (parsed.pathname === "/tls-check") {
+      return new Response("ok", { status: 200 });
+    }
+    return new Response(null, {
+      status: 302,
+      headers: { location: "https://pds.example/xrpc/com.atproto.sync.getRepo?did=did:plc:remote" },
+    });
+  };
+
+  const repoResp = await handleRequest(
+    new Request("https://connect.ombhrum.com/xrpc/com.atproto.sync.getRepo?did=did:plc:local"),
+    passthroughFetch,
+  );
+  assert.equal(repoResp.status, 200);
+  assert.equal(repoResp.headers.get("content-type"), "application/vnd.ipld.car");
+  assert.deepEqual(new Uint8Array(await repoResp.arrayBuffer()), carBytes);
+
+  const blobResp = await handleRequest(
+    new Request("https://connect.ombhrum.com/xrpc/com.atproto.sync.getBlob?did=did:plc:local&cid=bafy1"),
+    passthroughFetch,
+  );
+  assert.equal(blobResp.status, 200);
+  assert.equal(blobResp.headers.get("content-security-policy"), "default-src 'none'; sandbox");
+  assert.equal(blobResp.headers.get("x-content-type-options"), "nosniff");
+
+  const didTxtResp = await handleRequest(
+    new Request("https://connect.ombhrum.com/.well-known/atproto-did"),
+    passthroughFetch,
+  );
+  assert.equal(didTxtResp.status, 200);
+  assert.equal(await didTxtResp.text(), "did:plc:alice1234567890");
+
+  const tlsResp = await handleRequest(
+    new Request("https://connect.ombhrum.com/tls-check?domain=connect.ombhrum.com"),
+    passthroughFetch,
+  );
+  assert.equal(tlsResp.status, 200);
+
+  const redirResp = await handleRequest(
+    new Request("https://connect.ombhrum.com/xrpc/com.atproto.sync.getRepoRedirect"),
+    passthroughFetch,
+  );
+  assert.equal(redirResp.status, 302);
+  assert.equal(
+    redirResp.headers.get("location"),
+    "https://pds.example/xrpc/com.atproto.sync.getRepo?did=did:plc:remote",
+  );
+});
+
+

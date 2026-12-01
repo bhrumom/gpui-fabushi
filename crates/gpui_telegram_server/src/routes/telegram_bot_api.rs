@@ -2185,6 +2185,7 @@ async fn dispatch_bot_api_call(
             crate::routes::community::bot_api::dispatch_community_bot_api(
                 state, &bot, m, method, params,
             )
+            .await
         }
         _ => bot_err(
             StatusCode::NOT_FOUND,

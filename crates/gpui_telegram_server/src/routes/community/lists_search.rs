@@ -1,5 +1,6 @@
 //! Community lists, trending topics, Tantivy BM25 + SQL search, and notifications endpoints.
 
+use crate::atproto_bridge::projector::enrich_search_response_value;
 use crate::db::ServerDatabase;
 use crate::routes::community::{map_community_err, sanitize_post_embedded_refs_conn, ActorAuth};
 use crate::routes::err_resp;
@@ -410,7 +411,11 @@ pub async fn search_community(
         Some(&auth.actor_id),
         &req,
     ) {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(resp) => {
+            let mut val = serde_json::to_value(resp).unwrap_or_default();
+            enrich_search_response_value(&state.db, &mut val);
+            (StatusCode::OK, Json(val)).into_response()
+        }
         Err(e) => map_community_err(e),
     }
 }

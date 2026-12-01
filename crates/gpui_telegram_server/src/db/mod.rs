@@ -1,6 +1,7 @@
 pub mod acp_store;
 pub mod agentic_store;
 pub mod analytics_store;
+pub mod atproto_bridge_store;
 pub mod auth_store;
 pub mod automation_app_store;
 pub mod chat_extras;
@@ -22,6 +23,10 @@ pub mod schema_parity_extra;
 pub mod social_store;
 pub mod user_vault_store;
 
+pub use atproto_bridge_store::{
+    AtprotoActorLinkRow, AtprotoBotRuntimeStateRow, AtprotoBotThreadHopRow,
+    AtprotoCreationCrosspostRow, AtprotoRecordLinkRow,
+};
 pub use creations_store::{CreationMutationResult, CreationOpError};
 pub use migrations::run_migrations;
 pub use pool::SqlitePool;

@@ -1,5 +1,9 @@
 //! Community nested comments CRUD, voting, liking, and awards endpoints.
 
+use crate::atproto_bridge::projector::{
+    enrich_create_comment_response_value, sync_comment_to_pds, sync_delete_comment_to_pds,
+    sync_like_to_pds,
+};
 use crate::routes::community::bot_dispatch::{
     check_bot_comment_loop_guard_tx, dispatch_comment_bot_effects,
 };
@@ -154,7 +158,14 @@ pub async fn create_comment(
         Ok((post, created, reply_target_actor_id, tx_now_ms)) => {
             if !auth.actor.actor_kind.is_bot_like() {
                 state.community_bot_guard.reset_on_human_turn(&post.post_id);
+                if let Ok(Some(plink)) = state
+                    .db
+                    .get_atproto_record_link_by_entity("post", &post.post_id)
+                {
+                    let _ = state.db.reset_atproto_bot_thread_hops(&plink.at_uri);
+                }
             }
+            let _ = sync_comment_to_pds(&state, &auth.actor, &post, &created.comment).await;
             broadcast_community_event(
                 &state,
                 "comment_created",
@@ -178,7 +189,9 @@ pub async fn create_comment(
                 reply_target_actor_id.as_deref(),
                 tx_now_ms,
             );
-            (StatusCode::CREATED, Json(created)).into_response()
+            let mut val = serde_json::to_value(&created).unwrap_or_default();
+            enrich_create_comment_response_value(&state.db, &mut val);
+            (StatusCode::CREATED, Json(val)).into_response()
         }
         Err(e) => map_community_err(e),
     }
@@ -292,6 +305,9 @@ pub async fn delete_comment(
         Ok((deleted, was_public, post_id, comm_id))
     }) {
         Ok((deleted, was_public, post_id, comm_id)) => {
+            if deleted {
+                sync_delete_comment_to_pds(&state, &comment_id).await;
+            }
             if deleted && was_public {
                 broadcast_community_event(
                     &state,
@@ -356,6 +372,7 @@ pub async fn like_comment(
         Ok((resp, post_id, comm_id))
     }) {
         Ok((resp, post_id, comm_id)) => {
+            sync_like_to_pds(&state, &auth.actor, "comment", &comment_id, resp.active).await;
             broadcast_community_event(
                 &state,
                 "like_updated",

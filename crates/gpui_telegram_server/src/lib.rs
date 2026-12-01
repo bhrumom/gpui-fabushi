@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod atproto_bridge;
 pub mod auth;
 pub mod bus;
 pub mod coding_agent_broker;

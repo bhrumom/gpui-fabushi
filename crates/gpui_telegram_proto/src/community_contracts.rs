@@ -801,7 +801,7 @@ pub struct CreatePostRequest {
     pub format: PostFormat,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "text")]
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flair: Option<String>,
@@ -2317,6 +2317,66 @@ pub struct MarkNotificationsReadResponse {
     pub unread_count: u64,
 }
 
+// =============================================================================
+// 5. Additive ATProto / Bluesky Community Bridge DTOs
+// =============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AtProtoActorIdentityDto {
+    pub actor_id: String,
+    pub did: String,
+    pub atproto_handle: String,
+    pub pds_url: String,
+    pub signing_key_multikey: String,
+    #[serde(default)]
+    pub is_bot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_did: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declaration_uri: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AtProtoRecordLinkDto {
+    pub entity_kind: String,
+    pub entity_id: String,
+    pub at_uri: String,
+    pub cid: String,
+    pub author_did: String,
+    pub collection: String,
+    pub rkey: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AtProtoBotRuntimeStatusDto {
+    pub bot_actor_id: String,
+    pub bot_did: String,
+    #[serde(default)]
+    pub autonomy_mode: BotAutonomyMode,
+    #[serde(default)]
+    pub max_loop_hops: u32,
+    #[serde(default)]
+    pub cooldown_ms: u64,
+    #[serde(default)]
+    pub last_jetstream_time_us: i64,
+    #[serde(default)]
+    pub hourly_reply_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AtProtoCreationCrosspostDto {
+    pub creation_id: String,
+    pub author_did: String,
+    pub creation_at_uri: String,
+    pub creation_cid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bsky_post_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bsky_post_cid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ozone_label_val: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2501,5 +2561,104 @@ mod tests {
         };
         let expl_json = serde_json::to_string(&expl).unwrap();
         assert_eq!(serde_json::from_str::<FeedExplanationDto>(&expl_json).unwrap(), expl);
+    }
+
+    #[test]
+    fn create_post_request_accepts_text_alias_and_atproto_bridge_dtos_roundtrip() {
+        let from_text: CreatePostRequest =
+            serde_json::from_str(r#"{"text":"Hello Bluesky ATProto!"}"#).unwrap();
+        assert_eq!(from_text.body, "Hello Bluesky ATProto!");
+        let serialized = serde_json::to_value(&from_text).unwrap();
+        assert_eq!(serialized["body"], "Hello Bluesky ATProto!");
+
+        let from_body: CreatePostRequest =
+            serde_json::from_str(r#"{"body":"Canonical body"}"#).unwrap();
+        assert_eq!(from_body.body, "Canonical body");
+
+        let identity = AtProtoActorIdentityDto {
+            actor_id: "b:600001".into(),
+            did: "did:plc:bot1234567890abcdef1234".into(),
+            atproto_handle: "rust-bot.connect.ombhrum.com".into(),
+            pds_url: "https://connect.ombhrum.com".into(),
+            signing_key_multikey: "zQ3shTestMultikey123".into(),
+            is_bot: true,
+            owner_did: Some("did:plc:owner1234567890abcdef".into()),
+            declaration_uri: Some(
+                "at://did:plc:bot1234567890abcdef1234/app.fabushi.bot.declaration/self".into(),
+            ),
+        };
+        assert_eq!(
+            serde_json::from_str::<AtProtoActorIdentityDto>(
+                &serde_json::to_string(&identity).unwrap()
+            )
+            .unwrap(),
+            identity
+        );
+
+        let record_link = AtProtoRecordLinkDto {
+            entity_kind: "post".into(),
+            entity_id: "post_01".into(),
+            at_uri: "at://did:plc:bot1234567890abcdef1234/app.bsky.feed.post/3k2abc".into(),
+            cid: "bafyreigbtj4x7ip5legnfznuktichf3x4u6t6a3k5w".into(),
+            author_did: "did:plc:bot1234567890abcdef1234".into(),
+            collection: "app.bsky.feed.post".into(),
+            rkey: "3k2abc".into(),
+        };
+        assert_eq!(
+            serde_json::from_str::<AtProtoRecordLinkDto>(
+                &serde_json::to_string(&record_link).unwrap()
+            )
+            .unwrap(),
+            record_link
+        );
+
+        let runtime_status = AtProtoBotRuntimeStatusDto {
+            bot_actor_id: "b:600001".into(),
+            bot_did: "did:plc:bot1234567890abcdef1234".into(),
+            autonomy_mode: BotAutonomyMode::Reactive,
+            max_loop_hops: 5,
+            cooldown_ms: 30_000,
+            last_jetstream_time_us: 1_760_086_400_000_123,
+            hourly_reply_count: 7,
+        };
+        assert_eq!(
+            serde_json::from_str::<AtProtoBotRuntimeStatusDto>(
+                &serde_json::to_string(&runtime_status).unwrap()
+            )
+            .unwrap(),
+            runtime_status
+        );
+
+        let crosspost = AtProtoCreationCrosspostDto {
+            creation_id: "cre_42".into(),
+            author_did: "did:plc:owner1234567890abcdef".into(),
+            creation_at_uri: "at://did:plc:owner1234567890abcdef/app.fabushi.creation.item/cre_42"
+                .into(),
+            creation_cid: "bafyreihcreationcid42".into(),
+            bsky_post_uri: Some(
+                "at://did:plc:creatorbot/app.bsky.feed.post/3k2crosspost".into(),
+            ),
+            bsky_post_cid: Some("bafyreihpostcid42".into()),
+            ozone_label_val: Some("creation-approved".into()),
+        };
+        assert_eq!(
+            serde_json::from_str::<AtProtoCreationCrosspostDto>(
+                &serde_json::to_string(&crosspost).unwrap()
+            )
+            .unwrap(),
+            crosspost
+        );
+
+        // Verify optional None fields omit cleanly on serialization and default cleanly on deserialization
+        let minimal_crosspost: AtProtoCreationCrosspostDto = serde_json::from_str(
+            r#"{"creation_id":"cre_1","author_did":"did:plc:abc","creation_at_uri":"at://did:plc:abc/app.fabushi.creation.item/cre_1","creation_cid":"bafy1"}"#,
+        )
+        .unwrap();
+        assert_eq!(minimal_crosspost.bsky_post_uri, None);
+        assert_eq!(minimal_crosspost.bsky_post_cid, None);
+        assert_eq!(minimal_crosspost.ozone_label_val, None);
+        let minimal_json = serde_json::to_string(&minimal_crosspost).unwrap();
+        assert!(!minimal_json.contains("bsky_post_uri"));
+        assert!(!minimal_json.contains("ozone_label_val"));
     }
 }

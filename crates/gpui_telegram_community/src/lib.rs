@@ -7,6 +7,7 @@
 //! - `search`: Tantivy BM25 `CommunitySearchIndexer`
 //! - `storage`: enables both `sqlite` and `search`
 
+pub mod atproto_compat;
 pub mod bot_runtime;
 pub mod identity;
 pub mod model;
@@ -22,6 +23,11 @@ pub mod store;
 pub mod search;
 
 // Canonical crate-root re-exports matching PROJECT.md § Interface Contracts #2
+pub use atproto_compat::{
+    MAX_ATPROTO_HANDLE_LABEL_BYTES, MAX_ATPROTO_RKEY_BYTES, canonical_bot_thread_key,
+    derive_atproto_handle_label, extract_atproto_mention_handles, extract_atproto_mention_spans,
+    format_atproto_handle, normalize_atproto_rkey_from_id,
+};
 pub use bot_runtime::{
     BotGuardRejection, BotLoopGuard, BotWakeSelector, DEFAULT_BOT_COOLDOWN_MS,
     DEFAULT_BOT_DUPLICATE_THRESHOLD, DEFAULT_BOT_MAX_LOOP_HOPS, DeterministicBotResponder,

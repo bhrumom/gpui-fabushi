@@ -1,5 +1,12 @@
 //! Standard Telegram Bot API `/bot/{token}/community.*` and `/bot{token}/community.*` dispatcher.
 
+use crate::atproto_bridge::bot_runner::is_quoting_allowed_by_postgate;
+use crate::atproto_bridge::projector::{
+    check_ozone_moderator_for_did, enrich_create_comment_response_value,
+    enrich_create_post_response_value, enrich_feed_response_value, enrich_post_detail_value,
+    enrich_search_response_value, sync_comment_to_pds, sync_like_to_pds, sync_mod_action_to_ozone,
+    sync_post_to_pds, sync_repost_to_pds,
+};
 use crate::db::miniapp_store::BotRegistryRecord;
 use crate::routes::community::auth::ensure_bot_actor_synced;
 use crate::routes::community::bot_dispatch::{
@@ -19,6 +26,7 @@ use crate::routes::community::{
     delete_post_in_search, sync_post_in_search, validate_community_media_access_db,
 };
 use crate::server::AppState;
+use atproto_core::syntax::Did;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use chrono::Utc;
@@ -120,8 +128,17 @@ fn p_bool(params: &Map<String, Value>, keys: &[&str]) -> Option<bool> {
     None
 }
 
+fn resolve_entity_id_from_at_uri(state: &AppState, raw: &str) -> String {
+    if raw.starts_with("at://")
+        && let Ok(Some(link)) = state.db.get_atproto_record_link_by_uri(raw)
+    {
+        return link.entity_id;
+    }
+    raw.to_owned()
+}
+
 /// Dispatches all `/bot/{token}/community.<method>` and `/bot{token}/community.<method>` calls.
-pub fn dispatch_community_bot_api(
+pub async fn dispatch_community_bot_api(
     state: &Arc<AppState>,
     bot: &BotRegistryRecord,
     method_lc: &str,
@@ -137,16 +154,16 @@ pub fn dispatch_community_bot_api(
     match method_lc {
         "community.getfeed" => handle_get_feed(state, &bot_actor.actor_id, params, now_ms),
         "community.getpost" => handle_get_post(state, &bot_actor.actor_id, params),
-        "community.createpost" => handle_create_post(state, bot, &bot_actor, params, now_ms),
-        "community.createcomment" => handle_create_comment(state, &bot_actor, params, now_ms),
+        "community.createpost" => handle_create_post(state, bot, &bot_actor, params, now_ms).await,
+        "community.createcomment" => handle_create_comment(state, &bot_actor, params, now_ms).await,
         "community.vote" => handle_vote(state, &bot_actor.actor_id, params, now_ms),
-        "community.like" => handle_like(state, &bot_actor.actor_id, params, now_ms),
-        "community.repost" => handle_repost(state, &bot_actor.actor_id, params, now_ms),
-        "community.quotepost" => handle_quote_post(state, bot, &bot_actor, params, now_ms),
+        "community.like" => handle_like(state, &bot_actor, params, now_ms).await,
+        "community.repost" => handle_repost(state, &bot_actor, params, now_ms).await,
+        "community.quotepost" => handle_quote_post(state, bot, &bot_actor, params, now_ms).await,
         "community.search" => handle_search(state, &bot_actor.actor_id, params),
         "community.getmentions" => handle_get_mentions(state, &bot_actor.actor_id, params),
         "community.modaction" | "community.moderate" => {
-            handle_mod_action(state, &bot_actor.actor_id, params, now_ms)
+            handle_mod_action(state, &bot_actor, params, now_ms).await
         }
         _ => bot_err(
             StatusCode::NOT_FOUND,
@@ -182,7 +199,11 @@ fn handle_get_feed(
         }
         Ok(resp)
     }) {
-        Ok(resp) => bot_ok(serde_json::to_value(resp).unwrap_or_default()),
+        Ok(resp) => {
+            let mut val = serde_json::to_value(resp).unwrap_or_default();
+            enrich_feed_response_value(&state.db, &mut val);
+            bot_ok(val)
+        }
         Err(e) => bot_map_err(e),
     }
 }
@@ -192,9 +213,10 @@ fn handle_get_post(
     actor_id: &str,
     params: &Map<String, Value>,
 ) -> Response {
-    let Some(post_id) = p_str(params, &["post_id"]) else {
+    let Some(raw_post_id) = p_str(params, &["post_id", "at_uri"]) else {
         return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: post_id is required");
     };
+    let post_id = resolve_entity_id_from_at_uri(state, raw_post_id);
     let sort = p_str(params, &["comment_sort", "sort"])
         .and_then(CommentSort::parse)
         .unwrap_or(CommentSort::Best);
@@ -205,9 +227,13 @@ fn handle_get_post(
     match state
         .db
         .pool()
-        .with_reader(|conn| load_post_detail_conn(conn, post_id, Some(actor_id), sort, max_depth, limit))
+        .with_reader(|conn| load_post_detail_conn(conn, &post_id, Some(actor_id), sort, max_depth, limit))
     {
-        Ok(resp) => bot_ok(serde_json::to_value(resp).unwrap_or_default()),
+        Ok(resp) => {
+            let mut val = serde_json::to_value(resp).unwrap_or_default();
+            enrich_post_detail_value(&state.db, &mut val);
+            bot_ok(val)
+        }
         Err(e) => bot_map_err(e),
     }
 }
@@ -229,7 +255,12 @@ fn build_create_post_from_params(
     }
     if force_quote {
         if !normalized.contains_key("quoted_post_id") {
-            if let Some(pid) = normalized.get("post_id").cloned() {
+            if let Some(pid) = normalized
+                .get("post_id")
+                .or_else(|| normalized.get("at_uri"))
+                .or_else(|| normalized.get("quoted_uri"))
+                .cloned()
+            {
                 normalized.insert("quoted_post_id".to_string(), pid);
             }
         }
@@ -252,7 +283,7 @@ fn build_create_post_from_params(
     Ok(req)
 }
 
-fn handle_create_post_inner(
+async fn handle_create_post_inner(
     state: &Arc<AppState>,
     bot: &BotRegistryRecord,
     bot_actor: &gpui_telegram_proto::community_contracts::CommunityActorDto,
@@ -260,10 +291,25 @@ fn handle_create_post_inner(
     force_quote: bool,
     now_ms: i64,
 ) -> Response {
-    let req = match build_create_post_from_params(params, force_quote) {
+    let mut req = match build_create_post_from_params(params, force_quote) {
         Ok(r) => r,
         Err(msg) => return bot_err(StatusCode::BAD_REQUEST, 400, &msg),
     };
+    if let Some(ref qid) = req.quoted_post_id {
+        let resolved_qid = resolve_entity_id_from_at_uri(state, qid);
+        req.quoted_post_id = Some(resolved_qid.clone());
+        if let Ok(Some(qlink)) = state.db.get_atproto_record_link_by_entity("post", &resolved_qid)
+            && let Ok(Some(blink)) = state.db.get_atproto_actor_link_by_actor_id(&bot_actor.actor_id)
+            && let Ok(bot_did) = Did::parse(&blink.did)
+            && !is_quoting_allowed_by_postgate(state, &qlink.at_uri, &bot_did)
+        {
+            return bot_err(
+                StatusCode::FORBIDDEN,
+                403,
+                "Forbidden: quoting this post is disabled by its Postgate",
+            );
+        }
+    }
     let media_ids = collect_post_media_ids(&req);
     let allowed_uids = authorized_media_user_ids_for_bot(bot, bot_actor);
     if let Err(e) = validate_community_media_access_db(&state.db, &allowed_uids, &media_ids) {
@@ -279,9 +325,11 @@ fn handle_create_post_inner(
         Ok(created) => {
             if created.post.status == PostStatus::Published && !created.post.is_removed {
                 let _ = state.community_search_indexer.index_post(&created.post);
+                let _ = sync_post_to_pds(state, bot_actor, &created.post).await;
                 for tp in &created.thread_posts {
                     if tp.status == PostStatus::Published && !tp.is_removed {
                         let _ = state.community_search_indexer.index_post(tp);
+                        let _ = sync_post_to_pds(state, bot_actor, tp).await;
                     }
                 }
                 let _ = state.community_search_indexer.commit();
@@ -302,45 +350,49 @@ fn handle_create_post_inner(
                 );
                 dispatch_post_bot_effects(state, &created.post, bot_actor, now_ms);
             }
-            bot_ok(serde_json::to_value(created).unwrap_or_default())
+            let mut val = serde_json::to_value(&created).unwrap_or_default();
+            enrich_create_post_response_value(&state.db, &mut val);
+            bot_ok(val)
         }
         Err(e) => bot_map_err(e),
     }
 }
 
-fn handle_create_post(
+async fn handle_create_post(
     state: &Arc<AppState>,
     bot: &BotRegistryRecord,
     bot_actor: &gpui_telegram_proto::community_contracts::CommunityActorDto,
     params: &Map<String, Value>,
     now_ms: i64,
 ) -> Response {
-    handle_create_post_inner(state, bot, bot_actor, params, false, now_ms)
+    handle_create_post_inner(state, bot, bot_actor, params, false, now_ms).await
 }
 
-fn handle_quote_post(
+async fn handle_quote_post(
     state: &Arc<AppState>,
     bot: &BotRegistryRecord,
     bot_actor: &gpui_telegram_proto::community_contracts::CommunityActorDto,
     params: &Map<String, Value>,
     now_ms: i64,
 ) -> Response {
-    handle_create_post_inner(state, bot, bot_actor, params, true, now_ms)
+    handle_create_post_inner(state, bot, bot_actor, params, true, now_ms).await
 }
 
-fn handle_create_comment(
+async fn handle_create_comment(
     state: &Arc<AppState>,
     bot_actor: &gpui_telegram_proto::community_contracts::CommunityActorDto,
     params: &Map<String, Value>,
     now_ms: i64,
 ) -> Response {
-    let Some(post_id) = p_str(params, &["post_id"]) else {
+    let Some(raw_post_id) = p_str(params, &["post_id", "at_uri"]) else {
         return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: post_id is required");
     };
+    let post_id = resolve_entity_id_from_at_uri(state, raw_post_id);
     let Some(body) = p_str(params, &["body", "text"]) else {
         return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: body (or text) is required");
     };
-    let parent_comment_id = p_str(params, &["parent_comment_id"]).map(str::to_string);
+    let parent_comment_id = p_str(params, &["parent_comment_id"])
+        .map(|s| resolve_entity_id_from_at_uri(state, s));
     let is_mod_distinguished = p_bool(params, &["is_mod_distinguished"]).unwrap_or(false);
 
     let req = CreateCommentRequest {
@@ -352,7 +404,7 @@ fn handle_create_comment(
 
     let res = state.db.pool().with_transaction(|tx| {
         let tx_now_ms = Utc::now().timestamp_millis().max(now_ms);
-        let post = ops::get_post_conn(tx, post_id, Some(&bot_actor.actor_id))?
+        let post = ops::get_post_conn(tx, &post_id, Some(&bot_actor.actor_id))?
             .ok_or_else(|| TelegramError::NotFound(format!("Post '{post_id}' not found")))?;
         if !is_post_publicly_interactable(&post) {
             return Err(TelegramError::NotFound(format!("Post '{post_id}' not found")));
@@ -360,7 +412,7 @@ fn handle_create_comment(
         check_bot_comment_loop_guard_tx(
             tx,
             bot_actor,
-            post_id,
+            &post_id,
             parent_comment_id.as_deref(),
             false,
         )?;
@@ -375,12 +427,13 @@ fn handle_create_comment(
         } else {
             Some(post.author_actor_id.clone())
         };
-        let created = ops::create_comment_tx(tx, &bot_actor.actor_id, post_id, &req, tx_now_ms)?;
+        let created = ops::create_comment_tx(tx, &bot_actor.actor_id, &post_id, &req, tx_now_ms)?;
         Ok((post, created, reply_target_actor_id, tx_now_ms))
     });
 
     match res {
         Ok((post, created, reply_target_actor_id, tx_now_ms)) => {
+            let _ = sync_comment_to_pds(state, bot_actor, &post, &created.comment).await;
             broadcast_community_event(
                 state,
                 "comment_created",
@@ -403,7 +456,9 @@ fn handle_create_comment(
                 reply_target_actor_id.as_deref(),
                 tx_now_ms,
             );
-            bot_ok(serde_json::to_value(created).unwrap_or_default())
+            let mut val = serde_json::to_value(&created).unwrap_or_default();
+            enrich_create_comment_response_value(&state.db, &mut val);
+            bot_ok(val)
         }
         Err(e) => bot_map_err(e),
     }
@@ -479,34 +534,38 @@ fn handle_vote(
     }
 }
 
-fn handle_like(
+async fn handle_like(
     state: &Arc<AppState>,
-    actor_id: &str,
+    bot_actor: &gpui_telegram_proto::community_contracts::CommunityActorDto,
     params: &Map<String, Value>,
     now_ms: i64,
 ) -> Response {
-    let (is_comment, target_id) = match resolve_target_post_or_comment(params) {
+    let (is_comment, raw_target_id) = match resolve_target_post_or_comment(params) {
         Ok(v) => v,
         Err(msg) => return bot_err(StatusCode::BAD_REQUEST, 400, &msg),
     };
+    let target_id = resolve_entity_id_from_at_uri(state, raw_target_id);
+    let actor_id = &bot_actor.actor_id;
     let res = state.db.pool().with_transaction(|tx| {
         if is_comment {
-            let _ = ensure_comment_publicly_interactable_conn(tx, target_id)?;
-            ops::toggle_like_comment_tx(tx, actor_id, target_id, now_ms)
+            let _ = ensure_comment_publicly_interactable_conn(tx, &target_id)?;
+            ops::toggle_like_comment_tx(tx, actor_id, &target_id, now_ms)
         } else {
-            let _ = ensure_post_publicly_interactable_conn(tx, target_id)?;
-            ops::toggle_like_post_tx(tx, actor_id, target_id, now_ms)
+            let _ = ensure_post_publicly_interactable_conn(tx, &target_id)?;
+            ops::toggle_like_post_tx(tx, actor_id, &target_id, now_ms)
         }
     });
     match res {
         Ok(resp) => {
+            let tkind = if is_comment { "comment" } else { "post" };
+            sync_like_to_pds(state, bot_actor, tkind, &target_id, resp.active).await;
             broadcast_community_event(
                 state,
                 "like_updated",
                 None,
-                (!is_comment).then(|| target_id.to_string()),
-                is_comment.then(|| target_id.to_string()),
-                Some(actor_id.to_string()),
+                (!is_comment).then(|| target_id.clone()),
+                is_comment.then(|| target_id.clone()),
+                Some(actor_id.clone()),
                 &json!({ "target_id": resp.target_id, "active": resp.active, "count": resp.count }),
             );
             bot_ok(serde_json::to_value(resp).unwrap_or_default())
@@ -515,27 +574,30 @@ fn handle_like(
     }
 }
 
-fn handle_repost(
+async fn handle_repost(
     state: &Arc<AppState>,
-    actor_id: &str,
+    bot_actor: &gpui_telegram_proto::community_contracts::CommunityActorDto,
     params: &Map<String, Value>,
     now_ms: i64,
 ) -> Response {
-    let Some(post_id) = p_str(params, &["post_id"]) else {
+    let Some(raw_post_id) = p_str(params, &["post_id", "at_uri"]) else {
         return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: post_id is required");
     };
+    let post_id = resolve_entity_id_from_at_uri(state, raw_post_id);
+    let actor_id = &bot_actor.actor_id;
     match state.db.pool().with_transaction(|tx| {
-        let _ = ensure_post_publicly_interactable_conn(tx, post_id)?;
-        ops::toggle_repost_tx(tx, actor_id, post_id, now_ms)
+        let _ = ensure_post_publicly_interactable_conn(tx, &post_id)?;
+        ops::toggle_repost_tx(tx, actor_id, &post_id, now_ms)
     }) {
         Ok(resp) => {
+            sync_repost_to_pds(state, bot_actor, &post_id, resp.reposted).await;
             broadcast_community_event(
                 state,
                 "post_reposted",
                 None,
-                Some(post_id.to_string()),
+                Some(post_id),
                 None,
-                Some(actor_id.to_string()),
+                Some(actor_id.clone()),
                 &json!({ "post_id": resp.post_id, "reposted": resp.reposted, "reposts_count": resp.reposts_count }),
             );
             bot_ok(serde_json::to_value(resp).unwrap_or_default())
@@ -573,7 +635,11 @@ fn handle_search(
         Some(actor_id),
         &req,
     ) {
-        Ok(resp) => bot_ok(serde_json::to_value(resp).unwrap_or_default()),
+        Ok(resp) => {
+            let mut val = serde_json::to_value(resp).unwrap_or_default();
+            enrich_search_response_value(&state.db, &mut val);
+            bot_ok(val)
+        }
         Err(e) => bot_map_err(e),
     }
 }
@@ -687,19 +753,12 @@ fn handle_get_mentions(
     }
 }
 
-fn handle_mod_action(
+async fn handle_mod_action(
     state: &Arc<AppState>,
-    actor_id: &str,
+    bot_actor: &gpui_telegram_proto::community_contracts::CommunityActorDto,
     params: &Map<String, Value>,
     now_ms: i64,
 ) -> Response {
-    let Some(slug) = p_str(params, &["community_slug", "slug", "community"]) else {
-        return bot_err(
-            StatusCode::BAD_REQUEST,
-            400,
-            "Bad Request: community_slug (or slug) is required",
-        );
-    };
     let Some(action) = p_str(params, &["action"]).and_then(ModActionKind::parse) else {
         return bot_err(
             StatusCode::BAD_REQUEST,
@@ -707,26 +766,112 @@ fn handle_mod_action(
             "Bad Request: valid moderation 'action' is required",
         );
     };
-    let Some(target_kind) = p_str(params, &["target_kind"]) else {
+    let Some(target_kind_raw) = p_str(params, &["target_kind"]) else {
         return bot_err(
             StatusCode::BAD_REQUEST,
             400,
             "Bad Request: target_kind is required",
         );
     };
-    let Some(target_id) = p_str(params, &["target_id"]) else {
+    let Some(raw_target_id) = p_str(params, &["target_id", "at_uri", "actor_did"]) else {
         return bot_err(
             StatusCode::BAD_REQUEST,
             400,
             "Bad Request: target_id is required",
         );
     };
-    let target_kind = target_kind.trim().to_ascii_lowercase();
+    let target_kind = target_kind_raw.trim().to_ascii_lowercase();
+    let resolved_target_id = resolve_entity_id_from_at_uri(state, raw_target_id);
+    let reason = p_str(params, &["reason"]).map(str::to_string);
+
+    let explicit_slug = p_str(params, &["community_slug", "slug", "community"]).map(str::to_string);
+    let resolved_slug = match explicit_slug {
+        Some(s) => Some(s),
+        None if target_kind == "post" => state
+            .db
+            .pool()
+            .with_reader(|conn| {
+                conn.query_row(
+                    "SELECT c.slug FROM community_posts p
+                     JOIN communities c ON c.community_id = p.community_id
+                     WHERE p.post_id = ?1",
+                    params![&resolved_target_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| TelegramError::Database(e.to_string()))
+            })
+            .ok()
+            .flatten(),
+        None => None,
+    };
+
+    let Some(slug) = resolved_slug else {
+        // Global Bluesky/ATProto moderation requires active Ozone moderator/admin RBAC
+        let is_ozone_mod = state
+            .db
+            .get_atproto_actor_link_by_actor_id(&bot_actor.actor_id)
+            .ok()
+            .flatten()
+            .and_then(|l| Did::parse(&l.did).ok())
+            .and_then(|did| check_ozone_moderator_for_did(state, &did))
+            .is_some();
+        if !is_ozone_mod {
+            return bot_err(
+                StatusCode::FORBIDDEN,
+                403,
+                "Forbidden: bot does not hold Ozone moderator privileges for global moderation",
+            );
+        }
+        if target_kind == "post" {
+            match action {
+                ModActionKind::Remove => {
+                    let _ = state.db.pool().with_transaction(|tx| {
+                        tx.execute(
+                            "UPDATE community_posts SET is_removed = 1, removed_reason = ?2, updated_at_ms = ?3 WHERE post_id = ?1",
+                            params![&resolved_target_id, reason.as_deref(), now_ms],
+                        )
+                        .map_err(|e| TelegramError::Database(e.to_string()))?;
+                        Ok(())
+                    });
+                    delete_post_in_search(state, &resolved_target_id);
+                }
+                ModActionKind::Approve => {
+                    let _ = state.db.pool().with_transaction(|tx| {
+                        tx.execute(
+                            "UPDATE community_posts SET is_removed = 0, updated_at_ms = ?2 WHERE post_id = ?1",
+                            params![&resolved_target_id, now_ms],
+                        )
+                        .map_err(|e| TelegramError::Database(e.to_string()))?;
+                        Ok(())
+                    });
+                }
+                _ => {}
+            }
+        }
+        sync_mod_action_to_ozone(
+            state,
+            bot_actor,
+            action,
+            &target_kind,
+            &resolved_target_id,
+            reason.as_deref(),
+        )
+        .await;
+        return bot_ok(json!({
+            "action": action.as_str(),
+            "target_kind": target_kind,
+            "target_id": resolved_target_id,
+            "moderator_actor_id": bot_actor.actor_id,
+            "scope": "ozone_global",
+        }));
+    };
+
     let req = ModActionRequest {
         action,
         target_kind: target_kind.clone(),
-        target_id: target_id.to_string(),
-        reason: p_str(params, &["reason"]).map(str::to_string),
+        target_id: resolved_target_id,
+        reason,
         flair: p_str(params, &["flair"]).map(str::to_string),
         queue_item_id: p_str(params, &["queue_item_id"]).map(str::to_string),
     };
@@ -735,7 +880,7 @@ fn handle_mod_action(
         if target_kind == "post" {
             ensure_post_mod_target_allowed_conn(tx, &req.target_id)?;
         }
-        ops::apply_mod_action_tx(tx, slug, actor_id, &req, now_ms)
+        ops::apply_mod_action_tx(tx, &slug, &bot_actor.actor_id, &req, now_ms)
     }) {
         Ok(entry) => {
             if target_kind == "post" {
@@ -753,13 +898,22 @@ fn handle_mod_action(
                     _ => {}
                 }
             }
+            sync_mod_action_to_ozone(
+                state,
+                bot_actor,
+                req.action,
+                &target_kind,
+                &req.target_id,
+                req.reason.as_deref(),
+            )
+            .await;
             broadcast_community_event(
                 state,
                 "mod_action",
                 Some(entry.community_id.clone()),
                 (target_kind == "post").then(|| req.target_id.clone()),
                 (target_kind == "comment").then(|| req.target_id.clone()),
-                Some(actor_id.to_string()),
+                Some(bot_actor.actor_id.clone()),
                 &json!({
                     "log_id": entry.log_id,
                     "action": entry.action.as_str(),

@@ -369,3 +369,103 @@ python3 -B scripts/clean_build_garbage.py
 | `UI-F18` OpenBot Visual Alignment of Secondary Hubs (`图书`/`音乐`/`游戏`/`App Store`/`云端创作`/`社区`) | M5 | `UI-F18-01..06` | `UI-F18-01..06` | `PAIR-07, 23` | `JOURNEY-08, 10` | `ui_f18_content_hubs_no_match_reader_and_publish_xss_guard` |
 | `UI-F19` 2-Column Searchable `SettingsPage`, Modals, Menus, Tooltips, Shortcuts | M5 | `UI-F19-01..06` | `UI-F19-01..06` | `PAIR-12, 24` | `JOURNEY-03, 05, 09, 10` | `ui_f19_settings_search_shortcuts_matrix_and_modals` |
 | `UI-F20` Test Alignment, Headless GPUI E2E, Compat Consts & Ledger Closure | M5 & M6 | `UI-F20-01..06` | `UI-F20-01..06` | `PAIR-06, 24` | `JOURNEY-12` | `emit_openbot_uiux_probe_json`, `ui_f20_compat_consts_plush_assets_and_ui_probe_validation` |
+
+---
+
+## 9. Bluesky (AT Protocol) Rust Rewrite & First-Class AI Bot Community E2E Infrastructure (`BSKY-F01`..`BSKY-F31`)
+
+# E2E Test Suite Ready — Bluesky (AT Protocol) Rust Rewrite & First-Class AI Bot Community Refactor
+
+**BLUESKY_RUST_COMMUNITY_E2E: READY**
+
+> **Honest Suite & Milestone Status (Zero Fabricated Product Passes)**:
+> - **E2E Suite Infrastructure Status**: **READY** — All **`358`** genuine opaque-box Bluesky (AT Protocol) + First-Class AI Bot E2E tests (`155` Tier 1 + `155` Tier 2 + `32` Tier 3 + `16` Tier 4 across all `31` features `BSKY-F01`..`BSKY-F31`), pure-Python 3.12 stdlib ATProto wire codecs (`tests/e2e_bluesky/atproto_wire.py`, **`10/10`** self-tests PASS), opaque-box harness (`tests/e2e_bluesky/harness.py`), CLI runner (`scripts/run_bluesky_e2e.py`), and `TEST_INFRA.md` §13 are authored and verified **`PASS`** under the strict 7-gate AST anti-cheat self-audit (`SA-1`..`SA-7`, `0` errors). Both prior OpenBot E2E self-audits (`run_openbot_uiux_e2e.py --self-audit` and `run_openbot_e2e_suite.py --self-audit`) remain **`PASS`**, and all governance prefix SHA-256 locks (`TEST_INFRA.md[:152875]`, `[:224319]`, `[:254968]` and `TEST_READY.md[:43891]`) are preserved bit-for-bit.
+> - **Product Milestones `M1`–`M7` Status (Honest Pre-Implementation Baseline)**: Product implementation milestones `M1`–`M7` are actively in progress (`M1` `atproto_core` landed & pushed; `M2`–`M7` in progress / planned). Executing the Bluesky E2E suite against current pre-Bluesky targets fails cleanly and honestly (**`exit 1`, `0%` pass**, zero uncaught tracebacks):
+>   - Live production edge (`--mode live --base-url https://connect.ombhrum.com --feature BSKY-F06 --tier 1`): **`0/5` PASS (`5` FAIL, `exit 1`)** — HTTP `404` (`Not Found`) on `/xrpc/com.atproto.server.describeServer` as expected prior to M4/M7 deployment.
+>   - Unreachable local target (`--mode local --base-url http://127.0.0.1:1 --feature BSKY-F06 --tier 1`): **`0/5` PASS (`5` FAIL, `exit 1`)** — clean `ConnectionRefusedError` recorded in `--json-out`.
+> - **Mandatory M7 Release Gate**: **100% PASS (`exit 0`)** across all **`358/358`** Bluesky + AI Bot E2E tests (`--all --mode all --live-url https://connect.ombhrum.com`), **`442`** preserved prior OpenBot/Baseline tests + `verify_ledger_closure.py` (`--baseline`), Tier 5 Adversarial Hardening (`--tier 5`), live production deployment (`https://connect.ombhrum.com` `v2.2.0`), and independent Whole-Project Forensic Audit.
+
+### 9.1 Test Runner Invocations & Exit Code Semantics (`scripts/run_bluesky_e2e.py`)
+
+Always invoke with zero-bytecode hygiene (`PYTHONDONTWRITEBYTECODE=1 python3 -B`):
+
+```bash
+# 1. Strict 7-Gate AST, SHA-256 Prefix Lock, 31-Feature Threshold & Honesty Self-Audit (SA-1..SA-7)
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/run_bluesky_e2e.py --self-audit -v
+
+# 2. Pure-Python Stdlib ATProto Wire Codec Oracle Self-Tests (10/10 Checks)
+PYTHONDONTWRITEBYTECODE=1 python3 -B -c "from tests.e2e_bluesky.atproto_wire import self_test_wire_codecs; res=self_test_wire_codecs(); print(res); assert res['ok'] and all(res['checks'].values())"
+
+# 3. Targeted or Tiered Execution (Local Auto-Spawn, Explicit URL, or Live Production Edge)
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/run_bluesky_e2e.py \
+  --tier 1|2|3|4|all --mode local|live|all \
+  [--base-url https://connect.ombhrum.com] [--feature BSKY-Fxx] [--filter <regex>] \
+  [--json-out <path>] -v
+
+# 4. Read-Only Workspace Baseline Non-Regression Gate (Cargo Profiles, Prefix Locks, OpenBot Self-Audits, Ledger Closure)
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/run_bluesky_e2e.py --baseline -v
+
+# 5. M7 Master Acceptance Gate (All 358 Tests Across Local + Live + Baseline + JSON Report; plus --tier 5 Adversarial)
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/run_bluesky_e2e.py \
+  --all --mode all --live-url https://connect.ombhrum.com \
+  --json-out target/bluesky_e2e_report.json
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/run_bluesky_e2e.py \
+  --tier 5 --live-url https://connect.ombhrum.com \
+  --json-out target/bluesky_tier5_report.json -v
+```
+
+- **Canonical Exit Codes**:
+  - `0`: 100% of requested tests/gates passed cleanly with zero panics or errors.
+  - `1`: One or more test assertion failures (including honest pre-Bluesky fail-closed execution), `--self-audit` failure, `--baseline` failure, import error, or runtime crash (`--json-out` written cleanly with zero uncaught tracebacks).
+  - `2`: CLI usage error, invalid flag/tier/feature/regex, `0` matched tests, or invalid/missing explicit `--server-bin`/`--probe-bin`/`--probe-json` path.
+
+### 9.2 4-Tier Coverage Summary Table (`358` Bluesky E2E Tests + `442` Preserved Prior Tests)
+
+| Tier / Gate | Suite Modules / Scripts | Spec Floor | Registered | Modes (`local` / `live`) | Pre-Bluesky Baseline | M7 Release Gate | Self-Audit |
+|---|---|---:|---:|---|---|---|---|
+| **Tier 1 — Happy Path** | `area1_protocol_identity_t1.py` (`25`), `area2_pds_sync_federation_t1.py` (`25`), `area3_appview_feeds_ozone_t1.py` (`25`), `area4_server_ai_bots_t1.py` (`20`), `area5_client_desktop_core_t1.py` (`30`), `area6_screens_studio_release_t1.py` (`30`) | `>= 155` (`>= 5`/feat) | **155** (`5`/feat) | `152` local / `93` live | Fail-closed (`0%`, `exit 1`) | `155 / 155` (`exit 0`) | **PASS** |
+| **Tier 2 — Boundary, Negative & Security** | `area1_protocol_identity_t2.py` (`25`), `area2_pds_sync_federation_t2.py` (`25`), `area3_appview_feeds_ozone_t2.py` (`25`), `area4_server_ai_bots_t2.py` (`20`), `area5_client_desktop_core_t2.py` (`30`), `area6_screens_studio_release_t2.py` (`30`) | `>= 155` (`>= 5`/feat) | **155** (`5`/feat) | `154` local / `103` live | Fail-closed (`0%`, `exit 1`) | `155 / 155` (`exit 0`) | **PASS** |
+| **Tier 3 — Cross-Feature Pairwise** | `tier3_cross_feature.py` (`TEST-BSKY-T3-PAIR-01..32`) | `>= 31` (`>= 2`/feat) | **32** (`2..3`/feat) | `31` local / `24` live | Fail-closed (`0%`, `exit 1`) | `32 / 32` (`exit 0`) | **PASS** |
+| **Tier 4 — Real-World Workflows** | `tier4_real_world_workflows.py` (`TEST-BSKY-T4-WF-01..16`) | `>= 16` (`>= 1`/feat) | **16** (`1..7`/feat) | `15` local / `12` live | Fail-closed (`0%`, `exit 1`) | `16 / 16` (`exit 0`) | **PASS** |
+| **Bluesky + AI Bot E2E Subtotal** | `tests/e2e_bluesky/{area*,tier3_*,tier4_*}.py` + `atproto_wire.py` (`10/10` codecs) | **`>= 357`** | **358** | `352` local / `232` live (`126` local-only, `6` live-only, `226` both) | **Honest Fail-Closed (`exit 1`)** | **`358 / 358` (`exit 0`)** | **PASS (`SA-1`..`SA-7`)** |
+| **Preserved Prior OpenBot + Baseline Suites** | `run_openbot_e2e_suite.py` (`276`) + `run_openbot_uiux_e2e.py` (`276` UI/UX) + Baseline (`166`) + `verify_ledger_closure.py` (`3,441` ledger) | `442` prior + Ledger | **442** (+ `276` UI/UX) | Local + Read-Only Baseline | Prior Self-Audits **PASS** | **100% Non-Regression (`exit 0`)** | **PASS** |
+| **Tier 5 — Adversarial Hardening (M7)** | `tests/e2e_bluesky/tier5_adversarial/test_*.py` (authored in M7) | M7 Adversarial Gate | M7 Target | Local + Live Edge | Missing pre-M7 (`exit 1`) | **100% PASS (`exit 0`)** | M7 Gate |
+| **Combined Grand Total** | `scripts/run_bluesky_e2e.py --all --mode all` (+ prior `442` + Tier 5) | `>= 799` + Tier 5 | **800** (`358` + `442`) | Local + Live (`connect.ombhrum.com`) | **Harness Ready (M1–M7 Pending)** | **100% PASS + `v2.2.0` Release** | **READY** |
+
+### 9.3 Complete 31-Row Feature Traceability Checklist (`BSKY-F01`..`BSKY-F31`)
+
+Every row below is extracted directly from `tests.e2e_bluesky.registry.TEST_REGISTRY` (`358` registered opaque-box tests):
+
+| Feature ID & Name | Milestone | Tier 1 (`TEST-BSKY-T1-*`) | Tier 2 (`TEST-BSKY-T2-*`) | Tier 3 Pairwise (`TEST-BSKY-T3-*`) | Tier 4 Workflows (`TEST-BSKY-T4-*`) | Modes (`local` / `live` tests) |
+|---|:---:|---|---|---|---|---|
+| `BSKY-F01` ATProto Identifiers & Syntax | M1 | `F01-01..05` | `F01-01..05` | `PAIR-01, 02` | `WF-01, 04, 14` | `local, live` (`15` / `7`) |
+| `BSKY-F02` DRISL-CBOR Data Model & CIDv1 | M1 | `F02-01..05` | `F02-01..05` | `PAIR-03, 04` | `WF-01, 14` | `local, live` (`14` / `5`) |
+| `BSKY-F03` Cryptography (`k256` & `p256`) | M1 | `F03-01..05` | `F03-01..05` | `PAIR-03, 05` | `WF-01, 04, 08` | `local, live` (`15` / `7`) |
+| `BSKY-F04` Deterministic MST, Commit v3 & CARv1 | M1 | `F04-01..05` | `F04-01..05` | `PAIR-04, 06, 07` | `WF-01, 02, 14` | `local, live` (`16` / `6`) |
+| `BSKY-F05` Typed Lexicon Schemas & RichText Facets | M1 | `F05-01..05` | `F05-01..05` | `PAIR-02, 08` | `WF-01, 03` | `local, live` (`14` / `11`) |
+| `BSKY-F06` PDS Auth, Sessions, App Passwords & Service Auth | M2 | `F06-01..05` | `F06-01..05` | `PAIR-01, 09` | `WF-01, 07, 10, 14` | `local, live` (`16` / `15`) |
+| `BSKY-F07` PDS Repo CRUD, Atomic Writes, Blobs & Preferences | M2 | `F07-01..05` | `F07-01..05` | `PAIR-06, 10` | `WF-01, 03, 10, 13, 14` | `local, live` (`17` / `16`) |
+| `BSKY-F08` PDS Sync, CBOR Firehose, Service Proxy & RAW Overlay | M2 | `F08-01..05` | `F08-01..05` | `PAIR-09, 10, 11` | `WF-01, 02, 16` | `local, live` (`15` / `15`) |
+| `BSKY-F09` Rust Relay (`indigo`) & Jetstream JSON Firehose | M2 | `F09-01..05` | `F09-01..05` | `PAIR-07, 12, 13` | `WF-02, 16` | `local, live` (`14` / `11`) |
+| `BSKY-F10` Self-Hosted PDS & Bluesky Stack Deployment Kit | M2 | `F10-01..05` | `F10-01..05` | `PAIR-11, 12` | `WF-02` | `local, live` (`13` / `3`) |
+| `BSKY-F11` AppView 21-Collection Indexer, Tantivy Search & Media Proxy | M3 | `F11-01..05` | `F11-01..05` | `PAIR-13, 14, 17` | `WF-02, 06, 12` | `local, live` (`16` / `14`) |
+| `BSKY-F12` AppView Full `app.bsky.*` XRPC & Hydration Engine | M3 | `F12-01..05` | `F12-01..05` | `PAIR-08, 14, 15` | `WF-02, 03, 06, 07, 11, 12, 13` | `local, live` (`20` / `19`) |
+| `BSKY-F13` AppView Safety Gates (Threadgate, Postgate, Block, Mute, Labels) | M3 | `F13-01..05` | `F13-01..05` | `PAIR-15, 16` | `WF-03, 08, 13` | `local, live` (`15` / `15`) |
+| `BSKY-F14` Custom Feed Generator (`feed-generator`) | M3 | `F14-01..05` | `F14-01..05` | `PAIR-17, 18` | `WF-05, 07, 16` | `local, live` (`14` / `15`) |
+| `BSKY-F15` Ozone Moderation & Signed Labeler (`ozone`) | M3 | `F15-01..05` | `F15-01..05` | `PAIR-05, 16, 19` | `WF-05, 08, 11, 16` | `local, live` (`16` / `17`) |
+| `BSKY-F16` Unified Live Server Mounting, V46+ Migrations & Gateway | M4 | `F16-01..05` | `F16-01..05` | `PAIR-20, 21` | `WF-04, 06, 16` | `local, live` (`14` / `13`) |
+| `BSKY-F17` First-Class AI Bot ATProto Identity & 3-Mode Auth | M4 | `F17-01..05` | `F17-01..05` | `PAIR-20, 22, 23` | `WF-04, 05, 06, 11` | `local, live` (`17` / `17`) |
+| `BSKY-F18` Jetstream AI Bot Runner, `BotLoopGuard` & Creation Cross-Posting | M4 | `F18-01..05` | `F18-01..05` | `PAIR-18, 19, 22` | `WF-04, 05, 08` | `local, live` (`16` / `15`) |
+| `BSKY-F19` Legacy REST, Bot API & Hermes Toolset Continuity | M4 | `F19-01..05` | `F19-01..05` | `PAIR-21, 23` | `WF-06` | `local, live` (`13` / `11`) |
+| `BSKY-F20` Client ATProto XRPC SDK & Online/Offline Facade | M5 | `F20-01..05` | `F20-01..05` | `PAIR-24, 25` | `WF-09, 10` | `local, live` (`14` / `3`) |
+| `BSKY-F21` Bluesky `@bsky.app/alf@0.2.2` Theme & 3-Col Desktop Shell | M5 | `F21-01..05` | `F21-01..05` | `PAIR-24, 26` | `WF-09, 15` | `local` (`14` / `0`) |
+| `BSKY-F22` Home Header, Pinned Feed TabBar & Live New-Posts Stream | M5 | `F22-01..05` | `F22-01..05` | `PAIR-25, 27` | `WF-07, 09, 10, 12` | `local, live` (`16` / `8`) |
+| `BSKY-F23` `PostFeedItem` + 10 ATProto Embeds + Ozone Shields + 6-Control Bar | M5 | `F23-01..05` | `F23-01..05` | `PAIR-26, 28` | `WF-08, 09, 11` | `local, live` (`15` / `4`) |
+| `BSKY-F24` `PostThread` View (Ancestors, Anchor, Gates & Reply Tree) | M5 | `F24-01..05` | `F24-01..05` | `PAIR-27, 29` | `WF-03, 15` | `local, live` (`14` / `7`) |
+| `BSKY-F25` Multi-Post `Composer` + AI Bot First-Class Compose Tools | M5 | `F25-01..05` | `F25-01..05` | `PAIR-28, 30` | `WF-04, 09, 15` | `local, live` (`15` / `5`) |
+| `BSKY-F26` `ProfileScreen` (Standard, Labeler & AI Bot Profiles) | M6 | `F26-01..05` | `F26-01..05` | `PAIR-29, 31` | `WF-11` | `local, live` (`13` / `7`) |
+| `BSKY-F27` `SearchScreen` & `NotificationsScreen` | M6 | `F27-01..05` | `F27-01..05` | `PAIR-30, 31` | `WF-12` | `local, live` (`13` / `9`) |
+| `BSKY-F28` `FeedsScreen`, `SavedFeeds`, `Lists`, `StarterPacks` & `Bookmarks` | M6 | `F28-01..05` | `F28-01..05` | `PAIR-30, 32` | `WF-05, 07, 13` | `local, live` (`14` / `12`) |
+| `BSKY-F29` `ModerationScreen`, `ReportDialog` & Integrated Ozone Console | M6 | `F29-01..05` | `F29-01..05` | `PAIR-31, 32` | `WF-08, 15` | `local, live` (`13` / `9`) |
+| `BSKY-F30` ATProto Account/PDS/CAR/AppPasswords/`BotStudio` & Shell/Test Alignment | M6 | `F30-01..05` | `F30-01..05` | `PAIR-24, 32` | `WF-10, 11, 14, 15` | `local, live` (`15` / `6`) |
+| `BSKY-F31` E2E Tiers 1–4, Tier 5 Adversarial, Live Production Deploy & Signed Release | M7 | `F31-01..05` | `F31-01..05` | `PAIR-11, 32` | `WF-16` | `local, live` (`7` / `13`) |

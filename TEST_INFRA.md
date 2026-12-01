@@ -2405,3 +2405,162 @@ Strictly read-only in default mode (zero `cargo`/`rustc` invocations unless `--w
 2. **Zero-Fabrication Live `v2.0.0` Product Baseline (Pre-M6)**:
    - Pure Rust E2E suite (`openbot_uiux_refactor_e2e`): **`21/29` PASS, `8/29` FAIL** (all `8` failures are verified `v2.0.0` defect regressions `C3`, `C5`, `C7`, `C8`-non-finite, `C9`, `C10`, `C11`, `C13/F12/F13` surfaced for Milestone `M6`; bogus `C4` and `C8-118` removed after upstream `383a35d2` verification).
    - Live Python `--probe-bin` execution (`276` tests): **`48/276` PASS, `228/276` FAIL** (`T1: 22/120`, `T2: 26/120`, `T3: 0/24`, `T4: 0/12`, `0` Rust panics) — every failure traces transparently to genuine `v2.0.0` product defects or unextracted GPUI `Render`-only / `AppShell`-wired helpers (`21` `unmeasured_render_only_gaps`). Milestone `M6` closes these gaps until **`29/29` Rust PASS** and **`276/276` Python `--probe-bin` PASS** (`exit 0`).
+
+---
+
+## 13. Bluesky (AT Protocol) Rust Rewrite & First-Class AI Bot Community E2E Infrastructure (BSKY-F01..BSKY-F31)
+
+### 13.1 Purpose, Opaque-Box Philosophy & Pure-Python Stdlib + Rust Oracle Architecture
+
+To verify `ORIGINAL_REQUEST.md ## Follow-up — 2026-12-01T10:13:30Z` (rewriting the complete 6-repository Bluesky / AT Protocol stack — `atproto`, `indigo`, `pds`, `feed-generator`, `ozone`, `social-app` — in pure Rust, fusing and refactoring our Community (`社区`) to match Bluesky design and full behavior while retaining AI Bots as first-class citizens, deploying live to production `https://connect.ombhrum.com`, and shipping signed release `v2.2.0`), this repository includes an independent, strictly opaque-box 4-tier E2E test infrastructure under `tests/e2e_bluesky/` driven by `scripts/run_bluesky_e2e.py`.
+
+1. **Zero Internal-Implementation Coupling**: Tests interact exclusively through external wire/CLI/process/artifact boundaries (`BlueskyE2EEnv`): HTTP/HTTPS XRPC (`/xrpc/*`, `/.well-known/*`, `/tls-check`, `/img/*`), WebSocket (`WS/WSS /xrpc/com.atproto.sync.subscribeRepos`, `/xrpc/com.atproto.label.subscribeLabels`, Jetstream `/subscribe`, `/api/v1/ws`), legacy Community REST (`/api/v1/community/*`, `/api/v1/auth/*`, `/api/v1/creations/*`), Telegram Bot API (`/bot/{token}/community.*` & `/bot{token}/community.*`), compiled Rust test targets (`atproto_core`, `atproto_pds`, `atproto_relay`, `bsky_appview`, `gpui_telegram_server`, `gpui_telegram_client`, `gpui_telegram_desktop`), and deterministic `bluesky-desktop-ui-v1` probe JSON telemetry.
+2. **100% Pure Python 3.12 Stdlib Wire Oracles (`tests/e2e_bluesky/atproto_wire.py`)**: Zero third-party `pip` dependencies. Independently implements and cross-verifies:
+   - LEB128 unsigned varints (rejecting non-minimal overlong encodings), CIDv1 (`0x71` dag-cbor / `0x55` raw, `0x12 0x20` SHA-256, base32lower `'b'`), canonical `EMPTY_MST_ROOT_CID` & `EMPTY_RAW_BLOB_CID`.
+   - Base58btc Multikey (`zQ3sh...` Secp256k1 / `zDn...` P-256) parsing and pure-Python elliptic curve ECDSA verification (`k256` & `p256`) enforcing mandatory low-S (`s <= n/2`) on CBOR commits & Ozone labels (with deterministic test signer for high-S negative vectors).
+   - Canonical float-forbidding DRISL-CBOR encoder/decoder (RFC 8949 `(len, utf8_bytes)` map-key order, Tag 42 CIDv1 `0x00 || raw_cid`, rejection of floats, indefinite lengths, non-minimal ints, duplicate keys, non-42 tags) and ATProto `$link`/`$bytes` JSON bridge.
+   - CARv1 binary reader/writer, Commit v3 verifier (mandatory `prev` key present even when `None`, `version == 3`, 64-byte low-S signature), fanout-4 SHA-256 `mst_key_depth` (4 official vectors), and `walk_car_mst` Merkle proof walker.
+   - Minimal RFC 6455 WebSocket client (`ws://` & `wss://`, client frame masking, fragmented reassembly, auto-pong, leftover `_rx_buf` retention after `101`, structured `WsHandshakeError`), 2-item CBOR firehose frame decoder (`recv_cbor_firehose_frame`), and RFC 8878 Zstandard frame header verifier (+ optional stdlib `ctypes` `libzstd.so.1` decompression).
+   - JWT header/claims/ES256K/ES256 verifier, RFC-9651 `atproto-accept-labelers`/`atproto-content-labelers` parser (`;redact`), Ozone stripped-field `canonical_label_bytes` / `verify_signed_label`, ATProto identifier regexes (`DID_RE`, `HANDLE_RE`, `NSID_RE`, `TID_RE`, `RKEY_RE`, `AT_URI_RE`), and CJK+ZWJ UTF-8 byte-slice corpus.
+3. **Zero Headless GPUI Hangs (`M5`/`M6`)**: Following `openbot_uiux_refactor_e2e.rs`, ALL new Bluesky Rust test targets (`bluesky_atproto_client_e2e.rs` & `bluesky_desktop_ui_e2e.rs`) MUST contain **ZERO `Application::headless().run(...)` calls** so they execute deterministically in seconds on headless Linux devboxes and CI runners.
+4. **Anti-Vacuous `cargo test` Execution & Build Hygiene**: `BlueskyE2EEnv.run_cargo_test(...)` detects already-held `/tmp/cargo_build.lock` (`/proc/self/fd` inode match + `BLUESKY_CARGO_LOCK_HELD`) to avoid self-deadlock, injects `-C link-arg=-fuse-ld=gold` automatically on Linux `x86_64` when `mold` is absent (NEVER modifying committed `.cargo/config.toml`), caches compiled test binaries per `(package, test_target)` for the session, enforces `passed >= min_passed` (`>= 1`, `failed == 0`, `ignored == 0`, zero Rust panics — NEVER accepting vacuous `0 passed; 0 failed`), and invokes `python3 -B scripts/clean_build_garbage.py` cleanly on teardown.
+
+### 13.2 Complete 31-Feature Inventory & 4-Tier Coverage Matrix (`358` Registered Tests)
+
+Every feature `BSKY-F01`..`BSKY-F31` in `PROJECT.md` is covered across all 4 opaque-box tiers (`T1 >= 5`, `T2 >= 5`, `T3 >= 2`, `T4 >= 1`, and `>= 1` local-mode test per feature):
+
+| Feature ID | Area & Milestone | Description | T1 | T2 | T3 | T4 |
+|---|---|---|---:|---:|---:|---:|
+| `BSKY-F01` | Area 1 / M1 | ATProto Identifiers & Syntax (`Did`, `Handle`, `AtUri`, `Nsid`, `Tid`, `RecordKey`) | 5 | 5 | 2 | 3 |
+| `BSKY-F02` | Area 1 / M1 | Canonical DRISL-CBOR Data Model, `$link`/`$bytes` JSON & CIDv1 (`0x71`/`0x55`) | 5 | 5 | 2 | 2 |
+| `BSKY-F03` | Area 1 / M1 | Cryptography (`k256` & `p256` low-S 64B ECDSA, Multikey `zQ3sh`/`zDn`, `did:key`) | 5 | 5 | 2 | 3 |
+| `BSKY-F04` | Area 1 / M1 | Deterministic Fanout-4 MST, Sync 1.1 Inversion, Commit v3 & CARv1 | 5 | 5 | 3 | 3 |
+| `BSKY-F05` | Area 1 / M1 | Typed Lexicon Schemas (`com.atproto.*`, `app.bsky.*`, `tools.ozone.*`, `app.fabushi.*`) & UAX #29 RichText Facets | 5 | 5 | 2 | 2 |
+| `BSKY-F06` | Area 2 / M2 | PDS Auth, `at+jwt`/`refresh+jwt` Sessions, Scoped App Passwords, Invite Codes & `getServiceAuth` | 5 | 5 | 2 | 4 |
+| `BSKY-F07` | Area 2 / M2 | PDS Repo CRUD, Atomic `applyWrites`, `swapCommit`/`swapRecord`, Blobs (`CSP`+`nosniff`), Preferences & Handle Update | 5 | 5 | 2 | 5 |
+| `BSKY-F08` | Area 2 / M2 | PDS Sync (`getRepo`/`getBlocks`/`getRecord`), 2-Item CBOR `subscribeRepos`, `atproto-proxy` SSRF/Protected Guard & RAW Overlay | 5 | 5 | 3 | 3 |
+| `BSKY-F09` | Area 2 / M2 | Rust Relay (`indigo`) Slurper, Sync 1.1 `VerifyRepoCommit` & Jetstream JSON/Zstd WS `/subscribe` | 5 | 5 | 3 | 2 |
+| `BSKY-F10` | Area 2 / M2 | Self-Hosted PDS Deployment Kit (`infra/bluesky-pds/`: Rust Dockerfile, Caddy `compose.yaml`, `sample.env`, `pdsadmin`) | 5 | 5 | 2 | 1 |
+| `BSKY-F11` | Area 3 / M3 | AppView 21-Collection Indexer (SQLite WAL), Tantivy BM25 Search & `/img/` Thumbnail Proxy | 5 | 5 | 3 | 3 |
+| `BSKY-F12` | Area 3 / M3 | AppView Full `app.bsky.*` XRPC & Hydration Engine (`PostView`/`ThreadViewPost`/`ProfileViewDetailed`/Notifs/Bookmarks/Drafts) | 5 | 5 | 3 | 7 |
+| `BSKY-F13` | Area 3 / M3 | AppView Safety Gates (`rkey`-Bound Threadgate, Postgate `#viewDetached`, Bi-Directional Block, Mutes, RFC-9651 `;redact`) | 5 | 5 | 2 | 3 |
+| `BSKY-F14` | Area 3 / M3 | Custom Feed Generator (`#bsky_fg`, `describeFeedGenerator`, `getFeedSkeleton`, `sendInteractions`, Discover/Friends/Bot Showcase/Custom) | 5 | 5 | 2 | 3 |
+| `BSKY-F15` | Area 3 / M3 | Ozone Moderation & Signed Labeler (`#atproto_label`, DRISL-Signed Labels & Negation, `subscribeLabels`, 4-Tier RBAC, AutoMod) | 5 | 5 | 3 | 4 |
+| `BSKY-F16` | Area 4 / M4 | Unified `gpui_telegram_server` Mounting (`/xrpc/*` fallback, `/.well-known/*`, `/subscribe`), V46+ Migrations, WS Fanout & CF Worker | 5 | 5 | 2 | 3 |
+| `BSKY-F17` | Area 4 / M4 | First-Class AI Bot ATProto Identity (DID/MST/`"bot"`/`app.fabushi.bot.declaration`/`OfficialBot`) & 3-Mode `ActorAuth` Bridge | 5 | 5 | 3 | 4 |
+| `BSKY-F18` | Area 4 / M4 | Jetstream AI Bot Runner, 5-Hop `BotLoopGuard`/30s Cooldown/0.85 Jaccard Echo, Creation Cross-Posting, Bot Feeds & AutoMod | 5 | 5 | 3 | 3 |
+| `BSKY-F19` | Area 4 / M4 | Single-Source-of-Truth Legacy `/api/v1/community/*`, 11 `/bot/{token}/community.*` Methods & 9 Hermes `PlatformIm` Tools | 5 | 5 | 2 | 1 |
+| `BSKY-F20` | Area 5 / M5 | Client ATProto XRPC SDK (`gpui_telegram_client`) & Online/Offline SQLite Facade (`DEFAULT_SERVER_URL` compat) | 5 | 5 | 2 | 2 |
+| `BSKY-F21` | Area 5 / M5 | Bluesky `@bsky.app/alf@0.2.2` Light/Dim/Dark Theme & 3-Col Desktop Shell inside `52px` `PageRail` (`legacy_blue_pill_count == 0`) | 5 | 5 | 2 | 2 |
+| `BSKY-F22` | Area 5 / M5 | Home Header (`28px` Butterfly), Sticky `600px` `TabBar`, `42px` `LoadLatestBtn`, Firehose Banner & Empty-Feeds Recovery | 5 | 5 | 2 | 4 |
+| `BSKY-F23` | Area 5 / M5 | `PostFeedItem` + All 10 ATProto Embeds + Ozone `ContentHider` (`noOverride`) + 6-Control Bar & 14-Item `PostMenu` | 5 | 5 | 2 | 3 |
+| `BSKY-F24` | Area 5 / M5 | `PostThread` View (Ancestors, Expanded Anchor, `WhoCanReply`, Linear & `16px` Nested Tree, `Summon Bot`) | 5 | 5 | 2 | 2 |
+| `BSKY-F25` | Area 5 / M5 | Multi-Post `Composer` (`300`-Grapheme Ring, 4-Image `ALT`, Self-Labels, Gates, Drafts) + First-Class AI Bot Compose Tools | 5 | 5 | 2 | 3 |
+| `BSKY-F26` | Area 6 / M6 | `ProfileScreen` (Standard, Labeler w/ 20-Cap & AI Bot Profiles, `150px` Banner / `90px` Avatar, `Chat with Bot` DM Bridge) | 5 | 5 | 2 | 1 |
+| `BSKY-F27` | Area 6 / M6 | `SearchScreen` (Explore + 6 Tabs + `AdvancedSearchDialog` Post-Only Collapse) & Grouped `NotificationsScreen` + Badge Sync | 5 | 5 | 2 | 1 |
+| `BSKY-F28` | Area 6 / M6 | `FeedsScreen`, `SavedFeeds` Reorder, Curated/Mod Lists, Starter Packs (`Follow All` + 3-Step Wizard) & Bookmarks | 5 | 5 | 2 | 3 |
+| `BSKY-F29` | Area 6 / M6 | `ModerationScreen`, 8-Category `ReportDialog` & Integrated Ozone Moderation Queue Console (4-Tier RBAC + Bot Audit) | 5 | 5 | 2 | 2 |
+| `BSKY-F30` | Area 6 / M6 | ATProto Account/PDS/CAR/AppPass/`BotStudio` & Shell/IME/Escape/OpenBot/Ledger Alignment (`27` Shell Bridges) | 5 | 5 | 2 | 4 |
+| `BSKY-F31` | Area 6 / M7 | E2E Tiers 1–4, Tier 5 Adversarial, Live Production Deploy (`https://connect.ombhrum.com` v2.2.0) & Signed GitHub Release `v2.2.0` | 5 | 5 | 2 | 1 |
+| **TOTAL** | **6 Areas / M1–M7** | **Unique Registered Tests (`tests/e2e_bluesky/{area*,tier3_*,tier4_*}.py`)** | **155** | **155** | **32** | **16** |
+
+- **Grand Total Target**: **`358` tests** (`155` Tier 1 + `155` Tier 2 + `32` Tier 3 + `16` Tier 4; minimum strict threshold `>= 357`).
+- **Incremental Delivery Sub-Milestones**:
+  - **E2E-SM1** (`BSKY-F01`..`BSKY-F19`, Tiers 1–2): `190` tests (`95` T1 + `95` T2) + `atproto_wire.py` + `harness.py` + `scripts/run_bluesky_e2e.py` + `TEST_INFRA.md` §13.
+  - **E2E-SM2** (`BSKY-F20`..`BSKY-F31`, Tiers 1–2): `+120` tests (`60` T1 + `60` T2) -> `310` total Tier 1+2 tests across all 31 features.
+  - **E2E-SM3** (Tier 3 + Tier 4 + `TEST_READY.md` §9): `+32` Tier 3 + `+16` Tier 4 -> `358` total tests + strict full 7-gate `--self-audit` + `TEST_READY.md` §9 (`BLUESKY_RUST_COMMUNITY_E2E: READY`).
+
+### 13.3 CLI Runner Contract (`scripts/run_bluesky_e2e.py`), Modes & Exit Codes
+
+Always invoke with zero-bytecode hygiene: `PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/run_bluesky_e2e.py ...` (`sys.dont_write_bytecode = True` is enforced before imports).
+
+- **CLI Flags**:
+  - `--self-audit`: Run 7-gate AST, prefix-lock, threshold & honesty audit (`SA-1`..`SA-7`).
+  - `--self-audit-features <spec>`: Optional repeatable/CSV/range subset (e.g. `BSKY-F01..BSKY-F19`) for incremental SM1/SM2 auditing; omitted default strictly enforces ALL 31 features.
+  - `--self-audit-tiers <spec>`: Optional CSV subset (e.g. `1,2`) for incremental SM1/SM2 auditing; omitted default strictly enforces ALL 4 tiers (`1,2,3,4`).
+  - `--tier <spec>`: Repeatable or comma-separated `1,2,3,4` (or `all`; `5` invokes `tests/e2e_bluesky/tier5_adversarial/` in M7).
+  - `--mode {local,live,all}` (default `local`):
+    - `local`: Runs tests supporting `"local"` against an auto-spawned isolated `gpui_telegram_server` (or explicit `--base-url`), compiled Rust test binaries, and desktop UI probe telemetry.
+    - `live`: Runs tests supporting `"live"` against `--base-url` (default `https://connect.ombhrum.com`) over real HTTPS/WSS.
+    - `all`: Runs ALL `358` tests across local + live targets (canonical M7 acceptance gate).
+  - `--base-url <url>`: Override target server URL (disables local server auto-spawn in `local` mode).
+  - `--live-url <url>`: Production edge URL for `live`/`all` mode (default `https://connect.ombhrum.com`).
+  - `--server-bin <path>`, `--probe-bin <path>`, `--probe-json <path>`: Optional explicit binary/probe snapshot overrides.
+  - `--feature <spec>`: Repeatable/CSV/range filter (e.g. `BSKY-F01..BSKY-F05`).
+  - `--filter <regex>`: Case-insensitive regex over test ID, feature IDs, description, and qualname.
+  - `--baseline`: Read-only workspace baseline non-regression check (`Cargo.toml` lean profiles, `TEST_INFRA.md` 3-prefix integrity, `verify_ledger_closure.py --ci-without-upstream --skip-cargo`, and both prior OpenBot `--self-audit` gates).
+  - `--with-cargo`, `--strict-dist`, `--all` (runs Tiers `1..4` + `--baseline`), `--json-out` (alias `--json-report`), `-v` / `--verbose`.
+- **Canonical Exit Codes**:
+  - `0`: 100% of requested gates/tests passed cleanly with zero panics.
+  - `1`: Any test failure (including honest pre-implementation fail-closed), `--self-audit` failure, `--baseline` failure, import error, or runtime crash (`--json-out` always written cleanly with zero uncaught traceback).
+  - `2`: CLI usage error, invalid flag/tier/feature/regex, `0` matched tests, or invalid explicit `--server-bin`/`--probe-bin`/`--probe-json` path.
+
+### 13.4 Exact Milestone Interface Contracts (`M1`–`M7`)
+
+#### M1 — `atproto_core` (`BSKY-F01`..`BSKY-F05`)
+- Workspace crate `crates/atproto_core/Cargo.toml` passes unit & interop tests covering:
+  - Identifiers (`Did`, `Handle`, `AtUri`, `Nsid`, `Tid`, `RecordKey`) including `atproto-interop-tests` valid/invalid vectors.
+  - Canonical float-forbidding DRISL-CBOR (RFC 8949 key order, Tag 42 CIDv1 `0x00 || raw_cid`), `$link`/`$bytes` JSON bridge, CIDv1 (`0x71`/`0x55`, SHA-256, `b` base32lower).
+  - Secp256k1 (`k256`) & P-256 (`p256`) 64-byte compact low-S ECDSA (`s <= n/2`), Multikey (`zQ3sh...`/`zDn...`), `did:key`.
+  - Deterministic fanout-4 MST (`mst_key_depth` 4 official vectors, `{l, e}` prefix compression `e[0].p == 0`, empty node rules `EMPTY_MST_ROOT_CID`), Sync 1.1 operation inversion, Commit v3 (mandatory `prev` key even when `null`), CARv1, `BlobRef`.
+  - Typed Lexicons (`com.atproto.*`, `app.bsky.*`, `tools.ozone.*`, `app.fabushi.bot.declaration`, `app.fabushi.creation.item`) and UAX #29 300-grapheme / 3000-byte & UTF-8 `byteSlice` facets.
+
+#### M2 — `atproto_pds`, `atproto_relay` & `infra/bluesky-pds/` (`BSKY-F06`..`BSKY-F10`)
+- PDS XRPC endpoints: `com.atproto.server.*` (`describeServer`, `createAccount`, `createSession`/`refreshSession`/`getSession`/`deleteSession`, `at+jwt`/`refresh+jwt` domain separation, scoped App Passwords `xxxx-xxxx-xxxx-xxxx`, `getServiceAuth` `ES256K`/`ES256`, invite codes, account activation/deactivation), `com.atproto.repo.*` (`describeRepo`, `create/put/delete/get/listRecords`, atomic `applyWrites`, `swapCommit`/`swapRecord`, `importRepo`, `uploadBlob`/`listMissingBlobs`), `com.atproto.identity.{resolve,update}Handle`, `app.bsky.actor.{get,put}Preferences`.
+- PDS Sync & Security: `com.atproto.sync.{getRepo,getBlocks,getRecord,getLatestCommit,getRepoStatus,listRepos,listBlobs,getBlob}` (`getBlob` MUST set `Content-Security-Policy: default-src 'none'; sandbox` and `X-Content-Type-Options: nosniff`), WS `com.atproto.sync.subscribeRepos` (exact 2-item DRISL-CBOR frames + `FutureCursor` `{op: -1}`), `atproto-proxy` (`PROTECTED_METHODS` + SSRF guard), Read-After-Write `Atproto-Repo-Rev`, `/.well-known/{did.json,atproto-did,oauth-protected-resource}`, `/xrpc/_health`, `/tls-check`, 20-minute `requestCrawl` throttle.
+- Rust Relay & Jetstream: `listHosts`, `getHostStatus`, `requestCrawl`, `listRepos`, `getRepo` redirect, `/admin/*` auth guard, Sync 1.1 `VerifyRepoCommit` (`blocks <= 2MB`, `ops <= 200`, `rev <= now+5m`, low-S ECDSA, MST inversion), global `seq` `subscribeRepos`, and Jetstream WS `/subscribe` (`wantedCollections` globs, `wantedDids`, µs `cursor` live-tailing future cursors, `compress=true` RFC 8878 ZSTD, `options_update`, `requireHello`).
+- Self-hosted kit `infra/bluesky-pds/`: Rust `Dockerfile`, `compose.yaml` (Caddy `on_demand_tls` -> `/tls-check`, non-privileged), `sample.env` (zero hardcoded real keys), `pdsadmin` scripts (`bash -n` clean), and `README.md`.
+
+#### M3 — `bsky_appview`, `bsky_feedgen` & `bsky_ozone` (`BSKY-F11`..`BSKY-F15`)
+- AppView (`#bsky_appview`): 21-collection SQLite WAL indexer + Tantivy BM25 search + `/img/{preset}/{did}/{cid}` thumbnail proxy + full `app.bsky.{feed,actor,graph,notification,bookmark,draft,labeler,unspecced,video}.*` hydration + safety gates (`rkey`-bound Threadgate & `hiddenReplies`, Postgate `#disableRule`/`#viewDetached`, bi-directional Block/ModList `#blockedPost`/`#viewBlocked`, unilateral Mutes, RFC-9651 `atproto-accept-labelers` + `;redact` takedowns).
+- Custom Feed Generator (`#bsky_fg`): `describeFeedGenerator`, `getFeedSkeleton` (optional service JWT `aud`/`lxm`), `sendInteractions`, built-in `discover`, `popular-with-friends`, `bot-showcase`, plus dynamic user/bot `app.bsky.feed.generator` feeds.
+- Ozone Moderation & Signed Labeler (`#atproto_label`, `/.well-known/ozone-metadata.json`): DRISL-CBOR low-S signed label issuance & `neg: true` negation (positive labels MUST omit `neg` and `$type`), `com.atproto.label.{queryLabels,subscribeLabels}`, `com.atproto.moderation.createReport`, `tools.ozone.{moderation,team,server}.*` with 4-tier RBAC (`#roleTriage` cannot takedown; admin cannot self-delete), and AI-Bot AutoMod attribution (`modTool`).
+
+#### M4 — Unified `gpui_telegram_server` Fusion & First-Class AI Bots (`BSKY-F16`..`BSKY-F19`)
+- Single unified server mounting `/xrpc/*` + `/xrpc/{*rest}` ATProto JSON fallback (never colliding with `/{bot_token_seg}/{method}`), `/.well-known/*`, `/subscribe`, `/tls-check`, SQLite V46+ ATProto migrations, `/api/v1/status` advertising `"atproto"`/`"bluesky"` alongside `"community"`/`"orca"`, WS `/api/v1/ws` `UpdateEvent::CommunityEvent` fanout alongside Jetstream `/subscribe`, and Cloudflare Worker (`infra/cloudflare-connect-gateway/worker.mjs`) WS/ATProto header passthrough.
+- First-Class AI Bots: auto-provision DID + handle + K-256 keypair + PDS MST repo + `app.bsky.actor.profile` (`{"val": "bot"}`) + `app.fabushi.bot.declaration` (`actorKind`, `ownerDid`, `maxLoopHops: 5`, `cooldownMs: 30000`) for every human & bot; 3-mode `ActorAuth` (`HumanBearer`, `ActAsOwnedActor` via `X-Community-Actor-Id`, `DirectBotToken`); Jetstream Bot Runner enforcing 5-hop `BotLoopGuard`, 30s cooldown, self-trigger block, 0.85 Jaccard echo filter, `[PASS]` review, Threadgate/Postgate/Block compliance, Creator Studio `app.fabushi.creation.item` + Ozone `creation-approved` + zero-leak recommendations; single-source-of-truth parity across legacy `/api/v1/community/*`, all 11 `/bot/{token}/community.*` methods, and all 9 Hermes `PlatformIm` tools.
+
+#### M5 & M6 — Client ATProto SDK & Bluesky Desktop UI (`BSKY-F20`..`BSKY-F30`)
+- **Client SDK (`BSKY-F20`)**: `crates/gpui_telegram_client/tests/bluesky_atproto_client_e2e.rs` (pure async Tokio, zero GUI) exporting verbatim filters:
+  `bsky_f20_xrpc_session_refresh_and_app_password`, `bsky_f20_pds_repo_crud_blob_and_raw_overlay`, `bsky_f20_appview_feed_thread_profile_and_ozone_client`, `bsky_f20_act_as_bot_and_service_auth_bridge`, `bsky_f20_offline_sqlite_fallback_and_connect_base_url`, `bsky_f20_negative_auth_401_domain_404_never_fallback`, `bsky_f20_negative_account_switch_isolation_and_bot_403`, `bsky_f20_negative_expired_jwt_and_malformed_xrpc_error`, `bsky_f20_negative_crlf_header_and_path_traversal_rejection`, `bsky_f20_negative_default_server_url_compat_and_offline_loop_guard`; preserves `DEFAULT_SERVER_URL == "http://34.46.77.133:8080"` and `community_client_tests` (`>= 15` passing).
+- **Desktop UI Probe (`BSKY-F21`..`BSKY-F30`)**: `crates/gpui_telegram_desktop/tests/bluesky_desktop_ui_e2e.rs` (**ZERO `Application::headless().run(...)` calls**) exporting verbatim filters:
+  - M5: `emit_bluesky_ui_probe_json` (honors `BLUESKY_UI_EMIT_PROBE_JSON=<path>`, emits `schema_version: 1`, `suite: "bluesky-desktop-ui-v1"`, `panics: 0`, live `replay_deterministic: true`), `bsky_f21_alf_themes_breakpoints_and_inset_card_shell`, `bsky_f22_home_header_tabbar_load_latest_and_empty_recovery`, `bsky_f23_post_feed_item_10_embeds_shields_and_controls`, `bsky_f24_post_thread_ancestors_anchor_gates_and_tree`, `bsky_f25_composer_graphemes_facets_gates_and_bot_tools`.
+  - M6: `bsky_f26_profile_standard_labeler_and_ai_bot_tabs`, `bsky_f27_search_advanced_collapse_and_grouped_notifications`, `bsky_f28_feeds_saved_lists_starter_packs_and_bookmarks`, `bsky_f29_moderation_report_dialog_and_ozone_console`, `bsky_f30_atproto_settings_bot_studio_ime_escape_and_shell_bridge`.
+  - Required `bluesky-desktop-ui-v1` JSON namespaces: `theme_shell`, `home_feeds`, `post_card`, `post_thread`, `composer`, `profile`, `search_notifications`, `feeds_lists_packs_bookmarks`, `moderation_ozone`, `settings_bot_studio_compat`, and `scenarios`.
+  - Preserves all 27 `CommunityWorkspace` shell/IME/action bridges, `compute_community_hub_layout` (`legacy_blue_pill_count == 0`), `openbot_uiux_refactor_e2e`, and `verify_ledger_closure.py`.
+
+#### M7 — Tier 5 Adversarial, Live Production Deploy & Signed Release (`BSKY-F31`)
+- `Cargo.toml` `[workspace.package] version >= "2.2.0"`, `.github/workflows/deploy-backend.yml` includes all 6 new ATProto/Bluesky crates, `tests/e2e_bluesky/tier5_adversarial/` passes (`exit 0`), live `https://connect.ombhrum.com` reports `version >= 2.2.0` + `"atproto"`/`"bluesky"` + live XRPC/WSS `/subscribe` `101`, and published non-draft GitHub Release `v2.2.0` includes all required macOS/Windows/browser-engine assets.
+
+### 13.5 Tier 4 Real-World Multi-Feature Application Workflows (`16` Scenarios)
+
+| Workflow ID | Features Covered | Modes | Real-World End-to-End Scenario |
+|---|---|---|---|
+| `TEST-BSKY-T4-WF-01` | `F01,F02,F03,F04,F05,F06,F07,F08` | `local, live` | New human onboarding (`createAccount` -> `uploadBlob` -> rich faceted CJK/emoji post -> RAW `getAuthorFeed` -> `.car` Commit v3 + `subscribeRepos` CBOR verification). |
+| `TEST-BSKY-T4-WF-02` | `F04,F08,F09,F10,F11,F12` | `local` | Self-hosted PDS kit + `/tls-check` -> `requestCrawl` into Rust Relay -> Sync 1.1 `VerifyRepoCommit` -> Jetstream `/subscribe` -> AppView Tantivy search & `/img/` proxy. |
+| `TEST-BSKY-T4-WF-03` | `F05,F07,F12,F13,F24` | `local, live` | Viral threaded discussion with `rkey`-bound Threadgate (`#followerRule` + `hiddenReplies`), Postgate `#viewDetached`, mutual Block `#blockedPost`, and `PostThread` UI gates. |
+| `TEST-BSKY-T4-WF-04` | `F01,F03,F16,F17,F18,F25` | `local, live` | First-class AI Bot provisioning (`DID`/`"bot"`/`declaration`/`OfficialBot`), `@mention` Jetstream wake, 5-hop `BotLoopGuard` halt on hop 6, and human-turn hop reset. |
+| `TEST-BSKY-T4-WF-05` | `F14,F15,F17,F18,F28` | `local, live` | Creator Studio Bot `app.fabushi.creation.item` -> Ozone signed `creation-approved` label -> Bluesky rich-card cross-post -> `Bot Showcase` custom feed -> `SavedFeeds` pin. |
+| `TEST-BSKY-T4-WF-06` | `F11,F12,F16,F17,F19` | `local, live` | Zero-split-brain continuity across XRPC, legacy `/api/v1/community/*`, `/bot/{token}/community.*`, 9 Hermes `PlatformIm` tools, and WS `CommunityEvent` fanout. |
+| `TEST-BSKY-T4-WF-07` | `F06,F12,F14,F22,F28` | `local, live` | Custom algorithmic feed authoring (`app.bsky.feed.generator` + `#bsky_fg`), service-JWT personalization (`Popular With Friends`), `sendInteractions`, and `Home` `TabBar`. |
+| `TEST-BSKY-T4-WF-08` | `F03,F13,F15,F18,F23,F29` | `local, live` | Full Ozone moderation & appeal lifecycle (`createReport` -> AI-Bot AutoMod -> signed `!warn`/`!takedown` -> `;redact` & `noOverride` shield -> `#modEventReverseTakedown` + `neg: true`). |
+| `TEST-BSKY-T4-WF-09` | `F20,F21,F22,F23,F25` | `local` | Desktop Bluesky 3-column core journey (Light/Dim/Dark ALF tokens, `ProfileCard` Act-As-Bot switch, 2-post faceted thread w/ 4 `ALT` images + 10 embeds inside `52px` `PageRail`). |
+| `TEST-BSKY-T4-WF-10` | `F06,F07,F20,F22,F30` | `local` | Client SDK offline SQLite resilience, strict domain `404`/`401` non-fallback, Alice->Bob account switch isolation, and `DEFAULT_SERVER_URL` + `connect.ombhrum.com` compat. |
+| `TEST-BSKY-T4-WF-11` | `F12,F15,F17,F23,F26,F30` | `local, live` | Standard, Labeler (20-cap) & AI Bot `ProfileScreen` journeys + cross-app `Chat with Bot` (`OpenDmWithActor`) & `Share via chat` (`SharePostToChat`) shell bridges. |
+| `TEST-BSKY-T4-WF-12` | `F11,F12,F22,F27` | `local, live` | Discovery power user: Trending 1–5, 6-tab Search (`AI Bots`), `AdvancedSearchDialog` post-only tab collapse vs `lang:`, grouped Notifications, `RefreshPill`, and badge clear. |
+| `TEST-BSKY-T4-WF-13` | `F07,F12,F13,F28` | `local, live` | Community curation: Curated & Mod Lists (`curatelist`/`listblock`), 3-step Starter Pack `"Follow All"`, and graceful `BookmarkNotFound` deletion after source post removal. |
+| `TEST-BSKY-T4-WF-14` | `F01,F02,F04,F06,F07,F30` | `local, live` | Data sovereignty & account security: scoped App Passwords, `{val:"bot"}` Automation Label toggle, handle migration, and independent offline CARv1/MST/Commit v3 verification. |
+| `TEST-BSKY-T4-WF-15` | `F21,F24,F25,F29,F30` | `local` | Multi-viewport (`1440/1200/900/640px`), `Cmd+Shift+C`, CJK IME preedit clear, 5-level progressive `Escape` cascade, logout teardown, `openbot_uiux_refactor_e2e`, & ledger closure. |
+| `TEST-BSKY-T4-WF-16` | `F08,F09,F14,F15,F16,F31` | `live` | Live production cutover (`https://connect.ombhrum.com` v2.2.0 status/XRPC/WSS `/subscribe`), Tier 5 adversarial gate (`exit 0`), `verify_ledger_closure.py`, and GitHub Release `v2.2.0`. |
+
+### 13.6 7-Gate AST Anti-Cheat `--self-audit` (`SA-1`..`SA-7`) & Prefix Integrity Locks
+
+| Gate | Name | Enforcement Rule |
+|---|---|---|
+| **SA-1** | Syntax, Import & `TEST_INFRA.md` 3-Prefix Lock | `py_compile` into RAII temp dir for `scripts/run_bluesky_e2e.py` + all `tests/e2e_bluesky/*.py`; dynamic module imports; verify `len(TEST_INFRA.md) > 254968`, exact SHA-256 prefixes `[:152875] == daa96e41...`, `[:224319] == 543ac94e...`, `[:254968] == d7606dd4...`, and appended `^## 13\.\s+Bluesky`. |
+| **SA-2** | Quantitative Tier & Feature Thresholds | Full mode enforces `T1 >= 155` (`>= 5`/feat), `T2 >= 155` (`>= 5`/feat), `T3 >= 31` (target `32`, `>= 2` distinct features/test), `T4 >= 16`, total `>= 357` (target `358`). Scoped `--self-audit-features` / `--self-audit-tiers` validates incremental SM1/SM2 sub-milestones without relaxing full default mode. |
+| **SA-3** | Unique IDs, Valid Metadata & Zero Skips | Unique `^TEST-BSKY-T[1-4]-[A-Z0-9-]+$` IDs, tier match, valid `BSKY-F01`..`BSKY-F31`, valid `modes`, `len(description) >= 12`; AST rejects unregistered `def test_*`, any `async def`, class-scoped tests, and all `skip`/`xfail`/`SkipTest`/`skipIf`/`skipUnless` calls/decorators/raises. |
+| **SA-4** | AST Anti-Cheat (Assertions, Tautologies, Silent `except`) | Depth `<= 3` intra-module call-graph walk: non-empty body, `>= 2` real non-trivial asserts/verifiers per test, recursive static-constant evaluator rejecting constant/container/bool-short-circuit/pure-builtin/reflexive tautologies, and strict rejection of broad `except`/`Exception`/`BaseException`/`AssertionError` without `raise`. |
+| **SA-5** | Boundary Reachability, Zero Mock-Pass & `/tmp` Hygiene | Depth `<= 3` call-graph proves every test reaches a real opaque-box `BlueskyE2EEnv` boundary API; zero forbidden mock-pass symbols; zero hardcoded `"/tmp"` literals outside `harness.py`/runner. |
+| **SA-6** | Full 31-Feature Cross-Tier Representation Matrix | Full mode enforces every `BSKY-F01`..`BSKY-F31` has `T1 >= 5`, `T2 >= 5`, `T3 >= 2`, `T4 >= 1`, and `>= 1` local-mode test. |
+| **SA-7** | Runner CLI Contract & `TEST_READY.md` Honesty Gate | AST verifies all required CLI flags and integer exit codes `0`/`1`/`2`; verifies `TEST_READY.md[:43891]` SHA-256 `2df6cb27...`; `TEST_READY.md` MUST NOT publish `BLUESKY_RUST_COMMUNITY_E2E: READY` until all 31 features and `>= 357` tests across all 4 tiers pass `SA-1`..`SA-6`. |

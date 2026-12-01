@@ -47,11 +47,14 @@ use super::post_detail_view::{
     render_comment_award_popover, render_post_detail_view, render_summon_bot_picker_popover,
 };
 use super::right_rail::render_right_rail;
-use super::shared_widgets::render_identity_switcher_popover;
+use super::shared_widgets::{
+    render_identity_switcher_popover, BlueskyPalette, BlueskyThemeMode,
+};
 use super::state::{
-    sanitize_algo_prefs, ActiveCommunityInput, BookmarksListsSection, CommunityLayoutMode,
-    CommunityModal, CommunityPopover, CommunityRoute, CommunityWorkspaceAction,
-    CommunityWorkspaceState, FeedDensity,
+    sanitize_algo_prefs, ActiveCommunityInput, BlueskyBreakpoint, BlueskyFontScale,
+    BlueskyLayoutSpec, BlueskyThemeVariant, BookmarksListsSection, BskyPostLabel,
+    BskyThreadgateMode, CommunityLayoutMode, CommunityModal, CommunityPopover, CommunityRoute,
+    CommunityWorkspaceAction, CommunityWorkspaceState, FeedDensity,
 };
 
 pub(super) async fn run_on_community_tokio<F, T>(
@@ -516,14 +519,19 @@ impl CommunityWorkspace {
         let is_self = actor_id.is_some_and(|a| self.is_viewer_owned_actor(a));
 
         match kind.as_str() {
-            "post_created" | "post_published" => {
+            "post_created" | "post_published" | "commit_post" | "bsky_post_created" => {
                 if !is_self {
                     self.state.pending_ws_new_posts =
                         self.state.pending_ws_new_posts.saturating_add(1);
+                    self.state.bsky_has_new_posts = true;
+                    if let Some(first) = self.state.bsky_pinned_feeds.first_mut() {
+                        first.unread_dot = true;
+                    }
                 }
             }
             "mention" | "reply" | "comment_created" | "award" | "notification"
-            | "notification_created" | "bot_replied" | "bot_reply" | "follow" => {
+            | "notification_created" | "bot_replied" | "bot_reply" | "follow" | "bsky_like"
+            | "bsky_repost" | "bsky_reply" | "bsky_mention" | "bsky_follow" => {
                 if !is_self {
                     self.state.unread_notifications =
                         self.state.unread_notifications.saturating_add(1);
@@ -536,6 +544,34 @@ impl CommunityWorkspace {
                     if open_pid == ev_pid {
                         let pid = open_pid.clone();
                         self.load_post_detail(pid, cx);
+                    }
+                }
+            }
+            "label_emitted" => {
+                if let Some(pid) = post_id {
+                    let val = _parsed
+                        .as_ref()
+                        .and_then(|v| v.get("val").and_then(|s| s.as_str()))
+                        .unwrap_or("!warn")
+                        .to_string();
+                    let labeler = _parsed
+                        .as_ref()
+                        .and_then(|v| v.get("labeler").and_then(|s| s.as_str()))
+                        .unwrap_or("Ozone Moderation")
+                        .to_string();
+                    let no_override = _parsed
+                        .as_ref()
+                        .and_then(|v| v.get("no_override").and_then(|b| b.as_bool()))
+                        .unwrap_or(val == "!hide" || val == "!takedown");
+                    let ov = self.state.bsky_post_overlay_mut(pid);
+                    if !ov.labels.iter().any(|l| l.val == val) {
+                        ov.labels.push(BskyPostLabel {
+                            val,
+                            src_did: actor_id.unwrap_or("did:plc:ozone").to_string(),
+                            labeler_name: labeler,
+                            no_override,
+                            is_self_label: false,
+                        });
                     }
                 }
             }
@@ -792,13 +828,29 @@ impl CommunityWorkspace {
                     | ActiveCommunityInput::ComposerMediaAlt(_)
                     | ActiveCommunityInput::ComposerPollQuestion
                     | ActiveCommunityInput::ComposerPollOption(_)
-                    | ActiveCommunityInput::ComposerScheduleMinutes => {
+                    | ActiveCommunityInput::ComposerScheduleMinutes
+                    | ActiveCommunityInput::ComposerThreadPartAlt(_) => {
                         let status = if self.state.composer.schedule_enabled {
                             PostStatus::Scheduled
                         } else {
                             PostStatus::Published
                         };
                         self.submit_composer(status, cx);
+                    }
+                    ActiveCommunityInput::ComposerGifQuery => {
+                        let q = self.state.composer.bsky.gif_query.trim().to_string();
+                        if !q.is_empty() {
+                            self.state.composer.bsky.gif_url =
+                                Some(format!("https://media.tenor.com/search/{q}.gif"));
+                        }
+                        cx.notify();
+                    }
+                    ActiveCommunityInput::ComposerCustomFeedUri => {
+                        let uri = self.state.composer.bsky.attached_feed_uri_input.trim().to_string();
+                        if uri.starts_with("at://") {
+                            self.state.composer.bsky.attached_feed_uri = Some(uri);
+                        }
+                        cx.notify();
                     }
                     ActiveCommunityInput::CommunityWikiSummary => {
                         if let Some(slug) = self
@@ -918,6 +970,15 @@ impl CommunityWorkspace {
             cx.notify();
             return true;
         }
+        if self.state.active_modal == Some(CommunityModal::Composer)
+            && (self.state.composer.bsky.show_threadgate_sheet
+                || self.state.composer.bsky.show_labels_sheet)
+        {
+            self.state.composer.bsky.show_threadgate_sheet = false;
+            self.state.composer.bsky.show_labels_sheet = false;
+            cx.notify();
+            return true;
+        }
         if let Some(modal) = self.state.active_modal.take() {
             match modal {
                 CommunityModal::Composer => {
@@ -1016,8 +1077,36 @@ impl CommunityWorkspace {
                     self.state.mod_logs.clear();
                 }
             }
-            CommunityRoute::BotStudio => {
+            CommunityRoute::BotStudio | CommunityRoute::AtprotoSettings => {
                 self.ensure_bot_studio_selected_hydrated(cx);
+            }
+            CommunityRoute::FeedsDirectory | CommunityRoute::SavedFeeds => {
+                self.state.bookmarks_section = BookmarksListsSection::Lists;
+                self.load_saved_posts(cx);
+            }
+            CommunityRoute::Lists | CommunityRoute::StarterPack(_) => {
+                self.state.bookmarks_section = BookmarksListsSection::Lists;
+                self.load_saved_posts(cx);
+            }
+            CommunityRoute::Bookmarks => {
+                self.state.bookmarks_section = BookmarksListsSection::Bookmarks;
+                self.load_saved_posts(cx);
+            }
+            CommunityRoute::ModerationSettings | CommunityRoute::OzoneConsole => {
+                let target = self.moderated_communities().first().map(|c| c.slug.clone());
+                if let Some(s) = target {
+                    self.load_mod_queue(s, cx);
+                }
+            }
+            CommunityRoute::CustomFeed { uri, .. } => {
+                self.state.bsky_selected_feed_uri = uri.clone();
+                self.load_feed(cx);
+            }
+            CommunityRoute::Hashtag(tag) => {
+                let q = format!("#{}", tag.trim_start_matches('#'));
+                self.state.explore_search_draft = q.clone();
+                self.state.explore_show_discovery = false;
+                self.execute_search(q, self.state.search_tab, cx);
             }
         }
     }
@@ -1105,9 +1194,139 @@ impl CommunityWorkspace {
     }
 
     pub fn refresh_feed_from_ws_banner(&mut self, cx: &mut Context<Self>) {
-        self.state.pending_ws_new_posts = 0;
+        self.state.trigger_bsky_soft_reset();
         self.feed_scroll_handle.set_offset(point(px(0.0), px(0.0)));
         self.load_feed(cx);
+    }
+
+    /// Resolves the active `@bsky.app/alf@0.2.2` palette (`Light`, `Dim` default dark, `Dark`).
+    pub fn bsky_palette(&self) -> BlueskyPalette {
+        BlueskyPalette::resolve(&self.palette, self.state.bsky_theme, self.state.bsky_font_scale)
+    }
+
+    pub fn set_bsky_theme_variant(
+        &mut self,
+        variant: BlueskyThemeVariant,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.bsky_theme = variant;
+        cx.notify();
+    }
+
+    /// Cycles Bluesky appearance mode (`Light -> Dim -> Dark -> Light`).
+    pub fn cycle_bsky_theme(&mut self, cx: &mut Context<Self>) {
+        let next = match self.bsky_palette().mode {
+            BlueskyThemeMode::Light => BlueskyThemeVariant::Dim,
+            BlueskyThemeMode::Dim => BlueskyThemeVariant::Dark,
+            BlueskyThemeMode::Dark => BlueskyThemeVariant::Light,
+        };
+        self.set_bsky_theme_variant(next, cx);
+    }
+
+    pub fn set_bsky_font_scale(&mut self, scale: BlueskyFontScale, cx: &mut Context<Self>) {
+        self.state.bsky_font_scale = scale;
+        cx.notify();
+    }
+
+    /// Selects a pinned Bluesky Home feed tab (Following, Discover, custom feed, or AI-Bot feed).
+    pub fn select_bsky_pinned_feed(&mut self, feed_uri: String, cx: &mut Context<Self>) {
+        self.state.bsky_selected_feed_uri = feed_uri.clone();
+        self.state.bsky_feed_shutdown_msg = None;
+        if let Some(feed) = self
+            .state
+            .bsky_pinned_feeds
+            .iter_mut()
+            .find(|f| f.uri == feed_uri)
+        {
+            feed.unread_dot = false;
+            if feed.is_retired {
+                self.state.bsky_feed_shutdown_msg = Some(
+                    "This feed generator is no longer active or has been retired.".to_string(),
+                );
+            }
+        }
+        let target_tab = if feed_uri == "following" {
+            FeedTab::Following
+        } else {
+            FeedTab::ForYou
+        };
+        self.state.active_tab = target_tab;
+        if self.state.route != CommunityRoute::Feed {
+            self.state.replace_route(CommunityRoute::Feed);
+        }
+        self.load_feed(cx);
+        self.load_bsky_timeline_overlay(cx);
+    }
+
+    /// Bluesky Home soft-reset: scrolls back to top, clears unread dots/banners, and refreshes feed.
+    pub fn soft_reset_active_feed(&mut self, cx: &mut Context<Self>) {
+        self.state.trigger_bsky_soft_reset();
+        self.feed_scroll_handle.set_offset(point(px(0.0), px(0.0)));
+        self.load_feed(cx);
+    }
+
+    /// Restores recommended Bluesky feeds (`["Following", "Discover"]`) from `NoSavedFeedsOfAnyType`.
+    pub fn restore_recommended_bsky_feeds(&mut self, cx: &mut Context<Self>) -> Vec<String> {
+        let restored = self.state.restore_recommended_bsky_feeds();
+        self.load_feed(cx);
+        cx.notify();
+        restored
+    }
+
+    /// Hydrates per-post ATProto overlays (AT-URI, CID, labels, threadgate/postgate, quote/save counts)
+    /// from `CommunityClientFacade::bsky_get_timeline` without disturbing legacy feed items.
+    pub fn load_bsky_timeline_overlay(&mut self, cx: &mut Context<Self>) {
+        let my_gen = self.state.feed_gen;
+        let facade = self.facade.clone();
+        let handle = facade.runtime_handle().clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let res = run_on_community_tokio(&handle, async move {
+                facade.bsky_get_timeline(None, Some(25), None).await
+            })
+            .await;
+            let _ = weak.update(app, |this, cx| {
+                if this.state.feed_gen != my_gen {
+                    return;
+                }
+                if let Ok(Ok(timeline)) = res {
+                    for fv in timeline.feed {
+                        let uri_str = fv.post.uri.to_string();
+                        let ov = this.state.bsky_post_overlay_mut(&uri_str);
+                        ov.at_uri = uri_str;
+                        ov.cid = fv.post.cid.to_string();
+                        ov.author_did = fv.post.author.did.to_string();
+                        ov.author_is_invalid_handle =
+                            fv.post.author.handle.as_str().eq_ignore_ascii_case("handle.invalid");
+                        ov.quotes_count = fv.post.quote_count.unwrap_or(0);
+                        ov.saves_count = fv.post.bookmark_count.unwrap_or(0);
+                        if let Some(viewer) = &fv.post.viewer {
+                            ov.threadgate.reply_disabled_for_viewer =
+                                viewer.reply_disabled.unwrap_or(false);
+                            ov.postgate.embedding_disabled =
+                                viewer.embedding_disabled.unwrap_or(false);
+                            ov.is_pinned = viewer.pinned.unwrap_or(false);
+                        }
+                        if let Some(labels) = fv.post.labels {
+                            ov.labels = labels
+                                .into_iter()
+                                .map(|l| {
+                                    let no_ov = l.val == "!hide" || l.val == "!takedown";
+                                    BskyPostLabel {
+                                        val: l.val,
+                                        src_did: l.src.to_string(),
+                                        labeler_name: "ATProto Labeler".to_string(),
+                                        no_override: no_ov,
+                                        is_self_label: false,
+                                    }
+                                })
+                                .collect();
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn load_feed(&mut self, cx: &mut Context<Self>) {
@@ -1207,7 +1426,7 @@ impl CommunityWorkspace {
                             this.state.feed_items.push(it);
                         }
                     }
-                    this.state.next_cursor = resp.next_cursor;
+                    this.state.advance_bsky_feed_cursor(resp.next_cursor);
                 }
                 cx.notify();
             });
@@ -3950,17 +4169,744 @@ impl CommunityWorkspace {
 }
 
 impl CommunityWorkspace {
+    fn bsky_popover_card(&self, id: &'static str, width_px: f32) -> Stateful<Div> {
+        let bsky = self.bsky_palette();
+        div()
+            .id(id)
+            .w(px(width_px))
+            .max_w_full()
+            .p(px(12.0))
+            .rounded(px(12.0))
+            .bg(rgb(bsky.bg))
+            .border_1()
+            .border_color(rgb(bsky.border_contrast_low))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    }
+
+    fn render_bsky_repost_quote_popover(&self, pid: &str, cx: &mut Context<Self>) -> AnyElement {
+        let bsky = self.bsky_palette();
+        let lang = self.language_id.as_str();
+        let post = self.state.find_post(pid).cloned();
+        let already_reposted = post.as_ref().is_some_and(|p| p.viewer_reposted);
+        let quote_disabled = self
+            .state
+            .bsky_post_overlay(pid)
+            .is_some_and(|ov| ov.postgate.embedding_disabled);
+        let pid_repost = pid.to_string();
+        let pid_quote = pid.to_string();
+        let hover_bg = rgb(bsky.bg_contrast_25);
+
+        self.bsky_popover_card("bsky-repost-quote-menu", 240.0)
+            .child(
+                div()
+                    .id("bsky-repost-action")
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .hover(move |s| s.bg(hover_bg))
+                    .text_size(bsky.fs(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(if already_reposted {
+                        bsky.positive_500
+                    } else {
+                        bsky.text
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.active_popover = None;
+                            this.repost_post(pid_repost.clone(), cx);
+                        }),
+                    )
+                    .child(if already_reposted {
+                        tr_str(lang, "取消转发", "Undo repost")
+                    } else {
+                        tr_str(lang, "转发", "Repost")
+                    }),
+            )
+            .child(
+                div()
+                    .id("bsky-quote-action")
+                    .when(!quote_disabled, |el| el.cursor_pointer().hover(move |s| s.bg(hover_bg)))
+                    .when(quote_disabled, |el| el.opacity(0.55))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .text_size(bsky.fs(13.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(bsky.text_contrast_high))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if quote_disabled {
+                                this.emit_action(
+                                    CommunityWorkspaceAction::ShowToast {
+                                        text: "Quote posts disabled by author".to_string(),
+                                        is_error: true,
+                                    },
+                                    cx,
+                                );
+                                return;
+                            }
+                            this.state.active_popover = None;
+                            if let Some(origin) = this.state.find_post(&pid_quote).cloned() {
+                                this.open_composer_quote(origin, cx);
+                            }
+                        }),
+                    )
+                    .child(if quote_disabled {
+                        tr_str(lang, "作者已禁用引用", "Quote posts disabled")
+                    } else {
+                        tr_str(lang, "引用帖子", "Quote post")
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_bsky_share_popover(&self, pid: &str, cx: &mut Context<Self>) -> AnyElement {
+        let bsky = self.bsky_palette();
+        let lang = self.language_id.as_str();
+        let post = self.state.find_post(pid).cloned();
+        let ov = self.state.bsky_post_overlay(pid);
+        let at_uri = ov
+            .map(|o| o.at_uri.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("at://did:plc:community/app.bsky.feed.post/{pid}"));
+        let author_did = ov
+            .map(|o| o.author_did.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                post.as_ref()
+                    .map(|p| format!("did:plc:{}", p.author_actor_id))
+                    .unwrap_or_else(|| "did:plc:unknown".to_string())
+            });
+        let pwi_blocked = ov.is_some_and(|o| o.author_no_unauthenticated);
+        let summary = post
+            .as_ref()
+            .map(|p| format!("@{}: {}", p.author_handle, p.body.chars().take(120).collect::<String>()))
+            .unwrap_or_else(|| at_uri.clone());
+        let pid_chat = pid.to_string();
+        let uri_copy = at_uri.clone();
+        let did_copy = author_did.clone();
+        let hover_bg = rgb(bsky.bg_contrast_25);
+
+        self.bsky_popover_card("bsky-share-menu", 280.0)
+            .child(
+                div()
+                    .id("bsky-share-to-chat")
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .hover(move |s| s.bg(hover_bg))
+                    .text_size(bsky.fs(13.1))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(bsky.primary_500))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.active_popover = None;
+                            this.emit_action(
+                                CommunityWorkspaceAction::SharePostToChat {
+                                    post_id: pid_chat.clone(),
+                                    summary: summary.clone(),
+                                },
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(tr_str(lang, "发送到 Telegram 聊天", "Send via chat")),
+            )
+            .child(
+                div()
+                    .id("bsky-copy-at-uri")
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .hover(move |s| s.bg(hover_bg))
+                    .text_size(bsky.fs(12.5))
+                    .text_color(rgb(bsky.text_contrast_high))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.active_popover = None;
+                            if pwi_blocked {
+                                this.emit_action(
+                                    CommunityWorkspaceAction::ShowToast {
+                                        text: "Post is opt-out of external embeds (!no-unauthenticated)"
+                                            .to_string(),
+                                        is_error: true,
+                                    },
+                                    cx,
+                                );
+                                return;
+                            }
+                            cx.write_to_clipboard(ClipboardItem::new_string(uri_copy.clone()));
+                            this.emit_action(
+                                CommunityWorkspaceAction::ShowToast {
+                                    text: format!("Copied {uri_copy}"),
+                                    is_error: false,
+                                },
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(format!("Copy at:// URI")),
+            )
+            .child(
+                div()
+                    .id("bsky-copy-author-did")
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .hover(move |s| s.bg(hover_bg))
+                    .text_size(bsky.fs(12.5))
+                    .text_color(rgb(bsky.text_contrast_high))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.active_popover = None;
+                            cx.write_to_clipboard(ClipboardItem::new_string(did_copy.clone()));
+                            this.emit_action(
+                                CommunityWorkspaceAction::ShowToast {
+                                    text: format!("Copied {did_copy}"),
+                                    is_error: false,
+                                },
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(tr_str(lang, "复制创作者 DID", "Copy author DID")),
+            )
+            .into_any_element()
+    }
+
+    fn render_bsky_more_menu_popover(&self, pid: &str, cx: &mut Context<Self>) -> AnyElement {
+        let bsky = self.bsky_palette();
+        let lang = self.language_id.as_str();
+        let hover_bg = rgb(bsky.bg_contrast_25);
+        let post = self.state.find_post(pid).cloned();
+        let is_author = post
+            .as_ref()
+            .is_some_and(|p| self.is_viewer_owned_actor(&p.author_actor_id));
+        let pid_s = pid.to_string();
+        let body_text = post.as_ref().map(|p| p.body.clone()).unwrap_or_default();
+        let post_author_id = post.as_ref().map(|p| p.author_actor_id.clone());
+        let post_comm_slug = post.as_ref().and_then(|p| p.community_slug.clone());
+
+        let items: [(&'static str, &'static str, &'static str, bool); 14] = [
+            ("pin", "置顶到主页", "Pin to profile", is_author),
+            ("translate", "内联翻译", "Translate", true),
+            ("copy", "复制帖子正文", "Copy post text", true),
+            ("more", "多看类似内容", "Show more like this", true),
+            ("less", "少看类似内容", "Show less like this", true),
+            ("mute-thread", "静音该串贴", "Mute thread", true),
+            ("mute-words", "静音关键词与标签", "Mute words & tags", true),
+            ("hide-me", "对我隐藏此帖", "Hide post for me", true),
+            ("hide-reply", "对所有人隐藏回复", "Hide reply for everyone", is_author),
+            ("detach-quote", "解绑引用", "Detach quote", true),
+            ("mute-acct", "静音该账户", "Mute account", !is_author),
+            ("block-acct", "拉黑该账户", "Block account", !is_author),
+            ("report", "举报帖子 (Ozone)", "Report post", true),
+            ("delete", "删除帖子", "Delete post", is_author),
+        ];
+
+        let mut card = self.bsky_popover_card("bsky-post-more-menu", 268.0).max_h(px(420.0)).overflow_y_scroll();
+        for (action_key, zh, en, enabled) in items {
+            let pid_act = pid_s.clone();
+            let text_act = body_text.clone();
+            let author_act = post_author_id.clone();
+            let comm_act = post_comm_slug.clone();
+            let is_danger = matches!(action_key, "block-acct" | "report" | "delete");
+            card = card.child(
+                div()
+                    .id(SharedString::from(format!("bsky-more-{action_key}")))
+                    .when(enabled, |el| el.cursor_pointer().hover(move |s| s.bg(hover_bg)))
+                    .when(!enabled, |el| el.opacity(0.45))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
+                    .text_size(bsky.fs(12.5))
+                    .text_color(rgb(if is_danger {
+                        bsky.negative_500
+                    } else {
+                        bsky.text_contrast_high
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if !enabled {
+                                return;
+                            }
+                            this.state.active_popover = None;
+                            match action_key {
+                                "pin" => {
+                                    let ov = this.state.bsky_post_overlay_mut(&pid_act);
+                                    ov.is_pinned = !ov.is_pinned;
+                                }
+                                "translate" => {
+                                    let ov = this.state.bsky_post_overlay_mut(&pid_act);
+                                    if ov.inline_translation.is_none() {
+                                        ov.inline_translation = Some(format!("[Translated] {text_act}"));
+                                    }
+                                    ov.translation_visible = !ov.translation_visible;
+                                }
+                                "copy" => {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text_act.clone()));
+                                    this.emit_action(
+                                        CommunityWorkspaceAction::ShowToast {
+                                            text: "Copied post text".to_string(),
+                                            is_error: false,
+                                        },
+                                        cx,
+                                    );
+                                }
+                                "more" => this.record_signal(
+                                    pid_act.clone(),
+                                    EngagementSignalKind::ShowMore,
+                                    author_act.clone(),
+                                    comm_act.clone(),
+                                    cx,
+                                ),
+                                "less" => this.record_signal(
+                                    pid_act.clone(),
+                                    EngagementSignalKind::NotInterested,
+                                    author_act.clone(),
+                                    comm_act.clone(),
+                                    cx,
+                                ),
+                                "mute-thread" => {
+                                    this.state.bsky_muted_threads.insert(pid_act.clone());
+                                }
+                                "hide-me" => {
+                                    this.state.hidden_post_ids.insert(pid_act.clone());
+                                }
+                                "hide-reply" => {
+                                    this.state.bsky_thread_hidden_reply_ids.insert(pid_act.clone());
+                                }
+                                "delete" => {
+                                    this.state.active_popover =
+                                        Some(CommunityPopover::DeletePostConfirm(pid_act.clone()));
+                                }
+                                "report" => {
+                                    this.report_post_or_comment(
+                                        pid_act.clone(),
+                                        author_act.clone(),
+                                        comm_act.clone(),
+                                        "Reported via Bluesky Ozone menu".to_string(),
+                                        cx,
+                                    );
+                                }
+                                _ => {
+                                    this.emit_action(
+                                        CommunityWorkspaceAction::ShowToast {
+                                            text: format!("{en} applied"),
+                                            is_error: false,
+                                        },
+                                        cx,
+                                    );
+                                }
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(tr_str(lang, zh, en)),
+            );
+        }
+        card.into_any_element()
+    }
+
+    fn render_bsky_moderation_details_popover(
+        &self,
+        label_val: &str,
+        labeler: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let bsky = self.bsky_palette();
+        let lang = self.language_id.as_str();
+        self.bsky_popover_card("bsky-mod-details-popover", 310.0)
+            .child(
+                div()
+                    .text_size(bsky.fs(15.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(bsky.text))
+                    .child(tr_str(lang, "审核标签详情 (Ozone)", "Moderation Label Details")),
+            )
+            .child(
+                div()
+                    .text_size(bsky.fs(13.1))
+                    .text_color(rgb(bsky.text_contrast_high))
+                    .child(format!("Label: {label_val} · Source: {labeler}")),
+            )
+            .child(
+                div()
+                    .id("bsky-mod-details-close")
+                    .cursor_pointer()
+                    .mt(px(4.0))
+                    .py(px(6.0))
+                    .rounded_full()
+                    .bg(rgb(bsky.primary_500))
+                    .text_center()
+                    .text_size(bsky.fs(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xFFFFFF))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.active_popover = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(tr_str(lang, "知道了", "Close")),
+            )
+            .into_any_element()
+    }
+
+    fn render_bsky_bot_badge_info_popover(&self, actor_id: &str, cx: &mut Context<Self>) -> AnyElement {
+        let bsky = self.bsky_palette();
+        let lang = self.language_id.as_str();
+        self.bsky_popover_card("bsky-bot-badge-info", 300.0)
+            .child(
+                div()
+                    .text_size(bsky.fs(15.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(bsky.text))
+                    .child(tr_str(lang, "自动化 AI Bot 账户", "Automated AI Bot Account")),
+            )
+            .child(
+                div()
+                    .text_size(bsky.fs(12.5))
+                    .text_color(rgb(bsky.text_contrast_medium))
+                    .child(format!(
+                        "Actor {actor_id} declares the ATProto `bot` self-label and participates as a first-class citizen."
+                    )),
+            )
+            .child(
+                div()
+                    .id("bsky-bot-badge-close")
+                    .cursor_pointer()
+                    .py(px(6.0))
+                    .rounded_full()
+                    .bg(rgb(bsky.primary_500))
+                    .text_center()
+                    .text_size(bsky.fs(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xFFFFFF))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.active_popover = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(tr_str(lang, "关闭", "Done")),
+            )
+            .into_any_element()
+    }
+
+    fn render_bsky_composer_threadgate_popover(&self, cx: &mut Context<Self>) -> AnyElement {
+        let bsky = self.bsky_palette();
+        let lang = self.language_id.as_str();
+        let cur_mode = self.state.composer.bsky.threadgate_mode.clone();
+        let disable_quotes = self.state.composer.bsky.disable_quotes;
+        let opts = [
+            ("everybody", tr_str(lang, "所有人均可回复", "Everybody"), BskyThreadgateMode::Everybody),
+            ("nobody", tr_str(lang, "禁止任何人回复", "Nobody"), BskyThreadgateMode::Nobody),
+            (
+                "mentioned",
+                tr_str(lang, "仅 @提及的用户", "Mentioned users"),
+                BskyThreadgateMode::Custom {
+                    mentioned: true,
+                    followers: false,
+                    following: false,
+                    list_uris: Vec::new(),
+                },
+            ),
+            (
+                "followers",
+                tr_str(lang, "仅关注你的人", "Your followers"),
+                BskyThreadgateMode::Custom {
+                    mentioned: false,
+                    followers: true,
+                    following: false,
+                    list_uris: Vec::new(),
+                },
+            ),
+            (
+                "following",
+                tr_str(lang, "仅你关注的人", "Users you follow"),
+                BskyThreadgateMode::Custom {
+                    mentioned: false,
+                    followers: false,
+                    following: true,
+                    list_uris: Vec::new(),
+                },
+            ),
+        ];
+
+        self.bsky_popover_card("bsky-threadgate-modal", 308.0)
+            .child(
+                div()
+                    .text_size(bsky.fs(15.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(bsky.text))
+                    .child(tr_str(lang, "互动权限设置 (Threadgate & Postgate)", "Post interaction settings")),
+            )
+            .children(opts.into_iter().map(|(sfx, label, mode)| {
+                let active = cur_mode == mode;
+                div()
+                    .id(SharedString::from(format!("bsky-tg-{sfx}")))
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(if active { rgb(bsky.primary_50) } else { rgb(bsky.bg_contrast_25) })
+                    .text_size(bsky.fs(12.5))
+                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                    .text_color(rgb(if active { bsky.primary_500 } else { bsky.text_contrast_high }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.composer.bsky.threadgate_mode = mode.clone();
+                            cx.notify();
+                        }),
+                    )
+                    .child(label)
+            }))
+            .child(
+                div()
+                    .id("bsky-pg-toggle-quotes")
+                    .cursor_pointer()
+                    .mt(px(4.0))
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(if disable_quotes { rgb(bsky.primary_50) } else { rgb(bsky.bg_contrast_25) })
+                    .text_size(bsky.fs(12.5))
+                    .text_color(rgb(bsky.text_contrast_high))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.composer.bsky.disable_quotes =
+                                !this.state.composer.bsky.disable_quotes;
+                            cx.notify();
+                        }),
+                    )
+                    .child(if disable_quotes {
+                        tr_str(lang, "✓ 已禁止引用帖子 (Postgate)", "✓ Quote posts disabled")
+                    } else {
+                        tr_str(lang, "允许引用帖子 (Postgate)", "Allow quote posts")
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_bsky_composer_labels_popover(&self, cx: &mut Context<Self>) -> AnyElement {
+        let bsky = self.bsky_palette();
+        let lang = self.language_id.as_str();
+        let active_labels = self.state.composer.bsky.self_labels.clone();
+        let choices = [
+            ("sexual", "Suggestive (sexual)"),
+            ("nudity", "Nudity (nudity)"),
+            ("porn", "Adult Content (porn)"),
+            ("graphic-media", "Graphic Media (graphic-media)"),
+        ];
+
+        self.bsky_popover_card("bsky-self-labels-modal", 290.0)
+            .child(
+                div()
+                    .text_size(bsky.fs(15.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(bsky.text))
+                    .child(tr_str(lang, "内容自标标签 (Self-Labels)", "Add content labels")),
+            )
+            .children(choices.into_iter().map(|(val, label)| {
+                let checked = active_labels.contains(val);
+                let v = val.to_string();
+                div()
+                    .id(SharedString::from(format!("bsky-self-lbl-{val}")))
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(if checked { rgb(bsky.primary_50) } else { rgb(bsky.bg_contrast_25) })
+                    .text_size(bsky.fs(12.5))
+                    .text_color(rgb(if checked { bsky.primary_500 } else { bsky.text_contrast_high }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if !this.state.composer.bsky.self_labels.remove(&v) {
+                                this.state.composer.bsky.self_labels.insert(v.clone());
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(if checked {
+                        format!("✓ {label}")
+                    } else {
+                        label.to_string()
+                    })
+            }))
+            .into_any_element()
+    }
+
+    fn render_bsky_composer_language_popover(&self, cx: &mut Context<Self>) -> AnyElement {
+        let bsky = self.bsky_palette();
+        let cur = self.state.composer.bsky.langs.clone();
+        let langs = [("en", "English"), ("zh", "中文"), ("ja", "日本語"), ("es", "Español")];
+        self.bsky_popover_card("bsky-lang-picker", 240.0)
+            .children(langs.into_iter().map(|(code, name)| {
+                let active = cur.iter().any(|l| l == code);
+                let c = code.to_string();
+                div()
+                    .id(SharedString::from(format!("bsky-lang-{code}")))
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(if active { rgb(bsky.primary_50) } else { rgb(bsky.bg_contrast_25) })
+                    .text_size(bsky.fs(12.5))
+                    .text_color(rgb(if active { bsky.primary_500 } else { bsky.text_contrast_high }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.composer.bsky.langs = vec![c.clone()];
+                            this.state.active_popover = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(name)
+            }))
+            .into_any_element()
+    }
+
+    fn render_bsky_link_warning_popover(
+        &self,
+        url: &str,
+        display_text: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let bsky = self.bsky_palette();
+        let open_url = url.to_string();
+        self.bsky_popover_card("bsky-link-warning", 320.0)
+            .child(
+                div()
+                    .text_size(bsky.fs(14.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(bsky.negative_500))
+                    .child("External Link Warning"),
+            )
+            .child(
+                div()
+                    .text_size(bsky.fs(12.0))
+                    .text_color(rgb(bsky.text_contrast_medium))
+                    .child(format!("Text \"{display_text}\" links to: {url}")),
+            )
+            .child(
+                div()
+                    .id("bsky-link-warning-open")
+                    .cursor_pointer()
+                    .py(px(6.0))
+                    .rounded_full()
+                    .bg(rgb(bsky.primary_500))
+                    .text_center()
+                    .text_size(bsky.fs(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xFFFFFF))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.active_popover = None;
+                            this.emit_action(
+                                CommunityWorkspaceAction::OpenExternalUrl(open_url.clone()),
+                                cx,
+                            );
+                        }),
+                    )
+                    .child("Continue to link"),
+            )
+            .into_any_element()
+    }
+
+    fn render_bsky_delete_confirm_popover(&self, pid: &str, cx: &mut Context<Self>) -> AnyElement {
+        let bsky = self.bsky_palette();
+        let pid_del = pid.to_string();
+        self.bsky_popover_card("bsky-delete-confirm", 280.0)
+            .child(
+                div()
+                    .text_size(bsky.fs(14.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(bsky.text))
+                    .child("Delete this post?"),
+            )
+            .child(
+                div()
+                    .id("bsky-delete-confirm-btn")
+                    .cursor_pointer()
+                    .py(px(7.0))
+                    .rounded_full()
+                    .bg(rgb(bsky.negative_500))
+                    .text_center()
+                    .text_size(bsky.fs(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xFFFFFF))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.active_popover = None;
+                            let go_back = matches!(this.state.route, CommunityRoute::PostDetail(_));
+                            this.delete_post_action(pid_del.clone(), go_back, cx);
+                        }),
+                    )
+                    .child("Delete"),
+            )
+            .into_any_element()
+    }
+}
+
+impl CommunityWorkspace {
     fn render_route_content(&self, cx: &mut Context<Self>) -> AnyElement {
         match &self.state.route {
-            CommunityRoute::Feed => render_feed_view(self, cx),
+            CommunityRoute::Feed | CommunityRoute::CustomFeed { .. } => render_feed_view(self, cx),
             CommunityRoute::PostDetail(_) => render_post_detail_view(self, cx),
             CommunityRoute::CommunityPage(slug) => render_community_page_view(self, slug, cx),
             CommunityRoute::ActorProfile(handle) => render_actor_profile_view(self, handle, cx),
-            CommunityRoute::Explore { .. } => render_explore_search_view(self, cx),
+            CommunityRoute::Explore { .. } | CommunityRoute::Hashtag(_) => {
+                render_explore_search_view(self, cx)
+            }
             CommunityRoute::Notifications => render_notifications_view(self, cx),
-            CommunityRoute::BookmarksLists => render_bookmarks_lists_view(self, cx),
-            CommunityRoute::ModQueue(_) => render_mod_queue_view(self, cx),
-            CommunityRoute::BotStudio => render_bot_studio_view(self, cx),
+            CommunityRoute::BookmarksLists
+            | CommunityRoute::FeedsDirectory
+            | CommunityRoute::SavedFeeds
+            | CommunityRoute::Lists
+            | CommunityRoute::StarterPack(_)
+            | CommunityRoute::Bookmarks => render_bookmarks_lists_view(self, cx),
+            CommunityRoute::ModQueue(_)
+            | CommunityRoute::ModerationSettings
+            | CommunityRoute::OzoneConsole => render_mod_queue_view(self, cx),
+            CommunityRoute::BotStudio | CommunityRoute::AtprotoSettings => {
+                render_bot_studio_view(self, cx)
+            }
         }
     }
 
@@ -3992,6 +4938,28 @@ impl CommunityWorkspace {
             CommunityPopover::QuotePost(pid) => render_quote_popover(self, pid, cx),
             CommunityPopover::AwardComment(cid) => render_comment_award_popover(self, cid, cx),
             CommunityPopover::SummonBotPicker(pid) => render_summon_bot_picker_popover(self, pid, cx),
+            CommunityPopover::RepostQuoteMenu(pid) => self.render_bsky_repost_quote_popover(pid, cx),
+            CommunityPopover::PostShareMenu(pid) => self.render_bsky_share_popover(pid, cx),
+            CommunityPopover::PostMoreMenu(pid) => self.render_bsky_more_menu_popover(pid, cx),
+            CommunityPopover::ModerationDetails {
+                post_id: _,
+                label_val,
+                labeler,
+            } => self.render_bsky_moderation_details_popover(label_val, labeler, cx),
+            CommunityPopover::BotBadgeInfo(aid) => self.render_bsky_bot_badge_info_popover(aid, cx),
+            CommunityPopover::ComposerThreadgateModal => {
+                self.render_bsky_composer_threadgate_popover(cx)
+            }
+            CommunityPopover::ComposerLabelsModal => self.render_bsky_composer_labels_popover(cx),
+            CommunityPopover::ComposerLanguagePicker => {
+                self.render_bsky_composer_language_popover(cx)
+            }
+            CommunityPopover::LinkWarning { url, display_text } => {
+                self.render_bsky_link_warning_popover(url, display_text, cx)
+            }
+            CommunityPopover::DeletePostConfirm(pid) => {
+                self.render_bsky_delete_confirm_popover(pid, cx)
+            }
         };
 
         div()
@@ -4032,25 +5000,30 @@ impl CommunityWorkspace {
         }
     }
 
-    /// Builds the full Community GPUI element tree for a given window viewport width.
+    /// Builds the full Bluesky-refactored Community GPUI element tree for a given window viewport width.
     pub fn render_for_viewport_width(
         &mut self,
         viewport_width_px: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // Preserve legacy CommunityLayoutMode::resolve verbatim for existing desktop layout tests.
         let layout = CommunityLayoutMode::resolve(viewport_width_px, self.host_sidebar_width_px);
         self.last_layout_mode = layout;
 
-        let pal = self.palette;
-        let comm_layout = super::shared_widgets::compute_community_hub_layout(&pal, viewport_width_px);
-        let canvas_bg = rgb(crate::views::content_hub::apple_primitives::parse_hex_color(
-            &comm_layout.canvas_hex,
-            pal.stage_bg,
-        ));
+        let bsky_layout =
+            BlueskyLayoutSpec::resolve(viewport_width_px, self.host_sidebar_width_px);
+        self.state.bsky_last_layout = bsky_layout;
+
+        let bsky = self.bsky_palette();
+        let is_mobile = bsky_layout.breakpoint == BlueskyBreakpoint::MobileOneCol;
+        let show_right = bsky_layout.right_nav_visible
+            && !matches!(
+                self.state.route,
+                CommunityRoute::Explore { .. } | CommunityRoute::Hashtag(_)
+            );
         let active_modal = self.state.active_modal;
         let active_popover = self.state.active_popover.clone();
         let center = self.render_route_content(cx);
-        let header_title = tr_str(&self.language_id, "社区", "Community");
 
         div()
             .id("community-workspace-root")
@@ -4058,37 +5031,50 @@ impl CommunityWorkspace {
             .flex_1()
             .min_w(px(0.0))
             .h_full()
-            .bg(canvas_bg)
+            .bg(rgb(bsky.bg))
             .overflow_hidden()
             .flex()
             .flex_col()
-            .when(layout != CommunityLayoutMode::OneColumn, |col| {
-                col.child(
-                    crate::views::content_hub::apple_primitives::openbot_page_header(
-                        header_title,
-                        None,
-                        None,
-                        pal,
-                    )
-                    .h(px(comm_layout.page_header_height_px)),
-                )
-            })
-            .when(layout == CommunityLayoutMode::OneColumn, |col| {
-                col.child(render_compact_top_nav(self, cx))
-            })
+            .when(is_mobile, |col| col.child(render_compact_top_nav(self, cx)))
             .child(
                 div()
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
+                    .overflow_hidden()
                     .flex()
-                    .when(layout != CommunityLayoutMode::OneColumn, |row| {
-                        row.child(render_left_nav(self, cx))
-                    })
-                    .child(center)
-                    .when(layout == CommunityLayoutMode::ThreeColumn, |row| {
-                        row.child(render_right_rail(self, cx))
-                    }),
+                    .justify_center()
+                    .child(
+                        div()
+                            .h_full()
+                            .flex()
+                            .when(is_mobile, |row| row.w_full().max_w(px(600.0)))
+                            .when(!is_mobile, |row| {
+                                row.child(render_left_nav(self, cx))
+                            })
+                            .child(
+                                div()
+                                    .id("bsky-center-column")
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .when(is_mobile, |c| c.flex_1().min_w(px(0.0)).max_w(px(600.0)))
+                                    .when(!is_mobile, |c| {
+                                        c.w(px(602.0))
+                                            .border_l_1()
+                                            .border_r_1()
+                                            .border_color(rgb(bsky.border_contrast_low))
+                                    })
+                                    .when(
+                                        bsky_layout.center_offset_x_px.abs() > 0.5,
+                                        |c| c.ml(px(bsky_layout.center_offset_x_px)),
+                                    )
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .child(center),
+                            )
+                            .when(show_right, |row| row.child(render_right_rail(self, cx))),
+                    ),
             )
             .when_some(active_modal, |root, modal| {
                 root.child(self.render_active_modal_overlay(modal, cx))

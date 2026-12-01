@@ -32,6 +32,20 @@ pub enum CommunityRoute {
     BookmarksLists,
     ModQueue(Option<String>),
     BotStudio,
+    // Bluesky ATProto desktop routes (BSKY-F21..F30)
+    FeedsDirectory,
+    SavedFeeds,
+    Lists,
+    StarterPack(String),
+    Bookmarks,
+    ModerationSettings,
+    OzoneConsole,
+    AtprotoSettings,
+    CustomFeed {
+        uri: String,
+        display_name: String,
+    },
+    Hashtag(String),
 }
 
 /// Cross-app actions emitted by [`super::CommunityWorkspace`] and handled by `AppShell`.
@@ -122,6 +136,10 @@ pub enum ActiveCommunityInput {
     BotStudioEditCustomCap,
     BotStudioEditPersona,
     BotStudioTestPostBody,
+    // Bluesky Composer inputs (BSKY-F25)
+    ComposerGifQuery,
+    ComposerThreadPartAlt(usize),
+    ComposerCustomFeedUri,
 }
 
 impl ActiveCommunityInput {
@@ -165,6 +183,9 @@ impl ActiveCommunityInput {
                 | Self::ComposerThreadPart(_)
                 | Self::ComposerScheduleMinutes
                 | Self::ComposerBotPrompt
+                | Self::ComposerGifQuery
+                | Self::ComposerThreadPartAlt(_)
+                | Self::ComposerCustomFeedUri
         )
     }
 
@@ -334,6 +355,24 @@ pub enum CommunityPopover {
     QuotePost(String),
     AwardComment(String),
     SummonBotPicker(String),
+    // Bluesky ATProto popovers & inline modals (BSKY-F23..F25)
+    RepostQuoteMenu(String),
+    PostShareMenu(String),
+    PostMoreMenu(String),
+    ModerationDetails {
+        post_id: String,
+        label_val: String,
+        labeler: String,
+    },
+    BotBadgeInfo(String),
+    ComposerThreadgateModal,
+    ComposerLabelsModal,
+    ComposerLanguagePicker,
+    LinkWarning {
+        url: String,
+        display_text: String,
+    },
+    DeletePostConfirm(String),
 }
 
 /// Active centered `macos_modal_card` sheet overlay inside the Community workspace.
@@ -384,6 +423,484 @@ impl Default for ComposerMediaDraft {
     }
 }
 
+/// User-selectable Bluesky `@bsky.app/alf@0.2.2` appearance mode (`System` follows host; host dark defaults to `Dim`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlueskyThemeVariant {
+    #[default]
+    System,
+    Light,
+    Dim,
+    Dark,
+}
+
+/// Bluesky `@bsky.app/alf@0.2.2` typography scale (`-1`, `0`, `+1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlueskyFontScale {
+    Small,
+    #[default]
+    Default,
+    Large,
+}
+
+impl BlueskyFontScale {
+    pub const fn factor(self) -> f32 {
+        match self {
+            Self::Small => 0.9375,
+            Self::Default => 1.0,
+            Self::Large => 1.0625,
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Small => "-1",
+            Self::Default => "0",
+            Self::Large => "+1",
+        }
+    }
+}
+
+/// Bluesky `social-app` responsive desktop shell breakpoint tiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlueskyBreakpoint {
+    #[default]
+    FullThreeCol,
+    CompactThreeColOffset,
+    TwoColMinimal,
+    MobileOneCol,
+}
+
+/// Resolved Bluesky 3-column / 2-column / 1-column shell geometry (`BSKY-F21`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlueskyLayoutSpec {
+    pub breakpoint: BlueskyBreakpoint,
+    pub columns: u8,
+    pub left_nav_width_px: f32,
+    pub left_nav_minimal: bool,
+    pub center_width_px: f32,
+    pub center_offset_x_px: f32,
+    pub right_nav_visible: bool,
+    pub right_nav_width_px: f32,
+    pub horizontal_overflow_px: f32,
+}
+
+impl Default for BlueskyLayoutSpec {
+    fn default() -> Self {
+        Self::resolve(1440.0, 52.0)
+    }
+}
+
+impl BlueskyLayoutSpec {
+    /// Resolves exact Bluesky `social-app` column geometry with NaN/Infinity/negative clamping.
+    pub fn resolve(window_w: f32, host_sidebar_w: f32) -> Self {
+        let safe_w = if window_w.is_finite() {
+            window_w.clamp(320.0, 16_384.0)
+        } else {
+            320.0
+        };
+        let safe_sb = if host_sidebar_w.is_finite() {
+            host_sidebar_w.clamp(0.0, safe_w)
+        } else {
+            0.0
+        };
+        if safe_w >= 1300.0 {
+            Self {
+                breakpoint: BlueskyBreakpoint::FullThreeCol,
+                columns: 3,
+                left_nav_width_px: 240.0,
+                left_nav_minimal: false,
+                center_width_px: 600.0,
+                center_offset_x_px: 0.0,
+                right_nav_visible: true,
+                right_nav_width_px: 300.0,
+                horizontal_overflow_px: 0.0,
+            }
+        } else if safe_w >= 1100.0 {
+            Self {
+                breakpoint: BlueskyBreakpoint::CompactThreeColOffset,
+                columns: 3,
+                left_nav_width_px: 80.0,
+                left_nav_minimal: true,
+                center_width_px: 600.0,
+                center_offset_x_px: -105.0,
+                right_nav_visible: true,
+                right_nav_width_px: 250.0,
+                horizontal_overflow_px: 0.0,
+            }
+        } else if safe_w >= 800.0 {
+            Self {
+                breakpoint: BlueskyBreakpoint::TwoColMinimal,
+                columns: 2,
+                left_nav_width_px: 80.0,
+                left_nav_minimal: true,
+                center_width_px: 600.0,
+                center_offset_x_px: 0.0,
+                right_nav_visible: false,
+                right_nav_width_px: 0.0,
+                horizontal_overflow_px: 0.0,
+            }
+        } else {
+            let avail = (safe_w - safe_sb).clamp(0.0, 600.0);
+            Self {
+                breakpoint: BlueskyBreakpoint::MobileOneCol,
+                columns: 1,
+                left_nav_width_px: 0.0,
+                left_nav_minimal: true,
+                center_width_px: avail,
+                center_offset_x_px: 0.0,
+                right_nav_visible: false,
+                right_nav_width_px: 0.0,
+                horizontal_overflow_px: 0.0,
+            }
+        }
+    }
+}
+
+/// Kind of pinned feed tab displayed in Bluesky Home TabBar and RightNav shortcuts (`BSKY-F22`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BskyPinnedFeedKind {
+    Following,
+    Discover,
+    CustomFeed,
+    AiBotFeed,
+    List,
+}
+
+/// Pinned Home feed tab metadata (`Following`, `Discover`, custom ATProto feeds, AI-Bot feeds, Lists).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BskyPinnedFeedItem {
+    pub uri: String,
+    pub display_name: String,
+    pub feed_kind: BskyPinnedFeedKind,
+    pub avatar_url: Option<String>,
+    pub creator_handle: Option<String>,
+    pub is_pinned: bool,
+    pub is_retired: bool,
+    pub unread_dot: bool,
+}
+
+/// Canonical Bluesky recommended feeds restored by `NoSavedFeedsOfAnyType` recovery (`["Following", "Discover"]`).
+pub fn default_bsky_pinned_feeds() -> Vec<BskyPinnedFeedItem> {
+    vec![
+        BskyPinnedFeedItem {
+            uri: "following".to_string(),
+            display_name: "Following".to_string(),
+            feed_kind: BskyPinnedFeedKind::Following,
+            avatar_url: None,
+            creator_handle: None,
+            is_pinned: true,
+            is_retired: false,
+            unread_dot: false,
+        },
+        BskyPinnedFeedItem {
+            uri: "at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/whats-hot"
+                .to_string(),
+            display_name: "Discover".to_string(),
+            feed_kind: BskyPinnedFeedKind::Discover,
+            avatar_url: None,
+            creator_handle: Some("bsky.app".to_string()),
+            is_pinned: true,
+            is_retired: false,
+            unread_dot: false,
+        },
+    ]
+}
+
+/// Top feed reason badge displayed above a Bluesky `PostFeedItem` (`BSKY-F23`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BskyPostFeedReason {
+    RepostedBy {
+        display_name: String,
+        handle: String,
+        did: Option<String>,
+    },
+    Pinned,
+}
+
+/// Placeholder kind for unavailable quoted/embedded ATProto records (`BSKY-F23`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BskyRecordPlaceholderKind {
+    NotFound,
+    Blocked,
+    DetachedSelf,
+    DetachedAuthor,
+}
+
+impl BskyRecordPlaceholderKind {
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::NotFound => "Deleted",
+            Self::Blocked => "Blocked",
+            Self::DetachedSelf => "Removed by you",
+            Self::DetachedAuthor => "Removed by author",
+        }
+    }
+}
+
+/// Image item inside `BskyEmbedView::Images` (1..=4 grid) or `BskyEmbedView::Gallery` (>4 carousel).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BskyImageEmbedItem {
+    pub thumb_url: String,
+    pub fullsize_url: String,
+    pub alt: String,
+    pub aspect_width: u32,
+    pub aspect_height: u32,
+}
+
+/// External link card or Tenor/Klipy GIF embed (`app.bsky.embed.external#view`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BskyExternalEmbed {
+    pub uri: String,
+    pub title: String,
+    pub description: String,
+    pub thumb_url: Option<String>,
+    pub is_gif: bool,
+}
+
+/// Video card embed (`app.bsky.embed.video#view`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BskyVideoEmbed {
+    pub cid: String,
+    pub playlist_url: String,
+    pub thumbnail_url: Option<String>,
+    pub alt: Option<String>,
+    pub duration_secs: u32,
+    pub has_captions: bool,
+}
+
+/// Embedded quote post (`app.bsky.embed.record#viewRecord`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BskyRecordQuoteEmbed {
+    pub uri: String,
+    pub cid: String,
+    pub author_handle: String,
+    pub author_display_name: String,
+    pub author_did: String,
+    pub author_is_bot: bool,
+    pub text: String,
+    pub created_at_ms: i64,
+    pub has_nested_quote: bool,
+}
+
+/// Embedded custom feed generator card (`app.bsky.feed.defs#generatorView`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BskyFeedGeneratorEmbed {
+    pub uri: String,
+    pub display_name: String,
+    pub creator_handle: String,
+    pub description: String,
+    pub like_count: u64,
+    pub is_ai_bot_feed: bool,
+}
+
+/// Embedded list card (`app.bsky.graph.defs#listView`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BskyListEmbed {
+    pub uri: String,
+    pub name: String,
+    pub creator_handle: String,
+    pub purpose: String,
+    pub description: String,
+}
+
+/// Embedded starter pack card (`app.bsky.graph.defs#starterPackViewBasic`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BskyStarterPackEmbed {
+    pub uri: String,
+    pub name: String,
+    pub creator_handle: String,
+    pub joined_count: u64,
+}
+
+/// Complete union of all 10 ATProto/Bluesky embed types (`BSKY-F23`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BskyEmbedView {
+    Images(Vec<BskyImageEmbedItem>),
+    Gallery(Vec<BskyImageEmbedItem>),
+    External(BskyExternalEmbed),
+    Video(BskyVideoEmbed),
+    Record(BskyRecordQuoteEmbed),
+    RecordWithMedia {
+        media: Box<BskyEmbedView>,
+        record: Box<BskyEmbedView>,
+    },
+    Feed(BskyFeedGeneratorEmbed),
+    List(BskyListEmbed),
+    StarterPack(BskyStarterPackEmbed),
+    Placeholder(BskyRecordPlaceholderKind),
+}
+
+impl BskyEmbedView {
+    pub const ALL_SUPPORTED_NAMES: [&'static str; 10] = [
+        "images",
+        "gallery",
+        "external",
+        "video",
+        "record",
+        "recordWithMedia",
+        "feed",
+        "list",
+        "starter_pack",
+        "placeholders",
+    ];
+
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Images(_) => "images",
+            Self::Gallery(_) => "gallery",
+            Self::External(_) => "external",
+            Self::Video(_) => "video",
+            Self::Record(_) => "record",
+            Self::RecordWithMedia { .. } => "recordWithMedia",
+            Self::Feed(_) => "feed",
+            Self::List(_) => "list",
+            Self::StarterPack(_) => "starter_pack",
+            Self::Placeholder(_) => "placeholders",
+        }
+    }
+}
+
+/// Active ATProto/Ozone moderation label on a post or actor (`BSKY-F23`, `BSKY-F29`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BskyPostLabel {
+    pub val: String,
+    pub src_did: String,
+    pub labeler_name: String,
+    pub no_override: bool,
+    pub is_self_label: bool,
+}
+
+/// Threadgate reply-permission mode (`app.bsky.feed.threadgate`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum BskyThreadgateMode {
+    #[default]
+    Everybody,
+    Nobody,
+    Custom {
+        mentioned: bool,
+        followers: bool,
+        following: bool,
+        list_uris: Vec<String>,
+    },
+}
+
+/// Threadgate configuration attached to a post (`app.bsky.feed.threadgate`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BskyThreadgateConfig {
+    pub mode: BskyThreadgateMode,
+    pub hidden_replies: Vec<String>,
+    pub reply_disabled_for_viewer: bool,
+}
+
+impl BskyThreadgateConfig {
+    pub fn summary_label(&self) -> &'static str {
+        match &self.mode {
+            BskyThreadgateMode::Everybody => "Everybody can reply",
+            BskyThreadgateMode::Nobody => "Replies disabled",
+            BskyThreadgateMode::Custom {
+                mentioned,
+                followers,
+                following,
+                list_uris,
+            } => {
+                if !list_uris.is_empty() {
+                    "Selected lists can reply"
+                } else if *mentioned && !*followers && !*following {
+                    "Only mentioned users can reply"
+                } else if *followers && !*following {
+                    "Your followers can reply"
+                } else if *following {
+                    "Users you follow can reply"
+                } else {
+                    "Limited replies"
+                }
+            }
+        }
+    }
+}
+
+/// Postgate embedding/quote control configuration (`app.bsky.feed.postgate`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BskyPostgateConfig {
+    pub embedding_disabled: bool,
+    pub detached_embedding_uris: Vec<String>,
+}
+
+/// Per-post ATProto hydration overlay keyed by `post_id` or `at://` URI (`BSKY-F23`, `BSKY-F24`).
+#[derive(Debug, Clone, Default)]
+pub struct BskyPostMetaOverlay {
+    pub at_uri: String,
+    pub cid: String,
+    pub author_did: String,
+    pub author_is_invalid_handle: bool,
+    pub author_is_verifier: bool,
+    pub author_has_bot_label: bool,
+    pub author_no_unauthenticated: bool,
+    pub author_is_blocked: bool,
+    pub reason: Option<BskyPostFeedReason>,
+    pub facets: Vec<atproto_core::lexicon::app_bsky::richtext::Facet>,
+    pub embed: Option<BskyEmbedView>,
+    pub labels: Vec<BskyPostLabel>,
+    pub threadgate: BskyThreadgateConfig,
+    pub postgate: BskyPostgateConfig,
+    pub langs: Vec<String>,
+    pub quotes_count: u64,
+    pub saves_count: u64,
+    pub is_pinned: bool,
+    pub reply_parent_handle: Option<String>,
+    pub is_thread_parent: bool,
+    pub is_thread_child: bool,
+    pub post_numbering: Option<(usize, usize)>,
+    pub inline_translation: Option<String>,
+    pub translation_visible: bool,
+    pub expanded_long_post: bool,
+    pub is_hidden_reply: bool,
+}
+
+/// Bluesky-specific multi-post composer settings (`BSKY-F25`).
+#[derive(Debug, Clone)]
+pub struct BskyComposerExtraState {
+    pub langs: Vec<String>,
+    pub self_labels: HashSet<String>,
+    pub threadgate_mode: BskyThreadgateMode,
+    pub disable_quotes: bool,
+    pub reply_to_uri: Option<String>,
+    pub reply_to_preview: Option<CommunityPostDto>,
+    pub attached_creation_id: Option<String>,
+    pub attached_feed_uri: Option<String>,
+    pub attached_feed_uri_input: String,
+    pub gif_query: String,
+    pub gif_url: Option<String>,
+    pub video_url: Option<String>,
+    pub thread_part_alts: Vec<String>,
+    pub show_threadgate_sheet: bool,
+    pub show_labels_sheet: bool,
+    pub active_thread_part_idx: usize,
+}
+
+impl Default for BskyComposerExtraState {
+    fn default() -> Self {
+        Self {
+            langs: vec!["en".to_string()],
+            self_labels: HashSet::new(),
+            threadgate_mode: BskyThreadgateMode::Everybody,
+            disable_quotes: false,
+            reply_to_uri: None,
+            reply_to_preview: None,
+            attached_creation_id: None,
+            attached_feed_uri: None,
+            attached_feed_uri_input: String::new(),
+            gif_query: String::new(),
+            gif_url: None,
+            video_url: None,
+            thread_part_alts: Vec::new(),
+            show_threadgate_sheet: false,
+            show_labels_sheet: false,
+            active_thread_part_idx: 0,
+        }
+    }
+}
+
 /// Complete ViewModel state for the full rich `ComposerModal` (F18).
 #[derive(Debug, Clone)]
 pub struct ComposerModalState {
@@ -422,6 +939,7 @@ pub struct ComposerModalState {
     pub drafts: Vec<CommunityPostDto>,
     pub drafts_loading: bool,
     pub drafts_gen: u64,
+    pub bsky: BskyComposerExtraState,
 }
 
 impl Default for ComposerModalState {
@@ -462,6 +980,7 @@ impl Default for ComposerModalState {
             drafts: Vec::new(),
             drafts_loading: false,
             drafts_gen: 0,
+            bsky: BskyComposerExtraState::default(),
         }
     }
 }
@@ -1041,6 +1560,33 @@ pub struct CommunityWorkspaceState {
     pub bot_studio_test_last_post_id: Option<String>,
     pub bot_studio_test_feedback: Option<(String, bool)>,
     pub bot_studio_error: Option<String>,
+
+    // Bluesky ALF theme, pinned feeds, ATProto post overlays & thread state (BSKY-F21..F25)
+    pub bsky_theme: BlueskyThemeVariant,
+    pub bsky_font_scale: BlueskyFontScale,
+    pub bsky_last_layout: BlueskyLayoutSpec,
+    pub bsky_hide_trending: bool,
+    pub bsky_require_alt_text: bool,
+    pub bsky_default_lang: String,
+    pub bsky_pinned_feeds: Vec<BskyPinnedFeedItem>,
+    pub bsky_selected_feed_uri: String,
+    pub bsky_has_new_posts: bool,
+    pub bsky_feed_scrolled_down: bool,
+    pub bsky_no_saved_feeds: bool,
+    pub bsky_feed_shutdown_msg: Option<String>,
+    pub bsky_soft_reset_count: u64,
+    pub bsky_pagination_cursor_seq: u64,
+    pub bsky_post_overlays: HashMap<String, BskyPostMetaOverlay>,
+    pub bsky_revealed_hiders: HashSet<String>,
+    pub bsky_thread_ancestors: Vec<FeedItemDto>,
+    pub bsky_thread_tree_mode: bool,
+    pub bsky_thread_show_other_replies: bool,
+    pub bsky_thread_hidden_reply_ids: HashSet<String>,
+    pub bsky_muted_threads: HashSet<String>,
+    pub bsky_label_prefs: HashMap<String, String>,
+    pub bsky_deleted_anchor_post_id: Option<String>,
+    pub right_rail_autocomplete_open: bool,
+    pub right_rail_autocomplete_actors: Vec<CommunityActorDto>,
 }
 
 impl Default for CommunityWorkspaceState {
@@ -1307,6 +1853,31 @@ impl Default for CommunityWorkspaceState {
             bot_studio_test_last_post_id: None,
             bot_studio_test_feedback: None,
             bot_studio_error: None,
+            bsky_theme: BlueskyThemeVariant::System,
+            bsky_font_scale: BlueskyFontScale::Default,
+            bsky_last_layout: BlueskyLayoutSpec::default(),
+            bsky_hide_trending: false,
+            bsky_require_alt_text: false,
+            bsky_default_lang: "en".to_string(),
+            bsky_pinned_feeds: default_bsky_pinned_feeds(),
+            bsky_selected_feed_uri: "following".to_string(),
+            bsky_has_new_posts: false,
+            bsky_feed_scrolled_down: false,
+            bsky_no_saved_feeds: false,
+            bsky_feed_shutdown_msg: None,
+            bsky_soft_reset_count: 0,
+            bsky_pagination_cursor_seq: 0,
+            bsky_post_overlays: HashMap::new(),
+            bsky_revealed_hiders: HashSet::new(),
+            bsky_thread_ancestors: Vec::new(),
+            bsky_thread_tree_mode: false,
+            bsky_thread_show_other_replies: false,
+            bsky_thread_hidden_reply_ids: HashSet::new(),
+            bsky_muted_threads: HashSet::new(),
+            bsky_label_prefs: HashMap::new(),
+            bsky_deleted_anchor_post_id: None,
+            right_rail_autocomplete_open: false,
+            right_rail_autocomplete_actors: Vec::new(),
         }
     }
 }
@@ -1461,6 +2032,17 @@ impl CommunityWorkspaceState {
             ActiveCommunityInput::BotStudioEditCustomCap => &self.bot_studio_edit.custom_cap_draft,
             ActiveCommunityInput::BotStudioEditPersona => &self.bot_studio_edit.bot_persona,
             ActiveCommunityInput::BotStudioTestPostBody => &self.bot_studio_test_content,
+            ActiveCommunityInput::ComposerGifQuery => &self.composer.bsky.gif_query,
+            ActiveCommunityInput::ComposerThreadPartAlt(i) => self
+                .composer
+                .bsky
+                .thread_part_alts
+                .get(i)
+                .map(String::as_str)
+                .unwrap_or(""),
+            ActiveCommunityInput::ComposerCustomFeedUri => {
+                &self.composer.bsky.attached_feed_uri_input
+            }
         }
     }
 
@@ -1550,7 +2132,106 @@ impl CommunityWorkspaceState {
                 Some(&mut self.bot_studio_edit.bot_persona)
             }
             ActiveCommunityInput::BotStudioTestPostBody => Some(&mut self.bot_studio_test_content),
+            ActiveCommunityInput::ComposerGifQuery => Some(&mut self.composer.bsky.gif_query),
+            ActiveCommunityInput::ComposerThreadPartAlt(i) => {
+                self.composer.bsky.thread_part_alts.get_mut(i)
+            }
+            ActiveCommunityInput::ComposerCustomFeedUri => {
+                Some(&mut self.composer.bsky.attached_feed_uri_input)
+            }
         }
+    }
+
+    /// Restores the canonical Bluesky recommended feeds (`["Following", "Discover"]`) after empty-feeds recovery.
+    pub fn restore_recommended_bsky_feeds(&mut self) -> Vec<String> {
+        self.bsky_pinned_feeds = default_bsky_pinned_feeds();
+        self.bsky_no_saved_feeds = false;
+        self.bsky_feed_shutdown_msg = None;
+        self.bsky_selected_feed_uri = self
+            .bsky_pinned_feeds
+            .first()
+            .map(|f| f.uri.clone())
+            .unwrap_or_else(|| "following".to_string());
+        self.bsky_pinned_feeds
+            .iter()
+            .map(|f| f.display_name.clone())
+            .collect()
+    }
+
+    /// Clears saved pinned feeds to exercise/enter the `NoSavedFeedsOfAnyType` recovery state.
+    pub fn clear_saved_bsky_feeds(&mut self) {
+        self.bsky_pinned_feeds.clear();
+        self.bsky_no_saved_feeds = true;
+    }
+
+    /// Triggers Bluesky Home soft-reset (clears unread dot/banner and bumps soft-reset sequence).
+    pub fn trigger_bsky_soft_reset(&mut self) {
+        self.bsky_soft_reset_count = self.bsky_soft_reset_count.saturating_add(1);
+        self.bsky_has_new_posts = false;
+        self.pending_ws_new_posts = 0;
+        self.bsky_feed_scrolled_down = false;
+        for feed in &mut self.bsky_pinned_feeds {
+            if feed.uri == self.bsky_selected_feed_uri {
+                feed.unread_dot = false;
+            }
+        }
+    }
+
+    /// Advances the Bluesky Home feed pagination cursor and records cursor progress.
+    pub fn advance_bsky_feed_cursor(&mut self, next_cursor: Option<String>) {
+        if next_cursor != self.next_cursor || next_cursor.is_some() {
+            self.bsky_pagination_cursor_seq = self.bsky_pagination_cursor_seq.saturating_add(1);
+        }
+        self.next_cursor = next_cursor;
+    }
+
+    /// Toggles user override visibility for a Bluesky Ozone `ContentHider` banner on `post_id`.
+    /// Returns the new revealed state (`false` if a `no_override` label forbids revealing).
+    pub fn toggle_bsky_content_hider_reveal(&mut self, post_id: &str) -> bool {
+        let forbidden = self
+            .bsky_post_overlays
+            .get(post_id)
+            .is_some_and(|ov| ov.labels.iter().any(|l| l.no_override));
+        if forbidden {
+            self.bsky_revealed_hiders.remove(post_id);
+            return false;
+        }
+        if self.bsky_revealed_hiders.contains(post_id) {
+            self.bsky_revealed_hiders.remove(post_id);
+            false
+        } else {
+            self.bsky_revealed_hiders.insert(post_id.to_string());
+            true
+        }
+    }
+
+    pub fn is_bsky_hider_revealed(&self, post_id: &str) -> bool {
+        self.bsky_revealed_hiders.contains(post_id)
+    }
+
+    pub fn bsky_post_overlay(&self, post_id: &str) -> Option<&BskyPostMetaOverlay> {
+        self.bsky_post_overlays.get(post_id)
+    }
+
+    pub fn bsky_post_overlay_mut(&mut self, post_id: &str) -> &mut BskyPostMetaOverlay {
+        self.bsky_post_overlays
+            .entry(post_id.to_string())
+            .or_default()
+    }
+
+    pub fn selected_bsky_feed(&self) -> Option<&BskyPinnedFeedItem> {
+        self.bsky_pinned_feeds
+            .iter()
+            .find(|f| f.uri == self.bsky_selected_feed_uri)
+            .or_else(|| self.bsky_pinned_feeds.first())
+    }
+
+    pub fn default_bsky_tab_names(&self) -> Vec<String> {
+        self.bsky_pinned_feeds
+            .iter()
+            .filter(|f| f.is_pinned)
+            .map(|f| f.display_name.clone())
+            .collect()
     }
 
     pub fn active_actor(&self) -> Option<&CommunityActorDto> {

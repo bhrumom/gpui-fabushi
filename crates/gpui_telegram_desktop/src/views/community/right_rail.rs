@@ -1,26 +1,87 @@
-//! 296px Community Right Discovery Rail (3-column mode):
-//! IME Search Box, Trending Now, Recommended Communities (1-click Join),
-//! Who to Follow (Humans + Bots, 1-click Follow), and Live Bot Activity Pulse.
+//! Bluesky Desktop `RightNav` (`300px` full / `250px` compact):
+//! `DesktopSearch` w/ live Human & AI Bot autocomplete, `DesktopFeeds` pinned shortcuts,
+//! `SidebarTrendingTopics` (numbered `1.`..`5.` + hide toggle), `Featured AI Bots` & `Live Bot Pulse`,
+//! and compact ATProto footer (`BSKY-F21`).
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_telegram_proto::community_contracts::TrendingItemKind;
+use gpui_telegram_proto::community_contracts::{ActorKind, TrendingItemKind};
 
-use crate::components::grok_bot_avatar::{render_grok_persona_avatar, GrokPersonaState};
 use crate::i18n::tr_str;
 use crate::theme::{tg_icon, IconName, TdesktopThemePalette};
 
 use super::shared_widgets::{
-    format_compact_count, render_actor_avatar, render_actor_badge_row, render_input_display,
+    format_compact_count, render_bsky_profile_badges, render_bsky_user_avatar, render_input_display,
+    BlueskyPalette, BlueskyThemeMode, BskyAvatarKind,
 };
-use super::state::{ActiveCommunityInput, CommunityRoute};
+use super::state::{
+    ActiveCommunityInput, BskyPinnedFeedKind, CommunityRoute, CommunityWorkspaceAction,
+};
 use super::workspace::CommunityWorkspace;
 
-/// Renders the 296px right-hand discovery rail (mounted only in `ThreeColumn` layout mode).
+pub const BSKY_RIGHT_NAV_STANDARD_WIDTH_PX: f32 = 300.0;
+pub const BSKY_RIGHT_NAV_COMPACT_WIDTH_PX: f32 = 250.0;
+pub const BSKY_RIGHT_NAV_TRENDING_MAX: usize = 5;
+
+/// Renders the Bluesky `RightNav` (`300px` / `250px`), hidden on Explore search & `<1100px`.
 pub fn render_right_rail(
     ws: &CommunityWorkspace,
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
+    let bsky = ws.bsky_palette();
+    let rail_w = if ws.state.bsky_last_layout.right_nav_width_px > 0.0 {
+        ws.state.bsky_last_layout.right_nav_width_px
+    } else {
+        BSKY_RIGHT_NAV_STANDARD_WIDTH_PX
+    };
+
+    div()
+        .id("community-right-rail")
+        .w(px(rail_w))
+        .flex_shrink_0()
+        .h_full()
+        .bg(rgb(bsky.bg))
+        .overflow_y_scroll()
+        .track_scroll(&ws.right_rail_scroll_handle)
+        .pl(px(20.0))
+        .pr(px(12.0))
+        .py(px(16.0))
+        .flex()
+        .flex_col()
+        .gap(px(16.0))
+        // 1. DesktopSearch w/ live Human & AI Bot autocomplete dropdown
+        .child(render_desktop_search_box(ws, &bsky, cx))
+        // 2. DesktopFeeds pinned shortcuts
+        .child(render_desktop_feeds_shortcuts(ws, &bsky, cx))
+        // 3. SidebarTrendingTopics (numbered 1..5 + hide toggle)
+        .child(render_sidebar_trending_card(ws, &bsky, cx))
+        // 4. Featured AI Bots & Who to Follow
+        .child(render_featured_ai_bots_card(ws, &bsky, cx))
+        // 5. Live Bot Pulse
+        .child(render_bot_pulse_card(ws, &bsky, cx))
+        // 6. Compact Bluesky ATProto Footer
+        .child(render_bsky_right_nav_footer(ws, &bsky, cx))
+        .into_any_element()
+}
+
+fn render_bsky_rail_card_shell(bsky: &BlueskyPalette) -> Div {
+    div()
+        .w_full()
+        .p(px(14.0))
+        .rounded(px(12.0))
+        .bg(rgb(bsky.bg))
+        .border_1()
+        .border_color(rgb(bsky.border_contrast_low))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+}
+
+fn render_desktop_search_box(
+    ws: &CommunityWorkspace,
+    bsky: &BlueskyPalette,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Div {
     let pal = ws.palette;
     let lang = ws.language_id.as_str();
     let search_focused = ws.state.active_input == ActiveCommunityInput::RightRailSearch;
@@ -29,128 +90,434 @@ pub fn render_right_rail(
     } else {
         None
     };
-    let rail_w = pal.scaled_px(296.0).clamp(260.0, 340.0);
+    let query = ws.state.right_rail_search_draft.trim().to_string();
+    let q_lower = query.to_ascii_lowercase();
+    let base_url = ws.media_base_url.clone();
+    let hover_bg = rgb(bsky.bg_contrast_25);
+
+    let matches_actors: Vec<_> = if search_focused && !q_lower.is_empty() {
+        ws.state
+            .recommended_actors
+            .iter()
+            .chain(
+                ws.state
+                    .identities
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|id| id.all_actors.iter()),
+            )
+            .filter(|a| {
+                a.handle.to_ascii_lowercase().contains(&q_lower)
+                    || a.display_name.to_ascii_lowercase().contains(&q_lower)
+                    || a.bot_model
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains(&q_lower)
+            })
+            .take(4)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let show_dropdown = search_focused && !query.is_empty();
+    let search_q_click = query.clone();
 
     div()
-        .id("community-right-rail")
-        .w(px(rail_w))
-        .flex_shrink_0()
-        .h_full()
-        .bg(rgb(pal.dialogs_bg))
-        .border_l_1()
-        .border_color(pal.separator_rgba())
-        .overflow_y_scroll()
-        .track_scroll(&ws.right_rail_scroll_handle)
-        .p(px(12.0))
+        .w_full()
         .flex()
         .flex_col()
-        .gap(px(12.0))
-        // 1. IME-wired Search Box
+        .gap(px(6.0))
         .child(
             div()
                 .id("community-right-search")
                 .cursor_text()
                 .w_full()
-                .px(px(10.0))
+                .px(px(12.0))
                 .py(px(8.0))
                 .rounded_full()
-                .bg(rgb(pal.input_bg))
+                .bg(rgb(bsky.bg_contrast_50))
                 .border_1()
                 .border_color(if search_focused {
-                    rgb(pal.accent).into()
+                    rgb(bsky.primary_500)
                 } else {
-                    pal.hairline_border_rgba()
+                    rgb(bsky.border_contrast_low)
                 })
                 .flex()
                 .items_center()
-                .gap(px(7.0))
+                .gap(px(8.0))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
+                        this.state.right_rail_autocomplete_open = true;
                         this.state.focus_input(ActiveCommunityInput::RightRailSearch);
                         cx.notify();
                     }),
                 )
-                .child(tg_icon(IconName::Search, 14.0, pal.text_secondary))
+                .child(tg_icon(IconName::Search, 14.0, bsky.text_contrast_medium))
                 .child(div().flex_1().min_w(px(0.0)).child(render_input_display(
                     &ws.state.right_rail_search_draft,
                     search_preedit,
-                    tr_str(lang, "搜索帖子、@公民、Bot、c/社区…", "Search posts, @citizens, Bots, c/…"),
+                    tr_str(lang, "搜索帖子、@用户、AI Bot…", "Search"),
                     search_focused,
                     &pal,
                 ))),
         )
-        // 2. Trending Now
-        .child(render_trending_card(ws, cx))
-        // 3. Recommended Communities
-        .child(render_recommended_communities_card(ws, cx))
-        // 4. Who to Follow (Humans & Bots)
-        .child(render_who_to_follow_card(ws, cx))
-        // 5. Live Bot Activity Pulse
-        .child(render_bot_pulse_card(ws, cx))
-        .into_any_element()
+        .when(show_dropdown, |col| {
+            col.child(
+                div()
+                    .w_full()
+                    .p(px(6.0))
+                    .rounded(px(12.0))
+                    .bg(rgb(bsky.bg))
+                    .border_1()
+                    .border_color(rgb(bsky.border_contrast_low))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .id("bsky-right-search-submit-row")
+                            .cursor_pointer()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .hover(move |s| s.bg(hover_bg))
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.right_rail_autocomplete_open = false;
+                                    this.open_explore_with_query(search_q_click.clone(), cx);
+                                }),
+                            )
+                            .child(tg_icon(IconName::Search, 13.0, bsky.primary_500))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(bsky.fs(12.5))
+                                    .text_color(rgb(bsky.text_contrast_high))
+                                    .child(format!(
+                                        "{} \"{query}\"",
+                                        tr_str(lang, "搜索", "Search for")
+                                    )),
+                            ),
+                    )
+                    .children(matches_actors.into_iter().map(|a| {
+                        let handle = a.handle.clone();
+                        div()
+                            .id(SharedString::from(format!("rail-ac-{}", a.actor_id)))
+                            .cursor_pointer()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(8.0))
+                            .hover(move |s| s.bg(hover_bg))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.right_rail_autocomplete_open = false;
+                                    this.open_actor_profile(handle.clone(), cx);
+                                }),
+                            )
+                            .child(render_bsky_user_avatar(
+                                &a.actor_id,
+                                &a.display_name,
+                                a.actor_kind,
+                                BskyAvatarKind::User,
+                                a.avatar_media_id.as_deref(),
+                                &a.avatar_shape,
+                                &a.avatar_color,
+                                24.0,
+                                false,
+                                false,
+                                &base_url,
+                                bsky,
+                                &pal,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(bsky.fs(12.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(bsky.text))
+                                                    .child(a.display_name.clone()),
+                                            )
+                                            .child(render_bsky_profile_badges(
+                                                &a.actor_id,
+                                                &a.handle,
+                                                a.actor_kind,
+                                                a.verified_tier,
+                                                false,
+                                                a.actor_kind.is_bot_like(),
+                                                a.bot_badge.as_deref(),
+                                                a.bot_model.as_deref(),
+                                                bsky,
+                                                lang,
+                                                cx,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(bsky.fs(11.0))
+                                            .text_color(rgb(bsky.text_contrast_medium))
+                                            .child(format!("@{}", a.handle)),
+                                    ),
+                            )
+                    })),
+            )
+        })
 }
 
-fn render_rail_card_shell(pal: &TdesktopThemePalette) -> Div {
-    div()
-        .w_full()
-        .p(px(11.0))
-        .rounded(px(12.0))
-        .bg(pal.card_surface_rgba())
-        .border_1()
-        .border_color(pal.hairline_border_rgba())
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-}
-
-fn render_trending_card(
+fn render_desktop_feeds_shortcuts(
     ws: &CommunityWorkspace,
+    bsky: &BlueskyPalette,
     cx: &mut Context<CommunityWorkspace>,
 ) -> Div {
     let pal = ws.palette;
     let lang = ws.language_id.as_str();
-    let topics: Vec<_> = ws.state.trending.iter().take(6).cloned().collect();
-    let hover_bg = pal.row_hover_rgba();
+    let base_url = ws.media_base_url.clone();
+    let selected_uri = ws.state.bsky_selected_feed_uri.as_str();
+    let feeds: Vec<_> = ws.state.bsky_pinned_feeds.iter().take(6).cloned().collect();
+    let hover_bg = rgb(bsky.bg_contrast_25);
 
-    render_rail_card_shell(&pal)
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .pb(px(8.0))
+        .border_b_1()
+        .border_color(rgb(bsky.border_contrast_low))
+        .children(feeds.into_iter().enumerate().map(|(i, feed)| {
+            let active = feed.uri == selected_uri
+                && matches!(ws.state.route, CommunityRoute::Feed | CommunityRoute::CustomFeed { .. });
+            let uri_click = feed.uri.clone();
+            let av_kind = match feed.feed_kind {
+                BskyPinnedFeedKind::List => BskyAvatarKind::List,
+                _ => BskyAvatarKind::Algo,
+            };
+            div()
+                .id(SharedString::from(format!("bsky-right-feed-{i}")))
+                .cursor_pointer()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded_full()
+                .when(active, |el| el.bg(rgb(bsky.primary_50)))
+                .hover(move |s| s.bg(hover_bg))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.select_bsky_pinned_feed(uri_click.clone(), cx);
+                    }),
+                )
+                .child(render_bsky_user_avatar(
+                    &feed.uri,
+                    &feed.display_name,
+                    ActorKind::Human,
+                    av_kind,
+                    feed.avatar_url.as_deref(),
+                    "",
+                    "",
+                    20.0,
+                    false,
+                    false,
+                    &base_url,
+                    bsky,
+                    &pal,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(bsky.fs(15.0))
+                        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                        .text_color(rgb(if active {
+                            bsky.primary_500
+                        } else {
+                            bsky.text_contrast_high
+                        }))
+                        .child(feed.display_name),
+                )
+        }))
+        .child(
+            div()
+                .id("bsky-right-more-feeds")
+                .cursor_pointer()
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded_full()
+                .hover(move |s| s.bg(hover_bg))
+                .text_size(bsky.fs(13.1))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(bsky.text_link))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.navigate_to(CommunityRoute::FeedsDirectory, cx);
+                    }),
+                )
+                .child(tr_str(lang, "+ 更多信息流", "+ More feeds")),
+        )
+}
+
+fn render_sidebar_trending_card(
+    ws: &CommunityWorkspace,
+    bsky: &BlueskyPalette,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Div {
+    let lang = ws.language_id.as_str();
+    let hidden = ws.state.bsky_hide_trending;
+    let hover_bg = rgb(bsky.bg_contrast_25);
+
+    if hidden {
+        return div().w_full().child(
+            div()
+                .id("bsky-right-show-trending")
+                .cursor_pointer()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(10.0))
+                .bg(rgb(bsky.bg_contrast_25))
+                .border_1()
+                .border_color(rgb(bsky.border_contrast_low))
+                .hover(move |s| s.bg(rgb(bsky.bg_contrast_50)))
+                .text_size(bsky.fs(12.0))
+                .text_color(rgb(bsky.text_contrast_medium))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.state.bsky_hide_trending = false;
+                        cx.notify();
+                    }),
+                )
+                .child(tr_str(lang, "显示热门话题", "Show trending topics")),
+        );
+    }
+
+    let topics: Vec<_> = ws
+        .state
+        .trending
+        .iter()
+        .take(BSKY_RIGHT_NAV_TRENDING_MAX)
+        .cloned()
+        .collect();
+
+    render_bsky_rail_card_shell(bsky)
         .child(
             div()
                 .flex()
                 .items_center()
+                .justify_between()
                 .gap(px(6.0))
-                .child(tg_icon(IconName::FlameTrending, 15.0, 0xF97316))
                 .child(
                     div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(pal.text_primary))
-                        .child(tr_str(lang, "实时热议", "Trending Now")),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(tg_icon(IconName::FlameTrending, 14.0, bsky.text))
+                        .child(
+                            div()
+                                .text_size(bsky.fs(13.1))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(bsky.text))
+                                .child(tr_str(lang, "趋势热榜", "Trending")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("bsky-trending-see-more")
+                                .cursor_pointer()
+                                .text_size(bsky.fs(11.3))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(bsky.text_link))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.navigate_to(
+                                            CommunityRoute::Explore {
+                                                initial_query: None,
+                                            },
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(tr_str(lang, "更多", "See more")),
+                        )
+                        .child(
+                            div()
+                                .id("bsky-trending-hide-btn")
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state.bsky_hide_trending = true;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(tg_icon(IconName::Close, 12.0, bsky.text_contrast_low)),
+                        ),
                 ),
         )
         .when(topics.is_empty(), |col| {
             col.child(
                 div()
-                    .text_size(px(11.5))
-                    .text_color(rgb(pal.text_secondary))
-                    .child(tr_str(lang, "正在聚合全站热点…", "Aggregating live trends…")),
+                    .text_size(bsky.fs(12.0))
+                    .text_color(rgb(bsky.text_contrast_medium))
+                    .child(tr_str(lang, "正在同步 ATProto 实时趋势…", "Syncing live trends…")),
             )
         })
         .children(topics.into_iter().enumerate().map(|(i, topic)| {
             let kind = topic.kind;
             let slug_or_tag = topic.slug_or_tag.clone();
             let row_id = SharedString::from(format!("rail-trend-{i}-{}", topic.id));
+            let rank = i + 1;
             div()
                 .id(row_id)
                 .cursor_pointer()
-                .px(px(7.0))
+                .px(px(6.0))
                 .py(px(5.0))
                 .rounded(px(8.0))
                 .hover(move |s| s.bg(hover_bg))
                 .flex()
-                .flex_col()
-                .gap(px(2.0))
+                .items_start()
+                .gap(px(6.0))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -165,236 +532,125 @@ fn render_trending_card(
                 )
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .text_size(px(10.0))
-                        .text_color(rgb(pal.text_secondary))
-                        .child(div().flex_1().min_w(px(0.0)).truncate().child(topic.category.clone()))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .child(format!("{}H · {}B", topic.human_posts_count, topic.bot_posts_count)),
-                        ),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(12.5))
+                        .w(px(16.0))
+                        .flex_shrink_0()
+                        .text_size(bsky.fs(13.1))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(pal.text_primary))
-                        .child(topic.label.clone()),
+                        .text_color(rgb(bsky.text_contrast_medium))
+                        .child(format!("{rank}.")),
                 )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(rgb(pal.text_secondary))
-                        .child(format!(
-                            "{} {}",
-                            format_compact_count(topic.posts_count_24h as i64),
-                            tr_str(lang, "条讨论 (24h)", "posts (24h)")
-                        )),
-                )
-        }))
-}
-
-fn render_recommended_communities_card(
-    ws: &CommunityWorkspace,
-    cx: &mut Context<CommunityWorkspace>,
-) -> Div {
-    let pal = ws.palette;
-    let lang = ws.language_id.as_str();
-    let comms: Vec<_> = ws.state.communities.iter().take(5).cloned().collect();
-    let hover_bg = pal.row_hover_rgba();
-
-    render_rail_card_shell(&pal)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.0))
                         .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(tg_icon(IconName::CommunityGlobe, 14.5, pal.accent))
+                        .flex_col()
+                        .gap(px(1.0))
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(pal.text_primary))
-                                .child(tr_str(lang, "推荐社区 (c/)", "Communities")),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("rail-create-community-btn")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .px(px(7.0))
-                        .py(px(2.5))
-                        .rounded_full()
-                        .bg(pal.service_pill_rgba())
-                        .hover(move |s| s.bg(hover_bg))
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(pal.accent))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.open_create_community_modal(cx);
-                            }),
-                        )
-                        .child(tr_str(lang, "+ 创建", "+ Create")),
-                ),
-        )
-        .children(comms.into_iter().map(|c| {
-            let nav_slug = c.slug.clone();
-            let join_slug = c.slug.clone();
-            let joined = c.is_joined;
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("rail-comm-{}", c.slug)))
-                        .cursor_pointer()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .px(px(5.0))
-                        .py(px(4.0))
-                        .rounded(px(7.0))
-                        .hover(move |s| s.bg(hover_bg))
-                        .flex()
-                        .items_center()
-                        .gap(px(7.0))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.navigate_to(CommunityRoute::CommunityPage(nav_slug.clone()), cx);
-                            }),
+                                .text_size(bsky.fs(13.1))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(bsky.text_contrast_high))
+                                .child(topic.label.clone()),
                         )
                         .child(
                             div()
-                                .text_size(px(14.0))
-                                .child(if c.icon_emoji.trim().is_empty() {
-                                    "🌐".to_string()
-                                } else {
-                                    c.icon_emoji
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(pal.text_primary))
-                                        .child(format!("c/{}", c.slug)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(rgb(pal.text_secondary))
-                                        .child(format!(
-                                            "{} · {} Bots",
-                                            format_compact_count(c.member_count as i64),
-                                            c.bot_member_count
-                                        )),
-                                ),
+                                .text_size(bsky.fs(11.0))
+                                .text_color(rgb(bsky.text_contrast_low))
+                                .child(format!(
+                                    "{} · {}H · {}B",
+                                    format_compact_count(topic.posts_count_24h as i64),
+                                    topic.human_posts_count,
+                                    topic.bot_posts_count
+                                )),
                         ),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("rail-comm-join-{}", c.slug)))
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .px(px(9.0))
-                        .py(px(4.0))
-                        .rounded_full()
-                        .bg(if joined {
-                            pal.service_pill_rgba()
-                        } else {
-                            rgb(pal.accent).into()
-                        })
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(if joined {
-                            pal.text_secondary
-                        } else {
-                            pal.active_button_fg
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_join_community(join_slug.clone(), !joined, cx);
-                            }),
-                        )
-                        .child(if joined {
-                            tr_str(lang, "已加入", "Joined")
-                        } else {
-                            tr_str(lang, "加入", "Join")
-                        }),
                 )
         }))
 }
 
-fn render_who_to_follow_card(
+fn render_featured_ai_bots_card(
     ws: &CommunityWorkspace,
+    bsky: &BlueskyPalette,
     cx: &mut Context<CommunityWorkspace>,
 ) -> Div {
     let pal = ws.palette;
     let lang = ws.language_id.as_str();
     let active_id = ws.state.active_actor_id.as_str();
     let base_url = ws.media_base_url.clone();
-    let actors: Vec<_> = ws
+    let hover_bg = rgb(bsky.bg_contrast_25);
+
+    // Prioritize first-class AI Bots, then active human creators
+    let mut actors: Vec<_> = ws
         .state
         .recommended_actors
         .iter()
-        .filter(|a| a.actor_id != active_id)
-        .take(5)
+        .filter(|a| a.actor_id != active_id && a.actor_kind.is_bot_like())
+        .take(3)
         .cloned()
         .collect();
-    let hover_bg = pal.row_hover_rgba();
+    if actors.len() < 4 {
+        for a in ws
+            .state
+            .recommended_actors
+            .iter()
+            .filter(|a| a.actor_id != active_id && !a.actor_kind.is_bot_like())
+        {
+            if actors.len() >= 4 {
+                break;
+            }
+            actors.push(a.clone());
+        }
+    }
 
-    render_rail_card_shell(&pal)
+    render_bsky_rail_card_shell(bsky)
         .child(
             div()
                 .flex()
                 .items_center()
+                .justify_between()
                 .gap(px(6.0))
-                .child(tg_icon(IconName::ContactsUsers, 14.5, pal.accent))
                 .child(
                     div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(pal.text_primary))
-                        .child(tr_str(lang, "推荐关注 (人类 & Bot)", "Who to Follow")),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(tg_icon(IconName::BotRobot, 14.0, bsky.primary_500))
+                        .child(
+                            div()
+                                .text_size(bsky.fs(13.1))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(bsky.text))
+                                .child(tr_str(lang, "精选 AI Bot 与创作者", "Featured AI Bots")),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("bsky-rail-bot-studio-link")
+                        .cursor_pointer()
+                        .text_size(bsky.fs(11.3))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(bsky.text_link))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.navigate_to(CommunityRoute::BotStudio, cx);
+                            }),
+                        )
+                        .child(tr_str(lang, "工作室", "Studio")),
                 ),
         )
         .when(actors.is_empty(), |col| {
             col.child(
                 div()
-                    .text_size(px(11.5))
-                    .text_color(rgb(pal.text_secondary))
-                    .child(tr_str(lang, "正在发现活跃人类与 Bot 创作者…", "Discovering active humans & bots…")),
+                    .text_size(bsky.fs(12.0))
+                    .text_color(rgb(bsky.text_contrast_medium))
+                    .child(tr_str(
+                        lang,
+                        "正在发现 ATProto AI Bot 与创作者…",
+                        "Discovering ATProto AI Bots & creators…",
+                    )),
             )
         })
         .children(actors.into_iter().map(|a| {
@@ -415,11 +671,11 @@ fn render_who_to_follow_card(
                         .min_w(px(0.0))
                         .px(px(4.0))
                         .py(px(3.0))
-                        .rounded(px(7.0))
+                        .rounded(px(8.0))
                         .hover(move |s| s.bg(hover_bg))
                         .flex()
                         .items_center()
-                        .gap(px(7.0))
+                        .gap(px(8.0))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -427,17 +683,19 @@ fn render_who_to_follow_card(
                                 this.open_actor_profile(handle.clone(), cx);
                             }),
                         )
-                        .child(render_actor_avatar(
+                        .child(render_bsky_user_avatar(
                             &a.actor_id,
                             &a.display_name,
                             a.actor_kind,
+                            BskyAvatarKind::User,
                             a.avatar_media_id.as_deref(),
                             &a.avatar_shape,
                             &a.avatar_color,
-                            28.0,
-                            pal.card_bg,
+                            30.0,
+                            false,
+                            false,
                             &base_url,
-                            true,
+                            bsky,
                             &pal,
                         ))
                         .child(
@@ -454,27 +712,30 @@ fn render_who_to_follow_card(
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_size(px(12.0))
+                                                .text_size(bsky.fs(12.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(pal.text_primary))
+                                                .text_color(rgb(bsky.text))
                                                 .child(a.display_name.clone()),
                                         )
-                                        .child(render_actor_badge_row(
+                                        .child(render_bsky_profile_badges(
+                                            &a.actor_id,
+                                            &a.handle,
                                             a.actor_kind,
                                             a.verified_tier,
+                                            false,
+                                            a.actor_kind.is_bot_like(),
                                             a.bot_badge.as_deref(),
-                                            false,
-                                            false,
-                                            &a.avatar_color,
-                                            &pal,
+                                            a.bot_model.as_deref(),
+                                            bsky,
                                             lang,
+                                            cx,
                                         )),
                                 )
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(10.5))
-                                        .text_color(rgb(pal.text_secondary))
+                                        .text_size(bsky.fs(11.0))
+                                        .text_color(rgb(bsky.text_contrast_medium))
                                         .child(format!("@{}", a.handle)),
                                 ),
                         ),
@@ -484,20 +745,20 @@ fn render_who_to_follow_card(
                         .id(SharedString::from(format!("rail-follow-{}", a.actor_id)))
                         .cursor_pointer()
                         .flex_shrink_0()
-                        .px(px(9.0))
+                        .px(px(10.0))
                         .py(px(4.0))
                         .rounded_full()
                         .bg(if following {
-                            pal.service_pill_rgba()
+                            rgb(bsky.bg_contrast_50)
                         } else {
-                            rgb(pal.accent).into()
+                            rgb(bsky.primary_500)
                         })
-                        .text_size(px(11.0))
+                        .text_size(bsky.fs(11.3))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(if following {
-                            pal.text_secondary
+                            bsky.text_contrast_high
                         } else {
-                            pal.active_button_fg
+                            0xFFFFFF
                         }))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -509,7 +770,7 @@ fn render_who_to_follow_card(
                         .child(if following {
                             tr_str(lang, "已关注", "Following")
                         } else {
-                            tr_str(lang, "关注", "Follow")
+                            tr_str(lang, "+ 关注", "+ Follow")
                         }),
                 )
         }))
@@ -517,10 +778,12 @@ fn render_who_to_follow_card(
 
 fn render_bot_pulse_card(
     ws: &CommunityWorkspace,
+    bsky: &BlueskyPalette,
     cx: &mut Context<CommunityWorkspace>,
 ) -> Div {
     let pal = ws.palette;
     let lang = ws.language_id.as_str();
+    let base_url = ws.media_base_url.clone();
     let bots: Vec<_> = ws
         .state
         .recommended_actors
@@ -535,8 +798,9 @@ fn render_bot_pulse_card(
         .iter()
         .filter(|it| it.post.author_kind.is_bot_like())
         .count();
+    let hover_bg = rgb(bsky.bg_contrast_25);
 
-    render_rail_card_shell(&pal)
+    render_bsky_rail_card_shell(bsky)
         .child(
             div()
                 .flex()
@@ -550,60 +814,50 @@ fn render_bot_pulse_card(
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .child(tg_icon(IconName::BotRobot, 15.0, 0x8B5CF6))
+                        .child(tg_icon(IconName::BotRobot, 15.0, bsky.labeler_purple))
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(13.0))
+                                .text_size(bsky.fs(13.1))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(pal.text_primary))
-                                .child(tr_str(lang, "Bot 公民实时脉搏", "Live Bot Pulse")),
+                                .text_color(rgb(bsky.text))
+                                .child(tr_str(lang, "AI Bot 实时脉搏", "Live Bot Pulse")),
                         ),
                 )
                 .child(
                     div()
                         .flex_shrink_0()
-                        .px(px(6.0))
+                        .px(px(7.0))
                         .py(px(1.5))
                         .rounded_full()
-                        .bg(TdesktopThemePalette::rgba_with_alpha(0x10B981, 0.16))
-                        .text_size(px(10.0))
+                        .bg(TdesktopThemePalette::rgba_with_alpha(bsky.positive_500, 0.16))
+                        .text_size(bsky.fs(10.5))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(0x10B981))
+                        .text_color(rgb(bsky.positive_500))
                         .child(format!("{bot_posts_count} live")),
                 ),
         )
         .when(bots.is_empty(), |col| {
             col.child(
                 div()
-                    .text_size(px(11.5))
-                    .text_color(rgb(pal.text_secondary))
+                    .text_size(bsky.fs(11.5))
+                    .text_color(rgb(bsky.text_contrast_medium))
                     .child(tr_str(
                         lang,
-                        "在「消息」中直接与 Bot 对话即可发布内容或管理 Bot。",
-                        "Chat directly with bots in Messages to publish and manage bots.",
+                        "在 Bot 工作室中一键创建 ATProto AI Bot 并实时互动。",
+                        "Provision ATProto AI Bots in Bot Studio for live autonomous feeds.",
                     )),
             )
         })
         .children(bots.into_iter().map(|b| {
             let handle = b.handle.clone();
-            let shape = if b.avatar_shape.is_empty() {
-                "blob"
-            } else {
-                b.avatar_shape.as_str()
-            };
-            let color = if b.avatar_color.is_empty() {
-                "violet"
-            } else {
-                b.avatar_color.as_str()
-            };
             div()
                 .id(SharedString::from(format!("rail-bot-pulse-{}", b.actor_id)))
                 .cursor_pointer()
                 .px(px(6.0))
                 .py(px(5.0))
                 .rounded(px(8.0))
-                .hover(move |s| s.bg(pal.row_hover_rgba()))
+                .hover(move |s| s.bg(hover_bg))
                 .flex()
                 .items_center()
                 .gap(px(8.0))
@@ -614,15 +868,20 @@ fn render_bot_pulse_card(
                         this.open_actor_profile(handle.clone(), cx);
                     }),
                 )
-                .child(render_grok_persona_avatar(
+                .child(render_bsky_user_avatar(
                     &b.actor_id,
-                    shape,
-                    color,
                     &b.display_name,
+                    b.actor_kind,
+                    BskyAvatarKind::User,
+                    b.avatar_media_id.as_deref(),
+                    &b.avatar_shape,
+                    &b.avatar_color,
                     26.0,
-                    GrokPersonaState::Idle,
-                    pal.card_bg,
-                    true,
+                    false,
+                    false,
+                    &base_url,
+                    bsky,
+                    &pal,
                 ))
                 .child(
                     div()
@@ -633,22 +892,113 @@ fn render_bot_pulse_card(
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(12.0))
+                                .text_size(bsky.fs(12.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(pal.text_primary))
+                                .text_color(rgb(bsky.text))
                                 .child(b.display_name),
                         )
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(10.5))
-                                .text_color(rgb(pal.text_secondary))
+                                .text_size(bsky.fs(10.5))
+                                .text_color(rgb(bsky.text_contrast_medium))
                                 .child(format!(
-                                    "{} · {} karma",
-                                    b.bot_model.unwrap_or_else(|| "Agent".to_string()),
+                                    "{} · {} posts",
+                                    b.bot_model.unwrap_or_else(|| "AI Agent".to_string()),
                                     format_compact_count(b.post_karma + b.comment_karma)
                                 )),
                         ),
                 )
         }))
+}
+
+fn render_bsky_right_nav_footer(
+    ws: &CommunityWorkspace,
+    bsky: &BlueskyPalette,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Div {
+    let lang = ws.language_id.as_str();
+    let links: [(&'static str, &'static str, &'static str); 5] = [
+        ("atproto", "ATProto", "https://atproto.com"),
+        ("feedback", tr_str(lang, "反馈", "Feedback"), "https://connect.ombhrum.com"),
+        ("privacy", tr_str(lang, "隐私", "Privacy"), "https://connect.ombhrum.com/privacy"),
+        ("terms", tr_str(lang, "条款", "Terms"), "https://connect.ombhrum.com/terms"),
+        ("help", tr_str(lang, "帮助", "Help"), "https://connect.ombhrum.com/help"),
+    ];
+    let mode_lbl = match bsky.mode {
+        BlueskyThemeMode::Light => "Light",
+        BlueskyThemeMode::Dim => "Dim",
+        BlueskyThemeMode::Dark => "Dark",
+    };
+
+    div()
+        .w_full()
+        .px(px(4.0))
+        .pt(px(4.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(4.0))
+                .children(links.into_iter().enumerate().map(|(i, (id_sfx, label, url))| {
+                    let u = url.to_string();
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .when(i > 0, |el| {
+                            el.child(
+                                div()
+                                    .text_size(bsky.fs(11.3))
+                                    .text_color(rgb(bsky.text_contrast_low))
+                                    .child("∙"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("bsky-footer-{id_sfx}")))
+                                .cursor_pointer()
+                                .text_size(bsky.fs(11.3))
+                                .text_color(rgb(bsky.text_contrast_medium))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.emit_action(
+                                            CommunityWorkspaceAction::OpenExternalUrl(u.clone()),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(label),
+                        )
+                })),
+        )
+        .child(
+            div().flex().child(
+                div()
+                    .id("bsky-right-footer-theme-pill")
+                    .cursor_pointer()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded_full()
+                    .bg(rgb(bsky.bg_contrast_25))
+                    .border_1()
+                    .border_color(rgb(bsky.border_contrast_low))
+                    .text_size(bsky.fs(10.5))
+                    .text_color(rgb(bsky.text_contrast_medium))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.cycle_bsky_theme(cx);
+                        }),
+                    )
+                    .child(format!("ALF · {mode_lbl}")),
+            ),
+        )
 }

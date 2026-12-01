@@ -3752,6 +3752,7 @@ dependencies = [
 name = "gpui_telegram_desktop"
 version = "2.1.22"
 dependencies = [
+ "atproto_core",
  "base64 0.22.1",
  "bot-browser",
  "cc",

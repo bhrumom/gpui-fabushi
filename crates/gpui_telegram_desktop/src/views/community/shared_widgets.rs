@@ -11,7 +11,180 @@ use crate::theme::{tg_icon, IconName, TdesktopThemePalette};
 use crate::views::app_shell::modal_container::macos_popover_surface;
 use crate::views::stage::rich_meta::resolve_image_source;
 
+use super::state::{BskyPostLabel, BlueskyFontScale, BlueskyThemeVariant, CommunityPopover, CommunityRoute};
 use super::workspace::CommunityWorkspace;
+
+/// Concrete resolved Bluesky `@bsky.app/alf@0.2.2` appearance mode (`BSKY-F21`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlueskyThemeMode {
+    Light,
+    Dim,
+    Dark,
+}
+
+/// Canonical `@bsky.app/alf@0.2.2` design token palette (`Light`, `Dim` default dark, `Dark`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlueskyPalette {
+    pub mode: BlueskyThemeMode,
+    pub font_scale: BlueskyFontScale,
+    pub bg: u32,
+    pub bg_contrast_25: u32,
+    pub bg_contrast_50: u32,
+    pub border_contrast_low: u32,
+    pub border_contrast_medium: u32,
+    pub border_contrast_high: u32,
+    pub text: u32,
+    pub text_contrast_high: u32,
+    pub text_contrast_medium: u32,
+    pub text_contrast_low: u32,
+    pub primary_500: u32,
+    pub primary_hover: u32,
+    pub text_link: u32,
+    pub primary_50: u32,
+    pub positive_500: u32,
+    pub like_pink: u32,
+    pub negative_500: u32,
+    pub labeler_purple: u32,
+    pub labeler_purple_dark: u32,
+}
+
+impl BlueskyPalette {
+    /// Returns the exact `@bsky.app/alf@0.2.2` token table for `mode` and `font_scale`.
+    pub const fn for_mode(mode: BlueskyThemeMode, font_scale: BlueskyFontScale) -> Self {
+        match mode {
+            BlueskyThemeMode::Light => Self {
+                mode,
+                font_scale,
+                bg: 0xFFFFFF,
+                bg_contrast_25: 0xF9FAFB,
+                bg_contrast_50: 0xEFF2F6,
+                border_contrast_low: 0xDCE2EA,
+                border_contrast_medium: 0xC0CAD8,
+                border_contrast_high: 0xA5B2C5,
+                text: 0x000000,
+                text_contrast_high: 0x232E3E,
+                text_contrast_medium: 0x405168,
+                text_contrast_low: 0x8798B0,
+                primary_500: 0x006AFF,
+                primary_hover: 0x0059D6,
+                text_link: 0x006AFF,
+                primary_50: 0xE5F0FF,
+                positive_500: 0x09B35E,
+                like_pink: 0xEC4899,
+                negative_500: 0xE91646,
+                labeler_purple: 0x6900FF,
+                labeler_purple_dark: 0x5300CA,
+            },
+            BlueskyThemeMode::Dim => Self {
+                mode,
+                font_scale,
+                bg: 0x151D28,
+                bg_contrast_25: 0x1C2736,
+                bg_contrast_50: 0x222E3F,
+                border_contrast_low: 0x2C3A4E,
+                border_contrast_medium: 0x394960,
+                border_contrast_high: 0x485B75,
+                text: 0xFFFFFF,
+                text_contrast_high: 0xE2E7EE,
+                text_contrast_medium: 0xABB8C9,
+                text_contrast_low: 0x586C89,
+                primary_500: 0x0F73FF,
+                primary_hover: 0x0661E0,
+                text_link: 0x4D97FF,
+                primary_50: 0x122949,
+                positive_500: 0x0AC266,
+                like_pink: 0xEC4899,
+                negative_500: 0xEB2452,
+                labeler_purple: 0x6900FF,
+                labeler_purple_dark: 0x5300CA,
+            },
+            BlueskyThemeMode::Dark => Self {
+                mode,
+                font_scale,
+                bg: 0x000000,
+                bg_contrast_25: 0x111822,
+                bg_contrast_50: 0x19222E,
+                border_contrast_low: 0x232E3E,
+                border_contrast_medium: 0x313F54,
+                border_contrast_high: 0x405168,
+                text: 0xFFFFFF,
+                text_contrast_high: 0xDCE2EA,
+                text_contrast_medium: 0xA5B2C5,
+                text_contrast_low: 0x526580,
+                primary_500: 0x006AFF,
+                primary_hover: 0x0059D6,
+                text_link: 0x4291FF,
+                primary_50: 0x001E47,
+                positive_500: 0x09B35E,
+                like_pink: 0xEC4899,
+                negative_500: 0xE91646,
+                labeler_purple: 0x6900FF,
+                labeler_purple_dark: 0x5300CA,
+            },
+        }
+    }
+
+    /// Resolves host dark/light theme plus explicit Bluesky preference (host dark defaults to `Dim`).
+    pub fn resolve(
+        td_pal: &TdesktopThemePalette,
+        variant: BlueskyThemeVariant,
+        scale: BlueskyFontScale,
+    ) -> Self {
+        let mode = match variant {
+            BlueskyThemeVariant::System => {
+                if td_pal.mode.is_dark() {
+                    BlueskyThemeMode::Dim
+                } else {
+                    BlueskyThemeMode::Light
+                }
+            }
+            BlueskyThemeVariant::Light => BlueskyThemeMode::Light,
+            BlueskyThemeVariant::Dim => BlueskyThemeMode::Dim,
+            BlueskyThemeVariant::Dark => BlueskyThemeMode::Dark,
+        };
+        Self::for_mode(mode, scale)
+    }
+
+    pub fn fs(&self, base_px: f32) -> Pixels {
+        px(base_px * self.font_scale.factor())
+    }
+
+    pub const fn is_dark(&self) -> bool {
+        !matches!(self.mode, BlueskyThemeMode::Light)
+    }
+
+    pub const fn thread_line_color(&self) -> u32 {
+        if self.is_dark() {
+            self.border_contrast_medium
+        } else {
+            self.border_contrast_low
+        }
+    }
+
+    /// Uppercase `#RRGGBB` formatting for ALF tokens.
+    pub fn hex_string(rgb_val: u32) -> String {
+        format!("#{:06X}", rgb_val & 0x00FF_FFFF)
+    }
+}
+
+/// Audits Bluesky ALF blues vs legacy Telegram blues via `is_legacy_blue_rgb`.
+/// Returns `(alf_flagged_count, telegram_flagged_count)` -> `(0, 4)`.
+pub fn alf_blues_legacy_audit() -> (usize, usize) {
+    use crate::views::content_hub::apple_primitives::is_legacy_blue_rgb;
+    let alf_blues = [0x006AFF, 0x0F73FF, 0x4291FF, 0x4D97FF, 0x1085FE];
+    let telegram_blues = [0x007AFF, 0x3390EC, 0x2B5278, 0x2AABEE];
+    let alf_flagged = alf_blues
+        .iter()
+        .copied()
+        .filter(|c| is_legacy_blue_rgb(*c))
+        .count();
+    let telegram_flagged = telegram_blues
+        .iter()
+        .copied()
+        .filter(|c| is_legacy_blue_rgb(*c))
+        .count();
+    (alf_flagged, telegram_flagged)
+}
 
 /// Normalizes any `TdesktopThemePalette` onto OpenBot `383a35d2`'s monochrome surface hierarchy
 /// for `CommunityWorkspace` while preserving `pal.mode` (`Day`/`Night`/`Classic`/`Tinted`) intact.
@@ -474,6 +647,75 @@ pub fn format_badge_count(count: u32) -> String {
     }
 }
 
+/// Formats Bluesky notification badges (`> 99` capped strictly to `"99+"`, matching `social-app`).
+pub fn format_bsky_badge_count(count: u32) -> String {
+    if count > 99 {
+        "99+".to_string()
+    } else {
+        count.to_string()
+    }
+}
+
+/// Formats an exact human-readable date & time for focal `ThreadItemAnchor` metadata & tooltips.
+pub fn format_exact_timestamp(ms: i64, lang: &str) -> String {
+    let dt = chrono::DateTime::from_timestamp_millis(ms)
+        .unwrap_or_else(chrono::Utc::now);
+    if lang.starts_with("zh") {
+        dt.format("%Y年%m月%d日 %H:%M").to_string()
+    } else {
+        dt.format("%b %-d, %Y at %-I:%M %p").to_string()
+    }
+}
+
+/// Renders the Bluesky symmetric 4-wing Butterfly vector mark using GPUI 0.2.2 `canvas` + `PathBuilder::fill`.
+pub fn render_bsky_butterfly_mark(size_px: f32, color_hex: u32) -> Div {
+    let sz = if size_px.is_finite() {
+        size_px.clamp(12.0, 96.0)
+    } else {
+        28.0
+    };
+    let h_px = sz * (530.0 / 600.0);
+    div()
+        .w(px(sz))
+        .h(px(h_px))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            canvas(
+                |_bounds, _window, _cx| {},
+                move |bounds, _, window, _cx| {
+                    let ox = f32::from(bounds.origin.x);
+                    let oy = f32::from(bounds.origin.y);
+                    let sx = f32::from(bounds.size.width) / 600.0;
+                    let sy = f32::from(bounds.size.height) / 530.0;
+                    let pt = |x: f32, y: f32| point(px(ox + x * sx), px(oy + y * sy));
+                    let mut b = PathBuilder::fill();
+                    // Official Bluesky butterfly silhouette (viewBox 0 0 600 530); GPUI cubic_bezier_to(to, c1, c2).
+                    b.move_to(pt(135.72, 44.03));
+                    b.cubic_bezier_to(pt(300.0, 247.0), pt(202.216, 93.951), pt(273.74, 195.17));
+                    b.cubic_bezier_to(pt(464.28, 44.03), pt(326.26, 195.17), pt(397.784, 93.951));
+                    b.cubic_bezier_to(pt(590.0, 88.625), pt(512.26, 8.005), pt(590.0, -19.828));
+                    b.cubic_bezier_to(pt(574.37, 266.22), pt(590.0, 110.225), pt(577.61, 270.07));
+                    b.cubic_bezier_to(pt(409.92, 319.86), pt(563.09, 306.49), pt(484.3, 319.86));
+                    b.cubic_bezier_to(pt(487.84, 496.26), pt(521.48, 338.86), pt(550.0, 443.47));
+                    b.cubic_bezier_to(pt(300.0, 381.91), pt(384.62, 530.0), pt(318.21, 417.64));
+                    b.cubic_bezier_to(pt(112.16, 496.26), pt(281.79, 417.64), pt(215.38, 530.0));
+                    b.cubic_bezier_to(pt(190.08, 319.86), pt(50.0, 443.47), pt(78.52, 338.86));
+                    b.cubic_bezier_to(pt(25.63, 266.22), pt(115.7, 319.86), pt(36.91, 306.49));
+                    b.cubic_bezier_to(pt(10.0, 88.625), pt(22.39, 270.07), pt(10.0, 110.225));
+                    b.cubic_bezier_to(pt(135.72, 44.03), pt(10.0, -19.828), pt(87.74, 8.005));
+                    b.close();
+                    if let Ok(path) = b.build() {
+                        window.paint_path(path, Hsla::from(rgb(color_hex)));
+                    }
+                },
+            )
+            .size_full(),
+        )
+}
+
 /// Formats relative elapsed time since `created_at_ms` in Chinese or English.
 pub fn format_relative_time(created_at_ms: i64, lang: &str) -> String {
     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -903,24 +1145,494 @@ pub fn render_input_display(
         ))
 }
 
-/// Renders the persistent 1-click Human <-> Owned Bot Identity Switcher popover.
+/// Visual shape & semantics for Bluesky avatars (circular users/bots vs rounded-square labelers/feeds/lists).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BskyAvatarKind {
+    User,
+    Labeler,
+    Algo,
+    List,
+    StarterPack,
+}
+
+impl BskyAvatarKind {
+    pub const fn corner_radius_px(self, size_px: f32) -> f32 {
+        match self {
+            Self::User => size_px * 0.5,
+            Self::Labeler if size_px >= 80.0 => 12.0,
+            Self::Labeler | Self::Algo | Self::List | Self::StarterPack => {
+                if size_px > 32.0 {
+                    8.0
+                } else {
+                    4.0
+                }
+            }
+        }
+    }
+}
+
+/// Renders a Bluesky `UserAvatar` (circular for Humans/Bots with Grok/PlushBot persona, rounded-square
+/// for Labelers/Feeds/Lists, optional `#E91646` live ring and moderation blur veil).
+#[allow(clippy::too_many_arguments)]
+pub fn render_bsky_user_avatar(
+    actor_id: &str,
+    display_name: &str,
+    actor_kind: ActorKind,
+    avatar_kind: BskyAvatarKind,
+    avatar_media_id: Option<&str>,
+    avatar_shape: &str,
+    avatar_color: &str,
+    size_px: f32,
+    is_live: bool,
+    is_blurred: bool,
+    base_url: &str,
+    bsky: &BlueskyPalette,
+    pal: &TdesktopThemePalette,
+) -> Div {
+    let sz = size_px.clamp(16.0, 128.0);
+    let radius = avatar_kind.corner_radius_px(sz);
+    let inner = match avatar_kind {
+        BskyAvatarKind::User => render_actor_avatar(
+            actor_id,
+            display_name,
+            actor_kind,
+            avatar_media_id,
+            avatar_shape,
+            avatar_color,
+            sz,
+            bsky.bg,
+            base_url,
+            true,
+            pal,
+        ),
+        BskyAvatarKind::Labeler
+        | BskyAvatarKind::Algo
+        | BskyAvatarKind::List
+        | BskyAvatarKind::StarterPack => {
+            let (bg_hex, icon) = match avatar_kind {
+                BskyAvatarKind::Labeler => (bsky.labeler_purple, IconName::ShieldMod),
+                BskyAvatarKind::Algo => (bsky.primary_500, IconName::SparkleAlgo),
+                BskyAvatarKind::List => (bsky.primary_500, IconName::FileDoc),
+                BskyAvatarKind::StarterPack => (0x1085FE, IconName::WorkflowLayoutGrid),
+                BskyAvatarKind::User => (bsky.primary_500, IconName::ContactsUsers),
+            };
+            div()
+                .w(px(sz))
+                .h(px(sz))
+                .rounded(px(radius))
+                .bg(rgb(bg_hex))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(tg_icon(icon, (sz * 0.54).clamp(11.0, 36.0), 0xFFFFFF))
+        }
+    };
+
+    let mut frame = div()
+        .relative()
+        .w(px(if is_live { sz + 6.0 } else { sz }))
+        .h(px(if is_live { sz + 6.0 } else { sz }))
+        .flex_shrink_0()
+        .rounded(px(if is_live { radius + 3.0 } else { radius }))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(is_live, |el| {
+            el.p(px(2.0))
+                .border_2()
+                .border_color(rgb(bsky.negative_500))
+        })
+        .child(inner);
+
+    if is_blurred {
+        frame = frame.child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(radius))
+                .bg(TdesktopThemePalette::rgba_with_alpha(bsky.bg_contrast_50, 0.88))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(tg_icon(IconName::ShieldMod, (sz * 0.42).clamp(10.0, 24.0), bsky.text_contrast_medium)),
+        );
+    }
+    frame
+}
+
+/// Renders Bluesky inline profile badges: Verified/Verifier check, official `BotBadge` + AI Bot model/role pill,
+/// and `⚠Invalid Handle` chip when handle fails ATProto bidirectional verification.
+#[allow(clippy::too_many_arguments)]
+pub fn render_bsky_profile_badges(
+    actor_id: &str,
+    handle: &str,
+    actor_kind: ActorKind,
+    verified_tier: VerifiedTier,
+    is_verifier: bool,
+    has_bot_label: bool,
+    bot_badge: Option<&str>,
+    bot_model: Option<&str>,
+    bsky: &BlueskyPalette,
+    lang: &str,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Div {
+    let is_bot = actor_kind.is_bot_like() || has_bot_label;
+    let is_invalid_handle = handle.eq_ignore_ascii_case("handle.invalid");
+    let bot_aid = actor_id.to_string();
+    let bot_pill_text = bot_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| bot_badge.map(str::trim).filter(|s| !s.is_empty()))
+        .map(ToString::to_string);
+
+    div()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .flex_shrink_0()
+        .when(verified_tier != VerifiedTier::None || is_verifier, |row| {
+            let check_hex = if is_verifier {
+                bsky.labeler_purple
+            } else {
+                bsky.primary_500
+            };
+            row.child(tg_icon(IconName::Verified, 14.0, check_hex))
+        })
+        .when(is_bot, |row| {
+            let badge_id = SharedString::from(format!("bsky-bot-badge-{bot_aid}"));
+            row.child(
+                div()
+                    .id(badge_id)
+                    .cursor_pointer()
+                    .px(px(5.0))
+                    .py(px(1.5))
+                    .rounded(px(5.0))
+                    .bg(rgb(bsky.primary_50))
+                    .border_1()
+                    .border_color(TdesktopThemePalette::rgba_with_alpha(bsky.primary_500, 0.30))
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.card_child_click_consumed = true;
+                            this.toggle_popover(CommunityPopover::BotBadgeInfo(bot_aid.clone()), cx);
+                        }),
+                    )
+                    .child(tg_icon(IconName::BotRobot, 11.0, bsky.primary_500))
+                    .child(
+                        div()
+                            .text_size(bsky.fs(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(bsky.primary_500))
+                            .child(match actor_kind {
+                                ActorKind::HybridAgent => tr_str(lang, "AI 智能体", "AI Bot"),
+                                _ => "BOT",
+                            }),
+                    ),
+            )
+            .when_some(bot_pill_text, |r, model| {
+                r.child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.5))
+                        .rounded(px(5.0))
+                        .bg(rgb(bsky.bg_contrast_50))
+                        .border_1()
+                        .border_color(rgb(bsky.border_contrast_low))
+                        .text_size(bsky.fs(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(bsky.text_contrast_medium))
+                        .child(model),
+                )
+            })
+        })
+        .when(is_invalid_handle, |row| {
+            row.child(
+                div()
+                    .px(px(5.0))
+                    .py(px(1.5))
+                    .rounded(px(5.0))
+                    .bg(TdesktopThemePalette::rgba_with_alpha(bsky.negative_500, 0.12))
+                    .border_1()
+                    .border_color(TdesktopThemePalette::rgba_with_alpha(bsky.negative_500, 0.40))
+                    .text_size(bsky.fs(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(bsky.negative_500))
+                    .child("⚠Invalid Handle"),
+            )
+        })
+}
+
+/// Evaluation result for Bluesky/Ozone `ContentHider` moderation shields (`BSKY-F23`, `BSKY-F29`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BskyContentHiderDecision {
+    pub hidden: bool,
+    pub no_override: bool,
+    pub label_val: String,
+    pub label_display: String,
+    pub labeler_name: String,
+    pub revealed: bool,
+}
+
+fn bsky_label_display_name(val: &str) -> String {
+    match val {
+        "porn" => "Adult Content".to_string(),
+        "sexual" => "Sexually Suggestive".to_string(),
+        "nudity" => "Non-sexual Nudity".to_string(),
+        "graphic-media" => "Graphic Media".to_string(),
+        "!hide" => "Content Hidden".to_string(),
+        "!warn" => "Content Warning".to_string(),
+        "!takedown" => "Takedown".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Evaluates active ATProto/Ozone labels against viewer label preferences and reveal toggles.
+pub fn evaluate_bsky_content_hider(
+    labels: &[BskyPostLabel],
+    viewer_prefs: &std::collections::HashMap<String, String>,
+    is_revealed: bool,
+) -> Option<BskyContentHiderDecision> {
+    for lbl in labels {
+        let val = lbl.val.trim();
+        if val.is_empty() || val == "bot" || val == "!no-unauthenticated" {
+            continue;
+        }
+        let pref = viewer_prefs
+            .get(val)
+            .map(String::as_str)
+            .unwrap_or(if lbl.no_override || val.starts_with('!') {
+                "hide"
+            } else {
+                "warn"
+            });
+        if pref.eq_ignore_ascii_case("ignore") && !lbl.no_override {
+            continue;
+        }
+        let no_override = lbl.no_override || val == "!takedown" || val == "!hide";
+        let revealed = !no_override && is_revealed;
+        let hidden = !revealed;
+        let labeler_name = if lbl.is_self_label {
+            "the author".to_string()
+        } else if lbl.labeler_name.trim().is_empty() {
+            "Moderation Service".to_string()
+        } else {
+            lbl.labeler_name.clone()
+        };
+        return Some(BskyContentHiderDecision {
+            hidden,
+            no_override,
+            label_val: val.to_string(),
+            label_display: bsky_label_display_name(val),
+            labeler_name,
+            revealed,
+        });
+    }
+    None
+}
+
+/// Renders the Bluesky/Ozone `ContentHider` banner. When `no_override == true`, omits the `"Show"`
+/// toggle and clicking opens `CommunityPopover::ModerationDetails`.
+pub fn render_content_hider(
+    post_id: &str,
+    decision: &BskyContentHiderDecision,
+    bsky: &BlueskyPalette,
+    lang: &str,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Div {
+    let pid_toggle = post_id.to_string();
+    let pid_details = post_id.to_string();
+    let lbl_val = decision.label_val.clone();
+    let lbl_src = decision.labeler_name.clone();
+    let no_override = decision.no_override;
+    let revealed = decision.revealed;
+    let subtitle = if lang.starts_with("zh") {
+        format!("由 {} 标记 · 了解详情", decision.labeler_name)
+    } else {
+        format!("Labeled by {}. Learn more.", decision.labeler_name)
+    };
+
+    div().w_full().child(
+        div()
+            .id(SharedString::from(format!("bsky-content-hider-{post_id}")))
+            .cursor_pointer()
+            .w_full()
+            .px(px(12.0))
+            .py(px(10.0))
+        .rounded(px(10.0))
+        .bg(rgb(bsky.bg_contrast_25))
+        .border_1()
+        .border_color(rgb(bsky.border_contrast_low))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.state.card_child_click_consumed = true;
+                this.toggle_popover(
+                    CommunityPopover::ModerationDetails {
+                        post_id: pid_details.clone(),
+                        label_val: lbl_val.clone(),
+                        labeler: lbl_src.clone(),
+                    },
+                    cx,
+                );
+            }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(tg_icon(IconName::ShieldMod, 16.0, bsky.labeler_purple))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .text_size(bsky.fs(13.1))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(bsky.text_contrast_high))
+                                .child(decision.label_display.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(bsky.fs(11.3))
+                                .text_color(rgb(bsky.text_contrast_medium))
+                                .child(subtitle),
+                        ),
+                ),
+        )
+        .when(!no_override, |row| {
+            row.child(
+                div()
+                    .id(SharedString::from(format!("bsky-hider-toggle-{post_id}")))
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded_full()
+                    .bg(rgb(bsky.bg_contrast_50))
+                    .hover({
+                        let hbg = rgb(bsky.border_contrast_low);
+                        move |s| s.bg(hbg)
+                    })
+                    .text_size(bsky.fs(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(bsky.text_contrast_high))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.card_child_click_consumed = true;
+                            this.state.toggle_bsky_content_hider_reveal(&pid_toggle);
+                            cx.notify();
+                        }),
+                    )
+                    .child(if revealed {
+                        tr_str(lang, "隐藏", "Hide")
+                    } else {
+                        tr_str(lang, "显示", "Show")
+                    }),
+            )
+        }),
+    )
+}
+
+/// Renders compact Bluesky informational `PostAlerts` pills (non-hiding labels & hidden-reply badges).
+pub fn render_post_alerts(
+    labels: &[BskyPostLabel],
+    is_hidden_reply: bool,
+    bsky: &BlueskyPalette,
+    lang: &str,
+) -> Div {
+    let info_labels: Vec<String> = labels
+        .iter()
+        .filter(|l| !l.val.is_empty() && l.val != "bot" && l.val != "!no-unauthenticated")
+        .map(|l| bsky_label_display_name(&l.val))
+        .collect();
+    div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(5.0))
+        .children(info_labels.into_iter().map(|lbl| {
+            div()
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded_full()
+                .bg(rgb(bsky.bg_contrast_25))
+                .border_1()
+                .border_color(rgb(bsky.border_contrast_low))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(tg_icon(IconName::ShieldMod, 11.0, bsky.labeler_purple))
+                .child(
+                    div()
+                        .text_size(bsky.fs(11.3))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(bsky.text_contrast_medium))
+                        .child(lbl),
+                )
+        }))
+        .when(is_hidden_reply, |row| {
+            row.child(
+                div()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(rgb(bsky.bg_contrast_25))
+                    .border_1()
+                    .border_color(rgb(bsky.border_contrast_low))
+                    .text_size(bsky.fs(11.3))
+                    .text_color(rgb(bsky.text_contrast_medium))
+                    .child(tr_str(lang, "回复已被作者隐藏", "Reply hidden")),
+            )
+        })
+}
+
+/// Renders the Bluesky `ProfileCard` `SwitchMenuItems` popover: 1-click Human <-> Owned AI Bot
+/// identity switching, profile / Bot Studio shortcuts, and Light / Dim / Dark ALF theme selector.
 pub fn render_identity_switcher_popover(
     ws: &CommunityWorkspace,
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let pal = ws.palette;
+    let bsky = ws.bsky_palette();
     let lang = ws.language_id.as_str();
     let active_id = ws.state.active_actor_id.clone();
+    let active_handle = ws
+        .state
+        .active_actor()
+        .map(|a| a.handle.clone())
+        .unwrap_or_default();
     let base_url = ws.media_base_url.clone();
     let (human_actor, bot_actors) = match ws.state.identities.as_ref() {
         Some(ids) => (ids.human_actor.clone(), ids.bot_actors.clone()),
         None => (None, Vec::new()),
     };
-    let hover_bg = pal.row_hover_rgba();
+    let hover_bg = rgb(bsky.bg_contrast_25);
 
     let mut card = macos_popover_surface("community-identity-popover", pal)
-        .w(px(pal.scaled_px(292.0)))
+        .w(px(304.0))
         .p(px(10.0))
+        .rounded(px(12.0))
+        .bg(rgb(bsky.bg))
+        .border_1()
+        .border_color(rgb(bsky.border_contrast_low))
         .flex()
         .flex_col()
         .gap(px(6.0))
@@ -928,18 +1640,18 @@ pub fn render_identity_switcher_popover(
         .child(
             div()
                 .px(px(6.0))
-                .pb(px(4.0))
+                .pb(px(6.0))
                 .border_b_1()
-                .border_color(pal.separator_rgba())
+                .border_color(rgb(bsky.border_contrast_low))
                 .flex()
                 .items_center()
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(pal.text_primary))
-                        .child(tr_str(lang, "切换发帖与互动身份 (Act As)", "Switch Active Identity (Act As)")),
+                        .text_size(bsky.fs(13.1))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(bsky.text))
+                        .child(tr_str(lang, "切换账户与 AI Bot (Act As)", "Switch Account (Human & Bots)")),
                 ),
         );
 
@@ -953,7 +1665,6 @@ pub fn render_identity_switcher_popover(
         let is_selected = actor.actor_id == active_id;
         let aid = actor.actor_id.clone();
         let row_id = SharedString::from(format!("identity-switch-{}", actor.actor_id));
-        let karma = actor.post_karma + actor.comment_karma;
         card = card.child(
             div()
                 .id(row_id)
@@ -962,7 +1673,7 @@ pub fn render_identity_switcher_popover(
                 .px(px(8.0))
                 .py(px(7.0))
                 .rounded(px(9.0))
-                .when(is_selected, |el| el.bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.14)))
+                .when(is_selected, |el| el.bg(rgb(bsky.primary_50)))
                 .hover(move |s| s.bg(hover_bg))
                 .flex()
                 .items_center()
@@ -974,17 +1685,19 @@ pub fn render_identity_switcher_popover(
                         this.switch_active_actor(aid.clone(), cx);
                     }),
                 )
-                .child(render_actor_avatar(
+                .child(render_bsky_user_avatar(
                     &actor.actor_id,
                     &actor.display_name,
                     actor.actor_kind,
+                    BskyAvatarKind::User,
                     actor.avatar_media_id.as_deref(),
                     &actor.avatar_shape,
                     &actor.avatar_color,
-                    30.0,
-                    pal.menu_bg,
+                    28.0,
+                    false,
+                    false,
                     &base_url,
-                    true,
+                    &bsky,
                     &pal,
                 ))
                 .child(
@@ -997,61 +1710,147 @@ pub fn render_identity_switcher_popover(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
+                                .gap(px(4.0))
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(12.5))
+                                        .text_size(bsky.fs(13.1))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(pal.text_primary))
+                                        .text_color(rgb(bsky.text))
                                         .child(actor.display_name.clone()),
                                 )
-                                .child(render_actor_badge_row(
+                                .child(render_bsky_profile_badges(
+                                    &actor.actor_id,
+                                    &actor.handle,
                                     actor.actor_kind,
                                     actor.verified_tier,
+                                    false,
+                                    actor.actor_kind.is_bot_like(),
                                     actor.bot_badge.as_deref(),
-                                    false,
-                                    false,
-                                    &actor.avatar_color,
-                                    &pal,
+                                    actor.bot_model.as_deref(),
+                                    &bsky,
                                     lang,
+                                    cx,
                                 )),
                         )
                         .child(
                             div()
-                                .text_size(px(11.0))
-                                .text_color(rgb(pal.text_secondary))
-                                .child(format!("@{} · {} karma", actor.handle, format_compact_count(karma))),
+                                .truncate()
+                                .text_size(bsky.fs(11.3))
+                                .text_color(rgb(bsky.text_contrast_medium))
+                                .child(format!("@{}", actor.handle)),
                         ),
                 )
-                .when(is_selected, |el| el.child(tg_icon(IconName::SelectCheck, 14.0, pal.accent))),
+                .when(is_selected, |el| {
+                    el.child(tg_icon(IconName::SelectCheck, 14.0, bsky.primary_500))
+                }),
         );
     }
 
-    if bot_actors.is_empty() {
-        card = card.child(
-            div()
-                .mt(px(4.0))
-                .p(px(10.0))
-                .rounded(px(9.0))
-                .bg(pal.card_surface_rgba())
-                .border_1()
-                .border_color(pal.hairline_border_rgba())
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(rgb(pal.text_secondary))
-                        .child(tr_str(
-                            lang,
-                            "还没有绑定 Bot 身份。在「消息」中直接与 @BotFather 对话即可创建并管理 Bot。",
-                            "No bots linked yet. Chat directly with @BotFather in Messages to create and manage bots.",
-                        )),
-                ),
-        );
-    }
+    // Quick profile + Bot Studio links
+    card = card.child(
+        div()
+            .pt(px(4.0))
+            .border_t_1()
+            .border_color(rgb(bsky.border_contrast_low))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .id("identity-go-profile-btn")
+                    .cursor_pointer()
+                    .flex_1()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(bsky.bg_contrast_25))
+                    .hover(move |s| s.bg(rgb(bsky.bg_contrast_50)))
+                    .text_center()
+                    .text_size(bsky.fs(11.3))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(bsky.text_contrast_high))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.active_popover = None;
+                            if !active_handle.is_empty() {
+                                this.open_actor_profile(active_handle.clone(), cx);
+                            }
+                        }),
+                    )
+                    .child(tr_str(lang, "前往主页", "Go to profile")),
+            )
+            .child(
+                div()
+                    .id("identity-open-bot-studio-btn")
+                    .cursor_pointer()
+                    .flex_1()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(bsky.primary_50))
+                    .hover(move |s| s.bg(rgb(bsky.bg_contrast_50)))
+                    .text_center()
+                    .text_size(bsky.fs(11.3))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(bsky.primary_500))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.active_popover = None;
+                            this.navigate_to(CommunityRoute::BotStudio, cx);
+                        }),
+                    )
+                    .child(tr_str(lang, "Bot 工作室", "Bot Studio")),
+            ),
+    );
+
+    // Bluesky Light / Dim / Dark quick theme switcher
+    let theme_opts = [
+        (BlueskyThemeVariant::Light, "light", tr_str(lang, "浅色", "Light")),
+        (BlueskyThemeVariant::Dim, "dim", tr_str(lang, "暗蓝 Dim", "Dim")),
+        (BlueskyThemeVariant::Dark, "dark", tr_str(lang, "纯黑 Dark", "Dark")),
+    ];
+    let cur_mode = bsky.mode;
+    card = card.child(
+        div()
+            .pt(px(4.0))
+            .border_t_1()
+            .border_color(rgb(bsky.border_contrast_low))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .children(theme_opts.into_iter().map(|(variant, id_sfx, label)| {
+                let active = matches!(
+                    (variant, cur_mode),
+                    (BlueskyThemeVariant::Light, BlueskyThemeMode::Light)
+                        | (BlueskyThemeVariant::Dim, BlueskyThemeMode::Dim)
+                        | (BlueskyThemeVariant::Dark, BlueskyThemeMode::Dark)
+                );
+                div()
+                    .id(SharedString::from(format!("bsky-theme-switch-{id_sfx}")))
+                    .cursor_pointer()
+                    .flex_1()
+                    .py(px(4.0))
+                    .rounded_full()
+                    .bg(if active { rgb(bsky.primary_500) } else { rgb(bsky.bg_contrast_25) })
+                    .text_center()
+                    .text_size(bsky.fs(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(if active { 0xFFFFFF } else { bsky.text_contrast_medium }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_bsky_theme_variant(variant, cx);
+                        }),
+                    )
+                    .child(label)
+            })),
+    );
 
     card.into_any_element()
 }

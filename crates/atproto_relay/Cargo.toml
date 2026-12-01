@@ -1,0 +1,37 @@
+[package]
+name = "atproto_relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Production-grade Rust AT Protocol Relay (Sync 1.1) and Jetstream JSON/zstd WebSocket service (BSKY-F09)"
+
+[dependencies]
+atproto_core = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+bytes = "1"
+chrono = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+parking_lot = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = "2.6"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tungstenite = { workspace = true }
+url = "2"
+uuid = { workspace = true }
+zstd = { workspace = true }
+
+[dev-dependencies]
+atproto_pds = { workspace = true }
+tempfile = "3"

@@ -1,0 +1,23 @@
+# Caddy 2 reverse proxy configuration for self-hosted Rust AT Protocol PDS.
+# Automatically provisions wildcard/handle TLS certificates using on_demand_tls
+# validated against the PDS `/tls-check?domain=<host>` endpoint.
+
+{
+	email {$PDS_ADMIN_EMAIL:admin@example.com}
+	on_demand_tls {
+		ask http://localhost:{$PDS_PORT:3000}/tls-check
+	}
+}
+
+*.{$PDS_HOSTNAME}, {$PDS_HOSTNAME} {
+	tls {
+		on_demand
+	}
+
+	reverse_proxy http://localhost:{$PDS_PORT:3000} {
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Host {host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+}

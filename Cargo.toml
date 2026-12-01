@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     # Core Presentation & Server Crates (9 Crates)
     "crates/atproto_core",
+    "crates/atproto_pds",
+    "crates/atproto_relay",
     "crates/gpui_telegram_core",
     "crates/gpui_telegram_proto",
     "crates/gpui_telegram_community",
@@ -62,6 +64,8 @@ rust-version = "1.85"
 [workspace.dependencies]
 # --- Internal Crates ---
 atproto_core = { path = "crates/atproto_core" }
+atproto_pds = { path = "crates/atproto_pds" }
+atproto_relay = { path = "crates/atproto_relay" }
 gpui_telegram_core = { path = "crates/gpui_telegram_core" }
 gpui_telegram_proto = { path = "crates/gpui_telegram_proto" }
 gpui_telegram_community = { path = "crates/gpui_telegram_community" }

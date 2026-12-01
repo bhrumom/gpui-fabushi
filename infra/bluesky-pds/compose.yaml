@@ -1,0 +1,71 @@
+# Official self-hosted Rust AT Protocol PDS + Caddy TLS deployment topology
+# matching upstream bluesky-social/pds, with an optional Rust Relay + Jetstream profile.
+#
+# Standard PDS + Caddy TLS:
+#   docker compose -f infra/bluesky-pds/compose.yaml up -d
+#
+# PDS + Caddy TLS + local Relay/Jetstream:
+#   docker compose -f infra/bluesky-pds/compose.yaml --profile relay up -d
+
+services:
+  caddy:
+    container_name: pds-caddy
+    image: caddy:2
+    network_mode: host
+    depends_on:
+      pds:
+        condition: service_healthy
+    restart: unless-stopped
+    env_file:
+      - ${PDS_ENV_FILE:-/pds/pds.env}
+    volumes:
+      - /pds/caddy/data:/data
+      - /pds/caddy/config:/config
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+
+  pds:
+    container_name: pds
+    image: ${PDS_IMAGE:-atproto-pds:latest}
+    build:
+      context: ../..
+      dockerfile: infra/bluesky-pds/Dockerfile
+    network_mode: host
+    restart: unless-stopped
+    env_file:
+      - ${PDS_ENV_FILE:-/pds/pds.env}
+    volumes:
+      - /pds:/pds
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${PDS_PORT:-3000}/xrpc/_health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  relay:
+    container_name: atproto-relay
+    profiles: ["relay"]
+    image: ${PDS_IMAGE:-atproto-pds:latest}
+    build:
+      context: ../..
+      dockerfile: infra/bluesky-pds/Dockerfile
+    entrypoint: ["/usr/local/bin/atproto_relay"]
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      pds:
+        condition: service_healthy
+    env_file:
+      - ${PDS_ENV_FILE:-/pds/pds.env}
+    environment:
+      RELAY_PORT: ${RELAY_PORT:-2470}
+      RELAY_DB_PATH: ${RELAY_DB_PATH:-/pds/relay/relay.sqlite}
+      RELAY_ADMIN_PASSWORD: ${RELAY_ADMIN_PASSWORD:-${PDS_ADMIN_PASSWORD}}
+    volumes:
+      - /pds:/pds
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${RELAY_PORT:-2470}/xrpc/_health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

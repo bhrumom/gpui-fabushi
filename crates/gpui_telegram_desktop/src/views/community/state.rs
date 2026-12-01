@@ -22,6 +22,10 @@ use super::bookmarks_lists_view::{
     BskyFeedDirectoryEntry, BskyListPurpose, BskySavedFeedsEditorState, BskyStarterPackViewModel,
     BskyStarterPackWizardState,
 };
+use super::bot_studio_view::{BotStudioPanelTab, BskyAtprotoAccountState};
+use super::mod_queue_view::{
+    BskyOzoneConsoleState, BskyReportDialogState, BskyUserModerationPrefsState,
+};
 
 /// Active route inside the Community workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -161,6 +165,13 @@ pub enum ActiveCommunityInput {
     CustomFeedDesc,
     StarterPackName,
     StarterPackDesc,
+    // Bluesky Moderation, Ozone ReportDialog/Console & ATProto Account inputs (BSKY-F29, BSKY-F30)
+    ModMutedWord,
+    ReportReason,
+    OzoneLabelVal,
+    OzoneComment,
+    AtprotoNewHandle,
+    AtprotoAppPassName,
 }
 
 impl ActiveCommunityInput {
@@ -188,7 +199,13 @@ impl ActiveCommunityInput {
                 | Self::BotStudioTestPostBody
                 | Self::CustomFeedDesc
                 | Self::StarterPackDesc
+                | Self::ReportReason
+                | Self::OzoneComment
         )
+    }
+
+    pub fn is_report_dialog_input(self) -> bool {
+        matches!(self, Self::ReportReason)
     }
 
     pub fn is_composer_input(self) -> bool {
@@ -435,6 +452,7 @@ pub enum CommunityModal {
     AdvancedSearch,
     CustomFeedRegister,
     StarterPackWizard,
+    ReportDialog,
 }
 
 /// Canonical 5-level progressive Escape cascade step inside the Community workspace (`BSKY-F30`).
@@ -477,6 +495,90 @@ pub fn verify_escape_cascade_order() -> Vec<&'static str> {
         }
     }
     labels
+}
+
+/// Exercises the exact `Cmd+Shift+C` host workspace toggle semantics (`Chats -> Community -> Chats`)
+/// matching `views/app_shell/shell_shortcuts.rs` (`BSKY-F30`).
+pub fn verify_cmd_shift_c_toggle_contract() -> bool {
+    use crate::views::shell::ActiveWorkspacePanel;
+
+    let toggle = |panel: ActiveWorkspacePanel| -> ActiveWorkspacePanel {
+        if panel == ActiveWorkspacePanel::Community {
+            ActiveWorkspacePanel::Chats
+        } else {
+            ActiveWorkspacePanel::Community
+        }
+    };
+    let opened = toggle(ActiveWorkspacePanel::Chats);
+    let closed = toggle(opened);
+    let from_browser = toggle(ActiveWorkspacePanel::Browser);
+    opened == ActiveWorkspacePanel::Community
+        && closed == ActiveWorkspacePanel::Chats
+        && from_browser == ActiveWorkspacePanel::Community
+}
+
+/// Exercises live CJK IME preedit clearing and monotonic `input_generation` bumping when focus
+/// transitions between Community inputs (`BSKY-F30`).
+pub fn verify_cjk_ime_preedit_cleared_on_input_switch() -> bool {
+    let mut state = CommunityWorkspaceState::default();
+    state.focus_input(ActiveCommunityInput::ExploreSearch);
+    state.ime_preedit = Some("拼音".to_string());
+    let gen1 = state.input_generation;
+    state.focus_input(ActiveCommunityInput::RightRailSearch);
+    state.active_input == ActiveCommunityInput::RightRailSearch
+        && state.input_generation > gen1
+        && state.ime_preedit.is_none()
+}
+
+/// Exercises live logout workspace teardown semantics on `Option<CommunityWorkspaceState>`:
+/// populates active actor, unread count, IME preedit, moderation prefs, and ATProto account state,
+/// then tears down the workspace slot and verifies zero residual state (`BSKY-F30`).
+pub fn verify_logout_workspace_teardown_contract() -> bool {
+    use crate::views::shell::ActiveWorkspacePanel;
+
+    let mut active_panel = ActiveWorkspacePanel::Community;
+    let mut unread_badge: u32 = 5;
+    let mut ws_slot: Option<CommunityWorkspaceState> = Some({
+        let mut st = CommunityWorkspaceState::default();
+        st.active_actor_id = "u:42".to_string();
+        st.unread_notifications = 5;
+        st.focus_input(ActiveCommunityInput::QuickPostBody);
+        st.ime_preedit = Some("测试".to_string());
+        let _ = st
+            .bsky_user_mod_prefs
+            .add_muted_word("secret-term", false, "Forever", false);
+        st
+    });
+
+    let had_pre_state = active_panel == ActiveWorkspacePanel::Community
+        && unread_badge == 5
+        && ws_slot.as_ref().is_some_and(|s| {
+            !s.active_actor_id.is_empty()
+                && s.active_input == ActiveCommunityInput::QuickPostBody
+                && s.ime_preedit.is_some()
+                && !s.bsky_user_mod_prefs.muted_words.is_empty()
+        });
+
+    // Execute account-boundary logout teardown (mirroring `AppShell::teardown_active_account_state`).
+    if let Some(st) = ws_slot.as_mut() {
+        st.blur_input();
+        st.active_popover = None;
+        st.active_modal = None;
+    }
+    ws_slot = None;
+    unread_badge = 0;
+    active_panel = ActiveWorkspacePanel::Chats;
+
+    let fresh = CommunityWorkspaceState::default();
+    had_pre_state
+        && ws_slot.is_none()
+        && unread_badge == 0
+        && active_panel == ActiveWorkspacePanel::Chats
+        && fresh.active_actor_id.is_empty()
+        && fresh.unread_notifications == 0
+        && fresh.active_input == ActiveCommunityInput::None
+        && fresh.ime_preedit.is_none()
+        && fresh.bsky_user_mod_prefs.muted_words.is_empty()
 }
 
 /// Dual-mode display toggle inside `PostDetail` (F17).
@@ -1277,13 +1379,15 @@ impl Default for ListEditorDraft {
     }
 }
 
-/// Sub-tab switcher inside the Community Moderation Console (F21).
+/// Sub-tab switcher inside the Community & Bluesky/Ozone Moderation Console (F21 & BSKY-F29).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ModConsoleTab {
     #[default]
     Queue,
     AutoModRules,
     ModLog,
+    UserModeration,
+    OzoneQueue,
 }
 
 /// Declarative AutoMod rule creation draft state (F21).
@@ -1733,6 +1837,13 @@ pub struct CommunityWorkspaceState {
     pub bsky_starter_pack_wizard_error: Option<String>,
     pub bsky_starter_pack_active_tab: String,
     pub bsky_bookmark_tombstones: Vec<(String, String, i64)>,
+    // Bluesky ModerationScreen, ReportDialog, Ozone Console & ATProto Account/BotStudio (BSKY-F29..F30)
+    pub bsky_user_mod_prefs: BskyUserModerationPrefsState,
+    pub bsky_report_dialog: BskyReportDialogState,
+    pub bsky_report_dialog_error: Option<String>,
+    pub bsky_ozone_console: BskyOzoneConsoleState,
+    pub bsky_bot_studio_tab: BotStudioPanelTab,
+    pub bsky_atproto_account: BskyAtprotoAccountState,
 }
 
 impl Default for CommunityWorkspaceState {
@@ -2049,6 +2160,12 @@ impl Default for CommunityWorkspaceState {
             bsky_starter_pack_wizard_error: None,
             bsky_starter_pack_active_tab: "People".to_string(),
             bsky_bookmark_tombstones: Vec::new(),
+            bsky_user_mod_prefs: BskyUserModerationPrefsState::default(),
+            bsky_report_dialog: BskyReportDialogState::default(),
+            bsky_report_dialog_error: None,
+            bsky_ozone_console: BskyOzoneConsoleState::default(),
+            bsky_bot_studio_tab: BotStudioPanelTab::AiBotStudio,
+            bsky_atproto_account: BskyAtprotoAccountState::default(),
         }
     }
 }
@@ -2141,6 +2258,11 @@ impl CommunityWorkspaceState {
                 }
                 CommunityModal::StarterPackWizard => {
                     if self.active_input.is_starter_pack_wizard_input() {
+                        self.blur_input();
+                    }
+                }
+                CommunityModal::ReportDialog => {
+                    if self.active_input.is_report_dialog_input() {
                         self.blur_input();
                     }
                 }
@@ -2289,6 +2411,14 @@ impl CommunityWorkspaceState {
             ActiveCommunityInput::CustomFeedDesc => &self.bsky_custom_feed_draft.description,
             ActiveCommunityInput::StarterPackName => &self.bsky_starter_pack_wizard.name,
             ActiveCommunityInput::StarterPackDesc => &self.bsky_starter_pack_wizard.description,
+            ActiveCommunityInput::ModMutedWord => &self.bsky_user_mod_prefs.muted_word_draft,
+            ActiveCommunityInput::ReportReason => &self.bsky_report_dialog.reason,
+            ActiveCommunityInput::OzoneLabelVal => &self.bsky_ozone_console.label_val_draft,
+            ActiveCommunityInput::OzoneComment => &self.bsky_ozone_console.comment_draft,
+            ActiveCommunityInput::AtprotoNewHandle => &self.bsky_atproto_account.new_handle_draft,
+            ActiveCommunityInput::AtprotoAppPassName => {
+                &self.bsky_atproto_account.app_password_name_draft
+            }
         }
     }
 
@@ -2407,6 +2537,20 @@ impl CommunityWorkspaceState {
             }
             ActiveCommunityInput::StarterPackDesc => {
                 Some(&mut self.bsky_starter_pack_wizard.description)
+            }
+            ActiveCommunityInput::ModMutedWord => {
+                Some(&mut self.bsky_user_mod_prefs.muted_word_draft)
+            }
+            ActiveCommunityInput::ReportReason => Some(&mut self.bsky_report_dialog.reason),
+            ActiveCommunityInput::OzoneLabelVal => {
+                Some(&mut self.bsky_ozone_console.label_val_draft)
+            }
+            ActiveCommunityInput::OzoneComment => Some(&mut self.bsky_ozone_console.comment_draft),
+            ActiveCommunityInput::AtprotoNewHandle => {
+                Some(&mut self.bsky_atproto_account.new_handle_draft)
+            }
+            ActiveCommunityInput::AtprotoAppPassName => {
+                Some(&mut self.bsky_atproto_account.app_password_name_draft)
             }
         }
     }

@@ -33,7 +33,7 @@ use super::bookmarks_lists_view::{
     render_bookmarks_lists_view, render_custom_feed_register_modal,
     render_starter_pack_wizard_modal,
 };
-use super::bot_studio_view::render_bot_studio_view;
+use super::bot_studio_view::{render_bot_studio_view, BotStudioPanelTab};
 use super::community_page_view::{
     render_bsky_custom_feed_view, render_bsky_starter_pack_view, render_community_page_view,
     render_create_community_modal,
@@ -47,7 +47,7 @@ use super::feed_view::{
     render_algo_tuner_popover, render_feed_view, render_quick_post_community_picker_popover,
 };
 use super::left_nav::{render_compact_top_nav, render_left_nav};
-use super::mod_queue_view::render_mod_queue_view;
+use super::mod_queue_view::{render_bsky_report_dialog_modal, render_mod_queue_view};
 use super::notifications_view::render_notifications_view;
 use super::post_card::{
     render_award_popover, render_explain_popover, render_quote_popover,
@@ -63,7 +63,7 @@ use super::state::{
     sanitize_algo_prefs, ActiveCommunityInput, BlueskyBreakpoint, BlueskyFontScale,
     BlueskyLayoutSpec, BlueskyThemeVariant, BookmarksListsSection, BskyPostLabel,
     BskyThreadgateMode, CommunityLayoutMode, CommunityModal, CommunityPopover, CommunityRoute,
-    CommunityWorkspaceAction, CommunityWorkspaceState, FeedDensity,
+    CommunityWorkspaceAction, CommunityWorkspaceState, FeedDensity, ModConsoleTab,
 };
 
 pub(super) async fn run_on_community_tokio<F, T>(
@@ -677,6 +677,13 @@ impl CommunityWorkspace {
             self.state.bot_studio_error = None;
         } else if self.state.active_input.is_bot_studio_edit_input() {
             self.state.bot_studio_edit.error = None;
+        } else if self.state.active_input.is_report_dialog_input() {
+            self.state.bsky_report_dialog_error = None;
+        } else if matches!(
+            self.state.active_input,
+            ActiveCommunityInput::OzoneLabelVal | ActiveCommunityInput::OzoneComment
+        ) {
+            self.state.bsky_ozone_console.error = None;
         }
         if let Some(buf) = self.state.active_input_text_mut() {
             buf.push_str(&clean);
@@ -823,7 +830,9 @@ impl CommunityWorkspace {
                     | ActiveCommunityInput::BotStudioEditPersona
                     | ActiveCommunityInput::BotStudioTestPostBody
                     | ActiveCommunityInput::CustomFeedDesc
-                    | ActiveCommunityInput::StarterPackDesc => {
+                    | ActiveCommunityInput::StarterPackDesc
+                    | ActiveCommunityInput::ReportReason
+                    | ActiveCommunityInput::OzoneComment => {
                         if let Some(buf) = self.state.active_input_text_mut() {
                             buf.push('\n');
                         }
@@ -913,6 +922,19 @@ impl CommunityWorkspace {
                     ActiveCommunityInput::StarterPackName => {
                         self.advance_starter_pack_wizard_step(cx);
                     }
+                    ActiveCommunityInput::ModMutedWord => {
+                        self.add_bsky_muted_word_from_draft(cx);
+                    }
+                    ActiveCommunityInput::OzoneLabelVal => {
+                        self.state.focus_input(ActiveCommunityInput::OzoneComment);
+                        cx.notify();
+                    }
+                    ActiveCommunityInput::AtprotoNewHandle => {
+                        self.submit_atproto_handle_update(cx);
+                    }
+                    ActiveCommunityInput::AtprotoAppPassName => {
+                        self.submit_create_app_password(cx);
+                    }
                     ActiveCommunityInput::None => return false,
                 }
                 true
@@ -985,6 +1007,14 @@ impl CommunityWorkspace {
                     }
                     ActiveCommunityInput::BotStudioEditPersona => {
                         ActiveCommunityInput::BotStudioEditName
+                    }
+                    ActiveCommunityInput::OzoneLabelVal => ActiveCommunityInput::OzoneComment,
+                    ActiveCommunityInput::OzoneComment => ActiveCommunityInput::OzoneLabelVal,
+                    ActiveCommunityInput::AtprotoNewHandle => {
+                        ActiveCommunityInput::AtprotoAppPassName
+                    }
+                    ActiveCommunityInput::AtprotoAppPassName => {
+                        ActiveCommunityInput::AtprotoNewHandle
                     }
                     other => other,
                 };
@@ -1063,6 +1093,11 @@ impl CommunityWorkspace {
                         self.state.blur_input();
                     }
                 }
+                CommunityModal::ReportDialog => {
+                    if self.state.active_input.is_report_dialog_input() {
+                        self.state.blur_input();
+                    }
+                }
                 CommunityModal::CantSubscribePrompt => {}
             }
             cx.notify();
@@ -1137,6 +1172,12 @@ impl CommunityWorkspace {
             CommunityRoute::Notifications => self.load_notifications(cx),
             CommunityRoute::BookmarksLists => self.load_saved_posts(cx),
             CommunityRoute::ModQueue(slug) => {
+                if matches!(
+                    self.state.mod_tab,
+                    ModConsoleTab::UserModeration | ModConsoleTab::OzoneQueue
+                ) {
+                    self.state.mod_tab = ModConsoleTab::Queue;
+                }
                 let target = slug
                     .clone()
                     .or_else(|| self.moderated_communities().first().map(|c| c.slug.clone()));
@@ -1149,8 +1190,13 @@ impl CommunityWorkspace {
                     self.state.mod_logs.clear();
                 }
             }
-            CommunityRoute::BotStudio | CommunityRoute::AtprotoSettings => {
+            CommunityRoute::BotStudio => {
+                self.state.bsky_bot_studio_tab = BotStudioPanelTab::AiBotStudio;
                 self.ensure_bot_studio_selected_hydrated(cx);
+            }
+            CommunityRoute::AtprotoSettings => {
+                self.state.bsky_bot_studio_tab = BotStudioPanelTab::AtprotoAccountPds;
+                self.sync_atproto_account_from_session();
             }
             CommunityRoute::FeedsDirectory => {
                 self.state.bookmarks_section = BookmarksListsSection::FeedsDirectory;
@@ -1173,7 +1219,11 @@ impl CommunityWorkspace {
                 self.state.bookmarks_section = BookmarksListsSection::Bookmarks;
                 self.load_saved_posts(cx);
             }
-            CommunityRoute::ModerationSettings | CommunityRoute::OzoneConsole => {
+            CommunityRoute::ModerationSettings => {
+                self.state.mod_tab = ModConsoleTab::UserModeration;
+            }
+            CommunityRoute::OzoneConsole => {
+                self.state.mod_tab = ModConsoleTab::OzoneQueue;
                 let target = self.moderated_communities().first().map(|c| c.slug.clone());
                 if let Some(s) = target {
                     self.load_mod_queue(s, cx);
@@ -5008,6 +5058,7 @@ impl CommunityWorkspace {
             CommunityModal::AdvancedSearch => render_advanced_search_modal(self, cx),
             CommunityModal::CustomFeedRegister => render_custom_feed_register_modal(self, cx),
             CommunityModal::StarterPackWizard => render_starter_pack_wizard_modal(self, cx),
+            CommunityModal::ReportDialog => render_bsky_report_dialog_modal(self, cx),
         }
     }
 
@@ -5180,4 +5231,119 @@ impl Render for CommunityWorkspace {
         let vp_w = f32::from(window.viewport_size().width);
         self.render_for_viewport_width(vp_w, cx)
     }
+}
+
+/// Compile-time & runtime verification table covering all 27 `CommunityWorkspace` shell/IME/action
+/// bridge methods consumed by `AppShell` (`BSKY-F30`).
+pub fn verify_community_shell_bridge_methods() -> usize {
+    let m01: fn(
+        Arc<TelegramClient>,
+        TdesktopThemePalette,
+        String,
+        &mut Context<CommunityWorkspace>,
+    ) -> CommunityWorkspace = CommunityWorkspace::new;
+    let m02: fn(&mut CommunityWorkspace, CommunityWorkspaceAction, &mut Context<CommunityWorkspace>) =
+        CommunityWorkspace::emit_action;
+    let m03: fn(&mut CommunityWorkspace) -> Vec<CommunityWorkspaceAction> =
+        CommunityWorkspace::take_pending_actions;
+    let m04: fn(&mut CommunityWorkspace, TdesktopThemePalette) = CommunityWorkspace::set_palette;
+    let m05: fn(&mut CommunityWorkspace, String) = CommunityWorkspace::set_language;
+    let m06: fn(
+        &mut CommunityWorkspace,
+        TdesktopThemePalette,
+        String,
+        &mut Context<CommunityWorkspace>,
+    ) = CommunityWorkspace::sync_theme_and_locale;
+    let m07: fn(&mut CommunityWorkspace, f32) = CommunityWorkspace::set_host_sidebar_width;
+    let m08: fn(
+        &mut CommunityWorkspace,
+        CommunityIdentitiesResponse,
+        &mut Context<CommunityWorkspace>,
+    ) = CommunityWorkspace::apply_identities_response;
+    let m09: fn(&mut CommunityWorkspace, Vec<String>) =
+        CommunityWorkspace::set_known_owned_actor_ids;
+    let m10: fn(
+        &mut CommunityWorkspace,
+        TelegramHumanSyncInput,
+        Vec<TelegramBotSyncInput>,
+        &mut Context<CommunityWorkspace>,
+    ) = CommunityWorkspace::sync_identities;
+    let m11: fn(&mut CommunityWorkspace, &mut Context<CommunityWorkspace>) =
+        CommunityWorkspace::bootstrap_initial_load;
+    let m12: fn(&CommunityWorkspace, &str) -> bool = CommunityWorkspace::is_viewer_owned_actor;
+    let m13: fn(
+        &mut CommunityWorkspace,
+        &str,
+        Option<&str>,
+        Option<&str>,
+        Option<&str>,
+        Option<&str>,
+        &str,
+        i64,
+        &mut Context<CommunityWorkspace>,
+    ) = CommunityWorkspace::on_realtime_event;
+    let m14: fn(&CommunityWorkspace) -> bool = CommunityWorkspace::has_focused_text_input;
+    let m15: fn(&CommunityWorkspace) -> String = CommunityWorkspace::active_input_text;
+    let m16: fn(&CommunityWorkspace) -> Option<String> =
+        CommunityWorkspace::active_input_ime_preedit;
+    let m17: fn(&mut CommunityWorkspace, Option<&str>, &mut Context<CommunityWorkspace>) =
+        CommunityWorkspace::set_ime_preedit;
+    let m18: fn(&CommunityWorkspace) -> u64 = CommunityWorkspace::active_input_generation;
+    let m19: fn(&mut CommunityWorkspace, &mut Context<CommunityWorkspace>) =
+        CommunityWorkspace::clear_active_input;
+    let m20: fn(&mut CommunityWorkspace, &mut Context<CommunityWorkspace>) =
+        CommunityWorkspace::blur_active_input;
+    let m21: fn(&mut CommunityWorkspace, &str, &mut Context<CommunityWorkspace>) -> bool =
+        CommunityWorkspace::insert_text_to_active_input;
+    let m22: fn(
+        &mut CommunityWorkspace,
+        &str,
+        bool,
+        bool,
+        &mut Context<CommunityWorkspace>,
+    ) -> bool = CommunityWorkspace::handle_non_char_key_input;
+    let m23: fn(&mut CommunityWorkspace, &mut Context<CommunityWorkspace>) -> bool =
+        CommunityWorkspace::handle_escape_key;
+    let m24: fn(&mut CommunityWorkspace, CommunityRoute, &mut Context<CommunityWorkspace>) =
+        CommunityWorkspace::navigate_to;
+    let m25: fn(&mut CommunityWorkspace, CommunityRoute, &mut Context<CommunityWorkspace>) =
+        CommunityWorkspace::replace_route;
+    let m26: fn(&mut CommunityWorkspace, &mut Context<CommunityWorkspace>) =
+        CommunityWorkspace::go_back;
+    let m27: fn(&mut CommunityWorkspace, f32, &mut Context<CommunityWorkspace>) -> AnyElement =
+        CommunityWorkspace::render_for_viewport_width;
+
+    let bridge_table: [(&'static str, usize); 27] = [
+        ("new", m01 as usize),
+        ("emit_action", m02 as usize),
+        ("take_pending_actions", m03 as usize),
+        ("set_palette", m04 as usize),
+        ("set_language", m05 as usize),
+        ("sync_theme_and_locale", m06 as usize),
+        ("set_host_sidebar_width", m07 as usize),
+        ("apply_identities_response", m08 as usize),
+        ("set_known_owned_actor_ids", m09 as usize),
+        ("sync_identities", m10 as usize),
+        ("bootstrap_initial_load", m11 as usize),
+        ("is_viewer_owned_actor", m12 as usize),
+        ("on_realtime_event", m13 as usize),
+        ("has_focused_text_input", m14 as usize),
+        ("active_input_text", m15 as usize),
+        ("active_input_ime_preedit", m16 as usize),
+        ("set_ime_preedit", m17 as usize),
+        ("active_input_generation", m18 as usize),
+        ("clear_active_input", m19 as usize),
+        ("blur_active_input", m20 as usize),
+        ("insert_text_to_active_input", m21 as usize),
+        ("handle_non_char_key_input", m22 as usize),
+        ("handle_escape_key", m23 as usize),
+        ("navigate_to", m24 as usize),
+        ("replace_route", m25 as usize),
+        ("go_back", m26 as usize),
+        ("render_for_viewport_width", m27 as usize),
+    ];
+    bridge_table
+        .iter()
+        .filter(|(name, addr)| !name.is_empty() && *addr != 0)
+        .count()
 }

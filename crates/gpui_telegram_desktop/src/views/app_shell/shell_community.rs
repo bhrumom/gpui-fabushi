@@ -451,6 +451,17 @@ impl AppShell {
                 | "bot_replied"
                 | "bot_reply"
                 | "follow"
+                | "bsky_like"
+                | "bsky_repost"
+                | "bsky_reply"
+                | "bsky_mention"
+                | "bsky_follow"
+                | "bsky_quote"
+                | "like"
+                | "repost"
+                | "quote"
+                | "starterpack_joined"
+                | "label_emitted"
         );
         let is_self = is_shell_self;
         if is_notif && !is_self {
@@ -531,7 +542,8 @@ impl AppShell {
                 let is_video = path_part.ends_with(".mp4")
                     || path_part.ends_with(".webm")
                     || path_part.ends_with(".mov")
-                    || path_part.ends_with(".m4v");
+                    || path_part.ends_with(".m4v")
+                    || path_part.ends_with(".m3u8");
                 self.show_media_viewer(resolved_url, is_video, cx);
                 let pal = self.theme_state.palette;
                 if let Some(ref ov) = self.overlays.media_viewer_overlay {
@@ -616,6 +628,19 @@ impl AppShell {
                     .iter()
                     .find(|b| b.bot_user_id == linked_user_id)
                     .map(|b| b.display_name.clone())
+                    .or_else(|| {
+                        self.miniapps
+                            .my_bots
+                            .iter()
+                            .find(|b| b.bot_user_id == linked_user_id)
+                            .map(|b| {
+                                if b.display_name.trim().is_empty() {
+                                    b.username.clone()
+                                } else {
+                                    b.display_name.clone()
+                                }
+                            })
+                    })
                     .or_else(|| {
                         self.session_sync
                             .contacts_list

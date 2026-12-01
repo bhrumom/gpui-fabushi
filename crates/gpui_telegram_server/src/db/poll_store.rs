@@ -212,6 +212,64 @@ impl ServerDatabase {
         })
     }
 
+    pub fn save_message_reply_markup(
+        &self,
+        chat_id: ChatId,
+        message_id: MsgId,
+        reply_markup_json: Option<&str>,
+        via_bot_id: Option<i64>,
+    ) -> Result<()> {
+        self.pool.with_conn(|conn| {
+            conn.execute(
+                "UPDATE messages SET reply_markup_json = COALESCE(?1, reply_markup_json), via_bot_id = COALESCE(?2, via_bot_id) WHERE chat_id = ?3 AND message_id = ?4",
+                params![reply_markup_json, via_bot_id, chat_id.0, message_id.0],
+            )
+            .map_db()?;
+            Ok(())
+        })
+    }
+
+    pub fn get_message_reply_markup_and_via_bot(
+        &self,
+        chat_id: ChatId,
+        message_id: MsgId,
+    ) -> Result<(Option<String>, Option<i64>)> {
+        self.pool.with_reader(|conn| {
+            conn.query_row(
+                "SELECT reply_markup_json, via_bot_id FROM messages WHERE chat_id = ?1 AND message_id = ?2",
+                params![chat_id.0, message_id.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_db()
+            .map(|o| o.unwrap_or((None, None)))
+        })
+    }
+
+    pub fn get_poll_id_by_message(&self, chat_id: ChatId, message_id: MsgId) -> Result<Option<i64>> {
+        self.pool.with_reader(|conn| {
+            conn.query_row(
+                "SELECT poll_id FROM polls WHERE chat_id = ?1 AND message_id = ?2",
+                params![chat_id.0, message_id.0],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_db()
+        })
+    }
+
+    pub fn get_poll_creator_id(&self, poll_id: i64) -> Result<Option<UserId>> {
+        self.pool.with_reader(|conn| {
+            conn.query_row(
+                "SELECT creator_id FROM polls WHERE poll_id = ?1",
+                params![poll_id],
+                |r| Ok(UserId(r.get::<_, i64>(0)? as u64)),
+            )
+            .optional()
+            .map_db()
+        })
+    }
+
     pub fn list_messages_page(
         &self,
         chat_id: ChatId,

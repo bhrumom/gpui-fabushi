@@ -2895,12 +2895,132 @@ pub async fn bots_inline_query(
         Ok(None) => return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found"),
         Err(e) => return map_telegram_err(e),
     };
-    if !bot.is_inline {
+    if !bot.is_inline && bot.is_official {
         return err_resp(
             StatusCode::BAD_REQUEST,
             "inline_not_enabled",
             "Bot does not support inline queries",
         );
+    }
+
+    let query_opt = params
+        .get("query")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| params.get("q").map(|s| s.trim()).filter(|s| !s.is_empty()));
+    let offset_str = params
+        .get("offset")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let chat_type_opt = params
+        .get("chat_type")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let query_id = format!("iq_{}", &Uuid::new_v4().simple().to_string()[..16]);
+
+    // Real-time Telegram Bot API Inline Query Broker for all non-official developer bots.
+    if !bot.is_official && bot.bot_user_id != CREATOR_STUDIO_BOT_USER_ID {
+        let dev_limit: usize = if params.get("limit").is_some_and(|s| !s.trim().is_empty()) {
+            match parse_inline_limit(&params) {
+                Ok(l) => l,
+                Err(resp) => return resp,
+            }
+        } else {
+            50
+        };
+        let query_str = query_opt.unwrap_or("").to_string();
+        if let Some(mut cached) = state.bot_event_hub.get_cached_inline_answer(
+            bot.bot_user_id,
+            &query_str,
+            &offset_str,
+            auth.user_id.0,
+        ) {
+            cached.results.truncate(dev_limit);
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "query_id": query_id,
+                    "bot_username": bot.username,
+                    "total": cached.results.len(),
+                    "results": cached.results,
+                    "items": cached.results,
+                    "next_offset": cached.next_offset,
+                    "cache_time": cached.cache_time,
+                    "is_personal": cached.is_personal,
+                    "switch_pm_text": cached.switch_pm_text,
+                    "switch_pm_parameter": cached.switch_pm_parameter,
+                    "button": cached.button,
+                })),
+            )
+                .into_response();
+        }
+
+        let rx = state.bot_event_hub.register_inline_query(
+            query_id.clone(),
+            bot.bot_user_id,
+            auth.user_id,
+            query_str.clone(),
+            offset_str.clone(),
+        );
+        if let Ok(Some(caller)) = state.db.get_user(auth.user_id) {
+            let mut iq_obj = serde_json::Map::new();
+            iq_obj.insert("id".into(), json!(query_id));
+            iq_obj.insert("from".into(), tg_user_json(&caller));
+            iq_obj.insert("query".into(), json!(query_str));
+            iq_obj.insert("offset".into(), json!(offset_str));
+            if let Some(ref ct) = chat_type_opt {
+                iq_obj.insert("chat_type".into(), json!(ct));
+            }
+            enqueue_update_and_maybe_webhook(
+                &state,
+                &bot,
+                json!({ "inline_query": Value::Object(iq_obj) }),
+            );
+        }
+
+        let answer_opt = match tokio::time::timeout(std::time::Duration::from_millis(2200), rx).await
+        {
+            Ok(Ok(ans)) => Some(ans),
+            _ => {
+                state.bot_event_hub.remove_pending_inline_query(&query_id);
+                None
+            }
+        };
+
+        let (mut results, next_offset, cache_time, is_personal, switch_pm_text, switch_pm_parameter, button) =
+            match answer_opt {
+                Some(ans) => (
+                    ans.results,
+                    ans.next_offset,
+                    Some(ans.cache_time),
+                    ans.is_personal,
+                    ans.switch_pm_text,
+                    ans.switch_pm_parameter,
+                    ans.button,
+                ),
+                None => (Vec::new(), None, None, false, None, None, None),
+            };
+        results.truncate(dev_limit);
+
+        // ZERO-LEAK NO-ECHO RULE: omit raw query probe string from response envelope.
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "query_id": query_id,
+                "bot_username": bot.username,
+                "total": results.len(),
+                "results": results,
+                "items": results,
+                "next_offset": next_offset,
+                "cache_time": cache_time,
+                "is_personal": is_personal,
+                "switch_pm_text": switch_pm_text,
+                "switch_pm_parameter": switch_pm_parameter,
+                "button": button,
+            })),
+        )
+            .into_response();
     }
 
     let kind = match parse_inline_kind(&params) {
@@ -2911,35 +3031,15 @@ pub async fn bots_inline_query(
         Ok(l) => l,
         Err(resp) => return resp,
     };
-    let query_opt = params
-        .get("query")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .or_else(|| params.get("q").map(|s| s.trim()).filter(|s| !s.is_empty()));
     let genre_opt = params
         .get("genre")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
 
-    let query_id = format!("iq_{}", &Uuid::new_v4().simple().to_string()[..16]);
-
-    // Optional Telegram Bot API parity hook for external inline-enabled standard bots.
-    if bot.is_standard_bot && bot.is_inline {
-        if let Ok(Some(caller)) = state.db.get_user(auth.user_id) {
-            enqueue_update_and_maybe_webhook(
-                &state,
-                &bot,
-                json!({
-                    "inline_query": {
-                        "id": query_id,
-                        "from": tg_user_json(&caller),
-                        "query": query_opt.unwrap_or("").trim(),
-                        "offset": ""
-                    }
-                }),
-            );
-        }
-    }
+    // Register passive query_id so chained answerInlineQuery calls for CreatorStudioBot validate cleanly.
+    state
+        .bot_event_hub
+        .register_passive_inline_query(query_id.clone(), bot.bot_user_id, auth.user_id);
 
     // Layer 4 Zero-Leak Guarantee: EXCLUSIVELY query PublicCatalogSearchService (public_catalog_entries).
     let items: Vec<BotRecommendationItem> = if limit == 0 {
@@ -3003,4 +3103,67 @@ pub async fn bots_inline_query(
         })),
     )
         .into_response()
+}
+
+/// POST /api/v1/bots/inline-query/chosen
+pub async fn bots_inline_query_chosen(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let payload = match crate::routes::parse_json_object(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let result_id = payload
+        .get("result_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if result_id.is_empty() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_result_id",
+            "result_id is required",
+        );
+    }
+    let bot_id = if let Some(id) = payload
+        .get("bot_user_id")
+        .or_else(|| payload.get("bot_id"))
+        .and_then(|v| v.as_i64())
+        .filter(|&id| id > 0)
+    {
+        id
+    } else if let Some(un) = payload
+        .get("bot_username")
+        .and_then(|v| v.as_str())
+        .map(normalize_bot_slug)
+        .filter(|s| !s.is_empty())
+    {
+        match state.db.get_bot_by_username(&un) {
+            Ok(Some(b)) => b.bot_user_id,
+            Ok(None) => return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found"),
+            Err(e) => return map_telegram_err(e),
+        }
+    } else {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_bot",
+            "bot_username or bot_user_id is required",
+        );
+    };
+
+    let query = payload.get("query").and_then(|v| v.as_str()).unwrap_or("");
+    let inline_message_id = payload
+        .get("inline_message_id")
+        .and_then(|v| v.as_str());
+    crate::routes::telegram_bot_api::record_chosen_inline_result_for_bot(
+        &state,
+        bot_id,
+        auth.user_id,
+        result_id,
+        query,
+        inline_message_id,
+    );
+    (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }

@@ -115,6 +115,18 @@ pub async fn invites_join(auth: AuthBearer, State(state): State<Arc<AppState>>, 
                     state.gateway_hub.broadcast_to_user(adm, ev.clone());
                 }
             }
+            let bio_opt = state.db.get_user(auth.user_id).ok().flatten().and_then(|u| u.bio);
+            let link_formatted = crate::db::ServerDatabase::format_invite_link(
+                state.config.normalized_public_base_url(),
+                crate::db::ServerDatabase::extract_invite_code(code),
+            );
+            crate::routes::telegram_bot_api::record_chat_join_request_for_bots(
+                &state,
+                chat_id,
+                auth.user_id,
+                Some(&link_formatted),
+                bio_opt.as_deref(),
+            );
             (
                 StatusCode::ACCEPTED,
                 Json(json!({

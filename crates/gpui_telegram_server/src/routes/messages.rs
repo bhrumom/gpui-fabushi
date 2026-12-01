@@ -695,10 +695,36 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
             .unwrap_or(false);
         let _ = state.db.save_message_todo_meta(chat_id, msg_id, auth_user, others_can_append, others_can_complete);
     }
+    let via_bot_id = payload
+        .get("via_bot_id")
+        .and_then(|v| v.as_i64())
+        .filter(|&id| id > 0);
+    let inline_result_id = payload
+        .get("inline_result_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let inline_query_str = payload
+        .get("inline_query")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let text_preview = extract_message_content_text(&content);
     let ikb_json = parsed_ikb.as_ref().and_then(|k| serde_json::to_string(k).ok());
     if ikb_json.is_some() {
         let _ = state.db.save_message_extras(chat_id, msg_id, ikb_json.as_deref(), None);
+    }
+    if let Some(vbid) = via_bot_id {
+        let _ = state.db.set_message_via_bot_id(chat_id, msg_id, vbid);
+        if let Some(rid) = inline_result_id {
+            crate::routes::telegram_bot_api::record_chosen_inline_result_for_bot(
+                state,
+                vbid,
+                auth_user,
+                rid,
+                inline_query_str,
+                None,
+            );
+        }
     }
     let is_encrypted = matches!(content, MessageContent::Encrypted(_));
     let date_ms = state.db.get_message(chat_id, msg_id).ok().flatten().map(|r| r.date_ms).unwrap_or_else(|| Utc::now().timestamp_millis());
@@ -755,7 +781,10 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
                 auth_user,
                 msg_id,
                 &text_preview,
+                reply_to,
+                topic_id,
                 date_ms,
+                false,
             );
             let skip_server_bot_reply = payload
                 .get("skip_server_bot_reply")
@@ -802,6 +831,7 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
         "grouped_id": grouped_id, "media_spoiler": media_spoiler, "invert_caption": invert_caption,
         "client_nonce": client_nonce, "text": text_preview, "status": "sent",
         "send_as_peer_id": send_as_peer_id,
+        "via_bot_id": via_bot_id,
         "ttl_seconds": ttl_opt,
         "expires_at_ms": expires_at_ms,
         "discussion_message_id": mirrored_discussion_msg_id,

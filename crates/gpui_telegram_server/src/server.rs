@@ -26,12 +26,16 @@ use uuid::Uuid;
 
 struct AppShutdownGuard {
     gateway_hub: std::sync::Weak<GatewayHub>,
+    bot_event_hub: std::sync::Weak<crate::ws::bot_event_hub::BotEventHub>,
 }
 
 impl Drop for AppShutdownGuard {
     fn drop(&mut self) {
         if let Some(hub) = self.gateway_hub.upgrade() {
             hub.shutdown();
+        }
+        if let Some(bot_hub) = self.bot_event_hub.upgrade() {
+            bot_hub.shutdown_all();
         }
     }
 }
@@ -254,6 +258,7 @@ pub struct AppState {
     pub message_pipeline: Arc<crate::messaging::pipeline::MessagePipeline>,
     pub session_manager: Arc<SessionManager>,
     pub gateway_hub: Arc<GatewayHub>,
+    pub bot_event_hub: Arc<crate::ws::bot_event_hub::BotEventHub>,
     pub search_indexer: Arc<crate::search::tantivy_indexer::TantivyIndexer>,
     pub hybrid_memory: Arc<crate::search::hybrid_memory::HybridMemoryEngine>,
     pub signaling_hub: Arc<crate::webrtc::signaling_hub::SignalingHub>,
@@ -817,7 +822,10 @@ impl AppState {
                         sender_id,
                         msg_id,
                         &text_preview,
+                        reply_to,
+                        topic_id,
                         date_ms,
+                        false,
                     );
                     let targets = detect_target_bots_in_chat(
                         &state_bg,
@@ -1106,8 +1114,10 @@ impl AppState {
         let orca_webhook_calls = Arc::new(RwLock::new(HashMap::new()));
         let orca_telegram_links = Arc::new(RwLock::new(HashMap::new()));
 
+        let bot_event_hub = Arc::new(crate::ws::bot_event_hub::BotEventHub::new());
         let _shutdown_guard = Arc::new(AppShutdownGuard {
             gateway_hub: Arc::downgrade(&gateway_hub),
+            bot_event_hub: Arc::downgrade(&bot_event_hub),
         });
         let metrics = Arc::new(ServerMetrics::default());
         let rate_limiter = Arc::new(crate::security::rate_limit::IpRateLimiter::new(
@@ -1127,6 +1137,7 @@ impl AppState {
             message_pipeline,
             session_manager,
             gateway_hub,
+            bot_event_hub,
             search_indexer,
             hybrid_memory,
             signaling_hub,
@@ -1196,6 +1207,7 @@ impl AppState {
 
     pub fn shutdown(&self) {
         self.gateway_hub.shutdown();
+        self.bot_event_hub.shutdown_all();
     }
 
     fn open_database(config: &ServerConfig) -> crate::db::ServerDatabase {
@@ -1944,12 +1956,51 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
             get(routes::bots_miniapps::bots_attach_menu),
         )
         .route(
+            "/api/v1/bots/ws",
+            get(routes::bot_ws::bot_ws_upgrade),
+        )
+        .route(
             "/api/v1/bots/inline-query",
             get(routes::creator_bot::bots_inline_query),
         )
         .route(
+            "/api/v1/bots/inline-query/chosen",
+            post(routes::creator_bot::bots_inline_query_chosen),
+        )
+        .route(
             "/api/v1/bots/profile/{target}",
             get(routes::bots_miniapps::bots_public_profile),
+        )
+        .route(
+            "/api/v1/bots/{bot_id}/rotate-token",
+            post(routes::bots_miniapps::bots_rotate_token),
+        )
+        .route(
+            "/api/v1/bots/{bot_id}/privacy",
+            put(routes::bots_miniapps::bots_set_privacy),
+        )
+        .route(
+            "/api/v1/bots/{bot_id}/privacy-mode",
+            put(routes::bots_miniapps::bots_set_privacy),
+        )
+        .route(
+            "/api/v1/bots/{bot_id}/localized-info",
+            get(routes::bots_miniapps::bots_localized_info_get)
+                .put(routes::bots_miniapps::bots_localized_info_put),
+        )
+        .route(
+            "/api/v1/bots/{bot_id}/media-previews",
+            get(routes::bots_miniapps::bots_media_previews_list)
+                .post(routes::bots_miniapps::bots_media_previews_create)
+                .delete(routes::bots_miniapps::bots_media_previews_delete_query),
+        )
+        .route(
+            "/api/v1/bots/{bot_id}/media-previews/{preview_id}",
+            delete(routes::bots_miniapps::bots_media_previews_delete),
+        )
+        .route(
+            "/api/v1/bots/{bot_id}/transfer-ownership",
+            post(routes::bots_miniapps::bots_transfer_ownership),
         )
         .route(
             "/api/v1/bots/{bot_id}/can-send-message",
@@ -1998,14 +2049,30 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
             get(routes::telegram_bot_api::serve_telegram_web_app_js),
         )
         .route(
+            "/file/bot/{token}/{*file_path}",
+            get(routes::telegram_bot_api_media::bot_file_download_split),
+        )
+        .route(
+            "/file/{bot_token_seg}/{*file_path}",
+            get(routes::telegram_bot_api_media::bot_file_download_compact),
+        )
+        .route(
+            "/bot/{method}",
+            get(routes::telegram_bot_api::telegram_bot_api_dispatch_header)
+                .post(routes::telegram_bot_api::telegram_bot_api_dispatch_header)
+                .layer(axum::extract::DefaultBodyLimit::max(max_upload)),
+        )
+        .route(
             "/bot/{token}/{method}",
             get(routes::telegram_bot_api::telegram_bot_api_dispatch_split)
-                .post(routes::telegram_bot_api::telegram_bot_api_dispatch_split),
+                .post(routes::telegram_bot_api::telegram_bot_api_dispatch_split)
+                .layer(axum::extract::DefaultBodyLimit::max(max_upload)),
         )
         .route(
             "/{bot_token_seg}/{method}",
             get(routes::telegram_bot_api::telegram_bot_api_dispatch)
-                .post(routes::telegram_bot_api::telegram_bot_api_dispatch),
+                .post(routes::telegram_bot_api::telegram_bot_api_dispatch)
+                .layer(axum::extract::DefaultBodyLimit::max(max_upload)),
         )
         // --- Official MCP OAuth 2.1 Discovery, Endpoint & Remote Assist ---
         .route(
@@ -6451,6 +6518,14 @@ async fn chats_members_add(
                 "member_joined", Some(UserId(uid)), None, None,
                 Some(&json!({ "invited_by": auth.user_id.0 })),
             );
+            crate::routes::telegram_bot_api::record_chat_member_change_for_bots(
+                &state,
+                ChatId(chat_id),
+                auth.user_id,
+                UserId(uid),
+                "left",
+                "member",
+            );
             if let Ok(pts_update) = state.pts_engine.append_update(
                 ChatId(chat_id),
                 gpui_telegram_proto::sync::UpdateEvent::ChatAction(
@@ -6736,6 +6811,14 @@ async fn chats_members_update(
                     "until_date_ms": until_date_ms,
                 })),
             );
+            crate::routes::telegram_bot_api::record_chat_member_change_for_bots(
+                &state,
+                ChatId(chat_id),
+                auth.user_id,
+                UserId(user_id),
+                &target_member.role,
+                role,
+            );
             (
                 StatusCode::OK,
                 Json(json!({
@@ -6829,6 +6912,14 @@ async fn chats_members_delete(
                 &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
                 if is_self { "member_left" } else { "member_kicked" },
                 Some(UserId(user_id)), None, None, None,
+            );
+            crate::routes::telegram_bot_api::record_chat_member_change_for_bots(
+                &state,
+                ChatId(chat_id),
+                auth.user_id,
+                UserId(user_id),
+                &target_member.role,
+                if is_self { "left" } else { "kicked" },
             );
             (
                 StatusCode::OK,

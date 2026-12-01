@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 async fn edit_impl(
-    state: &AppState,
+    state: &Arc<AppState>,
     auth: &AuthBearer,
     chat_id: i64,
     msg_id: i64,
@@ -58,6 +58,14 @@ async fn edit_impl(
                 Some(&serde_json::to_value(&content).unwrap_or(Value::Null)),
             );
             let edited_at_ms = chrono::Utc::now().timestamp_millis();
+            crate::routes::telegram_bot_api::record_edited_message_for_bots(
+                state,
+                ChatId(chat_id),
+                MsgId(msg_id),
+                auth.user_id,
+                trimmed,
+                edited_at_ms,
+            );
             (StatusCode::OK, Json(json!({ "success": true, "chat_id": chat_id, "message_id": msg_id, "pts": pts_update.pts, "edited_at_ms": edited_at_ms, "text": trimmed }))).into_response()
         }
         Err(e) => map_telegram_err(e),
@@ -180,15 +188,36 @@ pub async fn messages_delete_legacy(auth: AuthBearer, State(state): State<Arc<Ap
     delete_impl(&state, &auth, chat_id, ids, for_everyone).await
 }
 
-async fn reaction_impl(state: &AppState, auth: &AuthBearer, chat_id: i64, msg_id: i64, emoji: &str, action: &str) -> Response {
+async fn reaction_impl(state: &Arc<AppState>, auth: &AuthBearer, chat_id: i64, msg_id: i64, emoji: &str, action: &str) -> Response {
     if emoji.trim().is_empty() { return err_resp(StatusCode::BAD_REQUEST, "invalid_emoji", "emoji is required"); }
     if let Err(r) = check_active_membership(state, ChatId(chat_id), auth.user_id) { return r; }
+    let old_emojis: Vec<String> = state
+        .db
+        .list_message_reactions(ChatId(chat_id), MsgId(msg_id), auth.user_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.chosen)
+        .map(|r| r.emoji)
+        .collect();
     match state.db.toggle_reaction_atomic(ChatId(chat_id), MsgId(msg_id), auth.user_id, emoji.trim(), action) {
         Ok((pts, details, counts)) => {
+            let new_emojis: Vec<String> = details
+                .iter()
+                .filter(|r| r.chosen)
+                .map(|r| r.emoji.clone())
+                .collect();
             let ev = UpdateEvent::ReactionUpdated(gpui_telegram_proto::sync::ReactionEvent::new(ChatId(chat_id), MsgId(msg_id), auth.user_id, counts.clone()));
             broadcast_chat_pts(state, ChatId(chat_id), PtsUpdate::new(
                 ChatId(chat_id), pts, 1, ev, chrono::Utc::now().timestamp_millis(),
             ));
+            crate::routes::telegram_bot_api::record_message_reaction_for_bots(
+                state,
+                ChatId(chat_id),
+                MsgId(msg_id),
+                auth.user_id,
+                &old_emojis,
+                &new_emojis,
+            );
             (StatusCode::OK, Json(ReactionHttpResponse { success: true, chat_id, message_id: msg_id, pts, reactions: counts, details, status: None, reactions_authoritative: true })).into_response()
         }
         Err(e) => map_telegram_err(e),
@@ -341,6 +370,18 @@ pub async fn polls_vote(auth: AuthBearer, State(state): State<Arc<AppState>>, Pa
             broadcast_chat_pts(&state, cid, PtsUpdate::new(
                 cid, pts, 1, UpdateEvent::PollUpdated { chat_id: cid, message_id: mid, poll: poll.clone() }, chrono::Utc::now().timestamp_millis(),
             ));
+            if let Ok(Some(creator_uid)) = state.db.get_poll_creator_id(poll_id) {
+                crate::routes::telegram_bot_api::record_poll_update_for_bots(&state, creator_uid, &poll);
+                if !poll.is_anonymous {
+                    crate::routes::telegram_bot_api::record_poll_answer_for_bot(
+                        &state,
+                        creator_uid,
+                        poll_id,
+                        auth.user_id,
+                        &req.option_ids,
+                    );
+                }
+            }
             (StatusCode::OK, Json(PollHttpResponse { success: true, pts, poll })).into_response()
         }
         Err(e) => map_telegram_err(e),
@@ -360,6 +401,9 @@ pub async fn polls_close(auth: AuthBearer, State(state): State<Arc<AppState>>, P
             broadcast_chat_pts(&state, cid, PtsUpdate::new(
                 cid, pts, 1, UpdateEvent::PollUpdated { chat_id: cid, message_id: mid, poll: poll.clone() }, chrono::Utc::now().timestamp_millis(),
             ));
+            if let Ok(Some(creator_uid)) = state.db.get_poll_creator_id(poll_id) {
+                crate::routes::telegram_bot_api::record_poll_update_for_bots(&state, creator_uid, &poll);
+            }
             (StatusCode::OK, Json(PollHttpResponse { success: true, pts, poll })).into_response()
         }
         Err(e) => map_telegram_err(e),

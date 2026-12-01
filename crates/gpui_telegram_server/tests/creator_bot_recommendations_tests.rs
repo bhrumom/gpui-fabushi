@@ -1099,6 +1099,15 @@ async fn test_07_telegram_bot_api_answer_inline_query_and_recommend_content() {
     assert_eq!(r1["result"], true);
 
     // Developer bot (is_inline == false) + /bot{token} compact path + form-urlencoded + numeric inline_query_id + stringified results
+    let dev_bot_uid = dev_bot["bot"]["bot_user_id"]
+        .as_i64()
+        .or_else(|| dev_bot["bot_user_id"].as_i64())
+        .unwrap();
+    state.bot_event_hub.register_passive_inline_query(
+        "987654".to_string(),
+        dev_bot_uid,
+        gpui_telegram_core::types::UserId(alice_uid as u64),
+    );
     let (st2, r2) = http_form(
         &app,
         "POST",
@@ -1110,6 +1119,11 @@ async fn test_07_telegram_bot_api_answer_inline_query_and_recommend_content() {
     assert_eq!(r2["ok"], true);
 
     // Empty results array MUST succeed
+    state.bot_event_hub.register_passive_inline_query(
+        "iq_empty".to_string(),
+        CREATOR_STUDIO_BOT_USER_ID,
+        gpui_telegram_core::types::UserId(alice_uid as u64),
+    );
     let (st3, r3) = http_json(
         &app,
         "POST",
@@ -2041,6 +2055,11 @@ async fn test_14_telegram_bot_api_recommend_content_and_answer_inline_query_hard
     let (st, body) = http_form(&app, "POST", &ans_url, "inline_query_id=q1&results=%5B%5D&is_personal=42").await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "form is_personal=42 must be 400: {body}");
     for ok_personal in [json!(true), json!(false), json!(1), json!(0), json!("true"), json!("0")] {
+        state.bot_event_hub.register_passive_inline_query(
+            "q1".to_string(),
+            CREATOR_STUDIO_BOT_USER_ID,
+            gpui_telegram_core::types::UserId(1),
+        );
         let (st, body) = http_json(
             &app,
             "POST",
@@ -2080,8 +2099,18 @@ async fn test_14_telegram_bot_api_recommend_content_and_answer_inline_query_hard
 
     // 5. Finding 10: Form-urlencoded "true"/"false" accepted as strings for inline_query_id & next_offset,
     //    while JSON Bool values for inline_query_id & next_offset remain 400!
+    state.bot_event_hub.register_passive_inline_query(
+        "true".to_string(),
+        CREATOR_STUDIO_BOT_USER_ID,
+        gpui_telegram_core::types::UserId(1),
+    );
     let (st, body) = http_form(&app, "POST", &ans_url, "inline_query_id=true&results=%5B%5D&next_offset=true").await;
     assert_eq!(st, StatusCode::OK, "form inline_query_id=true&next_offset=true must be 200: {body}");
+    state.bot_event_hub.register_passive_inline_query(
+        "false".to_string(),
+        CREATOR_STUDIO_BOT_USER_ID,
+        gpui_telegram_core::types::UserId(1),
+    );
     let (st, body) = http_form(&app, "POST", &ans_url, "inline_query_id=false&results=%5B%5D&next_offset=false").await;
     assert_eq!(st, StatusCode::OK, "form inline_query_id=false&next_offset=false must be 200: {body}");
 

@@ -358,3 +358,35 @@ ALTER TABLE mcp_servers_db_v45 RENAME TO mcp_servers_db;
 CREATE INDEX IF NOT EXISTS idx_mcp_servers_owner ON mcp_servers_db(owner_user_id, updated_at_ms);
 "#;
 
+pub const MIGRATION_V47_BOT_API_PARITY: &str = r#"
+ALTER TABLE bots_registry ADD COLUMN can_read_all_group_messages INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE bots_registry ADD COLUMN webhook_last_error_date INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE bots_registry ADD COLUMN webhook_last_error_message TEXT NOT NULL DEFAULT '';
+ALTER TABLE bots_registry ADD COLUMN webhook_allowed_updates_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE bots_registry ADD COLUMN webhook_max_connections INTEGER NOT NULL DEFAULT 40;
+
+CREATE TABLE IF NOT EXISTS bot_localized_info (
+    bot_user_id INTEGER NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    language_code TEXT NOT NULL DEFAULT '',
+    name TEXT,
+    description TEXT,
+    short_description TEXT,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (bot_user_id, language_code)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS bot_media_previews (
+    preview_id TEXT PRIMARY KEY,
+    bot_user_id INTEGER NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    language_code TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'photo',
+    file_id TEXT NOT NULL,
+    caption TEXT NOT NULL DEFAULT '',
+    is_story INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_bot_media_previews_bot ON bot_media_previews(bot_user_id, language_code, sort_order ASC);
+"#;
+
+

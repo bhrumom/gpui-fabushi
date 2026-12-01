@@ -1586,6 +1586,7 @@ pub async fn handle_botfather_message(
         "/setcommands" => Some(("setcommands", "选择要设置斜杠命令的机器人：")),
         "/setmenubutton" => Some(("setmenubutton", "选择要配置 Menu Button 的机器人：")),
         "/setprivacypolicy" => Some(("setprivacypolicy", "选择要设置 Privacy Policy URL 的机器人：")),
+        "/setprivacy" => Some(("setprivacy", "选择要切换群聊隐私模式（Privacy Mode）的机器人：")),
         "/setmainapp" => Some(("setmainapp", "选择要配置 Main Mini App 的机器人：")),
         "/setinline" => Some(("setinline", "选择要切换 Inline 模式的机器人：")),
         "/setavatar" => Some(("setavatar", "选择要配置 Grok 动态角色头像的机器人：")),
@@ -2301,13 +2302,16 @@ fn handle_botfather_pick_bot_for_action(
         "revoke" => {
             let _ = state.db.clear_botfather_session(uid);
             match state.db.regenerate_bot_token(bot.bot_user_id) {
-                Ok(updated) => (
-                    format!(
-                        "♻️ 已重置 `@{}` 的 API Token，旧 Token 已失效。\n新 Token：\n`{}`",
-                        updated.username, updated.bot_token
-                    ),
-                    Vec::new(),
-                ),
+                Ok(updated) => {
+                    state.bot_event_hub.disconnect_bot_ws(bot.bot_user_id);
+                    (
+                        format!(
+                            "♻️ 已重置 `@{}` 的 API Token，旧 Token 已失效。\n新 Token：\n`{}`",
+                            updated.username, updated.bot_token
+                        ),
+                        Vec::new(),
+                    )
+                }
                 Err(e) => (format!("❌ {}", e), Vec::new()),
             }
         }
@@ -2325,10 +2329,29 @@ fn handle_botfather_pick_bot_for_action(
                 Err(e) => (format!("❌ {}", e), Vec::new()),
             }
         }
+        "setprivacy" => {
+            let _ = state.db.clear_botfather_session(uid);
+            match state
+                .db
+                .update_bot_privacy(bot.bot_user_id, !bot.can_read_all_group_messages)
+            {
+                Ok(updated) => (
+                    format!(
+                        "✅ `@{}` 群聊隐私模式已更新：can_read_all_group_messages = **{}**",
+                        updated.username, updated.can_read_all_group_messages
+                    ),
+                    Vec::new(),
+                ),
+                Err(e) => (format!("❌ {}", e), Vec::new()),
+            }
+        }
         "deletebot" => {
             let _ = state.db.clear_botfather_session(uid);
             match state.db.delete_registered_bot(bot.bot_user_id, uid) {
-                Ok(true) => (format!("🗑️ 已删除机器人 `@{}` 及其关联小程序与伴生对话。", bot.username), Vec::new()),
+                Ok(true) => {
+                    state.bot_event_hub.disconnect_bot_ws(bot.bot_user_id);
+                    (format!("🗑️ 已删除机器人 `@{}` 及其关联小程序与伴生对话。", bot.username), Vec::new())
+                }
                 Ok(false) => ("未找到机器人。".to_string(), Vec::new()),
                 Err(e) => (format!("❌ {}", e), Vec::new()),
             }
@@ -2373,6 +2396,16 @@ fn handle_botfather_pick_bot_for_action(
                     InlineKeyboardButton {
                         text: format!("⚡ Inline: {}", if bot.is_inline { "ON" } else { "OFF" }),
                         callback_data: Some(format!("bf:pick:setinline:{}", bot.username)),
+                        url: None,
+                        web_app_url: None,
+                        ..Default::default()
+                    },
+                    InlineKeyboardButton {
+                        text: format!(
+                            "🔒 群隐私: {}",
+                            if bot.can_read_all_group_messages { "读取全部" } else { "隐私开启" }
+                        ),
+                        callback_data: Some(format!("bf:pick:setprivacy:{}", bot.username)),
                         url: None,
                         web_app_url: None,
                         ..Default::default()
@@ -7629,9 +7662,25 @@ pub async fn chat_callback(
         .await;
     }
 
-    let bot_member = members
-        .into_iter()
-        .find(|uid| *uid != auth.user_id && state.db.get_user(*uid).ok().flatten().is_some_and(|u| u.is_bot));
+    let bot_member = if req.message_id > 0 {
+        state
+            .db
+            .get_message(cid, MsgId(req.message_id))
+            .ok()
+            .flatten()
+            .map(|m| m.sender_id)
+            .filter(|uid| {
+                *uid != auth.user_id
+                    && state.db.get_user(*uid).ok().flatten().is_some_and(|u| u.is_bot)
+            })
+    } else {
+        None
+    }
+    .or_else(|| {
+        members.into_iter().find(|uid| {
+            *uid != auth.user_id && state.db.get_user(*uid).ok().flatten().is_some_and(|u| u.is_bot)
+        })
+    });
 
     if let Some(bot_uid) = bot_member {
         let reg_bot = state
@@ -8028,6 +8077,455 @@ pub async fn bots_block(
         Json(json!({ "ok": true, "blocked": req.blocked })),
     )
         .into_response()
+}
+
+// ============================================================================
+// M2 Bot Management REST Endpoints (Token Rotation, Privacy, Localized Info,
+// Media Previews & Ownership Transfer)
+// ============================================================================
+
+/// POST /api/v1/bots/{bot_id}/rotate-token
+pub async fn bots_rotate_token(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(bot_id): Path<i64>,
+) -> Response {
+    let Some(bot) = state.db.get_bot_by_user_id(bot_id).ok().flatten() else {
+        return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
+    };
+    if bot.owner_user_id != auth.user_id.0 as i64 {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only the bot owner can rotate the bot token",
+        );
+    }
+    match state.db.regenerate_bot_token(bot.bot_user_id) {
+        Ok(updated) => {
+            state.bot_event_hub.disconnect_bot_ws(bot.bot_user_id);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "bot_user_id": updated.bot_user_id,
+                    "bot_token": updated.bot_token,
+                    "token": updated.bot_token,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => map_telegram_err(e),
+    }
+}
+
+/// PUT /api/v1/bots/{bot_id}/privacy  AND  PUT /api/v1/bots/{bot_id}/privacy-mode
+pub async fn bots_set_privacy(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(bot_id): Path<i64>,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(bot) = state.db.get_bot_by_user_id(bot_id).ok().flatten() else {
+        return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
+    };
+    if bot.owner_user_id != auth.user_id.0 as i64 {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only the bot owner can change privacy mode",
+        );
+    }
+    let payload = match crate::routes::parse_json_object(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let can_read_all = if let Some(v) = payload
+        .get("can_read_all_group_messages")
+        .and_then(|x| x.as_bool())
+    {
+        v
+    } else if let Some(pm) = payload.get("privacy_mode").and_then(|x| x.as_bool()) {
+        !pm
+    } else {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_privacy",
+            "can_read_all_group_messages or privacy_mode boolean is required",
+        );
+    };
+    match state.db.update_bot_privacy(bot.bot_user_id, can_read_all) {
+        Ok(updated) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "bot_user_id": updated.bot_user_id,
+                "can_read_all_group_messages": updated.can_read_all_group_messages,
+                "privacy_mode": !updated.can_read_all_group_messages,
+            })),
+        )
+            .into_response(),
+        Err(e) => map_telegram_err(e),
+    }
+}
+
+/// GET /api/v1/bots/{bot_id}/localized-info
+pub async fn bots_localized_info_get(
+    _auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(bot_id): Path<i64>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(bot) = state.db.get_bot_by_user_id(bot_id).ok().flatten() else {
+        return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
+    };
+    let lang_filter = query
+        .get("language_code")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let mut items = state
+        .db
+        .list_bot_localized_info(bot.bot_user_id)
+        .unwrap_or_default();
+    if let Some(ref lang) = lang_filter {
+        items.retain(|i| i.language_code.eq_ignore_ascii_case(lang));
+        if items.is_empty() {
+            items.push(crate::db::miniapp_store::BotLocalizedInfoRecord {
+                bot_user_id: bot.bot_user_id,
+                language_code: lang.clone(),
+                name: Some(bot.display_name.clone()),
+                description: Some(bot.description.clone()),
+                short_description: Some(bot.about.clone()),
+                updated_at_ms: bot.updated_at,
+            });
+        }
+    } else if !items.iter().any(|i| i.language_code.is_empty()) {
+        items.insert(
+            0,
+            crate::db::miniapp_store::BotLocalizedInfoRecord {
+                bot_user_id: bot.bot_user_id,
+                language_code: String::new(),
+                name: Some(bot.display_name.clone()),
+                description: Some(bot.description.clone()),
+                short_description: Some(bot.about.clone()),
+                updated_at_ms: bot.updated_at,
+            },
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "bot_user_id": bot.bot_user_id,
+            "items": items,
+            "entries": items,
+        })),
+    )
+        .into_response()
+}
+
+/// PUT /api/v1/bots/{bot_id}/localized-info
+pub async fn bots_localized_info_put(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(bot_id): Path<i64>,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(bot) = state.db.get_bot_by_user_id(bot_id).ok().flatten() else {
+        return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
+    };
+    if bot.owner_user_id != auth.user_id.0 as i64 {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only the bot owner can update localized info",
+        );
+    }
+    let payload = match crate::routes::parse_json_object(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let lang = payload
+        .get("language_code")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let name = payload.get("name").and_then(|v| v.as_str()).map(str::trim);
+    let description = payload
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(str::trim);
+    let short_description = payload
+        .get("short_description")
+        .and_then(|v| v.as_str())
+        .map(str::trim);
+    if lang.is_empty() {
+        if let Some(n) = name.filter(|s| !s.is_empty()) {
+            let _ = state.db.update_bot_name(bot.bot_user_id, n);
+        }
+        if let Some(d) = description {
+            let _ = state.db.update_bot_description(bot.bot_user_id, d);
+        }
+        if let Some(sd) = short_description {
+            let _ = state.db.update_bot_about(bot.bot_user_id, sd);
+        }
+    }
+    match state.db.upsert_bot_localized_info(
+        bot.bot_user_id,
+        &lang,
+        name,
+        description,
+        short_description,
+    ) {
+        Ok(rec) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "bot_user_id": rec.bot_user_id,
+                "language_code": rec.language_code,
+                "name": rec.name,
+                "description": rec.description,
+                "short_description": rec.short_description,
+                "updated_at_ms": rec.updated_at_ms,
+                "item": rec,
+            })),
+        )
+            .into_response(),
+        Err(e) => map_telegram_err(e),
+    }
+}
+
+/// GET /api/v1/bots/{bot_id}/media-previews
+pub async fn bots_media_previews_list(
+    _auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(bot_id): Path<i64>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(bot) = state.db.get_bot_by_user_id(bot_id).ok().flatten() else {
+        return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
+    };
+    let lang = query.get("language_code").map(String::as_str);
+    match state.db.list_bot_media_previews(bot.bot_user_id, lang) {
+        Ok(all) => {
+            let stories: Vec<_> = all.iter().filter(|p| p.is_story).cloned().collect();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "bot_user_id": bot.bot_user_id,
+                    "previews": all,
+                    "preview_stories": stories,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => map_telegram_err(e),
+    }
+}
+
+/// POST /api/v1/bots/{bot_id}/media-previews
+pub async fn bots_media_previews_create(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(bot_id): Path<i64>,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(bot) = state.db.get_bot_by_user_id(bot_id).ok().flatten() else {
+        return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
+    };
+    if bot.owner_user_id != auth.user_id.0 as i64 {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only the bot owner can manage media previews",
+        );
+    }
+    let payload = match crate::routes::parse_json_object(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let file_id = payload
+        .get("file_id")
+        .or_else(|| payload.get("media_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if file_id.is_empty() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_file_id",
+            "file_id is required",
+        );
+    }
+    let kind = payload
+        .get("kind")
+        .or_else(|| payload.get("media_type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("photo");
+    let language_code = payload
+        .get("language_code")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let caption = payload
+        .get("caption")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let is_story = payload
+        .get("is_story")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let sort_order = payload
+        .get("sort_order")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    match state.db.create_bot_media_preview(
+        bot.bot_user_id,
+        language_code,
+        kind,
+        file_id,
+        caption,
+        is_story,
+        sort_order,
+    ) {
+        Ok(rec) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "ok": true,
+                "preview_id": rec.preview_id,
+                "bot_user_id": rec.bot_user_id,
+                "language_code": rec.language_code,
+                "kind": rec.kind,
+                "media_type": rec.kind,
+                "file_id": rec.file_id,
+                "caption": rec.caption,
+                "is_story": rec.is_story,
+                "sort_order": rec.sort_order,
+                "created_at_ms": rec.created_at_ms,
+                "preview": rec,
+            })),
+        )
+            .into_response(),
+        Err(e) => map_telegram_err(e),
+    }
+}
+
+/// DELETE /api/v1/bots/{bot_id}/media-previews/{preview_id}
+pub async fn bots_media_previews_delete(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path((bot_id, preview_id)): Path<(i64, String)>,
+) -> Response {
+    let Some(bot) = state.db.get_bot_by_user_id(bot_id).ok().flatten() else {
+        return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
+    };
+    if bot.owner_user_id != auth.user_id.0 as i64 {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only the bot owner can delete media previews",
+        );
+    }
+    match state.db.delete_bot_media_preview(bot.bot_user_id, &preview_id) {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "deleted": true, "preview_id": preview_id })),
+        )
+            .into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "not_found", "Preview not found"),
+        Err(e) => map_telegram_err(e),
+    }
+}
+
+/// DELETE /api/v1/bots/{bot_id}/media-previews?preview_id=...
+pub async fn bots_media_previews_delete_query(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(bot_id): Path<i64>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(pid) = query
+        .get("preview_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_preview_id",
+            "preview_id query parameter is required",
+        );
+    };
+    bots_media_previews_delete(auth, State(state), Path((bot_id, pid))).await
+}
+
+/// POST /api/v1/bots/{bot_id}/transfer-ownership
+pub async fn bots_transfer_ownership(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(bot_id): Path<i64>,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(bot) = state.db.get_bot_by_user_id(bot_id).ok().flatten() else {
+        return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
+    };
+    if bot.owner_user_id != auth.user_id.0 as i64 {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only the bot owner can transfer ownership",
+        );
+    }
+    let payload = match crate::routes::parse_json_object(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let target_user = if let Some(uid) = payload
+        .get("new_owner_user_id")
+        .or_else(|| payload.get("new_owner_id"))
+        .and_then(|v| v.as_i64())
+        .filter(|&v| v > 0)
+    {
+        state.db.get_user(UserId(uid as u64)).ok().flatten()
+    } else if let Some(un) = payload
+        .get("new_owner_username")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_start_matches('@'))
+        .filter(|s| !s.is_empty())
+    {
+        state.db.get_user_by_username(un).ok().flatten()
+    } else {
+        None
+    };
+
+    let Some(target) = target_user else {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_new_owner",
+            "Valid non-bot target user is required",
+        );
+    };
+    if target.is_bot {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_new_owner",
+            "Cannot transfer bot ownership to another bot",
+        );
+    }
+
+    match state
+        .db
+        .transfer_bot_ownership(bot.bot_user_id, target.user_id.0 as i64)
+    {
+        Ok(updated) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "bot_user_id": updated.bot_user_id,
+                "owner_user_id": updated.owner_user_id,
+                "new_owner_user_id": updated.owner_user_id,
+            })),
+        )
+            .into_response(),
+        Err(e) => map_telegram_err(e),
+    }
 }
 
 #[cfg(test)]

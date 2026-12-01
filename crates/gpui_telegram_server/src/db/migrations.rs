@@ -82,6 +82,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             46,
             crate::db::im_parity_store::MIGRATION_V46_M2_IM_CORE,
         ),
+        (
+            47,
+            crate::db::schema_parity_extra::MIGRATION_V47_BOT_API_PARITY,
+        ),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {

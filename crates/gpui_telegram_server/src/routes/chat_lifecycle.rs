@@ -580,6 +580,15 @@ pub async fn chats_create_strict(auth: AuthBearer, State(state): State<Arc<AppSt
     state.gateway_hub.subscribe_chat(chat_id.0, auth.user_id);
     for &m in &member_ids {
         state.gateway_hub.subscribe_chat(chat_id.0, m);
+        let new_role = if effective_lead_uid == Some(m) { "admin" } else { "member" };
+        crate::routes::telegram_bot_api::record_chat_member_change_for_bots(
+            &state,
+            chat_id,
+            auth.user_id,
+            m,
+            "left",
+            new_role,
+        );
     }
     if let Some(nonce) = client_nonce {
         state

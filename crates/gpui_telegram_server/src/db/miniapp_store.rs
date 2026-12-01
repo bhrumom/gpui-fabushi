@@ -61,6 +61,34 @@ pub struct BotRegistryRecord {
     pub webhook_secret_token: String,
     pub is_standard_bot: bool,
     pub coding_agent_json: String,
+    pub can_read_all_group_messages: bool,
+    pub webhook_last_error_date: i64,
+    pub webhook_last_error_message: String,
+    pub webhook_allowed_updates_json: String,
+    pub webhook_max_connections: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotLocalizedInfoRecord {
+    pub bot_user_id: i64,
+    pub language_code: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub short_description: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotMediaPreviewRecord {
+    pub preview_id: String,
+    pub bot_user_id: i64,
+    pub language_code: String,
+    pub kind: String,
+    pub file_id: String,
+    pub caption: String,
+    pub is_story: bool,
+    pub sort_order: i64,
+    pub created_at_ms: i64,
 }
 
 impl BotRegistryRecord {
@@ -654,6 +682,15 @@ fn row_to_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotRegistryRecord> {
         webhook_secret_token: row.get::<_, String>(31).unwrap_or_default(),
         is_standard_bot: row.get::<_, i64>(32).unwrap_or(0) != 0,
         coding_agent_json: row.get::<_, String>(33).unwrap_or_default(),
+        can_read_all_group_messages: row.get::<_, i64>(34).unwrap_or(0) != 0,
+        webhook_last_error_date: row.get::<_, i64>(35).unwrap_or(0),
+        webhook_last_error_message: row.get::<_, String>(36).unwrap_or_default(),
+        webhook_allowed_updates_json: row
+            .get::<_, String>(37)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "[]".to_string()),
+        webhook_max_connections: row.get::<_, i64>(38).unwrap_or(40),
     })
 }
 
@@ -710,7 +747,7 @@ fn row_to_mini_app_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<MiniAppS
     })
 }
 
-const BOT_COLS: &str = "bot_user_id, owner_user_id, username, display_name, bot_token, description, about, ai_persona, menu_button_text, menu_button_url, is_official, is_inline, allow_attach_menu, attach_peer_types_json, commands_json, created_at, updated_at, agent_id, avatar_shape, avatar_color, preferred_model, thinking_level, approval_mode, toolset_preset, menu_button_type, has_main_app, main_app_short_name, privacy_policy_url, has_settings, can_join_groups, webhook_url, webhook_secret_token, is_standard_bot, coding_agent_json";
+const BOT_COLS: &str = "bot_user_id, owner_user_id, username, display_name, bot_token, description, about, ai_persona, menu_button_text, menu_button_url, is_official, is_inline, allow_attach_menu, attach_peer_types_json, commands_json, created_at, updated_at, agent_id, avatar_shape, avatar_color, preferred_model, thinking_level, approval_mode, toolset_preset, menu_button_type, has_main_app, main_app_short_name, privacy_policy_url, has_settings, can_join_groups, webhook_url, webhook_secret_token, is_standard_bot, coding_agent_json, can_read_all_group_messages, webhook_last_error_date, webhook_last_error_message, webhook_allowed_updates_json, webhook_max_connections";
 const MINIAPP_COLS: &str = "app_id, bot_user_id, bot_username, short_name, title, description, category, icon_emoji, web_url, ui_schema_json, peer_types_json, is_published, is_attach_enabled, install_count, created_by_nl, created_at, updated_at, header_color, background_color";
 
 impl ServerDatabase {
@@ -734,6 +771,7 @@ impl ServerDatabase {
                 { "command": "setcommands", "description": "设置机器人斜杠命令列表" },
                 { "command": "setmenubutton", "description": "配置机器人聊天输入框菜单按钮" },
                 { "command": "setprivacypolicy", "description": "设置机器人隐私政策链接" },
+                { "command": "setprivacy", "description": "切换机器人群聊隐私模式" },
                 { "command": "setmainapp", "description": "设置机器人主 Mini App" },
                 { "command": "setinline", "description": "切换机器人 Inline 模式" },
                 { "command": "deletebot", "description": "删除我创建的机器人" },
@@ -2249,7 +2287,36 @@ impl ServerDatabase {
         }
         let clean_bot_un = normalize_bot_slug(bot_username);
         let resolved_url = match web_url.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(u) => u.to_string(),
+            Some(u) => {
+                if u.chars().any(char::is_control) {
+                    return Err(TelegramError::Validation(
+                        "Unsafe Mini App web_url scheme".into(),
+                    ));
+                }
+                let lower = u.to_ascii_lowercase();
+                if lower.starts_with("javascript:")
+                    || lower.starts_with("data:")
+                    || lower.starts_with("file:")
+                    || lower.starts_with("vbscript:")
+                {
+                    return Err(TelegramError::Validation(
+                        "Unsafe Mini App web_url scheme".into(),
+                    ));
+                }
+                if u.starts_with('/') && !u.starts_with("//") {
+                    u.to_string()
+                } else {
+                    let parsed = url::Url::parse(u).map_err(|_| {
+                        TelegramError::Validation("Unsafe Mini App web_url scheme".into())
+                    })?;
+                    if !matches!(parsed.scheme(), "http" | "https") {
+                        return Err(TelegramError::Validation(
+                            "Unsafe Mini App web_url scheme".into(),
+                        ));
+                    }
+                    u.to_string()
+                }
+            }
             None => format!("/miniapps/{}/{}", clean_bot_un, clean_short),
         };
         let app_id = format!("{}_{}", bot_user_id, clean_short.to_ascii_lowercase());
@@ -2782,7 +2849,7 @@ impl ServerDatabase {
                 .prepare(
                     r#"SELECT m.app_id, m.bot_user_id, m.bot_username, m.short_name, m.title, m.description, m.category, m.icon_emoji, m.web_url, m.ui_schema_json, m.peer_types_json, m.is_published, m.is_attach_enabled, m.install_count, m.created_by_nl, m.created_at, m.updated_at, m.header_color, m.background_color,
                               u.user_id, u.app_id, u.bot_user_id, u.companion_chat_id, u.allow_write_access, u.installed_at, u.last_launched_at,
-                              b.bot_user_id, b.owner_user_id, b.username, b.display_name, b.bot_token, b.description, b.about, b.ai_persona, b.menu_button_text, b.menu_button_url, b.is_official, b.is_inline, b.allow_attach_menu, b.attach_peer_types_json, b.commands_json, b.created_at, b.updated_at, b.agent_id, b.avatar_shape, b.avatar_color, b.preferred_model, b.thinking_level, b.approval_mode, b.toolset_preset, b.menu_button_type, b.has_main_app, b.main_app_short_name, b.privacy_policy_url, b.has_settings, b.can_join_groups, b.webhook_url, b.webhook_secret_token, b.is_standard_bot, b.coding_agent_json
+                              b.bot_user_id, b.owner_user_id, b.username, b.display_name, b.bot_token, b.description, b.about, b.ai_persona, b.menu_button_text, b.menu_button_url, b.is_official, b.is_inline, b.allow_attach_menu, b.attach_peer_types_json, b.commands_json, b.created_at, b.updated_at, b.agent_id, b.avatar_shape, b.avatar_color, b.preferred_model, b.thinking_level, b.approval_mode, b.toolset_preset, b.menu_button_type, b.has_main_app, b.main_app_short_name, b.privacy_policy_url, b.has_settings, b.can_join_groups, b.webhook_url, b.webhook_secret_token, b.is_standard_bot, b.coding_agent_json, b.can_read_all_group_messages, b.webhook_last_error_date, b.webhook_last_error_message, b.webhook_allowed_updates_json, b.webhook_max_connections
                        FROM user_mini_apps u
                        JOIN mini_apps m ON m.app_id = u.app_id
                        JOIN bots_registry b ON b.bot_user_id = m.bot_user_id
@@ -2873,6 +2940,15 @@ impl ServerDatabase {
                         webhook_secret_token: r.get::<_, String>(57).unwrap_or_default(),
                         is_standard_bot: r.get::<_, i64>(58).unwrap_or(0) != 0,
                         coding_agent_json: r.get::<_, String>(59).unwrap_or_default(),
+                        can_read_all_group_messages: r.get::<_, i64>(60).unwrap_or(0) != 0,
+                        webhook_last_error_date: r.get::<_, i64>(61).unwrap_or(0),
+                        webhook_last_error_message: r.get::<_, String>(62).unwrap_or_default(),
+                        webhook_allowed_updates_json: r
+                            .get::<_, String>(63)
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "[]".to_string()),
+                        webhook_max_connections: r.get::<_, i64>(64).unwrap_or(40),
                     };
                     Ok((app, install, bot))
                 })
@@ -3488,6 +3564,373 @@ impl ServerDatabase {
             )
             .map_db()?;
             Ok(())
+        })
+    }
+
+    // --- V47 Bot API Parity Helpers ---
+
+    pub fn update_bot_privacy(
+        &self,
+        bot_user_id: i64,
+        can_read_all_group_messages: bool,
+    ) -> Result<BotRegistryRecord> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.pool.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots_registry SET can_read_all_group_messages = ?1, updated_at = ?2 WHERE bot_user_id = ?3",
+                params![can_read_all_group_messages as i64, now_ms, bot_user_id],
+            )
+            .map_db()?;
+            conn.query_row(
+                &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
+                params![bot_user_id],
+                row_to_bot,
+            )
+            .map_db()
+        })
+    }
+
+    pub fn update_bot_webhook_full(
+        &self,
+        bot_user_id: i64,
+        webhook_url: &str,
+        webhook_secret_token: &str,
+        allowed_updates_json: &str,
+        max_connections: i64,
+    ) -> Result<BotRegistryRecord> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let clamped_max = max_connections.clamp(1, 100);
+        self.pool.with_conn(|conn| {
+            conn.execute(
+                r#"UPDATE bots_registry
+                   SET webhook_url = ?1,
+                       webhook_secret_token = ?2,
+                       webhook_allowed_updates_json = ?3,
+                       webhook_max_connections = ?4,
+                       webhook_last_error_date = 0,
+                       webhook_last_error_message = '',
+                       updated_at = ?5
+                   WHERE bot_user_id = ?6"#,
+                params![
+                    webhook_url.trim(),
+                    webhook_secret_token.trim(),
+                    allowed_updates_json,
+                    clamped_max,
+                    now_ms,
+                    bot_user_id
+                ],
+            )
+            .map_db()?;
+            conn.query_row(
+                &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
+                params![bot_user_id],
+                row_to_bot,
+            )
+            .map_db()
+        })
+    }
+
+    pub fn record_bot_webhook_error(
+        &self,
+        bot_user_id: i64,
+        error_date_secs: i64,
+        error_message: &str,
+    ) -> Result<()> {
+        let truncated: String = error_message.chars().take(512).collect();
+        self.pool.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots_registry SET webhook_last_error_date = ?1, webhook_last_error_message = ?2 WHERE bot_user_id = ?3",
+                params![error_date_secs, truncated, bot_user_id],
+            )
+            .map_db()?;
+            Ok(())
+        })
+    }
+
+    pub fn clear_bot_webhook_error(&self, bot_user_id: i64) -> Result<()> {
+        self.pool.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots_registry SET webhook_last_error_date = 0, webhook_last_error_message = '' WHERE bot_user_id = ?1",
+                params![bot_user_id],
+            )
+            .map_db()?;
+            Ok(())
+        })
+    }
+
+    pub fn transfer_bot_ownership(
+        &self,
+        bot_user_id: i64,
+        new_owner_user_id: i64,
+    ) -> Result<BotRegistryRecord> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.pool.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots_registry SET owner_user_id = ?1, updated_at = ?2 WHERE bot_user_id = ?3",
+                params![new_owner_user_id, now_ms, bot_user_id],
+            )
+            .map_db()?;
+            conn.query_row(
+                &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
+                params![bot_user_id],
+                row_to_bot,
+            )
+            .map_db()
+        })
+    }
+
+    pub fn upsert_bot_localized_info(
+        &self,
+        bot_user_id: i64,
+        language_code: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        short_description: Option<&str>,
+    ) -> Result<BotLocalizedInfoRecord> {
+        let lang = language_code.trim().to_ascii_lowercase();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.pool.with_conn(|conn| {
+            conn.execute(
+                r#"INSERT INTO bot_localized_info (bot_user_id, language_code, name, description, short_description, updated_at_ms)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                   ON CONFLICT(bot_user_id, language_code) DO UPDATE SET
+                       name = COALESCE(?3, bot_localized_info.name),
+                       description = COALESCE(?4, bot_localized_info.description),
+                       short_description = COALESCE(?5, bot_localized_info.short_description),
+                       updated_at_ms = excluded.updated_at_ms"#,
+                params![bot_user_id, lang, name, description, short_description, now_ms],
+            )
+            .map_db()?;
+            conn.query_row(
+                "SELECT bot_user_id, language_code, name, description, short_description, updated_at_ms FROM bot_localized_info WHERE bot_user_id = ?1 AND language_code = ?2",
+                params![bot_user_id, lang],
+                |r| {
+                    Ok(BotLocalizedInfoRecord {
+                        bot_user_id: r.get(0)?,
+                        language_code: r.get(1)?,
+                        name: r.get(2)?,
+                        description: r.get(3)?,
+                        short_description: r.get(4)?,
+                        updated_at_ms: r.get(5)?,
+                    })
+                },
+            )
+            .map_db()
+        })
+    }
+
+    pub fn get_bot_localized_info(
+        &self,
+        bot_user_id: i64,
+        language_code: &str,
+    ) -> Result<Option<BotLocalizedInfoRecord>> {
+        let lang = language_code.trim().to_ascii_lowercase();
+        self.pool.with_reader(|conn| {
+            conn.query_row(
+                "SELECT bot_user_id, language_code, name, description, short_description, updated_at_ms FROM bot_localized_info WHERE bot_user_id = ?1 AND language_code = ?2",
+                params![bot_user_id, lang],
+                |r| {
+                    Ok(BotLocalizedInfoRecord {
+                        bot_user_id: r.get(0)?,
+                        language_code: r.get(1)?,
+                        name: r.get(2)?,
+                        description: r.get(3)?,
+                        short_description: r.get(4)?,
+                        updated_at_ms: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_db()
+        })
+    }
+
+    pub fn list_bot_localized_info(
+        &self,
+        bot_user_id: i64,
+    ) -> Result<Vec<BotLocalizedInfoRecord>> {
+        self.pool.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT bot_user_id, language_code, name, description, short_description, updated_at_ms FROM bot_localized_info WHERE bot_user_id = ?1 ORDER BY language_code ASC",
+                )
+                .map_db()?;
+            let rows = stmt
+                .query_map(params![bot_user_id], |r| {
+                    Ok(BotLocalizedInfoRecord {
+                        bot_user_id: r.get(0)?,
+                        language_code: r.get(1)?,
+                        name: r.get(2)?,
+                        description: r.get(3)?,
+                        short_description: r.get(4)?,
+                        updated_at_ms: r.get(5)?,
+                    })
+                })
+                .map_db()?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_db()?;
+            Ok(rows)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_bot_media_preview(
+        &self,
+        bot_user_id: i64,
+        language_code: &str,
+        kind: &str,
+        file_id: &str,
+        caption: &str,
+        is_story: bool,
+        sort_order: i64,
+    ) -> Result<BotMediaPreviewRecord> {
+        let preview_id = format!("bmp_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+        let lang = language_code.trim().to_ascii_lowercase();
+        let norm_kind = match kind.trim().to_ascii_lowercase().as_str() {
+            "video" => "video",
+            "story" => "story",
+            _ => "photo",
+        };
+        let story_flag = is_story || norm_kind == "story";
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.pool.with_conn(|conn| {
+            conn.execute(
+                r#"INSERT INTO bot_media_previews (preview_id, bot_user_id, language_code, kind, file_id, caption, is_story, sort_order, created_at_ms)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"#,
+                params![
+                    preview_id,
+                    bot_user_id,
+                    lang,
+                    norm_kind,
+                    file_id.trim(),
+                    caption.trim(),
+                    story_flag as i64,
+                    sort_order,
+                    now_ms
+                ],
+            )
+            .map_db()?;
+            Ok(BotMediaPreviewRecord {
+                preview_id,
+                bot_user_id,
+                language_code: lang,
+                kind: norm_kind.to_string(),
+                file_id: file_id.trim().to_string(),
+                caption: caption.trim().to_string(),
+                is_story: story_flag,
+                sort_order,
+                created_at_ms: now_ms,
+            })
+        })
+    }
+
+    pub fn list_bot_media_previews(
+        &self,
+        bot_user_id: i64,
+        language_code: Option<&str>,
+    ) -> Result<Vec<BotMediaPreviewRecord>> {
+        let lang_opt = language_code
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        self.pool.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT preview_id, bot_user_id, language_code, kind, file_id, caption, is_story, sort_order, created_at_ms
+                     FROM bot_media_previews
+                     WHERE bot_user_id = ?1 AND (?2 IS NULL OR language_code = ?2)
+                     ORDER BY sort_order ASC, created_at_ms ASC",
+                )
+                .map_db()?;
+            let rows = stmt
+                .query_map(params![bot_user_id, lang_opt], |r| {
+                    Ok(BotMediaPreviewRecord {
+                        preview_id: r.get(0)?,
+                        bot_user_id: r.get(1)?,
+                        language_code: r.get(2)?,
+                        kind: r.get(3)?,
+                        file_id: r.get(4)?,
+                        caption: r.get(5)?,
+                        is_story: r.get::<_, i64>(6)? != 0,
+                        sort_order: r.get(7)?,
+                        created_at_ms: r.get(8)?,
+                    })
+                })
+                .map_db()?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_db()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn delete_bot_media_preview(&self, bot_user_id: i64, preview_id: &str) -> Result<bool> {
+        self.pool.with_conn(|conn| {
+            let n = conn
+                .execute(
+                    "DELETE FROM bot_media_previews WHERE bot_user_id = ?1 AND preview_id = ?2",
+                    params![bot_user_id, preview_id.trim()],
+                )
+                .map_db()?;
+            Ok(n > 0)
+        })
+    }
+
+    pub fn get_bot_api_updates_filtered(
+        &self,
+        bot_user_id: i64,
+        offset: Option<i64>,
+        limit: usize,
+        allowed_updates: Option<&std::collections::HashSet<String>>,
+    ) -> Result<Vec<BotApiUpdateRecord>> {
+        let lim = limit.clamp(1, 100);
+        let has_filter = allowed_updates.is_some_and(|s| !s.is_empty());
+        if !has_filter {
+            return self.get_bot_api_updates(bot_user_id, offset, lim);
+        }
+        let allowed = allowed_updates.unwrap();
+        self.pool.with_transaction(|tx| {
+            if let Some(off) = offset {
+                tx.execute(
+                    "DELETE FROM bot_api_updates WHERE bot_user_id = ?1 AND update_id < ?2",
+                    params![bot_user_id, off],
+                )
+                .map_db()?;
+            }
+            let min_id = offset.unwrap_or(0);
+            let mut stmt = tx
+                .prepare(
+                    "SELECT update_id, bot_user_id, payload_json, created_at_ms
+                     FROM bot_api_updates
+                     WHERE bot_user_id = ?1 AND update_id >= ?2
+                     ORDER BY update_id ASC
+                     LIMIT 500",
+                )
+                .map_db()?;
+            let rows = stmt
+                .query_map(params![bot_user_id, min_id], |r| {
+                    Ok(BotApiUpdateRecord {
+                        update_id: r.get(0)?,
+                        bot_user_id: r.get(1)?,
+                        payload_json: r.get(2)?,
+                        created_at_ms: r.get(3)?,
+                    })
+                })
+                .map_db()?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_db()?;
+            let mut filtered = Vec::with_capacity(lim);
+            for rec in rows {
+                let matches = serde_json::from_str::<Value>(&rec.payload_json)
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+                    .is_some_and(|obj| obj.keys().any(|k| allowed.contains(k)));
+                if matches {
+                    filtered.push(rec);
+                    if filtered.len() >= lim {
+                        break;
+                    }
+                }
+            }
+            Ok(filtered)
         })
     }
 }

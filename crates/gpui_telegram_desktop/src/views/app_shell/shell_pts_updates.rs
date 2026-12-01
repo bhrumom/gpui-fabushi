@@ -422,6 +422,10 @@ fn extract_stage_message_snippet(msg: &MessageItemModel) -> Option<String> {
         MessageContent::Media { caption, .. } | MessageContent::Album { caption, .. } => {
             Some(caption.clone().unwrap_or_else(|| "Media".to_string()))
         }
+        MessageContent::Voice { duration_secs, .. } => Some(format!("Voice ({duration_secs}s)")),
+        MessageContent::VideoNote { duration_secs, .. } => {
+            Some(format!("Video note ({duration_secs}s)"))
+        }
         MessageContent::Poll { question, .. } => Some(question.clone()),
         MessageContent::Invoice { title, .. } => Some(title.clone()),
         MessageContent::Service { text, .. } => Some(text.clone()),
@@ -1881,6 +1885,42 @@ impl AppShell {
                     },
                     m.caption.clone().unwrap_or_else(|| "[Media]".to_string()),
                     preview,
+                )
+            }
+            gpui_telegram_proto::message::MessageContent::Voice(v) => (
+                MessageContent::Voice {
+                    file_id: Some(v.file_id.clone()),
+                    duration_secs: v.duration_seconds,
+                    waveform_5bit: if v.waveform.is_empty() {
+                        vec![6, 12, 18, 24, 16, 10]
+                    } else {
+                        v.waveform.clone()
+                    },
+                    playback_position_secs: 0.0,
+                    is_playing: false,
+                    playback_speed: 1.0,
+                },
+                format!("Voice ({}s)", v.duration_seconds),
+                format!("🎤 语音 ({}s)", v.duration_seconds),
+            ),
+            gpui_telegram_proto::message::MessageContent::VideoNote(vn) => {
+                let resolved_url =
+                    crate::views::stage::rich_meta::lookup_local_media_path(&vn.file_id)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| vn.file_id.clone());
+                let diam = if vn.diameter > 0 { vn.diameter } else { 240 };
+                (
+                    MessageContent::VideoNote {
+                        file_id: Some(vn.file_id.clone()),
+                        url: resolved_url,
+                        duration_secs: vn.duration_seconds,
+                        diameter: diam,
+                        playback_position_secs: 0.0,
+                        is_playing: false,
+                        is_muted: true,
+                    },
+                    format!("Video note ({}s)", vn.duration_seconds),
+                    format!("📹 视频消息 ({}s)", vn.duration_seconds),
                 )
             }
             gpui_telegram_proto::message::MessageContent::Encrypted(_) => (

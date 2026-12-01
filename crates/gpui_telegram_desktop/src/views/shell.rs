@@ -85,7 +85,8 @@ use crate::views::orca::{
 use crate::views::{
     AppleAppSidebar, BrowserWorkspace, CallOverlay, CanonicalComposer, ChatSidebar,
     CommunityWorkspace, ContentHubSection, ContentHubWorkspace, ContextInspector,
-    ConversationStage, GlobalTasksWorkspace, MainMenuDrawer, MediaViewer, NavRail,
+    ConversationStage, DownloadsManagerView, GlobalAudioPlayerBar, GlobalTasksWorkspace,
+    MainMenuDrawer, MediaViewer, NavRail,
 };
 use crate::window::WindowSubsystemRuntime;
 
@@ -160,6 +161,8 @@ pub struct AppShell {
     pub modal_container: Entity<ModalContainer>,
     pub main_menu_drawer: Entity<MainMenuDrawer>,
     pub tasks_workspace: Entity<GlobalTasksWorkspace>,
+    pub audio_player_bar: Entity<GlobalAudioPlayerBar>,
+    pub downloads_manager: Entity<DownloadsManagerView>,
     pub browser_workspace: Option<Entity<BrowserWorkspace>>,
     pub openbot_workspace: Option<Entity<OpenBotWorkspaceShell>>,
     pub community_workspace: Option<Entity<CommunityWorkspace>>,
@@ -333,6 +336,20 @@ impl AppShell {
             m
         });
         let tasks_workspace = cx.new(|_| GlobalTasksWorkspace::new_live(init_palette, init_lang));
+        let audio_player_bar = cx.new(|_| {
+            let mut bar = GlobalAudioPlayerBar::new();
+            bar.set_palette(init_palette);
+            bar.set_language(init_lang);
+            bar
+        });
+        let dl_history_path = init_prefs_dir.join("downloads_history_v1.json");
+        let downloads_manager = cx.new(|_| {
+            let mut dm = DownloadsManagerView::new();
+            dm.set_palette(init_palette);
+            dm.set_language(init_lang);
+            dm.load_history(dl_history_path);
+            dm
+        });
         let auth_wizard = cx.new(|cx| AuthWizardView::new(client.clone(), init_palette, is_chinese_locale, cx));
         let settings_router = cx.new(|_| SettingsRouter::new(init_palette, is_chinese_locale, preferences.clone()));
 
@@ -358,6 +375,8 @@ impl AppShell {
             modal_container,
             main_menu_drawer,
             tasks_workspace,
+            audio_player_bar,
+            downloads_manager,
             browser_workspace: None,
             openbot_workspace: None,
             community_workspace: None,
@@ -420,6 +439,18 @@ impl AppShell {
         .detach();
         cx.observe(&shell_instance.sidebar, |shell, _, cx| {
             shell.process_openbot_sidebar_hooks(cx);
+        })
+        .detach();
+        cx.observe(&shell_instance.audio_player_bar, |shell, bar, cx| {
+            if let Some(act) = bar.update(cx, |b, _| b.take_action()) {
+                shell.handle_audio_player_bar_action(act, cx);
+            }
+        })
+        .detach();
+        cx.observe(&shell_instance.downloads_manager, |shell, dm, cx| {
+            if let Some(act) = dm.update(cx, |d, _| d.take_action()) {
+                shell.handle_downloads_manager_action(act, cx);
+            }
         })
         .detach();
         shell_instance.sync_theme_and_locale_to_views(cx);
@@ -1744,18 +1775,13 @@ impl AppShell {
         if self.try_handle_or_swallow_apple_deep_link(&url, false, cx) {
             return;
         }
-        self.occlude_browser_for_overlay(cx);
-        self.prepare_for_media_or_call_overlay_open(cx);
-        let pal = self.theme_state.palette;
         let lang = self.active_lang_id();
-        let overlay = cx.new(|_| {
-            let mut m = MediaViewer::new(url, is_video);
-            m.apply_theme(pal, lang);
-            m
-        });
-        self.attach_overlay_close_observer(&overlay, |ov| ov.should_close, Self::close_media_viewer, cx);
-        self.overlays.media_viewer_overlay = Some(overlay);
-        self.reconcile_chat_scoped_toasts(cx);
+        crate::views::app_shell::shell_stage_actions::attach_media_viewer_overlay(
+            self,
+            MediaViewer::new(url, is_video),
+            lang,
+            cx,
+        );
     }
 
     pub fn hide_media_viewer(&mut self) {
@@ -5944,6 +5970,10 @@ impl Render for AppShell {
                                         ),
                                 )
                             })
+                            .when(
+                                self.audio_player_bar.read(cx).is_visible && !is_browser_full_view,
+                                |el| el.child(self.audio_player_bar.clone()),
+                            )
                             .child(workspace_card),
                     ),
             )
@@ -5987,6 +6017,9 @@ impl Render for AppShell {
             })
             .when_some(self.rtc_talk.talk_mode_overlay.clone(), |el, ov| el.child(self.render_talk_mode_overlay(ov, cx)))
             .when_some(self.overlays.media_viewer_overlay.clone(), |el, ov| el.child(self.render_media_viewer_overlay(ov)))
+            .when(self.overlays.video_pip_state.is_some(), |el| el.child(self.render_video_pip_overlay(cx)))
+            .when(self.downloads_manager.read(cx).active_count() > 0 && !self.downloads_manager.read(cx).is_open, |el| el.child(self.render_active_transfers_pill(cx)))
+            .when(self.downloads_manager.read(cx).is_open, |el| el.child(self.render_downloads_manager_overlay(cx)))
             .when_some(self.overlays.iv_viewer_overlay.clone(), |el, ov| el.child(self.render_iv_viewer_overlay(ov)))
             .children(self.render_miniapp_overlays(cx))
             .when(contacts_open, |el| el.child(self.render_contacts_modal_overlay(cx)))
@@ -6054,6 +6087,8 @@ impl AppShell {
                 inspector: &self.inspector,
                 modal_container: &self.modal_container,
                 tasks_workspace: &self.tasks_workspace,
+                audio_player_bar: &self.audio_player_bar,
+                downloads_manager: &self.downloads_manager,
                 browser_workspace: self.browser_workspace.as_ref(),
                 openbot_workspace: self.openbot_workspace.as_ref(),
                 community_workspace: self.community_workspace.as_ref(),

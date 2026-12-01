@@ -1215,30 +1215,68 @@ impl ConversationStage {
                     let mut start_idx = 0usize;
                     for m in &self.messages {
                         match &m.content {
-                            MessageContent::Media { media_type, url: murl, caption, .. }
+                            MessageContent::Media { media_type, url: murl, caption, duration_secs, .. }
                                 if matches!(media_type, MediaType::Photo | MediaType::Video) =>
                             {
                                 if m.id == msg_id && murl == &url {
                                     start_idx = gallery.len();
                                 }
-                                gallery.push((murl.clone(), *media_type == MediaType::Video, caption.clone()));
+                                gallery.push(crate::views::media_viewer::MediaViewerItem {
+                                    id: m.id,
+                                    url: murl.clone(),
+                                    is_video: *media_type == MediaType::Video,
+                                    caption: caption.clone(),
+                                    sender_name: m.sender_name.clone(),
+                                    date: m.timestamp.clone(),
+                                    duration_secs: *duration_secs,
+                                });
+                            }
+                            MessageContent::VideoNote { url: murl, duration_secs, .. } => {
+                                if m.id == msg_id && murl == &url {
+                                    start_idx = gallery.len();
+                                }
+                                gallery.push(crate::views::media_viewer::MediaViewerItem {
+                                    id: m.id,
+                                    url: murl.clone(),
+                                    is_video: true,
+                                    caption: None,
+                                    sender_name: m.sender_name.clone(),
+                                    date: m.timestamp.clone(),
+                                    duration_secs: Some(*duration_secs),
+                                });
                             }
                             MessageContent::Album { items, caption } => {
                                 for (idx, item) in items.iter().enumerate() {
                                     if m.id == msg_id && album_index == Some(idx) {
                                         start_idx = gallery.len();
                                     }
-                                    gallery.push((item.url.clone(), item.media_type == MediaType::Video, caption.clone()));
+                                    gallery.push(crate::views::media_viewer::MediaViewerItem {
+                                        id: m.id,
+                                        url: item.url.clone(),
+                                        is_video: item.media_type == MediaType::Video,
+                                        caption: caption.clone(),
+                                        sender_name: m.sender_name.clone(),
+                                        date: m.timestamp.clone(),
+                                        duration_secs: None,
+                                    });
                                 }
                             }
                             _ => {}
                         }
                     }
                     if gallery.is_empty() {
-                        gallery.push((url.clone(), is_video, None));
+                        gallery.push(crate::views::media_viewer::MediaViewerItem {
+                            id: msg_id,
+                            url: url.clone(),
+                            is_video,
+                            caption: None,
+                            sender_name: String::new(),
+                            date: String::new(),
+                            duration_secs: None,
+                        });
                     }
                     self.pending_media_url = Some((url, is_video));
-                    self.pending_media_viewer = Some((gallery, start_idx));
+                    self.pending_media_viewer_items = Some((gallery, start_idx));
                 }
                 MediaCardAction::ToggleSpoilerMedia(msg_id) => {
                     if let Some(meta) = self.message_meta.get_mut(&msg_id) {
@@ -1272,6 +1310,22 @@ impl ConversationStage {
                         if let MessageContent::Voice { duration_secs, ref mut playback_position_secs, is_playing, playback_speed, .. } = m.content {
                             *playback_position_secs = (duration_secs as f32) * frac.clamp(0.0, 1.0);
                             self.pending_voice_playback = Some((msg_id, is_playing, *playback_position_secs, playback_speed));
+                        }
+                    }
+                }
+                MediaCardAction::ToggleVideoNotePlay(msg_id) => {
+                    if let Some(m) = self.messages.iter_mut().find(|m| m.id == msg_id) {
+                        if let MessageContent::VideoNote { ref mut is_playing, is_muted, .. } = m.content {
+                            *is_playing = !*is_playing;
+                            self.pending_video_note_playback = Some((msg_id, *is_playing, is_muted));
+                        }
+                    }
+                }
+                MediaCardAction::ToggleVideoNoteMute(msg_id) => {
+                    if let Some(m) = self.messages.iter_mut().find(|m| m.id == msg_id) {
+                        if let MessageContent::VideoNote { is_playing, ref mut is_muted, .. } = m.content {
+                            *is_muted = !*is_muted;
+                            self.pending_video_note_playback = Some((msg_id, is_playing, *is_muted));
                         }
                     }
                 }
@@ -1537,6 +1591,9 @@ impl ConversationStage {
                             }),
                         MessageContent::Voice { .. } => {
                             if is_zh { "语音消息".to_string() } else { "Voice message".to_string() }
+                        }
+                        MessageContent::VideoNote { .. } => {
+                            if is_zh { "视频消息".to_string() } else { "Video message".to_string() }
                         }
                         MessageContent::Poll { question, .. } => question.trim().to_string(),
                         MessageContent::Location { title, .. } => {

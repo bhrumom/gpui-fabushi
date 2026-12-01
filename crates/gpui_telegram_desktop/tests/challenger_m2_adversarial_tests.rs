@@ -40,6 +40,7 @@ fn generate_heterogeneous_messages(count: usize, chat_id: u64) -> Vec<MessageIte
                 is_edited: true,
             },
             3 => MessageContent::Voice {
+                file_id: None,
                 duration_secs: (i % 120) as u32 + 5,
                 waveform_5bit: vec![(i % 32) as u8; 32],
                 playback_position_secs: 0.0,

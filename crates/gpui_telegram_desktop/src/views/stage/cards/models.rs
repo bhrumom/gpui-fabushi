@@ -188,11 +188,24 @@ pub enum MessageContent {
     },
     /// 3. Canonical Voice Message (with 5-bit waveform renderer)
     Voice {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_id: Option<String>,
         duration_secs: u32,
         waveform_5bit: Vec<u8>,
         playback_position_secs: f32,
         is_playing: bool,
         playback_speed: f32,
+    },
+    /// 3b. Canonical Round Video Note Message (240px circular video)
+    VideoNote {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_id: Option<String>,
+        url: String,
+        duration_secs: u32,
+        diameter: u32,
+        playback_position_secs: f32,
+        is_playing: bool,
+        is_muted: bool,
     },
     /// 4. Canonical Album Message (Photo/Video mosaic collage)
     Album {

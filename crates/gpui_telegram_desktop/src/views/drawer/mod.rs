@@ -50,6 +50,12 @@ pub use profile_back_button::ProfileBackButton;
 pub use profile_block_widget::ProfileBlockWidget;
 pub use profile_cover_drop_area::ProfileCoverDropArea;
 
+pub mod downloads_manager;
+pub use downloads_manager::{
+    allocate_unique_download_path, resolve_default_downloads_dir, sanitize_download_filename,
+    DownloadsFilterTab, DownloadsManagerAction, DownloadsManagerView, ManagedTransferItem,
+    ManagedTransferStatus, TransferDirection,
+};
 pub mod bot_computer_inspector;
 pub mod inspector_panels;
 pub mod inspector_tabs;

@@ -158,6 +158,25 @@ pub fn map_stage_media_to_gallery(
                     date: msg.timestamp.clone(),
                 });
             }
+            MessageContent::VideoNote { url, duration_secs, .. } => {
+                viewer.push(MediaViewerItem {
+                    id: msg.id,
+                    url: url.clone(),
+                    is_video: true,
+                    caption: None,
+                    sender_name: msg.sender_name.clone(),
+                    date: msg.timestamp.clone(),
+                    duration_secs: Some(*duration_secs),
+                });
+                media.push(SharedMediaItem {
+                    id: msg.id,
+                    url: url.clone(),
+                    local_path: None,
+                    caption: String::new(),
+                    is_video: true,
+                    duration_sec: *duration_secs,
+                });
+            }
             MessageContent::Text { text, .. } => {
                 if let Some(url_start) = text.find("http://").or_else(|| text.find("https://")) {
                     let raw = text[url_start..].split_whitespace().next().unwrap_or("").to_string();

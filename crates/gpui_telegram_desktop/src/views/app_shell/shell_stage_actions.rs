@@ -34,10 +34,16 @@ use crate::views::app_shell::shell_truth::{
 use crate::views::boxes::modal_types::ModalDialogKind;
 use crate::views::composer::field_autocomplete::MentionRow;
 use crate::views::conversation_stage::{PinnedBannerEntry, StageAction};
+use crate::views::drawer::downloads_manager::{
+    allocate_unique_download_path, resolve_default_downloads_dir, sanitize_download_filename,
+    DownloadsManagerAction, ManagedTransferItem, ManagedTransferStatus, TransferDirection,
+};
 use crate::views::iv::IvViewer;
-use crate::views::media_viewer::MediaViewerItem;
+use crate::views::media_viewer::{MediaViewerItem, VideoPipState};
 use crate::views::nav_rail::NavDestination;
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
+use crate::views::stage::audio_player_bar::{AudioBarTrack, AudioPlayerBarAction};
+use crate::views::stage::cards::models::MessageContent;
 use crate::views::MediaViewer;
 
 fn contact_display_name(c: &ContactDto) -> String {
@@ -278,7 +284,26 @@ fn enrich_facts_with_rich_chat(
     facts
 }
 
-fn attach_media_viewer_overlay(
+fn derive_media_filename(item: Option<&MediaViewerItem>, url: &str) -> String {
+    if let Some(it) = item {
+        if let Some(cap) = it.caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let ext = if it.is_video { "mp4" } else { "jpg" };
+            let stem: String = cap.chars().take(48).collect();
+            let candidate = if stem.contains('.') { stem } else { format!("{stem}.{ext}") };
+            return sanitize_download_filename(&candidate);
+        }
+    }
+    let from_url = sanitize_download_filename(url);
+    if from_url.contains('.') {
+        from_url
+    } else if item.is_some_and(|i| i.is_video) {
+        format!("{from_url}.mp4")
+    } else {
+        format!("{from_url}.jpg")
+    }
+}
+
+pub(crate) fn attach_media_viewer_overlay(
     shell: &mut AppShell,
     mut viewer: MediaViewer,
     lang: &'static str,
@@ -287,11 +312,164 @@ fn attach_media_viewer_overlay(
     shell.occlude_browser_for_overlay(cx);
     shell.prepare_for_media_or_call_overlay_open(cx);
     viewer.apply_theme(shell.theme_state.palette, lang);
+    let active_remote_video = viewer
+        .current_item()
+        .filter(|item| item.is_video && viewer.video_player.is_none())
+        .map(|item| item.url.clone())
+        .filter(|u| !u.trim().is_empty());
     let overlay = cx.new(|_| viewer);
+    let overlay_for_video = overlay.clone();
+    if let (Some(video_key), Some(fence)) = (active_remote_video, shell.capture_client_fence()) {
+        cx.spawn(async move |weak: WeakEntity<AppShell>, app: &mut AsyncApp| {
+            if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            let local_cached = crate::views::stage::rich_meta::lookup_local_media_path(&video_key)
+                .or_else(|| fence.client.local_media_path(&video_key));
+            let decoded_path = if let Some(p) = local_cached {
+                Some(p)
+            } else {
+                let dl = fence
+                    .client
+                    .download_media_range_with_token(
+                        &fence.token,
+                        fence.client_epoch,
+                        &video_key,
+                        0,
+                        None,
+                    )
+                    .await
+                    .ok();
+                if let Some((_, bytes, _)) = dl {
+                    let cache_dir = std::env::temp_dir().join("fabushi_media_cache");
+                    let _ = std::fs::create_dir_all(&cache_dir);
+                    let safe = sanitize_download_filename(&video_key);
+                    let target = cache_dir.join(format!("vid_{safe}.mp4"));
+                    if std::fs::write(&target, &bytes).is_ok() {
+                        crate::views::stage::rich_meta::register_local_media_path(
+                            &video_key,
+                            target.clone(),
+                        );
+                        Some(target)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(path) = decoded_path {
+                let _ = overlay_for_video.update(app, |v, vcx| {
+                    if v.load_video_file(&path) {
+                        vcx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     cx.observe(
         &overlay,
         |shell: &mut AppShell, ov: gpui::Entity<MediaViewer>, cx: &mut Context<AppShell>| {
-            if ov.read(cx).should_close {
+            let (should_close, dl_url, fwd_id, open_ed, copy_url, pip_req, cur_item) =
+                ov.update(cx, |v, _| {
+                    let cur = v.current_item().cloned();
+                    let ed = if v.open_editor_requested {
+                        v.open_editor_requested = false;
+                        true
+                    } else {
+                        false
+                    };
+                    (
+                        v.should_close,
+                        v.pending_download_url.take(),
+                        v.pending_forward_item_id.take(),
+                        ed,
+                        v.pending_copy_url.take(),
+                        v.pending_pip_request.take(),
+                        cur,
+                    )
+                });
+            let active_lang = shell.active_lang_id();
+            if let Some(url) = dl_url {
+                let fname = derive_media_filename(cur_item.as_ref(), &url);
+                let origin = resolve_active_target_chat_id(
+                    shell.stage.read(cx).active_chat_id,
+                    shell.sidebar.read(cx).active_chat_id,
+                )
+                .map(|cid| (cid, cur_item.as_ref().map(|i| i.id).unwrap_or(0)));
+                ov.update(cx, |v, vcx| {
+                    v.set_saved_notice(Some(
+                        tr_str(active_lang, "下载中…", "Downloading…").to_string(),
+                    ));
+                    vcx.notify();
+                });
+                shell.enqueue_file_download(url, fname, origin, cx);
+            }
+            if let Some(copy) = copy_url {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy));
+                shell.show_non_chat_toast(
+                    tr_str(active_lang, "已复制媒体链接", "Media link copied"),
+                    2000,
+                    cx,
+                );
+            }
+            if let Some(mid) = fwd_id {
+                let snippet = cur_item
+                    .as_ref()
+                    .and_then(|i| i.caption.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if cur_item.as_ref().is_some_and(|i| i.is_video) {
+                            tr_str(active_lang, "视频", "Video").to_string()
+                        } else {
+                            tr_str(active_lang, "图片", "Photo").to_string()
+                        }
+                    });
+                shell.close_media_viewer(cx);
+                let kind = ModalDialogKind::ForwardMessages {
+                    message_ids: vec![mid],
+                    preview_snippet: snippet,
+                };
+                shell.open_modal_dialog(
+                    tr_str(active_lang, "转发消息", "Forward Messages"),
+                    kind,
+                    420.0,
+                    460.0,
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+            if open_ed {
+                if let Some(it) = cur_item {
+                    shell.overlays.pending_media_editor_source =
+                        Some((it.url.clone(), it.is_video, it.caption.clone()));
+                    let initial_caption = it.caption.unwrap_or_default();
+                    let is_video = it.is_video;
+                    shell.close_media_viewer(cx);
+                    shell.open_modal_dialog(
+                        tr_str(active_lang, "编辑媒体", "Edit Media"),
+                        ModalDialogKind::MediaEditor {
+                            initial_caption,
+                            is_video,
+                        },
+                        520.0,
+                        560.0,
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+            if let Some(pip) = pip_req {
+                shell.close_media_viewer(cx);
+                shell.activate_video_pip(pip, cx);
+                cx.notify();
+                return;
+            }
+            if should_close {
                 shell.close_media_viewer(cx);
                 cx.notify();
             }
@@ -402,6 +580,8 @@ impl AppShell {
             inspector: &self.inspector,
             modal_container: &self.modal_container,
             tasks_workspace: &self.tasks_workspace,
+            audio_player_bar: &self.audio_player_bar,
+            downloads_manager: &self.downloads_manager,
             browser_workspace: self.browser_workspace.as_ref(),
             openbot_workspace: self.openbot_workspace.as_ref(),
             community_workspace: self.community_workspace.as_ref(),
@@ -2177,9 +2357,9 @@ impl AppShell {
         );
         let (
             (call_v, call_vid),
-            (media_single, open_url_req, open_url_external, media_gal, iv_url),
+            (media_single, open_url_req, open_url_external, media_gal_items, media_gal_legacy, iv_url),
             (reply_req, edit_req, fwd_ids, del_ids, pin_req, tr_id, poll_vote, react_reqs),
-            (voice_play, dl_req, drops, open_prof),
+            (voice_play, video_note_play, dl_req, drops, open_prof),
             (clear_hist, export_chat, toggle_mute, change_wallpaper, toggle_pin_chat, set_ttl_secs, toggle_block_peer, delete_or_leave_chat),
             (bot_act, bot_btn_act),
         ) = self.stage.update(cx, |st, _| {
@@ -2189,6 +2369,7 @@ impl AppShell {
                     st.pending_media_url.take(),
                     st.pending_open_url.take(),
                     mem::take(&mut st.pending_open_url_external),
+                    st.pending_media_viewer_items.take(),
                     st.pending_media_viewer.take(),
                     st.pending_iv_url.take(),
                 ),
@@ -2200,8 +2381,11 @@ impl AppShell {
                     st.drain_pending_reaction_actions(),
                 ),
                 (
-                    st.pending_voice_playback.take(), st.pending_download_url.take(),
-                    st.pending_dropped_paths.take(), st.pending_open_profile_peer_id.take(),
+                    st.pending_voice_playback.take(),
+                    st.pending_video_note_playback.take(),
+                    st.pending_download_url.take(),
+                    st.pending_dropped_paths.take(),
+                    st.pending_open_profile_peer_id.take(),
                 ),
                 (
                     mem::take(&mut st.pending_clear_history), mem::take(&mut st.pending_export_chat),
@@ -2267,10 +2451,28 @@ impl AppShell {
                 }
             }
         }
+        let media_gal = media_gal_items.or_else(|| {
+            media_gal_legacy.map(|(legacy_items, idx)| {
+                let converted = legacy_items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (url, is_video, caption))| MediaViewerItem {
+                        id: i as u64 + 1,
+                        url,
+                        is_video,
+                        caption,
+                        sender_name: String::new(),
+                        date: String::new(),
+                        duration_secs: None,
+                    })
+                    .collect();
+                (converted, idx)
+            })
+        });
         if let Some((items, idx)) = media_gal {
             let active_url = items
                 .get(idx)
-                .map(|(u, _, _)| u.clone())
+                .map(|it| it.url.clone())
                 .or_else(|| media_single.as_ref().map(|(u, _)| u.clone()));
             let handled_active = active_url
                 .as_deref()
@@ -2278,23 +2480,16 @@ impl AppShell {
             if !handled_active {
                 let mut adjusted_idx = 0usize;
                 let mut mv_items = Vec::new();
-                for (orig_i, (url, is_video, caption)) in items.into_iter().enumerate() {
-                    if crate::views::app_shell::shell_content_hub::is_apple_deep_link_candidate(&url)
-                    {
+                for (orig_i, item) in items.into_iter().enumerate() {
+                    if crate::views::app_shell::shell_content_hub::is_apple_deep_link_candidate(
+                        &item.url,
+                    ) {
                         continue;
                     }
                     if orig_i == idx {
                         adjusted_idx = mv_items.len();
                     }
-                    mv_items.push(MediaViewerItem {
-                        id: mv_items.len() as u64 + 1,
-                        url,
-                        is_video,
-                        caption,
-                        sender_name: String::new(),
-                        date: String::new(),
-                        duration_secs: None,
-                    });
+                    mv_items.push(item);
                 }
                 if !mv_items.is_empty() {
                     attach_media_viewer_overlay(
@@ -2415,96 +2610,53 @@ impl AppShell {
                 self.dispatch_reaction_mutation(cid, mid, emoji, is_added, cx);
             }
         }
-        if let Some((mid, play, _pos, spd)) = voice_play {
-            self.rtc_talk.audio_player.set_speed(spd as f64);
-            if !play {
-                let _ = self.rtc_talk.audio_player.pause();
-            } else if let Some(fence) = self.capture_client_fence() {
-                let key = format!("voice_{mid}");
-                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                    if !fence.preflight_ui(&weak, app).await {
-                        return;
+        if let Some((mid, play, pos, spd)) = voice_play {
+            self.handle_stage_voice_playback(active_chat, mid, play, pos, spd, cx);
+        }
+        if let Some((mid, play, _muted)) = video_note_play {
+            if play {
+                let vn_item = self.stage.read(cx).messages.iter().find(|m| m.id == mid).and_then(|m| {
+                    if let MessageContent::VideoNote { file_id, url, duration_secs, .. } = &m.content {
+                        let resolved = file_id
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| url.clone());
+                        Some(MediaViewerItem {
+                            id: m.id,
+                            url: resolved,
+                            is_video: true,
+                            caption: None,
+                            sender_name: m.sender_name.clone(),
+                            date: m.timestamp.clone(),
+                            duration_secs: Some(*duration_secs),
+                        })
+                    } else {
+                        None
                     }
-                    if let Ok((_, bytes, _)) = fence
-                        .client
-                        .download_media_range_with_token(
-                            &fence.token,
-                            fence.client_epoch,
-                            &key,
-                            0,
-                            None,
-                        )
-                        .await
-                    {
-                        let _ = weak.update(app, |s, _| {
-                            if !fence.is_valid(s) {
-                                return;
-                            }
-                            let _ = s.rtc_talk.audio_player.play_wav_bytes(key, &bytes);
-                        });
-                    }
-                })
-                .detach();
+                });
+                if let Some(item) = vn_item {
+                    let mut viewer = MediaViewer::from_gallery(vec![item], 0);
+                    viewer.toggle_play();
+                    attach_media_viewer_overlay(self, viewer, lang, cx);
+                }
             }
         }
         if let Some((url, name)) = dl_req {
-            let fence = if self.try_handle_or_swallow_apple_deep_link(&url, false, cx) {
-                None
-            } else {
-                self.capture_client_fence()
-            };
-            if let Some(fence) = fence {
-                let origin_chat = active_chat;
-                let captured_panel = self.active_panel;
-                let captured_plus_open = self.sidebar.read(cx).is_plus_menu_open;
-                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                    if !fence.preflight_ui(&weak, app).await {
-                        return;
-                    }
-                    let res = fence
-                        .client
-                        .download_media_range_with_token(
-                            &fence.token,
-                            fence.client_epoch,
-                            &url,
-                            0,
-                            None,
-                        )
-                        .await;
-                    let _ = weak.update(app, |s, cx| {
-                        if !fence.is_valid(s) {
-                            return;
-                        }
-                        let cur_active = resolve_active_target_chat_id(
-                            s.stage.read(cx).active_chat_id,
-                            s.sidebar.read(cx).active_chat_id,
-                        );
-                        if s.active_panel != captured_panel
-                            || cur_active != origin_chat
-                            || s.sidebar.read(cx).is_plus_menu_open != captured_plus_open
-                        {
-                            return;
-                        }
-                        let msg = if res.is_ok() {
-                            let pfx = tr_str(s.active_lang_id(), "已保存文件", "Saved");
-                            format!("{pfx}: {name}")
-                        } else {
-                            let pfx = tr_str(s.active_lang_id(), "下载失败", "Download failed");
-                            format!("{pfx}: {name}")
-                        };
-                        if let Some(cid) = origin_chat {
-                            if s.active_panel == ActiveWorkspacePanel::Chats
-                                && !s.sidebar.read(cx).is_plus_menu_open
-                                && s.stage.read(cx).active_chat_id == Some(cid)
-                            {
-                                s.show_chat_toast(cid, msg, 2500, cx);
-                            }
-                        } else {
-                            s.show_non_chat_toast(msg, 2500, cx);
-                        }
-                    });
-                })
-                .detach();
+            if !self.try_handle_or_swallow_apple_deep_link(&url, false, cx) {
+                let origin_msg_id = self
+                    .stage
+                    .read(cx)
+                    .message_meta
+                    .iter()
+                    .find_map(|(mid, meta)| {
+                        meta.document
+                            .as_ref()
+                            .filter(|d| d.download_url == url)
+                            .map(|_| *mid)
+                    })
+                    .unwrap_or(0);
+                let origin = active_chat.map(|cid| (cid, origin_msg_id));
+                self.enqueue_file_download(url, name, origin, cx);
             }
         }
         if let Some(paths) = drops {
@@ -3061,5 +3213,841 @@ impl AppShell {
         if let Some((btn_msg_id, btn)) = bot_btn_act {
             self.handle_stage_bot_button(btn_msg_id, btn, cx);
         }
+    }
+}
+
+fn parse_content_range_total(header: Option<&str>) -> Option<u64> {
+    let raw = header?.trim();
+    let (_, total_part) = raw.rsplit_once('/')?;
+    let total_str = total_part.trim();
+    if total_str == "*" {
+        return None;
+    }
+    total_str.parse::<u64>().ok()
+}
+
+fn open_path_with_os(path: &std::path::Path, reveal_parent: bool) {
+    let target = if reveal_parent {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if reveal_parent && path.is_file() {
+            cmd.arg("-R").arg(path);
+        } else {
+            cmd.arg(target);
+        }
+        let _ = cmd.spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(target).spawn();
+    }
+}
+
+impl AppShell {
+    /// Plays/pauses/seeks a voice message using its real `Voice.file_id` (`TD-F37`) and
+    /// hydrates the persistent [`GlobalAudioPlayerBar`] (`TD-F59`).
+    pub fn handle_stage_voice_playback(
+        &mut self,
+        active_chat: Option<u64>,
+        mid: u64,
+        play: bool,
+        pos_secs: f32,
+        speed: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.active_lang_id();
+        let (file_id_opt, playlist, start_idx) = {
+            let st = self.stage.read(cx);
+            let chat_id = active_chat.or(st.active_chat_id).unwrap_or(0);
+            let mut found_fid: Option<String> = None;
+            let mut tracks = Vec::new();
+            let mut target_idx = 0usize;
+            for m in &st.messages {
+                if let MessageContent::Voice {
+                    file_id,
+                    duration_secs,
+                    waveform_5bit,
+                    ..
+                } = &m.content
+                {
+                    let cleaned = file_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if m.id == mid {
+                        found_fid = cleaned.clone();
+                    }
+                    if let Some(fid) = cleaned {
+                        if m.id == mid {
+                            target_idx = tracks.len();
+                        }
+                        tracks.push(AudioBarTrack {
+                            msg_id: m.id,
+                            chat_id,
+                            file_id: fid,
+                            title: if m.sender_name.is_empty() {
+                                tr_str(lang, "语音消息", "Voice message").to_string()
+                            } else {
+                                format!(
+                                    "{} · {}",
+                                    m.sender_name,
+                                    tr_str(lang, "语音", "Voice")
+                                )
+                            },
+                            performer: m.timestamp.clone(),
+                            duration_ms: (*duration_secs as i64) * 1000,
+                            is_voice: true,
+                            waveform_5bit: waveform_5bit.clone(),
+                        });
+                    }
+                }
+            }
+            (found_fid, tracks, target_idx)
+        };
+
+        let Some(fid) = file_id_opt else {
+            self.stage.update(cx, |st, scx| {
+                if let Some(m) = st.messages.iter_mut().find(|m| m.id == mid) {
+                    if let MessageContent::Voice {
+                        ref mut is_playing, ..
+                    } = m.content
+                    {
+                        *is_playing = false;
+                        scx.notify();
+                    }
+                }
+            });
+            self.show_non_chat_toast(
+                tr_str(lang, "语音文件 ID 缺失", "Voice file ID unavailable"),
+                2200,
+                cx,
+            );
+            return;
+        };
+
+        let chat_id = active_chat
+            .or_else(|| self.stage.read(cx).active_chat_id)
+            .unwrap_or(0);
+        if !play {
+            let _ = self.rtc_talk.audio_player.pause();
+            let cur_pos = self.rtc_talk.audio_player.position_ms();
+            let cur_dur = self.rtc_talk.audio_player.duration_ms();
+            self.audio_player_bar.update(cx, |bar, bcx| {
+                bar.sync_progress(cur_pos, cur_dur, false);
+                bcx.notify();
+            });
+            return;
+        }
+
+        // Pause any other playing voice bubbles in stage.
+        self.stage.update(cx, |st, scx| {
+            for m in &mut st.messages {
+                if m.id != mid {
+                    if let MessageContent::Voice {
+                        ref mut is_playing, ..
+                    } = m.content
+                    {
+                        *is_playing = false;
+                    }
+                }
+            }
+            scx.notify();
+        });
+
+        self.overlays.active_voice_msg_id = Some((chat_id, mid));
+        self.audio_player_bar.update(cx, |bar, bcx| {
+            if !playlist.is_empty() {
+                bar.set_playlist(playlist, start_idx);
+            }
+            bar.speed = speed as f64;
+            bar.is_playing = true;
+            bcx.notify();
+        });
+
+        let target_ms = (pos_secs.max(0.0) * 1000.0).round() as i64;
+        if self.rtc_talk.audio_player.current_track_key() == Some(fid.as_str()) {
+            let _ = self.rtc_talk.audio_player.set_speed_live(speed as f64);
+            let _ = self.rtc_talk.audio_player.seek_ms(target_ms);
+            let _ = self.rtc_talk.audio_player.resume();
+            self.start_audio_progress_ticker(cx);
+            return;
+        }
+
+        self.play_voice_by_file_id(fid, target_ms, speed as f64, cx);
+    }
+
+    fn play_voice_by_file_id(
+        &mut self,
+        file_id: String,
+        seek_ms: i64,
+        speed: f64,
+        cx: &mut Context<Self>,
+    ) {
+        self.rtc_talk.audio_player.set_speed(speed);
+        let local_path = crate::views::stage::rich_meta::lookup_local_media_path(&file_id)
+            .or_else(|| self.client.local_media_path(&file_id));
+        if let Some(path) = local_path {
+            if let Ok(bytes) = std::fs::read(&path) {
+                if self.rtc_talk.audio_player.play_wav_bytes(&file_id, &bytes).is_ok() {
+                    if seek_ms > 0 {
+                        let _ = self.rtc_talk.audio_player.seek_ms(seek_ms);
+                    }
+                    let _ = self.rtc_talk.audio_player.set_speed_live(speed);
+                    let dur = self.rtc_talk.audio_player.duration_ms();
+                    self.audio_player_bar.update(cx, |bar, bcx| {
+                        bar.sync_progress(seek_ms, dur, true);
+                        bcx.notify();
+                    });
+                    self.start_audio_progress_ticker(cx);
+                    return;
+                }
+            }
+        }
+        let Some(fence) = self.capture_client_fence() else {
+            return;
+        };
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            if let Ok((_, bytes, _)) = fence
+                .client
+                .download_media_range_with_token(&fence.token, fence.client_epoch, &file_id, 0, None)
+                .await
+            {
+                let cache_dir = std::env::temp_dir().join("fabushi_media_cache");
+                let _ = std::fs::create_dir_all(&cache_dir);
+                let safe = sanitize_download_filename(&file_id);
+                let wav_path = cache_dir.join(format!("voice_{safe}.wav"));
+                if std::fs::write(&wav_path, &bytes).is_ok() {
+                    crate::views::stage::rich_meta::register_local_media_path(&file_id, wav_path);
+                }
+                let _ = weak.update(app, |s, cx| {
+                    if !fence.is_valid(s) {
+                        return;
+                    }
+                    s.rtc_talk.audio_player.set_speed(speed);
+                    if s.rtc_talk.audio_player.play_wav_bytes(&file_id, &bytes).is_ok() {
+                        if seek_ms > 0 {
+                            let _ = s.rtc_talk.audio_player.seek_ms(seek_ms);
+                        }
+                        let _ = s.rtc_talk.audio_player.set_speed_live(speed);
+                        let dur = s.rtc_talk.audio_player.duration_ms();
+                        s.audio_player_bar.update(cx, |bar, bcx| {
+                            bar.sync_progress(seek_ms, dur, true);
+                            bcx.notify();
+                        });
+                        s.start_audio_progress_ticker(cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn start_audio_progress_ticker(&mut self, cx: &mut Context<Self>) {
+        self.overlays.audio_progress_ticker_gen =
+            self.overlays.audio_progress_ticker_gen.wrapping_add(1);
+        let tick_gen = self.overlays.audio_progress_ticker_gen;
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            loop {
+                app.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                let keep_going = weak
+                    .update(app, |shell, cx| {
+                        if shell.overlays.audio_progress_ticker_gen != tick_gen {
+                            return false;
+                        }
+                        let st = shell.rtc_talk.audio_player.poll_state();
+                        let pos_ms = shell.rtc_talk.audio_player.position_ms();
+                        let dur_ms = shell.rtc_talk.audio_player.duration_ms();
+                        let playing = st == gpui_telegram_media::media::audio::media_audio::PlayerState::Playing;
+                        let ended = st == gpui_telegram_media::media::audio::media_audio::PlayerState::StoppedAtEnd;
+
+                        shell.audio_player_bar.update(cx, |bar, bcx| {
+                            bar.sync_progress(pos_ms, dur_ms, playing);
+                            bcx.notify();
+                        });
+
+                        if let Some((chat_id, msg_id)) = shell.overlays.active_voice_msg_id {
+                            let speed = shell.audio_player_bar.read(cx).speed as f32;
+                            shell.stage.update(cx, |stage, scx| {
+                                if stage.active_chat_id == Some(chat_id) {
+                                    if let Some(m) =
+                                        stage.messages.iter_mut().find(|m| m.id == msg_id)
+                                    {
+                                        if let MessageContent::Voice {
+                                            ref mut playback_position_secs,
+                                            ref mut is_playing,
+                                            ref mut playback_speed,
+                                            ..
+                                        } = m.content
+                                        {
+                                            *playback_position_secs = (pos_ms as f32) / 1000.0;
+                                            *is_playing = playing;
+                                            *playback_speed = speed;
+                                            scx.notify();
+                                        }
+                                    }
+                                }
+                            });
+                        }
+
+                        if ended {
+                            let next_track = shell
+                                .audio_player_bar
+                                .update(cx, |bar, bcx| {
+                                    let t = bar.next_track().cloned();
+                                    bcx.notify();
+                                    t
+                                });
+                            if let Some(track) = next_track {
+                                let spd = shell.audio_player_bar.read(cx).speed;
+                                shell.overlays.active_voice_msg_id =
+                                    Some((track.chat_id, track.msg_id));
+                                shell.play_voice_by_file_id(track.file_id, 0, spd, cx);
+                                return false;
+                            }
+                            return false;
+                        }
+                        playing
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn handle_audio_player_bar_action(
+        &mut self,
+        action: AudioPlayerBarAction,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            AudioPlayerBarAction::TogglePlayPause => {
+                let (is_playing, cur_track, speed, pos_ms) = {
+                    let b = self.audio_player_bar.read(cx);
+                    (b.is_playing, b.current_track().cloned(), b.speed, b.position_ms)
+                };
+                if is_playing {
+                    let _ = self.rtc_talk.audio_player.pause();
+                    let p = self.rtc_talk.audio_player.position_ms();
+                    let d = self.rtc_talk.audio_player.duration_ms();
+                    self.audio_player_bar.update(cx, |bar, bcx| {
+                        bar.sync_progress(p, d, false);
+                        bcx.notify();
+                    });
+                } else if let Some(track) = cur_track {
+                    self.overlays.active_voice_msg_id = Some((track.chat_id, track.msg_id));
+                    if self.rtc_talk.audio_player.current_track_key() == Some(track.file_id.as_str())
+                    {
+                        let _ = self.rtc_talk.audio_player.set_speed_live(speed);
+                        let _ = self.rtc_talk.audio_player.resume();
+                        self.audio_player_bar.update(cx, |bar, bcx| {
+                            bar.is_playing = true;
+                            bcx.notify();
+                        });
+                        self.start_audio_progress_ticker(cx);
+                    } else {
+                        self.play_voice_by_file_id(track.file_id, pos_ms, speed, cx);
+                    }
+                }
+            }
+            AudioPlayerBarAction::Prev => {
+                let (prev, speed) = self.audio_player_bar.update(cx, |bar, bcx| {
+                    let t = bar.prev_track().cloned();
+                    bcx.notify();
+                    (t, bar.speed)
+                });
+                if let Some(track) = prev {
+                    self.overlays.active_voice_msg_id = Some((track.chat_id, track.msg_id));
+                    self.play_voice_by_file_id(track.file_id, 0, speed, cx);
+                }
+            }
+            AudioPlayerBarAction::Next => {
+                let (next, speed) = self.audio_player_bar.update(cx, |bar, bcx| {
+                    let t = bar.next_track().cloned();
+                    bcx.notify();
+                    (t, bar.speed)
+                });
+                if let Some(track) = next {
+                    self.overlays.active_voice_msg_id = Some((track.chat_id, track.msg_id));
+                    self.play_voice_by_file_id(track.file_id, 0, speed, cx);
+                }
+            }
+            AudioPlayerBarAction::SelectTrack(idx) => {
+                let (sel, speed) = self.audio_player_bar.update(cx, |bar, bcx| {
+                    let t = bar.select_track(idx).cloned();
+                    bcx.notify();
+                    (t, bar.speed)
+                });
+                if let Some(track) = sel {
+                    self.overlays.active_voice_msg_id = Some((track.chat_id, track.msg_id));
+                    self.play_voice_by_file_id(track.file_id, 0, speed, cx);
+                }
+            }
+            AudioPlayerBarAction::SeekRatio(ratio) => {
+                let dur = self
+                    .rtc_talk
+                    .audio_player
+                    .duration_ms()
+                    .max(self.audio_player_bar.read(cx).duration_ms);
+                let target_ms = ((dur.max(0) as f64) * (ratio.clamp(0.0, 1.0) as f64)).round() as i64;
+                let _ = self.rtc_talk.audio_player.seek_ms(target_ms);
+                let playing = self.audio_player_bar.read(cx).is_playing;
+                self.audio_player_bar.update(cx, |bar, bcx| {
+                    bar.sync_progress(target_ms, dur, playing);
+                    bcx.notify();
+                });
+            }
+            AudioPlayerBarAction::CycleSpeed => {
+                let next_spd = self.audio_player_bar.update(cx, |bar, bcx| {
+                    let s = bar.cycle_speed();
+                    bcx.notify();
+                    s
+                });
+                let _ = self.rtc_talk.audio_player.set_speed_live(next_spd);
+            }
+            AudioPlayerBarAction::TogglePlaylist => {}
+            AudioPlayerBarAction::JumpToSource { chat_id, msg_id } => {
+                if chat_id > 0 {
+                    self.active_panel = ActiveWorkspacePanel::Chats;
+                    self.sidebar.update(cx, |sb, _| sb.select_dialog(chat_id));
+                    self.sync_selected_chat_inspector_and_stage(chat_id, cx);
+                }
+                if msg_id > 0 {
+                    self.stage.update(cx, |st, scx| {
+                        st.jump_to_message(msg_id);
+                        scx.notify();
+                    });
+                }
+            }
+            AudioPlayerBarAction::Close => {
+                self.rtc_talk.audio_player.stop();
+                self.overlays.audio_progress_ticker_gen =
+                    self.overlays.audio_progress_ticker_gen.wrapping_add(1);
+                if let Some((chat_id, msg_id)) = self.overlays.active_voice_msg_id.take() {
+                    self.stage.update(cx, |st, scx| {
+                        if st.active_chat_id == Some(chat_id) {
+                            if let Some(m) = st.messages.iter_mut().find(|m| m.id == msg_id) {
+                                if let MessageContent::Voice {
+                                    ref mut is_playing, ..
+                                } = m.content
+                                {
+                                    *is_playing = false;
+                                    scx.notify();
+                                }
+                            }
+                        }
+                    });
+                }
+                self.audio_player_bar.update(cx, |bar, bcx| {
+                    bar.close();
+                    bcx.notify();
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn activate_video_pip(&mut self, mut pip: VideoPipState, cx: &mut Context<Self>) {
+        if let Some(mut old) = self.overlays.video_pip_state.take() {
+            old.audio_player.stop();
+        }
+        pip.tick_generation = pip.tick_generation.wrapping_add(1);
+        let tick_gen = pip.tick_generation;
+        if pip.is_playing && !pip.is_muted {
+            if let Some(wav) = pip
+                .video_player
+                .as_ref()
+                .and_then(|vp| vp.extracted_audio_wav())
+                .map(|w| w.to_vec())
+            {
+                let key = format!("pip_audio_{}", pip.item.id);
+                pip.audio_player.set_speed(pip.speed);
+                let _ = pip.audio_player.play_wav_bytes(key, &wav);
+                if pip.position_ms > 0 {
+                    let _ = pip.audio_player.seek_ms(pip.position_ms);
+                }
+            }
+        }
+        self.overlays.video_pip_state = Some(pip);
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            loop {
+                app.background_executor()
+                    .timer(std::time::Duration::from_millis(66))
+                    .await;
+                let keep_going = weak
+                    .update(app, |shell, cx| {
+                        let Some(pip_state) = shell.overlays.video_pip_state.as_mut() else {
+                            return false;
+                        };
+                        if pip_state.tick_generation != tick_gen {
+                            return false;
+                        }
+                        if pip_state.is_playing {
+                            pip_state.tick_frame(66);
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn enlarge_video_pip_to_viewer(&mut self, cx: &mut Context<Self>) {
+        if let Some(pip) = self.overlays.video_pip_state.take() {
+            let lang = self.active_lang_id();
+            let viewer = MediaViewer::from_pip_state(pip);
+            attach_media_viewer_overlay(self, viewer, lang, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn close_video_pip(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut pip) = self.overlays.video_pip_state.take() {
+            pip.audio_player.stop();
+        }
+        cx.notify();
+    }
+
+    /// Enqueues a genuine resumable 256 KiB range-chunked file download to disk (`TD-F38`, `TD-F60`),
+    /// honoring `self.preferences.ask_download_path` and updating [`DownloadsManagerView`].
+    pub fn enqueue_file_download(
+        &mut self,
+        file_id_or_url: String,
+        file_name: String,
+        origin_msg: Option<(u64, u64)>,
+        cx: &mut Context<Self>,
+    ) {
+        let safe_name = sanitize_download_filename(&file_name);
+        if self.preferences.ask_download_path {
+            let prompt_title = tr_str(self.active_lang_id(), "选择下载保存目录", "Choose Download Folder");
+            let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some(gpui::SharedString::from(prompt_title)),
+            });
+            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                if let Ok(Ok(Some(paths))) = rx.await {
+                    if let Some(dir) = paths.into_iter().next() {
+                        let _ = weak.update(app, |shell, cx| {
+                            shell.start_chunked_download_to_dir(
+                                file_id_or_url,
+                                safe_name,
+                                dir,
+                                origin_msg,
+                                cx,
+                            );
+                        });
+                    }
+                }
+            })
+            .detach();
+        } else {
+            let target_dir = resolve_default_downloads_dir(&self.app_root_dir);
+            self.start_chunked_download_to_dir(file_id_or_url, safe_name, target_dir, origin_msg, cx);
+        }
+    }
+
+    fn start_chunked_download_to_dir(
+        &mut self,
+        file_id_or_url: String,
+        file_name: String,
+        target_dir: std::path::PathBuf,
+        origin_msg: Option<(u64, u64)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fence) = self.capture_client_fence() else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&target_dir);
+        let dest_path = allocate_unique_download_path(&target_dir, &file_name);
+        let part_name = format!(
+            "{}.part",
+            dest_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("download.bin")
+        );
+        let part_path = dest_path.with_file_name(part_name);
+        let transfer_id = format!("dl_{}", uuid::Uuid::new_v4().simple());
+        let control = gpui_telegram_client::media_transfer::TransferControl::default();
+        self.overlays
+            .download_controls
+            .insert(transfer_id.clone(), control.clone());
+
+        self.downloads_manager.update(cx, |dm, dcx| {
+            dm.upsert_transfer(ManagedTransferItem {
+                transfer_id: transfer_id.clone(),
+                direction: TransferDirection::Download,
+                file_id: file_id_or_url.clone(),
+                file_name: file_name.clone(),
+                mime_type: "application/octet-stream".to_string(),
+                transferred_bytes: 0,
+                total_bytes: 0,
+                speed_bytes_per_sec: 0,
+                status: ManagedTransferStatus::Active,
+                local_path: Some(dest_path.clone()),
+                chat_id: origin_msg.map(|(c, _)| c),
+                message_id: origin_msg.map(|(_, m)| m).filter(|&m| m > 0),
+                error: None,
+                updated_at_ms: chrono::Utc::now().timestamp_millis(),
+            });
+            dcx.notify();
+        });
+
+        let tid = transfer_id.clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            use std::io::Write;
+            use std::sync::atomic::Ordering;
+            const CHUNK_BYTES: u64 = 256 * 1024;
+
+            if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            let Ok(mut part_file) = std::fs::File::create(&part_path) else {
+                let _ = weak.update(app, |s, cx| {
+                    s.overlays.download_controls.remove(&tid);
+                    s.downloads_manager.update(cx, |dm, dcx| {
+                        dm.update_progress(&tid, 0, 0, 0, ManagedTransferStatus::Failed, None, Some("Cannot create .part file".into()));
+                        dcx.notify();
+                    });
+                });
+                return;
+            };
+
+            let started = std::time::Instant::now();
+            let mut offset: u64 = 0;
+            let mut total_bytes: u64 = 0;
+            let mut last_err: Option<String> = None;
+            let mut cancelled = false;
+
+            loop {
+                if control.cancelled.load(Ordering::SeqCst) {
+                    cancelled = true;
+                    break;
+                }
+                if control.paused.load(Ordering::SeqCst) {
+                    let _ = weak.update(app, |s, cx| {
+                        s.downloads_manager.update(cx, |dm, dcx| {
+                            dm.update_progress(&tid, offset, total_bytes, 0, ManagedTransferStatus::Paused, None, None);
+                            dcx.notify();
+                        });
+                    });
+                    app.background_executor()
+                        .timer(std::time::Duration::from_millis(120))
+                        .await;
+                    continue;
+                }
+                let end_incl = offset.saturating_add(CHUNK_BYTES - 1);
+                let chunk_res = fence
+                    .client
+                    .download_media_range_with_token(
+                        &fence.token,
+                        fence.client_epoch,
+                        &file_id_or_url,
+                        offset,
+                        Some(end_incl),
+                    )
+                    .await;
+                match chunk_res {
+                    Ok((status, bytes, range_hdr)) => {
+                        if let Some(t) = parse_content_range_total(range_hdr.as_deref()) {
+                            total_bytes = t;
+                        }
+                        if bytes.is_empty() {
+                            break;
+                        }
+                        if let Err(e) = part_file.write_all(&bytes) {
+                            last_err = Some(e.to_string());
+                            break;
+                        }
+                        offset = offset.saturating_add(bytes.len() as u64);
+                        let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                        let speed = (offset as f64 / elapsed).round() as u64;
+                        let prog = if total_bytes > 0 {
+                            (offset as f32 / total_bytes as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.5
+                        };
+                        let _ = weak.update(app, |s, cx| {
+                            s.downloads_manager.update(cx, |dm, dcx| {
+                                dm.update_progress(&tid, offset, total_bytes.max(offset), speed, ManagedTransferStatus::Active, None, None);
+                                dcx.notify();
+                            });
+                            if let Some((_, mid)) = origin_msg.filter(|&(_, m)| m > 0) {
+                                s.stage.update(cx, |st, scx| {
+                                    if let Some(doc) = st.message_meta.get_mut(&mid).and_then(|m| m.document.as_mut()) {
+                                        doc.is_downloading = true;
+                                        doc.download_progress = prog;
+                                        scx.notify();
+                                    }
+                                });
+                            }
+                        });
+                        if status == 200 || (total_bytes > 0 && offset >= total_bytes) || (bytes.len() as u64) < CHUNK_BYTES {
+                            total_bytes = total_bytes.max(offset);
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                        break;
+                    }
+                }
+            }
+            drop(part_file);
+
+            let final_ok = !cancelled && last_err.is_none() && std::fs::rename(&part_path, &dest_path).is_ok();
+            if !final_ok {
+                let _ = std::fs::remove_file(&part_path);
+            } else {
+                crate::views::stage::rich_meta::register_local_media_path(&file_id_or_url, dest_path.clone());
+            }
+
+            let _ = weak.update(app, |s, cx| {
+                s.overlays.download_controls.remove(&tid);
+                let lang = s.active_lang_id();
+                let (status, err_opt) = if cancelled {
+                    (ManagedTransferStatus::Cancelled, None)
+                } else if final_ok {
+                    (ManagedTransferStatus::Completed, None)
+                } else {
+                    (ManagedTransferStatus::Failed, last_err.or_else(|| Some("Save failed".into())))
+                };
+                s.downloads_manager.update(cx, |dm, dcx| {
+                    dm.update_progress(&tid, offset, total_bytes.max(offset), 0, status, final_ok.then(|| dest_path.clone()), err_opt);
+                    dcx.notify();
+                });
+                if let Some((_, mid)) = origin_msg.filter(|&(_, m)| m > 0) {
+                    s.stage.update(cx, |st, scx| {
+                        if let Some(doc) = st.message_meta.get_mut(&mid).and_then(|m| m.document.as_mut()) {
+                            doc.is_downloading = false;
+                            if final_ok {
+                                doc.download_progress = 1.0;
+                                doc.local_path = Some(dest_path.display().to_string());
+                            }
+                            scx.notify();
+                        }
+                    });
+                }
+                if let Some(mv) = s.overlays.media_viewer_overlay.clone() {
+                    mv.update(cx, |v, vcx| {
+                        v.set_saved_notice(if final_ok {
+                            Some(tr_str(lang, "已保存", "Saved").to_string())
+                        } else {
+                            None
+                        });
+                        vcx.notify();
+                    });
+                }
+                if final_ok {
+                    let pfx = tr_str(lang, "已保存文件", "Saved");
+                    s.show_non_chat_toast(format!("{pfx}: {}", dest_path.display()), 2800, cx);
+                } else if !cancelled {
+                    let pfx = tr_str(lang, "下载失败", "Download failed");
+                    s.show_non_chat_toast(format!("{pfx}: {file_name}"), 2600, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn handle_downloads_manager_action(
+        &mut self,
+        action: DownloadsManagerAction,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            DownloadsManagerAction::Pause(tid) => {
+                if let Some(ctrl) = self.overlays.download_controls.get(&tid) {
+                    ctrl.pause();
+                } else {
+                    self.client.chunked_transfers.pause_transfer(&tid);
+                }
+                self.downloads_manager.update(cx, |dm, dcx| {
+                    if let Some(it) = dm.items.iter().find(|i| i.transfer_id == tid).cloned() {
+                        dm.update_progress(&tid, it.transferred_bytes, it.total_bytes, 0, ManagedTransferStatus::Paused, None, None);
+                    }
+                    dcx.notify();
+                });
+            }
+            DownloadsManagerAction::Resume(tid) => {
+                if let Some(ctrl) = self.overlays.download_controls.get(&tid) {
+                    ctrl.resume();
+                    self.downloads_manager.update(cx, |dm, dcx| {
+                        if let Some(it) = dm.items.iter().find(|i| i.transfer_id == tid).cloned() {
+                            dm.update_progress(&tid, it.transferred_bytes, it.total_bytes, 0, ManagedTransferStatus::Active, None, None);
+                        }
+                        dcx.notify();
+                    });
+                } else {
+                    self.client.chunked_transfers.resume_transfer_flag(&tid);
+                    let item = self.downloads_manager.read(cx).items.iter().find(|i| i.transfer_id == tid).cloned();
+                    if let Some(it) = item {
+                        if it.direction == TransferDirection::Download {
+                            self.enqueue_file_download(it.file_id, it.file_name, it.chat_id.map(|c| (c, it.message_id.unwrap_or(0))), cx);
+                        } else if let Some(path) = it.local_path {
+                            self.upload_and_send_paths(vec![path], cx);
+                        }
+                    }
+                }
+            }
+            DownloadsManagerAction::Cancel(tid) => {
+                if let Some(ctrl) = self.overlays.download_controls.get(&tid) {
+                    ctrl.cancel();
+                } else {
+                    self.client.chunked_transfers.cancel_transfer(&tid);
+                }
+                self.downloads_manager.update(cx, |dm, dcx| {
+                    if let Some(it) = dm.items.iter().find(|i| i.transfer_id == tid).cloned() {
+                        dm.update_progress(&tid, it.transferred_bytes, it.total_bytes, 0, ManagedTransferStatus::Cancelled, None, None);
+                    }
+                    dcx.notify();
+                });
+            }
+            DownloadsManagerAction::Retry(tid) => {
+                let item = self.downloads_manager.read(cx).items.iter().find(|i| i.transfer_id == tid).cloned();
+                if let Some(it) = item {
+                    match it.direction {
+                        TransferDirection::Download => {
+                            self.enqueue_file_download(it.file_id, it.file_name, it.chat_id.map(|c| (c, it.message_id.unwrap_or(0))), cx);
+                        }
+                        TransferDirection::Upload => {
+                            if let Some(path) = it.local_path {
+                                self.upload_and_send_paths(vec![path], cx);
+                            }
+                        }
+                    }
+                }
+            }
+            DownloadsManagerAction::OpenFile(path) => open_path_with_os(&path, false),
+            DownloadsManagerAction::RevealInFolder(path) => open_path_with_os(&path, true),
+            DownloadsManagerAction::ClearCompleted | DownloadsManagerAction::Close => {}
+        }
+        cx.notify();
     }
 }

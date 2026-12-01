@@ -115,6 +115,7 @@ impl ConversationStage {
             reply_to: None,
             reactions: vec![],
             content: MessageContent::Voice {
+                file_id: Some("demo_voice_102".to_string()),
                 duration_secs: 42,
                 waveform_5bit: sample_waveform,
                 playback_position_secs: 18.5,

@@ -79,5 +79,7 @@ pub mod stage_demo_fixtures;
 pub mod stage_message_ops;
 pub mod stage_action_handlers;
 pub mod openbot_stage_chrome;
+pub mod audio_player_bar;
+pub use audio_player_bar::{AudioBarTrack, AudioPlayerBarAction, GlobalAudioPlayerBar};
 pub mod selectable_text;
 pub use selectable_text::*;

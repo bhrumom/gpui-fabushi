@@ -26,6 +26,7 @@ pub enum MainMenuCommand {
     Contacts,
     Calls,
     SavedMessages,
+    Downloads,
     TaskCenter,
     McpTools,
     RemoteComputer,
@@ -315,6 +316,12 @@ impl Render for MainMenuDrawer {
                 zh: "收藏夹",
                 en: "Saved Messages",
                 cmd: MainMenuCommand::SavedMessages,
+            },
+            MenuRowEntry::Action {
+                icon: IconName::FileDoc,
+                zh: "下载管理",
+                en: "Downloads",
+                cmd: MainMenuCommand::Downloads,
             },
             MenuRowEntry::Divider,
             MenuRowEntry::Custom {

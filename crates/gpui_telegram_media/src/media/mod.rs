@@ -34,3 +34,9 @@ pub mod system_media_controls_manager;
 pub use system_media_controls_manager::SystemMediaControlsManager;
 pub mod system_media_controls_video;
 pub use system_media_controls_video::SystemMediaControlsVideo;
+pub mod video_decoder;
+pub use video_decoder::{
+    build_minimal_mp4_container, probe_mp4_header_pure_rust, DecodedVideoFrame, RecordedVideoNote,
+    RoundVideoNoteRecorder, VideoDecodeBackend, VideoFramePlayer, VideoMetadata,
+    ROUND_VIDEO_DIAMETER,
+};

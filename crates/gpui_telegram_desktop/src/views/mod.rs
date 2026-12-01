@@ -48,14 +48,20 @@ pub use context_inspector::ContextInspector;
 pub use conversation_stage::ConversationStage;
 pub use global_tasks_workspace::GlobalTasksWorkspace;
 pub use main_menu_drawer::{MainMenuCommand, MainMenuDrawer};
-pub use media_viewer::{MediaViewer, MediaViewerItem};
+pub use media_viewer::{rgba8_to_render_image, MediaViewer, MediaViewerItem, VideoPipState};
 pub use modal_boxes_suite::{ActiveModalDialog, ModalActionOutcome, ModalDialogKind};
 pub use nav_rail::NavRail;
 pub use openbot::OpenBotWorkspaceShell;
 pub use remote_terminal_view::RemoteTerminalView;
 pub use settings_workspace::{SettingsMutation, SettingsPageId, SettingsWorkspaceView};
 pub use shell::AppShell;
+pub use stage::audio_player_bar::{AudioBarTrack, AudioPlayerBarAction, GlobalAudioPlayerBar};
 pub use stage::cards::*;
+pub use drawer::downloads_manager::{
+    allocate_unique_download_path, resolve_default_downloads_dir, sanitize_download_filename,
+    DownloadsFilterTab, DownloadsManagerAction, DownloadsManagerView, ManagedTransferItem,
+    ManagedTransferStatus, TransferDirection,
+};
 pub use tdesktop_theme::{TdesktopThemeMode, TdesktopThemePalette, tr_str};
 pub use composer::{
     AttachmentsDrawer, FormattingBar, ImeSafetyMachine, ImeState, KeyAction,

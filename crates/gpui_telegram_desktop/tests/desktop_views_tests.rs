@@ -81,6 +81,7 @@ fn test_conversation_stage_demo_messages_cover_11_canonical_cards() {
             MessageContent::Service { .. } => has_service = true,
             MessageContent::Text { .. } => has_text = true,
             MessageContent::Voice { .. } => has_voice = true,
+            MessageContent::VideoNote { .. } => has_media = true,
             MessageContent::Media { .. } => has_media = true,
             MessageContent::Album { .. } => has_album = true,
             MessageContent::Location { .. } => has_location = true,
@@ -1403,6 +1404,7 @@ fn test_adversarial_context_menu_extreme_coordinates_and_actions() {
         reply_to: None,
         reactions: vec![],
         content: MessageContent::Voice {
+            file_id: None,
             duration_secs: 15,
             waveform_5bit: vec![10, 20, 30],
             playback_position_secs: 0.0,

@@ -14,8 +14,8 @@ use crate::views::sidebar::global_search_modal::GlobalSearchModal;
 use crate::views::{
     AppleAppSidebar, BrowserWorkspace, CallOverlay, CanonicalComposer, ChatSidebar,
     CommunityWorkspace, ComputerWorkbench, ContentHubWorkspace, ContextInspector,
-    ConversationStage, GlobalTasksWorkspace, IvViewer, MainMenuDrawer, MediaViewer, NavRail,
-    OpenBotWorkspaceShell,
+    ConversationStage, DownloadsManagerView, GlobalAudioPlayerBar, GlobalTasksWorkspace, IvViewer,
+    MainMenuDrawer, MediaViewer, NavRail, OpenBotWorkspaceShell,
 };
 
 /// Maps persisted app preferences and optional desktop mode override into a full theme palette.
@@ -120,6 +120,8 @@ pub struct ShellThemeTargets<'a> {
     pub inspector: &'a Entity<ContextInspector>,
     pub modal_container: &'a Entity<ModalContainer>,
     pub tasks_workspace: &'a Entity<GlobalTasksWorkspace>,
+    pub audio_player_bar: &'a Entity<GlobalAudioPlayerBar>,
+    pub downloads_manager: &'a Entity<DownloadsManagerView>,
     pub browser_workspace: Option<&'a Entity<BrowserWorkspace>>,
     pub openbot_workspace: Option<&'a Entity<OpenBotWorkspaceShell>>,
     pub community_workspace: Option<&'a Entity<CommunityWorkspace>>,
@@ -169,6 +171,8 @@ pub fn propagate_theme_and_locale<V: 'static>(
         targets.inspector,
         targets.modal_container,
         targets.tasks_workspace,
+        targets.audio_player_bar,
+        targets.downloads_manager,
     );
 
     let is_zh = lang_id.starts_with("zh");

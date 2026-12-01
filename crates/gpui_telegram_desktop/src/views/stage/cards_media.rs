@@ -19,6 +19,8 @@ pub enum MediaCardAction {
     ToggleVoicePlay(u64),
     CycleVoiceSpeed(u64),
     SeekVoice(u64, f32),
+    ToggleVideoNotePlay(u64),
+    ToggleVideoNoteMute(u64),
     RichText(RichTextAction),
 }
 
@@ -501,7 +503,6 @@ pub fn render_voice_waveform_card<V: 'static>(
                             let bar_h = 3.0 + (val as f32 / 31.0) * 21.0;
                             let act_seek = on_action.clone();
                             let bar_pct = (idx as f32 + 0.5) / 100.0;
-                            let target_sec = bar_pct * duration_secs as f32;
                             div()
                                 .id(SharedString::from(format!("vbar-{}-{}", msg_id, idx)))
                                 .w(px(1.6))
@@ -514,7 +515,7 @@ pub fn render_voice_waveform_card<V: 'static>(
                                     unplayed_fg
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    act_seek(this, MediaCardAction::SeekVoice(msg_id, target_sec), cx);
+                                    act_seek(this, MediaCardAction::SeekVoice(msg_id, bar_pct), cx);
                                 }))
                         })),
                 )
@@ -545,6 +546,139 @@ pub fn render_voice_waveform_card<V: 'static>(
                                 .text_color(rgb(spd_fg))
                                 .child(speed_str),
                         ),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Renders a canonical 240px circular Round Video Note bubble (`TD-F36`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_video_note_card<V: 'static>(
+    msg_id: u64,
+    url: &str,
+    local_path: Option<&str>,
+    duration_secs: u32,
+    diameter: u32,
+    playback_position_secs: f32,
+    is_playing: bool,
+    is_muted: bool,
+    palette: &TdesktopThemePalette,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, MediaCardAction, &mut Context<V>) + Clone + 'static,
+) -> AnyElement {
+    let size = (diameter.clamp(180, 240)) as f32;
+    let src = resolve_image_source(url, local_path);
+    let act_play = on_action.clone();
+    let act_mute = on_action.clone();
+    let act_open = on_action;
+    let open_url = url.to_string();
+
+    let shown_secs = if is_playing || playback_position_secs > 0.1 {
+        playback_position_secs.round().clamp(0.0, duration_secs as f32) as u32
+    } else {
+        duration_secs
+    };
+    let time_label = format!("{}:{:02}", shown_secs / 60, shown_secs % 60);
+    let ring_color = if is_playing {
+        rgb(palette.accent)
+    } else {
+        TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.22)
+    };
+
+    div()
+        .id(SharedString::from(format!("video-note-{msg_id}")))
+        .relative()
+        .w(px(size))
+        .h(px(size))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(rgb(0x0D1520))
+        .border_2()
+        .border_color(ring_color)
+        .shadow_md()
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            act_play(this, MediaCardAction::ToggleVideoNotePlay(msg_id), cx);
+        }))
+        .when_some(src, |el, s| {
+            el.child(img(s).size_full().object_fit(ObjectFit::Cover))
+        })
+        .child(
+            div()
+                .w(px(50.0))
+                .h(px(50.0))
+                .rounded_full()
+                .bg(TdesktopThemePalette::rgba_with_alpha(0x000000, if is_playing { 0.35 } else { 0.58 }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(tg_icon(
+                    if is_playing { IconName::Pause } else { IconName::Play },
+                    22.0,
+                    0xFFFFFF,
+                )),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("video-note-open-{msg_id}")))
+                .absolute()
+                .top(px(16.0))
+                .right(px(28.0))
+                .w(px(26.0))
+                .h(px(26.0))
+                .rounded_full()
+                .bg(TdesktopThemePalette::rgba_with_alpha(0x000000, 0.55))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    act_open(
+                        this,
+                        MediaCardAction::OpenViewer {
+                            msg_id,
+                            url: open_url.clone(),
+                            is_video: true,
+                            album_index: None,
+                        },
+                        cx,
+                    );
+                }))
+                .child(tg_icon(IconName::ScreenShare, 13.0, 0xFFFFFF)),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("video-note-mute-{msg_id}")))
+                .absolute()
+                .bottom(px(16.0))
+                .left(px(28.0))
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded_full()
+                .bg(TdesktopThemePalette::rgba_with_alpha(0x000000, 0.62))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    act_mute(this, MediaCardAction::ToggleVideoNoteMute(msg_id), cx);
+                }))
+                .child(tg_icon(
+                    if is_muted { IconName::Mute } else { IconName::Speaker },
+                    12.0,
+                    0xFFFFFF,
+                ))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xFFFFFF))
+                        .child(time_label),
                 ),
         )
         .into_any_element()

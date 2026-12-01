@@ -284,6 +284,7 @@ fn test_fuzz_every_message_type_bubble_click_never_triggers_call() {
             is_streaming: false,
         },
         MessageContent::Voice {
+            file_id: None,
             duration_secs: 45,
             waveform_5bit: vec![1, 2, 3, 4, 5],
             playback_position_secs: 0.0,

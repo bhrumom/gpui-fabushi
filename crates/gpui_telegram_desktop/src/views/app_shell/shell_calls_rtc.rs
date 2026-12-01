@@ -948,6 +948,17 @@ impl AppShell {
             .username
             .clone()
             .unwrap_or_else(|| "Me".into());
+        let local_cache_dir = std::env::temp_dir().join("fabushi_media_cache");
+        let _ = std::fs::create_dir_all(&local_cache_dir);
+        let local_key = format!("voice_local_{msg_id}");
+        let local_wav_path = local_cache_dir.join(format!("{local_key}.wav"));
+        let local_saved = std::fs::write(&local_wav_path, &note.wav_bytes).is_ok();
+        if local_saved {
+            crate::views::stage::rich_meta::register_local_media_path(
+                &local_key,
+                local_wav_path.clone(),
+            );
+        }
         self.stage.update(cx, |st, _| {
             st.add_message(MessageItemModel {
                 id: msg_id,
@@ -961,6 +972,7 @@ impl AppShell {
                 reply_to: None,
                 reactions: Vec::new(),
                 content: MessageContent::Voice {
+                    file_id: local_saved.then_some(local_key),
                     duration_secs: dur_secs,
                     waveform_5bit: note.waveform_5bit.clone(),
                     playback_position_secs: 0.0,
@@ -1000,6 +1012,26 @@ impl AppShell {
             let Some(up) = uploaded else {
                 return;
             };
+            if local_saved {
+                crate::views::stage::rich_meta::register_local_media_path(
+                    &up.file_id,
+                    local_wav_path,
+                );
+            }
+            let uploaded_file_id = up.file_id.clone();
+            let _ = weak.update(app, |shell, cx| {
+                if !fence.is_valid(shell) {
+                    return;
+                }
+                shell.stage.update(cx, |st, scx| {
+                    if let Some(m) = st.messages.iter_mut().find(|m| m.id == msg_id) {
+                        if let MessageContent::Voice { ref mut file_id, .. } = m.content {
+                            *file_id = Some(uploaded_file_id.clone());
+                            scx.notify();
+                        }
+                    }
+                });
+            });
             if !fence.preflight_ui(&weak, app).await {
                 return;
             }

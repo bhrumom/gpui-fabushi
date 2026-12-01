@@ -1041,39 +1041,152 @@ impl AppShell {
                 let exp_tok = fence.token.clone();
                 let caption_for_item = remaining_caption.take();
                 let path_for_upload = path.clone();
+                let filename = path_for_upload
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("attachment.bin")
+                    .to_string();
+                let ext = path_for_upload
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let (mime, kind) = match ext.as_str() {
+                    "png" => ("image/png", "photo"),
+                    "jpg" | "jpeg" => ("image/jpeg", "photo"),
+                    "webp" => ("image/webp", "photo"),
+                    "gif" => ("image/gif", "photo"),
+                    "bmp" => ("image/bmp", "photo"),
+                    "mp4" | "mov" | "webm" => ("video/mp4", "video"),
+                    _ => ("application/octet-stream", "doc"),
+                };
+                const RESUMABLE_UPLOAD_THRESHOLD_BYTES: u64 = 512 * 1024;
+                let file_len = std::fs::metadata(&path_for_upload).map(|m| m.len()).unwrap_or(0);
+                let use_resumable = file_len > RESUMABLE_UPLOAD_THRESHOLD_BYTES;
+                let resumable_tid = use_resumable
+                    .then(|| format!("up_{}", uuid::Uuid::new_v4().simple()));
+
+                if let Some(ref tid) = resumable_tid {
+                    let tid_ui = tid.clone();
+                    let fname_ui = filename.clone();
+                    let mime_ui = mime.to_string();
+                    let local_ui = path_for_upload.clone();
+                    let _ = weak.update(app, |s, cx| {
+                        s.downloads_manager.update(cx, |dm, dcx| {
+                            dm.upsert_transfer(
+                                crate::views::drawer::downloads_manager::ManagedTransferItem {
+                                    transfer_id: tid_ui,
+                                    direction:
+                                        crate::views::drawer::downloads_manager::TransferDirection::Upload,
+                                    file_id: String::new(),
+                                    file_name: fname_ui,
+                                    mime_type: mime_ui,
+                                    transferred_bytes: 0,
+                                    total_bytes: file_len,
+                                    speed_bytes_per_sec: 0,
+                                    status:
+                                        crate::views::drawer::downloads_manager::ManagedTransferStatus::Active,
+                                    local_path: Some(local_ui),
+                                    chat_id: Some(chat_id),
+                                    message_id: None,
+                                    error: None,
+                                    updated_at_ms: chrono::Utc::now().timestamp_millis(),
+                                },
+                            );
+                            dcx.notify();
+                        });
+                    });
+
+                    let mut prog_rx = upload_client.chunked_transfers.subscribe_progress();
+                    let tid_prog = tid.clone();
+                    let weak_prog = weak.clone();
+                    app.spawn(async move |app_prog: &mut AsyncApp| {
+                        let started = std::time::Instant::now();
+                        while let Ok(ev) = prog_rx.recv().await {
+                            if ev.transfer_id != tid_prog {
+                                continue;
+                            }
+                            let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                            let spd = (ev.uploaded_bytes as f64 / elapsed).round() as u64;
+                            let status = match ev.status {
+                                gpui_telegram_client::media_transfer::TransferStatus::Paused => {
+                                    crate::views::drawer::downloads_manager::ManagedTransferStatus::Paused
+                                }
+                                gpui_telegram_client::media_transfer::TransferStatus::Completed => {
+                                    crate::views::drawer::downloads_manager::ManagedTransferStatus::Completed
+                                }
+                                gpui_telegram_client::media_transfer::TransferStatus::Failed => {
+                                    crate::views::drawer::downloads_manager::ManagedTransferStatus::Failed
+                                }
+                                gpui_telegram_client::media_transfer::TransferStatus::Cancelled => {
+                                    crate::views::drawer::downloads_manager::ManagedTransferStatus::Cancelled
+                                }
+                                _ => {
+                                    crate::views::drawer::downloads_manager::ManagedTransferStatus::Active
+                                }
+                            };
+                            let done = matches!(
+                                status,
+                                crate::views::drawer::downloads_manager::ManagedTransferStatus::Completed
+                                    | crate::views::drawer::downloads_manager::ManagedTransferStatus::Failed
+                                    | crate::views::drawer::downloads_manager::ManagedTransferStatus::Cancelled
+                            );
+                            let _ = weak_prog.update(app_prog, |s, cx| {
+                                s.downloads_manager.update(cx, |dm, dcx| {
+                                    dm.update_progress(
+                                        &tid_prog,
+                                        ev.uploaded_bytes,
+                                        ev.total_size,
+                                        spd,
+                                        status,
+                                        None,
+                                        None,
+                                    );
+                                    dcx.notify();
+                                });
+                            });
+                            if done {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                }
+
+                let tid_for_spawn = resumable_tid.clone();
+                let filename_for_spawn = filename.clone();
                 let uploaded = fence
                     .client
                     .runtime()
                     .spawn(async move {
-                        let bytes = tokio::fs::read(&path_for_upload).await.ok()?;
-                        let filename = path_for_upload
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("attachment.bin")
-                            .to_string();
-                        let ext = path_for_upload
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or("")
-                            .to_ascii_lowercase();
-                        let (mime, kind) = match ext.as_str() {
-                            "png" => ("image/png", "photo"),
-                            "jpg" | "jpeg" => ("image/jpeg", "photo"),
-                            "webp" => ("image/webp", "photo"),
-                            "gif" => ("image/gif", "photo"),
-                            "bmp" => ("image/bmp", "photo"),
-                            "mp4" | "mov" | "webm" => ("video/mp4", "video"),
-                            _ => ("application/octet-stream", "doc"),
-                        };
                         let probed_dims = if kind == "photo" {
                             image::image_dimensions(&path_for_upload).ok()
                         } else {
                             None
                         };
-                        let up = upload_client
-                            .upload_media_with_token(&exp_tok, exp_epoch, &filename, mime, bytes)
-                            .await
-                            .ok()?;
+                        let up = if let Some(ref tid) = tid_for_spawn {
+                            upload_client
+                                .upload_file_resumable(
+                                    &path_for_upload,
+                                    mime,
+                                    Some(chat_id as i64),
+                                    Some(tid.as_str()),
+                                )
+                                .await
+                                .ok()?
+                        } else {
+                            let bytes = tokio::fs::read(&path_for_upload).await.ok()?;
+                            upload_client
+                                .upload_media_with_token(
+                                    &exp_tok,
+                                    exp_epoch,
+                                    &filename_for_spawn,
+                                    mime,
+                                    bytes,
+                                )
+                                .await
+                                .ok()?
+                        };
                         crate::views::stage::rich_meta::register_local_media_path(
                             &up.file_id,
                             path_for_upload.clone(),
@@ -1088,8 +1201,9 @@ impl AppShell {
                                 .or_else(|| probed_dims.map(|d| d.1))
                                 .unwrap_or(0),
                         );
-                        let text_field =
-                            caption_for_item.clone().unwrap_or_else(|| filename.clone());
+                        let text_field = caption_for_item
+                            .clone()
+                            .unwrap_or_else(|| filename_for_spawn.clone());
                         let content = match kind {
                             "photo" => ProtoMessageContent::Photo {
                                 file_id: up.file_id.clone(),
@@ -1106,7 +1220,7 @@ impl AppShell {
                             },
                             _ => ProtoMessageContent::Document {
                                 file_id: up.file_id.clone(),
-                                file_name: filename.clone(),
+                                file_name: filename_for_spawn.clone(),
                                 mime_type: mime.to_string(),
                                 size_bytes: up.size_bytes,
                             },
@@ -1116,6 +1230,29 @@ impl AppShell {
                     .await
                     .ok()
                     .flatten();
+
+                if let Some(ref tid) = resumable_tid {
+                    let ok = uploaded.is_some();
+                    let tid_done = tid.clone();
+                    let _ = weak.update(app, |s, cx| {
+                        s.downloads_manager.update(cx, |dm, dcx| {
+                            dm.update_progress(
+                                &tid_done,
+                                if ok { file_len } else { 0 },
+                                file_len,
+                                0,
+                                if ok {
+                                    crate::views::drawer::downloads_manager::ManagedTransferStatus::Completed
+                                } else {
+                                    crate::views::drawer::downloads_manager::ManagedTransferStatus::Failed
+                                },
+                                None,
+                                (!ok).then(|| "Upload failed".to_string()),
+                            );
+                            dcx.notify();
+                        });
+                    });
+                }
 
                 let Some((text_field, content)) = uploaded else {
                     continue;

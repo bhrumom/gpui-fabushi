@@ -409,6 +409,12 @@ pub struct ShellOverlayState {
     pub computer_overlay: Option<Entity<ComputerWorkbench>>,
     pub media_viewer_overlay: Option<Entity<MediaViewer>>,
     pub iv_viewer_overlay: Option<Entity<IvViewer>>,
+    pub video_pip_state: Option<crate::views::media_viewer::VideoPipState>,
+    pub pending_media_editor_source: Option<(String, bool, Option<String>)>,
+    pub download_controls:
+        std::collections::HashMap<String, gpui_telegram_client::media_transfer::TransferControl>,
+    pub audio_progress_ticker_gen: u64,
+    pub active_voice_msg_id: Option<(u64, u64)>,
     pub is_passcode_locked: bool,
     pub passcode_unlock_input: String,
     pub passcode_unlock_error: Option<String>,
@@ -437,6 +443,11 @@ impl ShellOverlayState {
             computer_overlay: None,
             media_viewer_overlay: None,
             iv_viewer_overlay: None,
+            video_pip_state: None,
+            pending_media_editor_source: None,
+            download_controls: std::collections::HashMap::new(),
+            audio_progress_ticker_gen: 0,
+            active_voice_msg_id: None,
             is_passcode_locked: false,
             passcode_unlock_input: String::new(),
             passcode_unlock_error: None,
@@ -453,11 +464,21 @@ impl ShellOverlayState {
         }
     }
 
-    /// Dismisses remote computer, media lightbox, instant-view, and passcode lock overlays.
+    /// Dismisses remote computer, media lightbox, instant-view, video PiP, and passcode lock overlays.
     pub fn clear_overlays(&mut self) {
         self.computer_overlay = None;
         self.media_viewer_overlay = None;
         self.iv_viewer_overlay = None;
+        if let Some(mut pip) = self.video_pip_state.take() {
+            pip.audio_player.stop();
+        }
+        self.pending_media_editor_source = None;
+        for ctrl in self.download_controls.values() {
+            ctrl.cancel();
+        }
+        self.download_controls.clear();
+        self.audio_progress_ticker_gen = self.audio_progress_ticker_gen.wrapping_add(1);
+        self.active_voice_msg_id = None;
         self.is_passcode_locked = false;
         self.passcode_unlock_input.clear();
         self.passcode_unlock_error = None;

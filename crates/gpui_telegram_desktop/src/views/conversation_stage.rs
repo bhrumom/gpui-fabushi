@@ -225,6 +225,7 @@ impl RowHeightCache {
                 (240.0 + caption_lines * 18.0 + margin).min(600.0)
             }
             MessageContent::Voice { .. } => 56.0 + margin,
+            MessageContent::VideoNote { diameter, .. } => (*diameter as f32).clamp(180.0, 260.0) + margin,
             MessageContent::Album { .. } => 260.0 + margin,
             MessageContent::Location { .. } => 180.0 + margin,
             MessageContent::Poll { options, .. } => {
@@ -636,6 +637,7 @@ pub struct ConversationStage {
     pub pending_open_url: Option<String>,
     pub pending_open_url_external: bool,
     pub pending_media_viewer: Option<(Vec<(String, bool, Option<String>)>, usize)>,
+    pub pending_media_viewer_items: Option<(Vec<crate::views::media_viewer::MediaViewerItem>, usize)>,
     pub pending_iv_url: Option<(String, String)>,
     pub pending_bot_action: Option<String>,
     pub pending_bot_button_action: Option<(u64, InlineButtonType)>,
@@ -648,6 +650,7 @@ pub struct ConversationStage {
     pub pending_reaction_toggle: Option<(u64, String)>,
     pub pending_reaction_actions: VecDeque<(u64, String, bool)>,
     pub pending_voice_playback: Option<(u64, bool, f32, f32)>,
+    pub pending_video_note_playback: Option<(u64, bool, bool)>,
     pub pending_download_url: Option<(String, String)>,
     pub pending_dropped_paths: Option<Vec<PathBuf>>,
     pub pending_open_profile_peer_id: Option<u64>,
@@ -840,6 +843,7 @@ impl ConversationStage {
             pending_open_url: None,
             pending_open_url_external: false,
             pending_media_viewer: None,
+            pending_media_viewer_items: None,
             pending_iv_url: None,
             pending_bot_action: None,
             pending_bot_button_action: None,
@@ -852,6 +856,7 @@ impl ConversationStage {
             pending_reaction_toggle: None,
             pending_reaction_actions: VecDeque::new(),
             pending_voice_playback: None,
+            pending_video_note_playback: None,
             pending_download_url: None,
             pending_dropped_paths: None,
             pending_open_profile_peer_id: None,

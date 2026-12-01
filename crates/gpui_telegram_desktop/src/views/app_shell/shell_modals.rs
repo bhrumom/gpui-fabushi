@@ -420,6 +420,12 @@ impl AppShell {
                     self.sync_selected_chat_inspector_and_stage(id, cx);
                 }
             }
+            MainMenuCommand::Downloads => {
+                self.downloads_manager.update(cx, |dm, dcx| {
+                    dm.is_open = true;
+                    dcx.notify();
+                });
+            }
             MainMenuCommand::TaskCenter => {
                 self.cleanup_settings_panel_if_active(cx);
                 self.leave_browser_panel_if_active(cx);
@@ -1412,6 +1418,220 @@ impl AppShell {
                     mcx.notify();
                 });
                 self.trigger_update_check(true, cx);
+            }
+            ModalActionOutcome::SendEditedMedia {
+                is_video,
+                aspect_label,
+                rotation_deg,
+                has_spoiler,
+                uncompressed_file,
+                caption,
+            } => {
+                let source = self
+                    .overlays
+                    .pending_media_editor_source
+                    .take()
+                    .or_else(|| {
+                        self.composer
+                            .read(cx)
+                            .editor
+                            .attachments
+                            .first()
+                            .map(|p| (p.display().to_string(), is_video, None))
+                    });
+                let Some((src_url_or_id, src_is_video, _orig_cap)) = source else {
+                    self.show_non_chat_toast(
+                        tr_str(self.active_lang_id(), "未找到待编辑的媒体源", "No source media to edit"),
+                        2200,
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                };
+                let (Some(chat_id), Some(fence)) = (active_chat, self.capture_client_fence()) else {
+                    cx.notify();
+                    return;
+                };
+                let final_is_video = is_video || src_is_video;
+                let clean_caption = {
+                    let t = caption.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                };
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let upload_fence = fence.clone();
+                    let prepared = fence
+                        .client
+                        .runtime()
+                        .spawn(async move {
+                            let local_candidate =
+                                crate::views::stage::rich_meta::lookup_local_media_path(
+                                    &src_url_or_id,
+                                )
+                                .or_else(|| {
+                                    let p = std::path::PathBuf::from(&src_url_or_id);
+                                    p.is_file().then_some(p)
+                                })
+                                .or_else(|| upload_fence.client.local_media_path(&src_url_or_id));
+
+                            let raw_bytes = if let Some(ref p) = local_candidate {
+                                tokio::fs::read(p).await.ok()?
+                            } else {
+                                upload_fence
+                                    .client
+                                    .download_media_range_with_token(
+                                        &upload_fence.token,
+                                        upload_fence.client_epoch,
+                                        &src_url_or_id,
+                                        0,
+                                        None,
+                                    )
+                                    .await
+                                    .ok()
+                                    .map(|(_, b, _)| b)?
+                            };
+
+                            let (out_bytes, mime, filename, out_w, out_h) = if !final_is_video {
+                                let mut img = image::load_from_memory(&raw_bytes).ok()?;
+                                img = match rotation_deg % 360 {
+                                    90 => img.rotate90(),
+                                    180 => img.rotate180(),
+                                    270 => img.rotate270(),
+                                    _ => img,
+                                };
+                                let (w, h) = (img.width(), img.height());
+                                if let Some((rw, rh)) = match aspect_label.trim() {
+                                    "16:9" => Some((16u32, 9u32)),
+                                    "4:3" => Some((4u32, 3u32)),
+                                    "1:1" => Some((1u32, 1u32)),
+                                    "9:16" => Some((9u32, 16u32)),
+                                    _ => None,
+                                } {
+                                    let target_w = w.min((h as u64 * rw as u64 / rh as u64) as u32).max(1);
+                                    let target_h = h.min((w as u64 * rh as u64 / rw as u64) as u32).max(1);
+                                    let cx0 = (w.saturating_sub(target_w)) / 2;
+                                    let cy0 = (h.saturating_sub(target_h)) / 2;
+                                    img = img.crop_imm(cx0, cy0, target_w, target_h);
+                                }
+                                let (fw, fh) = (img.width(), img.height());
+                                let mut encoded = Vec::new();
+                                if uncompressed_file {
+                                    img.write_to(
+                                        &mut std::io::Cursor::new(&mut encoded),
+                                        image::ImageFormat::Png,
+                                    )
+                                    .ok()?;
+                                    (encoded, "image/png", "edited_media.png".to_string(), fw, fh)
+                                } else {
+                                    let mut enc =
+                                        image::codecs::jpeg::JpegEncoder::new_with_quality(
+                                            &mut encoded,
+                                            85,
+                                        );
+                                    enc.encode_image(&img.to_rgb8()).ok()?;
+                                    (encoded, "image/jpeg", "edited_media.jpg".to_string(), fw, fh)
+                                }
+                            } else {
+                                (raw_bytes, "video/mp4", "edited_video.mp4".to_string(), 0, 0)
+                            };
+
+                            let temp_dir = std::env::temp_dir().join("fabushi_media_cache");
+                            let _ = std::fs::create_dir_all(&temp_dir);
+                            let temp_path = temp_dir.join(format!(
+                                "edited_{}_{}",
+                                uuid::Uuid::new_v4().simple(),
+                                filename
+                            ));
+                            let _ = tokio::fs::write(&temp_path, &out_bytes).await;
+
+                            let up = if out_bytes.len() > 512 * 1024 {
+                                let tid = format!("up_{}", uuid::Uuid::new_v4().simple());
+                                upload_fence
+                                    .client
+                                    .upload_file_resumable(
+                                        &temp_path,
+                                        mime,
+                                        Some(chat_id as i64),
+                                        Some(&tid),
+                                    )
+                                    .await
+                                    .ok()?
+                            } else {
+                                upload_fence
+                                    .client
+                                    .upload_media_with_token(
+                                        &upload_fence.token,
+                                        upload_fence.client_epoch,
+                                        &filename,
+                                        mime,
+                                        out_bytes,
+                                    )
+                                    .await
+                                    .ok()?
+                            };
+                            crate::views::stage::rich_meta::register_local_media_path(
+                                &up.file_id,
+                                temp_path,
+                            );
+
+                            let content = if final_is_video {
+                                gpui_telegram_proto::message::MessageContent::Video {
+                                    file_id: up.file_id.clone(),
+                                    duration: up.duration_seconds.unwrap_or(0),
+                                    width: up.width.unwrap_or(out_w),
+                                    height: up.height.unwrap_or(out_h),
+                                    caption: clean_caption.clone(),
+                                }
+                            } else if uncompressed_file {
+                                gpui_telegram_proto::message::MessageContent::Document {
+                                    file_id: up.file_id.clone(),
+                                    file_name: filename.clone(),
+                                    mime_type: mime.to_string(),
+                                    size_bytes: up.size_bytes,
+                                }
+                            } else {
+                                gpui_telegram_proto::message::MessageContent::Photo {
+                                    file_id: up.file_id.clone(),
+                                    caption: clean_caption.clone(),
+                                    width: up.width.filter(|&v| v > 0).unwrap_or(out_w),
+                                    height: up.height.filter(|&v| v > 0).unwrap_or(out_h),
+                                }
+                            };
+                            let mut req = RichSendMessageRequest {
+                                chat_id: chat_id as i64,
+                                text: Some(clean_caption.unwrap_or(filename)),
+                                content: Some(content),
+                                client_nonce: Some(upload_fence.client.next_client_nonce()),
+                                ..Default::default()
+                            };
+                            req.media_spoiler = has_spoiler;
+                            let _ = upload_fence
+                                .client
+                                .send_message_durable_with_token(
+                                    &upload_fence.token,
+                                    upload_fence.client_epoch,
+                                    req,
+                                )
+                                .await;
+                            Some(())
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+
+                    if prepared.is_some() {
+                        let _ = weak.update(app, |s, cx| {
+                            if fence.is_valid(s)
+                                && s.stage.read(cx).active_chat_id == Some(chat_id)
+                            {
+                                s.load_historical_messages(chat_id, cx);
+                            }
+                        });
+                    }
+                })
+                .detach();
             }
             _ => {}
         }

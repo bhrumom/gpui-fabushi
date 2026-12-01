@@ -5068,4 +5068,249 @@ impl AppShell {
             .child(modal_card)
             .into_any_element()
     }
+
+    /// Renders the detached `320x180` floating Video Picture-in-Picture overlay (`TD-F58`)
+    /// without blocking chat interactions outside its floating frame.
+    pub fn render_video_pip_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(ref pip) = self.overlays.video_pip_state else {
+            return div().into_any_element();
+        };
+        let pal = self.theme_state.palette;
+        let w = (pip.pip_geometry.width.clamp(160, 640)) as f32;
+        let h = (pip.pip_geometry.height.clamp(90, 360)) as f32;
+        let is_playing = pip.is_playing;
+        let is_muted = pip.is_muted;
+        let frame_src = pip
+            .current_frame
+            .as_ref()
+            .map(|f| ImageSource::Render(std::sync::Arc::clone(f)))
+            .or_else(|| crate::views::stage::rich_meta::resolve_image_source(&pip.item.url, None));
+        let title = pip
+            .item
+            .caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if pip.item.sender_name.is_empty() {
+                "Video PiP"
+            } else {
+                pip.item.sender_name.as_str()
+            })
+            .to_string();
+
+        div()
+            .id("floating-video-pip-card")
+            .absolute()
+            .bottom(px(58.0))
+            .right(px(18.0))
+            .w(px(w))
+            .h(px(h))
+            .rounded(px(12.0))
+            .overflow_hidden()
+            .bg(rgb(0x0B121B))
+            .border_1()
+            .border_color(hsla(0.0, 0.0, 1.0, 0.18))
+            .shadow_lg()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when_some(frame_src, |el, s| {
+                el.child(img(s).size_full().object_fit(ObjectFit::Cover))
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top(px(6.0))
+                    .left(px(8.0))
+                    .right(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded_full()
+                            .bg(TdesktopThemePalette::rgba_with_alpha(0x000000, 0.62))
+                            .text_size(px(10.5))
+                            .text_color(rgb(0xFFFFFF))
+                            .max_w(px(170.0))
+                            .truncate()
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id("pip-enlarge-btn")
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded_full()
+                                    .bg(TdesktopThemePalette::rgba_with_alpha(0x000000, 0.65))
+                                    .hover(move |s| s.bg(rgb(pal.accent)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.enlarge_video_pip_to_viewer(cx);
+                                    }))
+                                    .child(tg_icon(IconName::ScreenShare, 12.0, 0xFFFFFF)),
+                            )
+                            .child(
+                                div()
+                                    .id("pip-close-btn")
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded_full()
+                                    .bg(TdesktopThemePalette::rgba_with_alpha(0x000000, 0.65))
+                                    .hover(move |s| s.bg(rgb(pal.danger)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_video_pip(cx);
+                                    }))
+                                    .child(tg_icon(IconName::Close, 12.0, 0xFFFFFF)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(8.0))
+                    .left(px(8.0))
+                    .right(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .id("pip-play-pause-btn")
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded_full()
+                            .bg(rgb(pal.accent))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(pip_st) = this.overlays.video_pip_state.as_mut() {
+                                    pip_st.toggle_play();
+                                }
+                                cx.notify();
+                            }))
+                            .child(tg_icon(
+                                if is_playing { IconName::Pause } else { IconName::Play },
+                                13.0,
+                                0xFFFFFF,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("pip-mute-btn")
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded_full()
+                            .bg(TdesktopThemePalette::rgba_with_alpha(0x000000, 0.65))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(pip_st) = this.overlays.video_pip_state.as_mut() {
+                                    pip_st.toggle_mute();
+                                }
+                                cx.notify();
+                            }))
+                            .child(tg_icon(
+                                if is_muted { IconName::Mute } else { IconName::Speaker },
+                                13.0,
+                                0xFFFFFF,
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Renders the centered `DownloadsManagerView` modal overlay (`TD-F60`).
+    pub fn render_downloads_manager_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pal = self.theme_state.palette;
+        modal_backdrop_shell("downloads-manager-backdrop", macos_modal_backdrop_rgba(pal))
+            .p(px(18.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.downloads_manager.update(cx, |dm, dcx| {
+                        dm.is_open = false;
+                        dcx.notify();
+                    });
+                    cx.notify();
+                }),
+            )
+            .child(
+                macos_modal_card("downloads-manager-card", pal)
+                    .w(px(560.0))
+                    .h(px(520.0))
+                    .max_w_full()
+                    .max_h_full()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.downloads_manager.clone()),
+            )
+            .into_any_element()
+    }
+
+    /// Renders a compact bottom-right active transfers pill when downloads/uploads are running.
+    pub fn render_active_transfers_pill(&self, cx: &mut Context<Self>) -> AnyElement {
+        let dm = self.downloads_manager.read(cx);
+        let active = dm.active_count();
+        if active == 0 {
+            return div().into_any_element();
+        }
+        let speed = crate::views::stage::rich_meta::format_file_size(dm.total_speed_bytes_per_sec());
+        let pal = self.theme_state.palette;
+        let lang = self.active_lang_id();
+        div()
+            .id("active-transfers-pill")
+            .absolute()
+            .bottom(px(52.0))
+            .right(px(14.0))
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded_full()
+            .bg(rgb(pal.modal_bg))
+            .border_1()
+            .border_color(pal.separator_rgba())
+            .shadow_md()
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.downloads_manager.update(cx, |dm, dcx| {
+                    dm.is_open = true;
+                    dcx.notify();
+                });
+                cx.notify();
+            }))
+            .child(tg_icon(IconName::FileDoc, 13.0, pal.accent))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(pal.text_primary))
+                    .child(format!(
+                        "{active} {} • {speed}/s",
+                        tr_str(lang, "项传输中", "active")
+                    )),
+            )
+            .into_any_element()
+    }
 }

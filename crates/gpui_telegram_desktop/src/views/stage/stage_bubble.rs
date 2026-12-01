@@ -30,7 +30,8 @@ use super::cards_interactive::{
     render_poll_card, render_story_card, InteractiveCardAction,
 };
 use super::cards_media::{
-    render_album_mosaic_card, render_media_bubble_card, render_voice_waveform_card, MediaCardAction,
+    render_album_mosaic_card, render_media_bubble_card, render_video_note_card,
+    render_voice_waveform_card, MediaCardAction,
 };
 use super::document_contact_cards::{
     render_contact_card, render_document_card, render_webpage_preview_card,
@@ -1012,13 +1013,16 @@ pub fn render_message_row_openbot<V: 'static>(
         && msg.reply_to.is_none()
         && matches!(
             &msg.content,
-            MessageContent::Media { .. } | MessageContent::Album { .. }
+            MessageContent::Media { .. }
+                | MessageContent::Album { .. }
+                | MessageContent::VideoNote { .. }
         );
     let is_apple_media_no_caption = is_apple_fullbleed_media
         && match &msg.content {
             MessageContent::Media { caption, .. } | MessageContent::Album { caption, .. } => {
                 caption.as_deref().map_or(true, |c| c.trim().is_empty())
             }
+            MessageContent::VideoNote { .. } => true,
             _ => false,
         };
 
@@ -2489,12 +2493,23 @@ fn render_bubble_inner_content_ext<V: 'static>(
             )
         }
         MessageContent::Voice {
-            duration_secs, waveform_5bit, playback_position_secs, is_playing, playback_speed,
+            duration_secs, waveform_5bit, playback_position_secs, is_playing, playback_speed, ..
         } => {
             let a_m = on_action.clone();
             render_voice_waveform_card(
                 msg_id, *duration_secs, waveform_5bit, *playback_position_secs, *is_playing,
                 *playback_speed, palette, is_outgoing, cx,
+                move |this, ma, cx| a_m(this, BubbleUiAction::Media(ma), cx),
+            )
+        }
+        MessageContent::VideoNote {
+            url, duration_secs, diameter, playback_position_secs, is_playing, is_muted, ..
+        } => {
+            let local_path = meta.and_then(|m| m.local_media_path.as_deref());
+            let a_m = on_action.clone();
+            render_video_note_card(
+                msg_id, url, local_path, *duration_secs, *diameter, *playback_position_secs,
+                *is_playing, *is_muted, palette, cx,
                 move |this, ma, cx| a_m(this, BubbleUiAction::Media(ma), cx),
             )
         }

@@ -73,6 +73,7 @@ impl ConversationStage {
         self.pending_open_url = None;
         self.pending_open_url_external = false;
         self.pending_media_viewer = None;
+        self.pending_media_viewer_items = None;
         self.pending_iv_url = None;
         self.pending_bot_action = None;
         self.pending_bot_button_action = None;
@@ -85,6 +86,7 @@ impl ConversationStage {
         self.pending_reaction_toggle = None;
         self.pending_reaction_actions.clear();
         self.pending_voice_playback = None;
+        self.pending_video_note_playback = None;
         self.pending_download_url = None;
         self.pending_dropped_paths = None;
         self.pending_open_profile_peer_id = None;
@@ -667,6 +669,7 @@ impl ConversationStage {
                 max_line_px + 72.0
             }
             MessageContent::Voice { .. } => 260.0,
+            MessageContent::VideoNote { diameter, .. } => (*diameter as f32).clamp(180.0, 260.0),
             MessageContent::Service { .. } | MessageContent::ContextCompactionMarker(_) => {
                 MSG_MIN_WIDTH
             }

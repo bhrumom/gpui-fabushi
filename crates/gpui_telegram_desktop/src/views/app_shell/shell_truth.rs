@@ -707,7 +707,7 @@ fn decode_poll_content(payload: &serde_json::Value, fallback_text: &str) -> Mess
     }
 }
 
-fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
+pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
     let Some(val) = hm.content.as_ref() else {
         return MessageContent::Text {
             text: hm.text.clone(),
@@ -723,6 +723,12 @@ fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
     match kind_lower.as_deref() {
         Some("poll") => decode_poll_content(payload, &hm.text),
         Some("voice") => MessageContent::Voice {
+            file_id: payload
+                .get("file_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             duration_secs: payload
                 .get("duration_secs")
                 .or_else(|| payload.get("duration_seconds"))
@@ -743,6 +749,46 @@ fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
             is_playing: false,
             playback_speed: 1.0,
         },
+        Some("videonote") | Some("video_note") => {
+            let file_id = payload
+                .get("file_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let explicit_url = payload
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let resolved_url = explicit_url
+                .or_else(|| {
+                    file_id.as_deref().map(|fid| {
+                        crate::views::stage::rich_meta::lookup_local_media_path(fid)
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| fid.to_string())
+                    })
+                })
+                .unwrap_or_default();
+            let raw_diam = payload
+                .get("diameter")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(240) as u32;
+            MessageContent::VideoNote {
+                file_id,
+                url: resolved_url,
+                duration_secs: payload
+                    .get("duration_secs")
+                    .or_else(|| payload.get("duration_seconds"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1) as u32,
+                diameter: if raw_diam > 0 { raw_diam } else { 240 },
+                playback_position_secs: 0.0,
+                is_playing: false,
+                is_muted: true,
+            }
+        }
         Some("photo") | Some("image") | Some("video") | Some("media") => {
             let explicit_url = payload
                 .get("url")
@@ -874,6 +920,7 @@ fn message_content_preview(content: &MessageContent) -> String {
             caption.clone().unwrap_or_else(|| "Media".to_string())
         }
         MessageContent::Voice { duration_secs, .. } => format!("Voice ({duration_secs}s)"),
+        MessageContent::VideoNote { duration_secs, .. } => format!("Video note ({duration_secs}s)"),
         MessageContent::Album { caption, .. } => {
             caption.clone().unwrap_or_else(|| "Album".to_string())
         }

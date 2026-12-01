@@ -1,7 +1,10 @@
-//! Fused Reddit + X `PostCard` renderer (Card/Compact/Classic, Markdown, 1–4 Media Mosaic,
-//! Interactive Polls with Human/Bot breakdown, Quote/Crosspost embeds, Unified Engagement Bar,
-//! and Explainability / Award / Quote popovers).
+//! Bluesky `PostFeedItem` + Fused Community `PostCard` renderer (`BSKY-F23`):
+//! 42px avatar gutter, 2px thread connectors, UTF-8 byte-slice RichText facets,
+//! ALL 10 ATProto embeds (1–4 image grid + ALT + Lightbox, gallery, external/GIF, video,
+//! quote w/ nested-quote block, recordWithMedia, feed, list, starter_pack, placeholders),
+//! Ozone ContentHider/PostAlerts, interactive Polls, 6-control bar, and Popovers.
 
+use atproto_core::lexicon::app_bsky::richtext::{Facet, FacetFeature};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_proto::community_contracts::{
@@ -16,15 +19,228 @@ use crate::views::stage::entities_render::render_rich_message_body;
 use crate::views::stage::rich_meta::resolve_image_source;
 
 use super::shared_widgets::{
-    format_compact_count, format_relative_time, linkify_community_slugs, render_actor_avatar,
-    render_actor_badge_row, render_flair_chip, render_input_display, render_spoiler_veil,
-    render_vote_stepper_pill, resolve_community_media_url,
+    evaluate_bsky_content_hider, format_compact_count, format_relative_time,
+    linkify_community_slugs, render_actor_badge_row, render_bsky_profile_badges,
+    render_bsky_user_avatar, render_content_hider, render_flair_chip, render_input_display,
+    render_post_alerts, render_spoiler_veil, render_vote_stepper_pill, resolve_community_media_url,
+    BlueskyPalette, BskyAvatarKind,
 };
 use super::state::{
-    ActiveCommunityInput, CommunityPopover, CommunityRoute, CommunityWorkspaceAction, FeedDensity,
-    PollBreakdownMode,
+    ActiveCommunityInput, BskyEmbedView, BskyImageEmbedItem, BskyPostFeedReason, BskyPostLabel,
+    BskyPostMetaOverlay, BskyRecordPlaceholderKind, CommunityPopover, CommunityRoute,
+    CommunityWorkspaceAction, FeedDensity, PollBreakdownMode,
 };
 use super::workspace::CommunityWorkspace;
+
+/// Bluesky linear `PostFeedItem` avatar diameter (`42px`).
+pub const BSKY_POST_AVATAR_PX: f32 = 42.0;
+/// Bluesky vertical thread-connector spine width (`2px`).
+pub const BSKY_THREAD_LINE_PX: f32 = 2.0;
+/// Maximum visible text lines before long-post collapse (`25`).
+pub const BSKY_MAX_POST_LINES: usize = 25;
+/// Total actions exposed in the Bluesky `...` PostMoreMenu (`14`).
+pub const BSKY_POST_MENU_ITEM_COUNT: usize = 14;
+/// Opacity applied to the Reply control when Threadgate disables replies (`0.6`).
+pub const BSKY_REPLY_DISABLED_OPACITY: f64 = 0.6;
+/// Canonical Bluesky error toast emitted when attempting to interact with a blocked actor.
+pub const BSKY_BLOCKED_USER_TOAST: &str = "Cannot interact with a blocked user";
+
+/// Typed classification of a UTF-8 byte-sliced Bluesky RichText segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BskyRichTextSegmentKind {
+    Plain,
+    Mention { did: String },
+    Hashtag { tag: String },
+    Link { uri: String, mismatched: bool },
+}
+
+/// Single rendered text run sliced safely on UTF-8 char boundaries from `app.bsky.richtext.facet`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BskyRichTextSegment {
+    pub text: String,
+    pub kind: BskyRichTextSegmentKind,
+}
+
+/// Maps an attachment count onto Bluesky's 1..=4 image grid layout modes (`0` if empty).
+pub fn bsky_image_grid_layout(count: usize) -> usize {
+    count.min(4)
+}
+
+/// Returns `false` when the post carries `!no-unauthenticated` and viewer is logged out (PWI opt-out).
+pub fn bsky_pwi_allows_embed_and_copy(labels: &[BskyPostLabel], is_logged_in: bool) -> bool {
+    if is_logged_in {
+        return true;
+    }
+    !labels
+        .iter()
+        .any(|l| l.val.trim().eq_ignore_ascii_case("!no-unauthenticated"))
+}
+
+/// Returns the Bluesky `...` PostMenu item labels (`14` items when authenticated; omits Copy/Translate when PWI opt-out blocks unauth).
+pub fn bsky_post_menu_items(
+    is_author: bool,
+    is_root_author: bool,
+    is_quoted_author: bool,
+    is_pwi_unauth: bool,
+) -> Vec<&'static str> {
+    let mut items = Vec::with_capacity(BSKY_POST_MENU_ITEM_COUNT);
+    items.push(if is_author {
+        "Pin to profile"
+    } else {
+        "View author profile"
+    });
+    if !is_pwi_unauth {
+        items.push("Translate");
+        items.push("Copy post text");
+    }
+    items.push("Show more like this");
+    items.push("Show less like this");
+    items.push("Mute thread");
+    items.push("Mute words & tags");
+    items.push("Hide post for me");
+    items.push(if is_root_author {
+        "Hide reply for everyone"
+    } else {
+        "View thread"
+    });
+    items.push(if is_quoted_author {
+        "Detach quote"
+    } else {
+        "View quotes"
+    });
+    items.push("Mute account");
+    items.push("Block account");
+    items.push("Report post");
+    items.push(if is_author {
+        "Delete post"
+    } else {
+        "Copy link to post"
+    });
+    items
+}
+
+/// Guard preventing infinite recursive nested quotes (`depth >= 1` blocked unless `allow_nested`).
+pub fn bsky_resolve_quote_embed_safe(embed: &BskyEmbedView, depth: usize, allow_nested: bool) -> bool {
+    if depth >= 1 && !allow_nested {
+        return !matches!(
+            embed,
+            BskyEmbedView::Record(_) | BskyEmbedView::RecordWithMedia { .. }
+        );
+    }
+    match embed {
+        BskyEmbedView::RecordWithMedia { record, .. } => {
+            !matches!(record.as_ref(), BskyEmbedView::RecordWithMedia { .. })
+        }
+        _ => true,
+    }
+}
+
+fn link_display_mismatches_uri(display: &str, uri: &str) -> bool {
+    let trimmed = display.trim().trim_end_matches("...");
+    let looks_like_url = trimmed.contains('.')
+        && !trimmed.chars().any(char::is_whitespace)
+        && !trimmed.starts_with('@')
+        && !trimmed.starts_with('#');
+    if !looks_like_url {
+        return false;
+    }
+    let disp_host = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let target_host = uri
+        .strip_prefix("https://")
+        .or_else(|| uri.strip_prefix("http://"))
+        .unwrap_or(uri)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    !disp_host.is_empty() && !target_host.is_empty() && disp_host != target_host
+}
+
+/// Slices `text` strictly by UTF-8 byte offsets from `facets`, guarding `is_char_boundary` for CJK+ZWJ safety.
+pub fn bsky_slice_richtext_segments(text: &str, facets: &[Facet]) -> Vec<BskyRichTextSegment> {
+    if facets.is_empty() {
+        return vec![BskyRichTextSegment {
+            text: text.to_string(),
+            kind: BskyRichTextSegmentKind::Plain,
+        }];
+    }
+    let mut valid: Vec<&Facet> = facets
+        .iter()
+        .filter(|f| {
+            let s = f.index.byte_start;
+            let e = f.index.byte_end;
+            s < e && e <= text.len() && text.is_char_boundary(s) && text.is_char_boundary(e)
+        })
+        .collect();
+    valid.sort_by_key(|f| (f.index.byte_start, f.index.byte_end));
+
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    for facet in valid {
+        let start = facet.index.byte_start;
+        let end = facet.index.byte_end;
+        if start < cursor {
+            continue;
+        }
+        if start > cursor {
+            out.push(BskyRichTextSegment {
+                text: text[cursor..start].to_string(),
+                kind: BskyRichTextSegmentKind::Plain,
+            });
+        }
+        let slice = &text[start..end];
+        let kind = match facet.features.first() {
+            Some(FacetFeature::Mention { did }) => BskyRichTextSegmentKind::Mention {
+                did: did.as_str().to_string(),
+            },
+            Some(FacetFeature::Tag { tag }) => BskyRichTextSegmentKind::Hashtag { tag: tag.clone() },
+            Some(FacetFeature::Link { uri }) => BskyRichTextSegmentKind::Link {
+                uri: uri.clone(),
+                mismatched: link_display_mismatches_uri(slice, uri),
+            },
+            None => BskyRichTextSegmentKind::Plain,
+        };
+        out.push(BskyRichTextSegment {
+            text: slice.to_string(),
+            kind,
+        });
+        cursor = end;
+    }
+    if cursor < text.len() {
+        out.push(BskyRichTextSegment {
+            text: text[cursor..].to_string(),
+            kind: BskyRichTextSegmentKind::Plain,
+        });
+    }
+    out
+}
+
+/// Computes Bluesky's combined Repost + Quote counter displayed on feed items.
+pub fn bsky_repost_combined_count(repost_count: i64, quote_count: i64) -> i64 {
+    repost_count.max(0).saturating_add(quote_count.max(0))
+}
+
+/// Returns the canonical error toast string when trying to interact with a blocked actor.
+pub fn bsky_interact_blocked_error(is_blocked: bool) -> Option<&'static str> {
+    is_blocked.then_some(BSKY_BLOCKED_USER_TOAST)
+}
+
+/// Returns the upstream Bluesky placeholder label for unavailable quoted/embedded records.
+pub const fn bsky_placeholder_label(kind: BskyRecordPlaceholderKind) -> &'static str {
+    kind.display_label()
+}
+
+/// Returns `true` when post text exceeds Bluesky's `MAX_POST_LINES = 25` threshold.
+pub fn bsky_post_exceeds_max_lines(text: &str) -> bool {
+    text.lines().count() > BSKY_MAX_POST_LINES
+}
 
 /// Returns the Compact-density preview headline for a post, masking raw `post.body`
 /// whenever `veil_locked` is `true` for NSFW or Spoiler content.
@@ -90,9 +306,11 @@ fn render_post_card_inner(
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let pal = ws.palette;
+    let bsky = ws.bsky_palette();
     let lang = ws.language_id.as_str();
     let post = &item.post;
     let pid = post.post_id.clone();
+    let overlay = ws.state.bsky_post_overlay(&pid);
     let density = if force_expanded {
         FeedDensity::Card
     } else {
@@ -106,10 +324,38 @@ fn render_post_card_inner(
     }
 
     let show_explain = item.explanation.is_some() && ws.state.algo_prefs.show_explanations;
-    let hover_bg = pal.row_hover_rgba();
+    let is_thread_child = overlay.is_some_and(|o| o.is_thread_child);
+    let is_thread_parent = overlay.is_some_and(|o| o.is_thread_parent);
+    let feed_reason = overlay.and_then(|o| o.reason.clone()).or_else(|| {
+        post.is_pinned.then_some(BskyPostFeedReason::Pinned)
+    });
+    let hider_decision = overlay.and_then(|o| {
+        evaluate_bsky_content_hider(
+            &o.labels,
+            &ws.state.bsky_label_prefs,
+            ws.state.is_bsky_hider_revealed(&pid),
+        )
+    });
+    let hider_blocks_body = hider_decision.as_ref().is_some_and(|d| d.hidden);
+    let author_handle_avi = post.author_handle.clone();
+    let thread_line_hex = bsky.thread_line_color();
 
-    let header = render_post_header(ws, post, idx, show_explain, cx);
-    let body_section = if veil_locked {
+    let header = render_post_header(ws, post, overlay, idx, show_explain, cx);
+    let body_section = if let Some(ref dec) = hider_decision {
+        let hider_el = render_content_hider(&pid, dec, &bsky, lang, cx);
+        if hider_blocks_body {
+            hider_el.into_any_element()
+        } else {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(hider_el)
+                .child(render_post_body_and_attachments(ws, post, overlay, idx, force_expanded, cx))
+                .into_any_element()
+        }
+    } else if veil_locked {
         let reveal_id = pid.clone();
         render_spoiler_veil(
             SharedString::from(format!("post-veil-{pid}-{idx}")),
@@ -125,57 +371,161 @@ fn render_post_card_inner(
         )
         .into_any_element()
     } else {
-        render_post_body_and_attachments(ws, post, idx, cx)
+        render_post_body_and_attachments(ws, post, overlay, idx, force_expanded, cx)
     };
-    let footer = render_engagement_bar(ws, post, idx, density == FeedDensity::Classic, cx);
+    let footer = render_engagement_bar(ws, post, overlay, idx, density == FeedDensity::Classic, cx);
 
     let card_id = SharedString::from(format!("post-card-{pid}-{idx}"));
     let open_pid = pid.clone();
+    let row_hover = rgb(bsky.bg_contrast_25);
+
+    let avatar_gutter = div()
+        .w(px(BSKY_POST_AVATAR_PX + 12.0))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .when(is_thread_child, |g| {
+            g.child(
+                div()
+                    .w(px(BSKY_THREAD_LINE_PX))
+                    .h(px(10.0))
+                    .mb(px(2.0))
+                    .bg(rgb(thread_line_hex)),
+            )
+        })
+        .child(
+            div()
+                .id(SharedString::from(format!("post-avatar-{pid}-{idx}")))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.state.card_child_click_consumed = true;
+                        this.open_actor_profile(author_handle_avi.clone(), cx);
+                    }),
+                )
+                .child(render_bsky_user_avatar(
+                    &post.author_actor_id,
+                    &post.author_display_name,
+                    post.author_kind,
+                    BskyAvatarKind::User,
+                    post.author_avatar_media_id.as_deref(),
+                    &post.author_avatar_shape,
+                    &post.author_avatar_color,
+                    BSKY_POST_AVATAR_PX,
+                    false,
+                    hider_blocks_body,
+                    &ws.media_base_url,
+                    &bsky,
+                    &pal,
+                )),
+        )
+        .when(is_thread_parent, |g| {
+            g.child(
+                div()
+                    .flex_1()
+                    .w(px(BSKY_THREAD_LINE_PX))
+                    .min_h(px(16.0))
+                    .mt(px(4.0))
+                    .bg(rgb(thread_line_hex)),
+            )
+        });
 
     let inner = div()
         .flex_1()
         .min_w(px(0.0))
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(5.0))
         .child(header)
+        .when_some(overlay.and_then(|o| o.reply_parent_handle.as_deref()), |col, parent_h| {
+            col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(bsky.fs(12.0))
+                    .text_color(rgb(bsky.text_contrast_medium))
+                    .child(tg_icon(IconName::Reply, 11.5, bsky.text_contrast_low))
+                    .child(format!("{} @{parent_h}", tr_str(lang, "回复给", "Reply to"))),
+            )
+        })
+        .when_some(overlay.filter(|o| !o.labels.is_empty() || o.is_hidden_reply), |col, o| {
+            col.child(render_post_alerts(&o.labels, o.is_hidden_reply, &bsky, lang))
+        })
         .child(body_section)
         .child(footer);
 
-    let ob = pal.openbot_palette();
-    let card_hover = ob.bg_control_hover();
-    let _ = hover_bg;
     div()
         .id(card_id)
         .w_full()
-        .p(px(14.0))
-        .rounded(px(14.0))
-        .bg(ob.bg_surface())
-        .border_1()
-        .border_color(ob.frame_card_border())
-        .hover(move |s| s.bg(card_hover))
+        .px(px(12.0))
+        .pt(px(10.0))
+        .pb(px(8.0))
+        .bg(rgb(bsky.bg))
+        .border_b_1()
+        .border_color(rgb(bsky.border_contrast_low))
+        .hover(move |s| s.bg(row_hover))
         .flex()
-        .gap(px(10.0))
-        .when(density == FeedDensity::Classic, |row| {
-            let vote_pid = pid.clone();
+        .flex_col()
+        .gap(px(4.0))
+        .when_some(feed_reason, |row, reason| {
+            let (icon, text) = match reason {
+                BskyPostFeedReason::Pinned => (
+                    IconName::Pin,
+                    tr_str(lang, "置顶帖子", "Pinned").to_string(),
+                ),
+                BskyPostFeedReason::RepostedBy { display_name, handle, .. } => (
+                    IconName::Repost,
+                    format!(
+                        "{} {} (@{handle})",
+                        tr_str(lang, "转发自", "Reposted by"),
+                        display_name
+                    ),
+                ),
+            };
             row.child(
                 div()
-                    .flex_shrink_0()
-                    .pt(px(2.0))
-                    .child(render_vote_stepper_pill(
-                        format!("classic-vote-{pid}-{idx}"),
-                        post.score,
-                        post.viewer_vote,
-                        &pal,
-                        cx,
-                        move |this, dir, cx| {
-                            this.state.card_child_click_consumed = true;
-                            this.vote_post(vote_pid.clone(), dir, cx);
-                        },
-                    )),
+                    .pl(px(36.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(bsky.fs(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(bsky.text_contrast_medium))
+                    .child(tg_icon(icon, 13.0, bsky.text_contrast_medium))
+                    .child(text),
             )
         })
-        .child(inner)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .gap(px(8.0))
+                .when(density == FeedDensity::Classic, |row| {
+                    let vote_pid = pid.clone();
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .pt(px(2.0))
+                            .child(render_vote_stepper_pill(
+                                format!("classic-vote-{pid}-{idx}"),
+                                post.score,
+                                post.viewer_vote,
+                                &pal,
+                                cx,
+                                move |this, dir, cx| {
+                                    this.state.card_child_click_consumed = true;
+                                    this.vote_post(vote_pid.clone(), dir, cx);
+                                },
+                            )),
+                    )
+                })
+                .child(avatar_gutter)
+                .child(inner),
+        )
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, _, _| {
@@ -361,109 +711,110 @@ fn render_compact_post_row(
 fn render_post_header(
     ws: &CommunityWorkspace,
     post: &CommunityPostDto,
+    overlay: Option<&BskyPostMetaOverlay>,
     card_idx: usize,
     show_explain: bool,
     cx: &mut Context<CommunityWorkspace>,
 ) -> Div {
     let pal = ws.palette;
+    let bsky = ws.bsky_palette();
     let lang = ws.language_id.as_str();
     let author_handle = post.author_handle.clone();
-    let author_handle_2 = post.author_handle.clone();
     let pid = post.post_id.clone();
+    let is_verifier = overlay.is_some_and(|o| o.author_is_verifier);
+    let has_bot_label = overlay.is_some_and(|o| o.author_has_bot_label);
+    let display_handle = if overlay.is_some_and(|o| o.author_is_invalid_handle) {
+        "handle.invalid"
+    } else {
+        post.author_handle.as_str()
+    };
+    let thread_badge = overlay
+        .and_then(|o| o.post_numbering)
+        .or_else(|| (post.thread_total > 1).then_some((post.thread_index as usize + 1, post.thread_total as usize)));
 
     div()
         .w_full()
         .flex()
         .items_start()
         .justify_between()
-        .gap(px(8.0))
+        .gap(px(6.0))
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap(px(9.0))
                 .flex_1()
                 .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
                 .child(
                     div()
-                        .id(SharedString::from(format!("post-avatar-{pid}-{card_idx}")))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.state.card_child_click_consumed = true;
-                                this.open_actor_profile(author_handle.clone(), cx);
-                            }),
-                        )
-                        .child(render_actor_avatar(
-                            &post.author_actor_id,
-                            &post.author_display_name,
-                            post.author_kind,
-                            post.author_avatar_media_id.as_deref(),
-                            &post.author_avatar_shape,
-                            &post.author_avatar_color,
-                            36.0,
-                            pal.card_bg,
-                            &ws.media_base_url,
-                            true,
-                            &pal,
-                        )),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
                         .flex()
-                        .flex_col()
-                        .gap(px(2.0))
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(5.0))
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap(px(5.0))
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("post-author-{pid}-{card_idx}")))
-                                        .cursor_pointer()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(pal.text_primary))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.state.card_child_click_consumed = true;
-                                                this.open_actor_profile(author_handle_2.clone(), cx);
-                                            }),
-                                        )
-                                        .child(post.author_display_name.clone()),
+                                .id(SharedString::from(format!("post-author-{pid}-{card_idx}")))
+                                .cursor_pointer()
+                                .text_size(bsky.fs(15.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(bsky.text))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state.card_child_click_consumed = true;
+                                        this.open_actor_profile(author_handle.clone(), cx);
+                                    }),
                                 )
-                                .child(render_actor_badge_row(
-                                    post.author_kind,
-                                    post.author_verified_tier,
-                                    post.author_bot_badge.as_deref(),
-                                    post.is_mod_distinguished,
-                                    false,
-                                    &post.author_avatar_color,
-                                    &pal,
-                                    lang,
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(pal.text_secondary))
-                                        .child(format!("@{}", post.author_handle)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(rgb(pal.text_secondary))
-                                        .child(format!("· {}", format_relative_time(post.created_at_ms, lang))),
-                                ),
+                                .child(post.author_display_name.clone()),
+                        )
+                        .child(render_bsky_profile_badges(
+                            &post.author_actor_id,
+                            display_handle,
+                            post.author_kind,
+                            post.author_verified_tier,
+                            is_verifier,
+                            has_bot_label,
+                            post.author_bot_badge.as_deref(),
+                            None,
+                            &bsky,
+                            lang,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .text_size(bsky.fs(13.1))
+                                .text_color(rgb(bsky.text_contrast_medium))
+                                .child(format!("@{display_handle}")),
                         )
                         .child(
+                            div()
+                                .text_size(bsky.fs(13.1))
+                                .text_color(rgb(bsky.text_contrast_low))
+                                .child(format!("· {}", format_relative_time(post.created_at_ms, lang))),
+                        )
+                        .when_some(thread_badge, |row, (part_num, total_parts)| {
+                            row.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .bg(rgb(bsky.primary_50))
+                                    .text_size(bsky.fs(11.3))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(bsky.primary_500))
+                                    .child(format!("{part_num}/{total_parts}")),
+                            )
+                        }),
+                )
+                .when(
+                    post.community_slug.is_some()
+                        || post.flair.is_some()
+                        || post.is_locked
+                        || post.is_nsfw
+                        || post.is_spoiler,
+                    |col| {
+                        col.child(
                             div()
                                 .flex()
                                 .items_center()
@@ -480,10 +831,10 @@ fn render_post_header(
                                             .px(px(6.0))
                                             .py(px(1.0))
                                             .rounded_full()
-                                            .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.12))
-                                            .text_size(px(10.5))
+                                            .bg(rgb(bsky.primary_50))
+                                            .text_size(bsky.fs(11.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(pal.accent))
+                                            .text_color(rgb(bsky.primary_500))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
@@ -501,9 +852,6 @@ fn render_post_header(
                                 .when_some(post.flair.as_deref(), |row, fl| {
                                     row.child(render_flair_chip(fl, None, &pal))
                                 })
-                                .when(post.is_pinned, |row| {
-                                    row.child(render_flair_chip(tr_str(lang, "置顶", "Pinned"), Some("#10B981"), &pal))
-                                })
                                 .when(post.is_locked, |row| {
                                     row.child(render_flair_chip(tr_str(lang, "已锁定", "Locked"), Some("#F59E0B"), &pal))
                                 })
@@ -512,44 +860,29 @@ fn render_post_header(
                                 })
                                 .when(post.is_spoiler, |row| {
                                     row.child(render_flair_chip(tr_str(lang, "剧透", "Spoiler"), Some("#8B5CF6"), &pal))
-                                })
-                                .when(post.thread_total > 1, |row| {
-                                    row.child(
-                                        div()
-                                            .px(px(6.0))
-                                            .py(px(1.0))
-                                            .rounded_full()
-                                            .bg(pal.service_pill_rgba())
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(3.0))
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(pal.text_secondary))
-                                            .child(tg_icon(IconName::CommunityThread, 11.0, pal.accent))
-                                            .child(format!("{}/{}", post.thread_index + 1, post.thread_total)),
-                                    )
                                 }),
-                        ),
+                        )
+                    },
                 ),
         )
         .when(show_explain, |row| {
             let exp_pid = pid.clone();
+            let hbg = rgb(bsky.bg_contrast_50);
             row.child(
                 div()
                     .id(SharedString::from(format!("post-why-{pid}-{card_idx}")))
                     .cursor_pointer()
                     .flex_shrink_0()
                     .px(px(7.0))
-                    .py(px(3.0))
+                    .py(px(2.5))
                     .rounded_full()
-                    .bg(pal.service_pill_rgba())
-                    .hover(move |s| s.bg(pal.row_hover_rgba()))
+                    .bg(rgb(bsky.bg_contrast_25))
+                    .hover(move |s| s.bg(hbg))
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .text_size(px(10.5))
-                    .text_color(rgb(pal.text_secondary))
+                    .text_size(bsky.fs(11.0))
+                    .text_color(rgb(bsky.text_contrast_medium))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -558,66 +891,276 @@ fn render_post_header(
                             this.toggle_popover(CommunityPopover::ExplainPost(exp_pid.clone()), cx);
                         }),
                     )
-                    .child(tg_icon(IconName::SparkleAlgo, 11.5, pal.accent))
+                    .child(tg_icon(IconName::SparkleAlgo, 11.5, bsky.primary_500))
                     .child(tr_str(lang, "为何推荐?", "Why this?")),
             )
         })
 }
 
+/// Renders UTF-8 byte-sliced Bluesky RichText facets (`@mention`, `#hashtag`, URL w/ `LinkWarning`).
+pub(crate) fn render_bsky_faceted_text(
+    post_id: &str,
+    card_idx: usize,
+    text: &str,
+    facets: &[Facet],
+    font_size_px: f32,
+    bsky: &BlueskyPalette,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Div {
+    let segs = bsky_slice_richtext_segments(text, facets);
+    div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_baseline()
+        .text_size(bsky.fs(font_size_px))
+        .line_height(bsky.fs(font_size_px * 1.35))
+        .children(segs.into_iter().enumerate().map(|(si, seg)| match seg.kind {
+            BskyRichTextSegmentKind::Plain => div()
+                .text_color(rgb(bsky.text))
+                .child(seg.text)
+                .into_any_element(),
+            BskyRichTextSegmentKind::Mention { did } => {
+                let handle = seg.text.trim_start_matches('@').to_string();
+                let target = if handle.is_empty() { did } else { handle };
+                div()
+                    .id(SharedString::from(format!("bsky-facet-m-{post_id}-{card_idx}-{si}")))
+                    .cursor_pointer()
+                    .text_color(rgb(bsky.text_link))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.card_child_click_consumed = true;
+                            this.open_actor_profile(target.clone(), cx);
+                        }),
+                    )
+                    .child(seg.text)
+                    .into_any_element()
+            }
+            BskyRichTextSegmentKind::Hashtag { tag } => div()
+                .id(SharedString::from(format!("bsky-facet-t-{post_id}-{card_idx}-{si}")))
+                .cursor_pointer()
+                .text_color(rgb(bsky.text_link))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.state.card_child_click_consumed = true;
+                        this.navigate_to(CommunityRoute::Hashtag(tag.clone()), cx);
+                    }),
+                )
+                .child(seg.text)
+                .into_any_element(),
+            BskyRichTextSegmentKind::Link { uri, mismatched } => {
+                let disp = seg.text.clone();
+                div()
+                    .id(SharedString::from(format!("bsky-facet-l-{post_id}-{card_idx}-{si}")))
+                    .cursor_pointer()
+                    .text_color(rgb(bsky.text_link))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.card_child_click_consumed = true;
+                            if mismatched {
+                                this.toggle_popover(
+                                    CommunityPopover::LinkWarning {
+                                        url: uri.clone(),
+                                        display_text: disp.clone(),
+                                    },
+                                    cx,
+                                );
+                            } else {
+                                this.emit_action(
+                                    CommunityWorkspaceAction::OpenExternalUrl(uri.clone()),
+                                    cx,
+                                );
+                            }
+                        }),
+                    )
+                    .child(seg.text)
+                    .into_any_element()
+            }
+        }))
+}
+
 fn render_post_body_and_attachments(
     ws: &CommunityWorkspace,
     post: &CommunityPostDto,
+    overlay: Option<&BskyPostMetaOverlay>,
     idx: usize,
+    force_expanded: bool,
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let pal = ws.palette;
+    let bsky = ws.bsky_palette();
     let lang = ws.language_id.as_str();
-    let msg_id = gpui_telegram_community::fnv1a_64(post.post_id.as_bytes())
-        .wrapping_add(idx as u64);
-    let linked_body = linkify_community_slugs(&post.body);
-    let rich_body = if !linked_body.trim().is_empty() {
-        Some(render_rich_message_body(
-            msg_id,
-            &linked_body,
-            &[],
-            &ws.state.revealed_spoilers,
-            &ws.state.expanded_quotes,
-            ws.state.copied_code_msg,
-            &pal,
-            lang,
-            false,
-            cx,
-            |this, action, cx| this.handle_rich_text_action(action, cx),
-        ))
+    let pid = post.post_id.clone();
+    let exceeds_lines = !force_expanded && bsky_post_exceeds_max_lines(&post.body);
+    let is_expanded_long = overlay.is_some_and(|o| o.expanded_long_post);
+    let visible_body = if exceeds_lines && !is_expanded_long {
+        post.body
+            .lines()
+            .take(BSKY_MAX_POST_LINES)
+            .collect::<Vec<_>>()
+            .join("\n")
     } else {
-        None
+        post.body.clone()
     };
+
+    let rich_body = if let Some(ov) = overlay.filter(|o| !o.facets.is_empty() && !exceeds_lines) {
+        Some(
+            render_bsky_faceted_text(&pid, idx, &visible_body, &ov.facets, 15.0, &bsky, cx)
+                .into_any_element(),
+        )
+    } else {
+        let msg_id = gpui_telegram_community::fnv1a_64(post.post_id.as_bytes())
+            .wrapping_add(idx as u64);
+        let linked_body = linkify_community_slugs(&visible_body);
+        if !linked_body.trim().is_empty() {
+            Some(render_rich_message_body(
+                msg_id,
+                &linked_body,
+                &[],
+                &ws.state.revealed_spoilers,
+                &ws.state.expanded_quotes,
+                ws.state.copied_code_msg,
+                &pal,
+                lang,
+                false,
+                cx,
+                |this, action, cx| this.handle_rich_text_action(action, cx),
+            ))
+        } else {
+            None
+        }
+    };
+
+    let translation_box = overlay
+        .filter(|o| o.translation_visible)
+        .and_then(|o| o.inline_translation.clone())
+        .map(|translated| {
+            let hide_pid = pid.clone();
+            div()
+                .w_full()
+                .p(px(9.0))
+                .rounded(px(10.0))
+                .bg(rgb(bsky.bg_contrast_25))
+                .border_1()
+                .border_color(rgb(bsky.border_contrast_low))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_size(bsky.fs(11.3))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(bsky.text_contrast_medium))
+                                .child(tg_icon(IconName::Translate, 12.0, bsky.primary_500))
+                                .child(tr_str(lang, "内联翻译", "Translated")),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("bsky-hide-tr-{pid}-{idx}")))
+                                .cursor_pointer()
+                                .text_size(bsky.fs(11.3))
+                                .text_color(rgb(bsky.text_link))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state.card_child_click_consumed = true;
+                                        this.state.bsky_post_overlay_mut(&hide_pid).translation_visible =
+                                            false;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(tr_str(lang, "隐藏翻译", "Hide translation")),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(bsky.fs(14.0))
+                        .text_color(rgb(bsky.text_contrast_high))
+                        .child(translated),
+                )
+        });
+
+    let bsky_embed = overlay.and_then(|o| o.embed.as_ref());
+    let has_bsky_embed = bsky_embed.is_some();
 
     div()
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(7.0))
         .when_some(post.title.as_deref().filter(|t| !t.trim().is_empty()), |col, title| {
             col.child(
                 div()
-                    .text_size(px(pal.scaled_px(15.0)))
+                    .text_size(bsky.fs(15.5))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(pal.text_primary))
+                    .text_color(rgb(bsky.text))
                     .child(title.to_string()),
             )
         })
         .when_some(rich_body, |col, el| col.child(el))
-        .when(!post.media.is_empty(), |col| {
+        .when(exceeds_lines, |col| {
+            let exp_pid = pid.clone();
+            col.child(
+                div()
+                    .id(SharedString::from(format!("bsky-expand-long-{pid}-{idx}")))
+                    .cursor_pointer()
+                    .text_size(bsky.fs(13.1))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(bsky.text_link))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.card_child_click_consumed = true;
+                            let ov = this.state.bsky_post_overlay_mut(&exp_pid);
+                            ov.expanded_long_post = !ov.expanded_long_post;
+                            cx.notify();
+                        }),
+                    )
+                    .child(if is_expanded_long {
+                        tr_str(lang, "收起长文", "Show less")
+                    } else {
+                        tr_str(lang, "展开更多", "Show more")
+                    }),
+            )
+        })
+        .when_some(translation_box, |col, el| col.child(el))
+        .when_some(bsky_embed, |col, emb| {
+            col.child(render_bsky_embed(
+                ws,
+                &post.post_id,
+                idx,
+                emb,
+                0,
+                false,
+                cx,
+            ))
+        })
+        .when(!has_bsky_embed && !post.media.is_empty(), |col| {
             col.child(render_media_mosaic(ws, &post.post_id, idx, &post.media, cx))
         })
-        .when_some(post.link_preview.as_ref(), |col, lp| {
+        .when_some(post.link_preview.as_ref().filter(|_| !has_bsky_embed), |col, lp| {
             col.child(render_link_preview_card(&post.post_id, idx, lp, &pal, cx))
         })
         .when_some(post.poll.as_ref(), |col, poll| {
             col.child(render_poll_widget(ws, &post.post_id, idx, poll, cx))
         })
-        .when_some(post.quoted_post.as_deref(), |col, emb| {
+        .when_some(post.quoted_post.as_deref().filter(|_| !has_bsky_embed), |col, emb| {
             col.child(render_embedded_post(
                 &post.post_id,
                 idx,
@@ -657,6 +1200,641 @@ fn render_post_body_and_attachments(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_bsky_image_tile(
+    post_id: &str,
+    card_idx: usize,
+    img_idx: usize,
+    item: &BskyImageEmbedItem,
+    height_px: f32,
+    uncropped: bool,
+    bsky: &BlueskyPalette,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Stateful<Div> {
+    let open_url = if item.fullsize_url.is_empty() {
+        item.thumb_url.clone()
+    } else {
+        item.fullsize_url.clone()
+    };
+    let img_src = resolve_image_source(&item.thumb_url, None)
+        .or_else(|| resolve_image_source(&item.fullsize_url, None));
+    let has_alt = !item.alt.trim().is_empty();
+    let alt_text = item.alt.clone();
+
+    div()
+        .id(SharedString::from(format!(
+            "bsky-img-{post_id}-{card_idx}-{img_idx}"
+        )))
+        .relative()
+        .cursor_pointer()
+        .flex_1()
+        .min_w(px(0.0))
+        .when(!uncropped, |el| el.h(px(height_px)))
+        .when(uncropped, |el| el.min_h(px(180.0)).max_h(px(460.0)))
+        .rounded(px(12.0))
+        .overflow_hidden()
+        .bg(rgb(bsky.bg_contrast_25))
+        .border_1()
+        .border_color(rgb(bsky.border_contrast_low))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.state.card_child_click_consumed = true;
+                this.emit_action(
+                    CommunityWorkspaceAction::OpenMediaLightbox(open_url.clone()),
+                    cx,
+                );
+            }),
+        )
+        .when_some(img_src, |el, src| {
+            el.child(img(src).size_full().object_fit(if uncropped {
+                ObjectFit::Contain
+            } else {
+                ObjectFit::Cover
+            }))
+        })
+        .when(has_alt, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .bottom(px(8.0))
+                    .right(px(8.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(TdesktopThemePalette::rgba_with_alpha(0x000000, 0.75))
+                    .text_size(bsky.fs(11.3))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xFFFFFF))
+                    .child("ALT"),
+            )
+        })
+        .when(!has_alt && item.thumb_url.is_empty(), |el| {
+            el.flex()
+                .items_center()
+                .justify_center()
+                .child(tg_icon(IconName::Camera, 20.0, bsky.text_contrast_low))
+        })
+        .when(has_alt && item.thumb_url.is_empty() && item.fullsize_url.is_empty(), |el| {
+            el.p(px(10.0))
+                .text_size(bsky.fs(12.0))
+                .text_color(rgb(bsky.text_contrast_medium))
+                .child(alt_text)
+        })
+}
+
+fn render_bsky_images_grid(
+    post_id: &str,
+    card_idx: usize,
+    images: &[BskyImageEmbedItem],
+    uncropped_single: bool,
+    bsky: &BlueskyPalette,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Div {
+    let layout = bsky_image_grid_layout(images.len());
+    match layout {
+        0 => div(),
+        1 => div().w_full().flex().child(render_bsky_image_tile(
+            post_id,
+            card_idx,
+            0,
+            &images[0],
+            260.0,
+            uncropped_single,
+            bsky,
+            cx,
+        )),
+        2 => div()
+            .w_full()
+            .flex()
+            .gap(px(4.0))
+            .child(render_bsky_image_tile(post_id, card_idx, 0, &images[0], 196.0, false, bsky, cx))
+            .child(render_bsky_image_tile(post_id, card_idx, 1, &images[1], 196.0, false, bsky, cx)),
+        3 => div()
+            .w_full()
+            .flex()
+            .gap(px(4.0))
+            .child(render_bsky_image_tile(post_id, card_idx, 0, &images[0], 224.0, false, bsky, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(render_bsky_image_tile(post_id, card_idx, 1, &images[1], 110.0, false, bsky, cx))
+                    .child(render_bsky_image_tile(post_id, card_idx, 2, &images[2], 110.0, false, bsky, cx)),
+            ),
+        _ => div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .gap(px(4.0))
+                    .child(render_bsky_image_tile(post_id, card_idx, 0, &images[0], 144.0, false, bsky, cx))
+                    .child(render_bsky_image_tile(post_id, card_idx, 1, &images[1], 144.0, false, bsky, cx)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .gap(px(4.0))
+                    .child(render_bsky_image_tile(post_id, card_idx, 2, &images[2], 144.0, false, bsky, cx))
+                    .child(render_bsky_image_tile(post_id, card_idx, 3, &images[3], 144.0, false, bsky, cx)),
+            ),
+    }
+}
+
+/// Renders all 10 ATProto/Bluesky embed types (`BSKY-F23`, `BSKY-F24`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_bsky_embed(
+    ws: &CommunityWorkspace,
+    post_id: &str,
+    card_idx: usize,
+    embed: &BskyEmbedView,
+    depth: usize,
+    uncropped_single: bool,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Div {
+    let bsky = ws.bsky_palette();
+    let pal = ws.palette;
+    let lang = ws.language_id.as_str();
+    let hover_bg = rgb(bsky.bg_contrast_25);
+
+    if !bsky_resolve_quote_embed_safe(embed, depth, false) {
+        return div();
+    }
+
+    match embed {
+        BskyEmbedView::Images(imgs) => {
+            render_bsky_images_grid(post_id, card_idx, imgs, uncropped_single, &bsky, cx)
+        }
+        BskyEmbedView::Gallery(imgs) => div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(render_bsky_images_grid(post_id, card_idx, imgs, false, &bsky, cx))
+            .when(imgs.len() > 4, |col| {
+                col.child(
+                    div()
+                        .text_size(bsky.fs(11.3))
+                        .text_color(rgb(bsky.text_contrast_medium))
+                        .child(format!("+{} more in gallery", imgs.len() - 4)),
+                )
+            }),
+        BskyEmbedView::External(ext) => {
+            let open_uri = ext.uri.clone();
+            let domain = ext
+                .uri
+                .strip_prefix("https://")
+                .or_else(|| ext.uri.strip_prefix("http://"))
+                .unwrap_or(&ext.uri)
+                .split('/')
+                .next()
+                .unwrap_or(&ext.uri)
+                .to_string();
+            div().w_full().child(
+                div()
+                    .id(SharedString::from(format!("bsky-ext-{post_id}-{card_idx}-{depth}")))
+                    .cursor_pointer()
+                    .w_full()
+                    .rounded(px(12.0))
+                    .overflow_hidden()
+                    .bg(rgb(bsky.bg))
+                    .border_1()
+                    .border_color(rgb(bsky.border_contrast_low))
+                    .hover(move |s| s.bg(hover_bg))
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.card_child_click_consumed = true;
+                            this.emit_action(
+                                CommunityWorkspaceAction::OpenExternalUrl(open_uri.clone()),
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(bsky.fs(11.3))
+                                    .text_color(rgb(bsky.text_contrast_medium))
+                                    .when(ext.is_gif, |r| {
+                                        r.child(
+                                            div()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(rgb(bsky.bg_contrast_50))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(bsky.text))
+                                                .child("GIF"),
+                                        )
+                                    })
+                                    .child(tg_icon(IconName::CommunityGlobe, 11.0, bsky.text_contrast_low))
+                                    .child(domain),
+                            )
+                            .child(
+                                div()
+                                    .text_size(bsky.fs(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(bsky.text))
+                                    .child(ext.title.clone()),
+                            )
+                            .when(!ext.description.trim().is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .text_size(bsky.fs(12.5))
+                                        .text_color(rgb(bsky.text_contrast_medium))
+                                        .child(ext.description.chars().take(160).collect::<String>()),
+                                )
+                            }),
+                    ),
+            )
+        }
+        BskyEmbedView::Video(vid) => {
+            let open_vid = vid.playlist_url.clone();
+            let dur = format!("{}:{:02}", vid.duration_secs / 60, vid.duration_secs % 60);
+            div().w_full().child(
+                div()
+                    .id(SharedString::from(format!("bsky-vid-{post_id}-{card_idx}-{depth}")))
+                    .relative()
+                    .cursor_pointer()
+                    .w_full()
+                    .h(px(220.0))
+                    .rounded(px(12.0))
+                    .overflow_hidden()
+                    .bg(rgb(bsky.bg_contrast_50))
+                    .border_1()
+                    .border_color(rgb(bsky.border_contrast_low))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.card_child_click_consumed = true;
+                            this.emit_action(
+                                CommunityWorkspaceAction::OpenMediaLightbox(open_vid.clone()),
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(48.0))
+                            .h(px(48.0))
+                            .rounded_full()
+                            .bg(TdesktopThemePalette::rgba_with_alpha(0x000000, 0.72))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(tg_icon(IconName::Play, 20.0, 0xFFFFFF)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(8.0))
+                            .left(px(8.0))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(0x000000, 0.75))
+                            .text_size(bsky.fs(11.3))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .child(if vid.has_captions { format!("{dur} · CC") } else { dur }),
+                    )
+                    .when(vid.alt.as_deref().is_some_and(|a| !a.trim().is_empty()), |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .bottom(px(8.0))
+                                .right(px(8.0))
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(TdesktopThemePalette::rgba_with_alpha(0x000000, 0.75))
+                                .text_size(bsky.fs(11.3))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0xFFFFFF))
+                                .child("ALT"),
+                        )
+                    }),
+            )
+        }
+        BskyEmbedView::Record(q) => {
+            let target_uri = q.uri.clone();
+            div().w_full().child(
+                div()
+                    .id(SharedString::from(format!("bsky-quote-{post_id}-{card_idx}-{depth}")))
+                    .cursor_pointer()
+                    .w_full()
+                    .p(px(10.0))
+                    .rounded(px(12.0))
+                    .bg(rgb(bsky.bg))
+                    .border_1()
+                    .border_color(rgb(bsky.border_contrast_low))
+                    .hover(move |s| s.bg(hover_bg))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.card_child_click_consumed = true;
+                            this.open_post_detail(target_uri.clone(), cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(render_bsky_user_avatar(
+                                &q.author_did,
+                                &q.author_display_name,
+                                if q.author_is_bot {
+                                    gpui_telegram_proto::community_contracts::ActorKind::Bot
+                                } else {
+                                    gpui_telegram_proto::community_contracts::ActorKind::Human
+                                },
+                                BskyAvatarKind::User,
+                                None,
+                                "classic",
+                                "blue",
+                                16.0,
+                                false,
+                                false,
+                                &ws.media_base_url,
+                                &bsky,
+                                &pal,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(bsky.fs(13.1))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(bsky.text))
+                                    .child(q.author_display_name.clone()),
+                            )
+                            .when(q.author_is_bot, |r| {
+                                r.child(tg_icon(IconName::BotRobot, 11.0, bsky.primary_500))
+                            })
+                            .child(
+                                div()
+                                    .text_size(bsky.fs(12.0))
+                                    .text_color(rgb(bsky.text_contrast_medium))
+                                    .child(format!(
+                                        "@{} · {}",
+                                        q.author_handle,
+                                        format_relative_time(q.created_at_ms, lang)
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(bsky.fs(13.5))
+                            .text_color(rgb(bsky.text_contrast_high))
+                            .child(q.text.clone()),
+                    ),
+            )
+        }
+        BskyEmbedView::RecordWithMedia { media, record } => div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(render_bsky_embed(ws, post_id, card_idx, media, depth, uncropped_single, cx))
+            .child(render_bsky_embed(ws, post_id, card_idx, record, depth, false, cx)),
+        BskyEmbedView::Feed(fg) => {
+            let feed_uri = fg.uri.clone();
+            let feed_name = fg.display_name.clone();
+            div().w_full().child(
+                div()
+                    .id(SharedString::from(format!("bsky-feedcard-{post_id}-{card_idx}")))
+                    .cursor_pointer()
+                    .w_full()
+                    .p(px(10.0))
+                    .rounded(px(12.0))
+                    .bg(rgb(bsky.bg))
+                    .border_1()
+                    .border_color(rgb(bsky.border_contrast_low))
+                    .hover(move |s| s.bg(hover_bg))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.card_child_click_consumed = true;
+                            this.navigate_to(
+                                CommunityRoute::CustomFeed {
+                                    uri: feed_uri.clone(),
+                                    display_name: feed_name.clone(),
+                                },
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(render_bsky_user_avatar(
+                        &fg.uri,
+                        &fg.display_name,
+                        gpui_telegram_proto::community_contracts::ActorKind::Human,
+                        BskyAvatarKind::Algo,
+                        None,
+                        "",
+                        "",
+                        40.0,
+                        false,
+                        false,
+                        &ws.media_base_url,
+                        &bsky,
+                        &pal,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(bsky.fs(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(bsky.text))
+                                    .child(fg.display_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(bsky.fs(12.0))
+                                    .text_color(rgb(bsky.text_contrast_medium))
+                                    .child(format!(
+                                        "Feed by @{} · ♥ {}",
+                                        fg.creator_handle,
+                                        format_compact_count(fg.like_count as i64)
+                                    )),
+                            ),
+                    ),
+            )
+        }
+        BskyEmbedView::List(lst) => div()
+            .w_full()
+            .p(px(10.0))
+            .rounded(px(12.0))
+            .bg(rgb(bsky.bg))
+            .border_1()
+            .border_color(rgb(bsky.border_contrast_low))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(render_bsky_user_avatar(
+                &lst.uri,
+                &lst.name,
+                gpui_telegram_proto::community_contracts::ActorKind::Human,
+                BskyAvatarKind::List,
+                None,
+                "",
+                "",
+                40.0,
+                false,
+                false,
+                &ws.media_base_url,
+                &bsky,
+                &pal,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(bsky.fs(14.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(bsky.text))
+                            .child(lst.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(bsky.fs(12.0))
+                            .text_color(rgb(bsky.text_contrast_medium))
+                            .child(if lst.purpose.contains("modlist") {
+                                format!("Moderation list by @{}", lst.creator_handle)
+                            } else {
+                                format!("List by @{}", lst.creator_handle)
+                            }),
+                    ),
+            ),
+        BskyEmbedView::StarterPack(sp) => {
+            let sp_uri = sp.uri.clone();
+            div().w_full().child(
+                div()
+                    .id(SharedString::from(format!("bsky-sp-{post_id}-{card_idx}")))
+                    .cursor_pointer()
+                    .w_full()
+                    .p(px(10.0))
+                    .rounded(px(12.0))
+                    .bg(rgb(bsky.bg_contrast_25))
+                    .border_1()
+                    .border_color(rgb(bsky.border_contrast_low))
+                    .hover(move |s| s.bg(hover_bg))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.card_child_click_consumed = true;
+                            this.navigate_to(CommunityRoute::StarterPack(sp_uri.clone()), cx);
+                        }),
+                    )
+                    .child(render_bsky_user_avatar(
+                        &sp.uri,
+                        &sp.name,
+                        gpui_telegram_proto::community_contracts::ActorKind::Human,
+                        BskyAvatarKind::StarterPack,
+                        None,
+                        "",
+                        "",
+                        40.0,
+                        false,
+                        false,
+                        &ws.media_base_url,
+                        &bsky,
+                        &pal,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(bsky.fs(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(bsky.text))
+                                    .child(sp.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(bsky.fs(12.0))
+                                    .text_color(rgb(bsky.text_contrast_medium))
+                                    .child(format!(
+                                        "Starter pack by @{} · {} joined",
+                                        sp.creator_handle, sp.joined_count
+                                    )),
+                            ),
+                    ),
+            )
+        }
+        BskyEmbedView::Placeholder(kind) => div()
+            .w_full()
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(px(12.0))
+            .bg(rgb(bsky.bg_contrast_25))
+            .border_1()
+            .border_color(rgb(bsky.border_contrast_low))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(tg_icon(IconName::ShieldMod, 13.0, bsky.text_contrast_low))
+            .child(
+                div()
+                    .text_size(bsky.fs(13.1))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(bsky.text_contrast_medium))
+                    .child(bsky_placeholder_label(*kind)),
+            ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_media_tile(
     post_id: &str,
     card_idx: usize,
@@ -674,6 +1852,7 @@ fn render_media_tile(
     )
     .unwrap_or_else(|| media.media_id.clone());
     let is_video = media.kind.eq_ignore_ascii_case("video");
+    let has_alt = media.alt_text.as_deref().is_some_and(|a| !a.trim().is_empty());
     let img_src = resolve_image_source(&resolved, None);
     let open_ref = resolved.clone();
 
@@ -686,7 +1865,7 @@ fn render_media_tile(
         .flex_1()
         .min_w(px(0.0))
         .h(px(height_px))
-        .rounded(px(9.0))
+        .rounded(px(12.0))
         .overflow_hidden()
         .bg(pal.service_pill_rgba())
         .border_1()
@@ -745,6 +1924,22 @@ fn render_media_tile(
                             .map(|d| format!("{}:{:02}", d / 60, d % 60))
                             .unwrap_or_else(|| "VIDEO".to_string()),
                     ),
+            )
+        })
+        .when(has_alt, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .bottom(px(8.0))
+                    .right(px(8.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(TdesktopThemePalette::rgba_with_alpha(0x000000, 0.75))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xFFFFFF))
+                    .child("ALT"),
             )
         })
 }
@@ -1205,56 +2400,38 @@ fn render_action_pill(
         })
 }
 
-fn render_engagement_bar(
+pub(crate) fn render_engagement_bar(
     ws: &CommunityWorkspace,
     post: &CommunityPostDto,
+    overlay: Option<&BskyPostMetaOverlay>,
     idx: usize,
     omit_vote_pill: bool,
     cx: &mut Context<CommunityWorkspace>,
 ) -> Div {
     let pal = ws.palette;
+    let bsky = ws.bsky_palette();
     let pid = post.post_id.clone();
     let vote_pid = pid.clone();
     let reply_pid = pid.clone();
     let repost_pid = pid.clone();
-    let quote_post = post.clone();
-    let crosspost_origin = post.clone();
-    let edit_post = post.clone();
-    let is_owner = ws.is_viewer_owned_actor(&post.author_actor_id);
     let like_pid = pid.clone();
-    let award_pid = pid.clone();
     let bookmark_pid = pid.clone();
     let share_pid = pid.clone();
-    let share_summary = {
-        let head = post
-            .title
-            .as_deref()
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or(&post.body);
-        let snippet: String = head.chars().take(140).collect();
-        match post.community_slug.as_deref() {
-            Some(slug) => format!("[c/{slug}] @{} — {snippet}", post.author_handle),
-            None => format!("@{} — {snippet}", post.author_handle),
-        }
-    };
-
-    let award_summary = if post.awards.is_empty() {
-        None
-    } else {
-        let emojis: String = post
-            .awards
-            .iter()
-            .take(3)
-            .map(|a| a.icon_emoji.as_str())
-            .collect();
-        Some(format!("{emojis} {}", post.awards.len()))
-    };
+    let more_pid = pid.clone();
+    let is_owner = ws.is_viewer_owned_actor(&post.author_actor_id);
+    let edit_post = post.clone();
+    let reply_disabled = post.is_locked
+        || overlay.is_some_and(|o| o.threadgate.reply_disabled_for_viewer);
+    let author_is_blocked = overlay.is_some_and(|o| o.author_is_blocked);
+    let quotes_total = overlay
+        .map(|o| o.quotes_count.max(post.quotes_count))
+        .unwrap_or(post.quotes_count);
+    let combined_repost_quote =
+        bsky_repost_combined_count(post.reposts_count as i64, quotes_total as i64);
 
     div()
         .w_full()
         .pt(px(4.0))
-        .border_t_1()
-        .border_color(pal.hairline_border_rgba())
         .flex()
         .items_center()
         .justify_between()
@@ -1265,8 +2442,8 @@ fn render_engagement_bar(
                 .flex()
                 .items_center()
                 .flex_wrap()
-                .gap(px(4.0))
-                .when(!omit_vote_pill, |row| {
+                .gap(px(14.0))
+                .when(!omit_vote_pill && post.community_slug.is_some(), |row| {
                     row.child(render_vote_stepper_pill(
                         format!("card-vote-{pid}-{idx}"),
                         post.score,
@@ -1279,77 +2456,91 @@ fn render_engagement_bar(
                         },
                     ))
                 })
-                .child(render_action_pill(
-                    SharedString::from(format!("card-reply-{pid}-{idx}")),
-                    IconName::Reply,
-                    Some(format_compact_count(post.comments_count as i64)),
-                    None,
-                    &pal,
-                    cx,
-                    move |this, cx| this.open_post_detail(reply_pid.clone(), cx),
-                ))
-                .child(render_action_pill(
-                    SharedString::from(format!("card-repost-{pid}-{idx}")),
-                    IconName::Repost,
-                    Some(format_compact_count(post.reposts_count as i64)),
-                    post.viewer_reposted.then_some(0x10B981),
-                    &pal,
-                    cx,
-                    move |this, cx| this.repost_post(repost_pid.clone(), cx),
-                ))
-                .child(render_action_pill(
-                    SharedString::from(format!("card-quote-{pid}-{idx}")),
-                    IconName::Edit,
-                    (post.quotes_count > 0).then(|| format_compact_count(post.quotes_count as i64)),
-                    None,
-                    &pal,
-                    cx,
-                    move |this, cx| {
-                        this.open_composer_quote(quote_post.clone(), cx);
-                    },
-                ))
-                .child(render_action_pill(
-                    SharedString::from(format!("card-crosspost-{pid}-{idx}")),
-                    IconName::CommunityThread,
-                    None,
-                    None,
-                    &pal,
-                    cx,
-                    move |this, cx| {
-                        this.open_composer_crosspost(crosspost_origin.clone(), cx);
-                    },
-                ))
-                .when(is_owner, |row| {
-                    row.child(render_action_pill(
-                        SharedString::from(format!("card-edit-{pid}-{idx}")),
-                        IconName::ComposePen,
+                // 1. Reply (0.6 opacity disabled when threadgate blocks replies)
+                .child(
+                    render_action_pill(
+                        SharedString::from(format!("card-reply-{pid}-{idx}")),
+                        IconName::Reply,
+                        (post.comments_count > 0)
+                            .then(|| format_compact_count(post.comments_count as i64)),
                         None,
-                        Some(pal.accent),
                         &pal,
                         cx,
                         move |this, cx| {
-                            this.open_composer_edit(edit_post.clone(), cx);
+                            if let Some(msg) = bsky_interact_blocked_error(author_is_blocked) {
+                                this.emit_action(
+                                    CommunityWorkspaceAction::ShowToast {
+                                        text: msg.to_string(),
+                                        is_error: true,
+                                    },
+                                    cx,
+                                );
+                                return;
+                            }
+                            if reply_disabled {
+                                this.emit_action(
+                                    CommunityWorkspaceAction::ShowToast {
+                                        text: "Replies are disabled for this post".to_string(),
+                                        is_error: true,
+                                    },
+                                    cx,
+                                );
+                                return;
+                            }
+                            this.open_post_detail(reply_pid.clone(), cx);
                         },
-                    ))
-                })
+                    )
+                    .when(reply_disabled, |el| {
+                        el.opacity(BSKY_REPLY_DISABLED_OPACITY as f32)
+                    }),
+                )
+                // 2. Repost / Quote (green #09B35E, combined count, opens RepostQuoteMenu)
                 .child(render_action_pill(
-                    SharedString::from(format!("card-like-{pid}-{idx}")),
-                    IconName::HeartReaction,
-                    Some(format_compact_count(post.likes_count as i64)),
-                    post.viewer_liked.then_some(0xF43F5E),
-                    &pal,
-                    cx,
-                    move |this, cx| this.toggle_like(like_pid.clone(), cx),
-                ))
-                .child(render_action_pill(
-                    SharedString::from(format!("card-award-{pid}-{idx}")),
-                    IconName::CommunityAward,
-                    award_summary,
-                    (!post.awards.is_empty()).then_some(0xF59E0B),
+                    SharedString::from(format!("card-repost-{pid}-{idx}")),
+                    IconName::Repost,
+                    (combined_repost_quote > 0)
+                        .then(|| format_compact_count(combined_repost_quote)),
+                    post.viewer_reposted.then_some(bsky.positive_500),
                     &pal,
                     cx,
                     move |this, cx| {
-                        this.toggle_popover(CommunityPopover::AwardPost(award_pid.clone()), cx);
+                        if let Some(msg) = bsky_interact_blocked_error(author_is_blocked) {
+                            this.emit_action(
+                                CommunityWorkspaceAction::ShowToast {
+                                    text: msg.to_string(),
+                                    is_error: true,
+                                },
+                                cx,
+                            );
+                            return;
+                        }
+                        this.toggle_popover(
+                            CommunityPopover::RepostQuoteMenu(repost_pid.clone()),
+                            cx,
+                        );
+                    },
+                ))
+                // 3. Like (pink #EC4899)
+                .child(render_action_pill(
+                    SharedString::from(format!("card-like-{pid}-{idx}")),
+                    IconName::HeartReaction,
+                    (post.likes_count > 0)
+                        .then(|| format_compact_count(post.likes_count as i64)),
+                    post.viewer_liked.then_some(bsky.like_pink),
+                    &pal,
+                    cx,
+                    move |this, cx| {
+                        if let Some(msg) = bsky_interact_blocked_error(author_is_blocked) {
+                            this.emit_action(
+                                CommunityWorkspaceAction::ShowToast {
+                                    text: msg.to_string(),
+                                    is_error: true,
+                                },
+                                cx,
+                            );
+                            return;
+                        }
+                        this.toggle_like(like_pid.clone(), cx);
                     },
                 )),
         )
@@ -1358,16 +2549,31 @@ fn render_engagement_bar(
                 .flex()
                 .items_center()
                 .gap(px(4.0))
+                .when(is_owner, |row| {
+                    row.child(render_action_pill(
+                        SharedString::from(format!("card-edit-{pid}-{idx}")),
+                        IconName::ComposePen,
+                        None,
+                        Some(bsky.primary_500),
+                        &pal,
+                        cx,
+                        move |this, cx| {
+                            this.open_composer_edit(edit_post.clone(), cx);
+                        },
+                    ))
+                })
+                // 4. Bookmark (primary_500)
                 .child(render_action_pill(
                     SharedString::from(format!("card-bookmark-{pid}-{idx}")),
                     IconName::Bookmark,
                     (post.bookmarks_count > 0)
                         .then(|| format_compact_count(post.bookmarks_count as i64)),
-                    post.viewer_bookmarked.then_some(pal.accent),
+                    post.viewer_bookmarked.then_some(bsky.primary_500),
                     &pal,
                     cx,
                     move |this, cx| this.toggle_bookmark(bookmark_pid.clone(), cx),
                 ))
+                // 5. Share (opens PostShareMenu w/ at:// URI, author DID & SharePostToChat)
                 .child(render_action_pill(
                     SharedString::from(format!("card-share-{pid}-{idx}")),
                     IconName::Forward,
@@ -1376,22 +2582,27 @@ fn render_engagement_bar(
                     &pal,
                     cx,
                     move |this, cx| {
-                        this.emit_action(
-                            CommunityWorkspaceAction::SharePostToChat {
-                                post_id: share_pid.clone(),
-                                summary: share_summary.clone(),
-                            },
+                        this.toggle_popover(
+                            CommunityPopover::PostShareMenu(share_pid.clone()),
                             cx,
                         );
                     },
                 ))
-                .child(
-                    div()
-                        .px(px(5.0))
-                        .text_size(px(10.5))
-                        .text_color(rgb(pal.text_secondary))
-                        .child(format!("👁 {}", format_compact_count(post.views_count as i64))),
-                ),
+                // 6. More ... (opens 14-item PostMoreMenu)
+                .child(render_action_pill(
+                    SharedString::from(format!("card-more-{pid}-{idx}")),
+                    IconName::MoreVertical,
+                    None,
+                    None,
+                    &pal,
+                    cx,
+                    move |this, cx| {
+                        this.toggle_popover(
+                            CommunityPopover::PostMoreMenu(more_pid.clone()),
+                            cx,
+                        );
+                    },
+                )),
         )
 }
 

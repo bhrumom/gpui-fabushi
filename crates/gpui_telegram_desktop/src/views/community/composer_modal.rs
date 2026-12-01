@@ -1,10 +1,13 @@
-//! Feature F18 — Full Rich Multi-Format Composer Modal (`macos_modal_card`),
-//! Drafts & Scheduling, Live `@/#`/`c/` Autocomplete, Markdown Formatting Toolbar,
-//! and Persona-Aware Bot Co-Author Helper.
+//! Bluesky Multi-Post `Composer` + First-Class AI Bot Compose Tools (`BSKY-F25`):
+//! Live 300-grapheme UAX #29 `CharProgress` ring (`#E60000` pie when >300, 1000-grapheme drafts),
+//! `@mention` (Humans + AI Bots) & `#tag` autocomplete, auto-detected Link Card, `+` multi-post
+//! threads (`1/N`), up to 4 images + 2000-char ALT + video/GIF, Threadgate & Postgate controls,
+//! Self-Labels (`sexual`/`nudity`/`porn`/`graphic-media`), Language picker, Drafts, and AI Bot tools.
 
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use atproto_core::lexicon::app_bsky::richtext::FacetFeature;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_community::{validate_create_post_request, DeterministicBotResponder};
@@ -25,14 +28,112 @@ use crate::views::composer::popups_ui::{render_formatting_toolbar, ComposerPopup
 use crate::views::stage::entities_render::render_rich_message_body;
 
 use super::shared_widgets::{
-    format_relative_time, linkify_community_slugs, render_actor_avatar, render_flair_chip,
-    render_input_display,
+    format_relative_time, linkify_community_slugs, render_bsky_user_avatar, render_flair_chip,
+    render_input_display, BlueskyPalette, BskyAvatarKind,
 };
 use super::state::{
-    ActiveCommunityInput, CommunityModal, CommunityPopover, CommunityRoute,
-    CommunityWorkspaceAction, ComposerFormatTab, ComposerMediaDraft, ComposerModalState,
+    ActiveCommunityInput, BskyThreadgateConfig, CommunityModal, CommunityPopover, CommunityRoute,
+    CommunityWorkspaceAction, CommunityWorkspaceState, ComposerFormatTab, ComposerMediaDraft,
+    ComposerModalState,
 };
 use super::workspace::{run_on_community_tokio, CommunityWorkspace};
+
+/// Maximum UAX #29 graphemes for a published Bluesky post (`300`).
+pub const BSKY_COMPOSER_MAX_GRAPHEMES: usize = 300;
+/// Maximum UAX #29 graphemes permitted when saving a draft (`1000`).
+pub const BSKY_COMPOSER_MAX_DRAFT_GRAPHEMES: usize = 1000;
+/// Maximum image attachments in a Bluesky post gallery (`4`).
+pub const BSKY_COMPOSER_MAX_GALLERY_IMAGES: usize = 4;
+/// Maximum ALT text character count per media attachment (`2000`).
+pub const BSKY_COMPOSER_MAX_ALT_TEXT: usize = 2000;
+/// Canonical Bluesky over-300-grapheme warning pie fill hex (`#E60000`).
+pub const BSKY_COMPOSER_OVER_300_PIE_HEX: u32 = 0xE60000;
+/// Supported ATProto composer self-label values.
+pub const BSKY_SELF_LABEL_VALUES: [&str; 4] = ["sexual", "nudity", "porn", "graphic-media"];
+/// Supported Bluesky Threadgate rule identifiers.
+pub const BSKY_THREADGATE_RULE_NAMES: [&str; 6] = [
+    "everybody",
+    "nobody",
+    "mentioned",
+    "followers",
+    "following",
+    "list",
+];
+
+/// Counts live Unicode UAX #29 extended grapheme clusters via `atproto_core::richtext::grapheme_len`.
+pub fn bsky_composer_grapheme_count(text: &str) -> usize {
+    atproto_core::richtext::grapheme_len(text)
+}
+
+/// Formats Bluesky multi-post thread numbering (e.g. `(0, 3) => "1/3"`).
+pub fn bsky_composer_thread_numbering(part_index: usize, total_parts: usize) -> String {
+    format!("{}/{}", part_index.saturating_add(1), total_parts.max(1))
+}
+
+/// Returns `true` only when adding another gallery image stays within `<= 4` images.
+pub const fn bsky_composer_can_add_image(current_count: usize) -> bool {
+    current_count < BSKY_COMPOSER_MAX_GALLERY_IMAGES
+}
+
+/// Validates a Bluesky post/draft before publish (`empty`, `>300`/`>1000` graphemes, `>4` images,
+/// missing required ALT text, and `>2000` char ALT text).
+pub fn bsky_composer_validate_publish(
+    text: &str,
+    media: &[ComposerMediaDraft],
+    require_alt: bool,
+    is_draft: bool,
+) -> Result<(), &'static str> {
+    if media.len() > BSKY_COMPOSER_MAX_GALLERY_IMAGES {
+        return Err("max_gallery_images_exceeded");
+    }
+    let attached: Vec<&ComposerMediaDraft> = media
+        .iter()
+        .filter(|m| !m.url_or_id.trim().is_empty())
+        .collect();
+    if text.trim().is_empty() && attached.is_empty() {
+        return Err("empty_post");
+    }
+    let graphemes = bsky_composer_grapheme_count(text);
+    let max_g = if is_draft {
+        BSKY_COMPOSER_MAX_DRAFT_GRAPHEMES
+    } else {
+        BSKY_COMPOSER_MAX_GRAPHEMES
+    };
+    if graphemes > max_g {
+        return Err(if is_draft {
+            "over_1000_draft_graphemes"
+        } else {
+            "over_300_graphemes"
+        });
+    }
+    for m in attached {
+        if require_alt && m.alt_text.trim().is_empty() {
+            return Err("alt_text_required");
+        }
+        if m.alt_text.chars().count() > BSKY_COMPOSER_MAX_ALT_TEXT {
+            return Err("alt_text_too_long");
+        }
+    }
+    Ok(())
+}
+
+/// Strictly guards Act-As-Bot identity switching so non-owned bots are blocked in the UI.
+pub fn bsky_composer_can_act_as_bot(actor_id: &str, owned_actor_ids: &HashSet<String>) -> bool {
+    let trimmed = actor_id.trim();
+    !trimmed.is_empty() && owned_actor_ids.contains(trimmed)
+}
+
+/// Extracts the first valid HTTP(S) URL from `text` via `atproto_core::richtext::extract_facets`.
+pub fn bsky_detect_first_link_url(text: &str) -> Option<String> {
+    atproto_core::richtext::extract_facets(text)
+        .into_iter()
+        .find_map(|f| {
+            f.features.into_iter().find_map(|feat| match feat {
+                FacetFeature::Link { uri } => Some(uri),
+                _ => None,
+            })
+        })
+}
 
 fn now_unix_ms() -> i64 {
     SystemTime::now()
@@ -57,7 +158,7 @@ pub struct AutocompleteSuggestion {
 }
 
 /// Detects an active `@mention`, `#hashtag`, or `c/community` token at the end of `body`
-/// using strictly UTF-8 char-boundary-safe slicing (handles English + CJK seamlessly).
+/// using strictly UTF-8 char-boundary-safe slicing (handles English + CJK + ATProto handles).
 pub fn detect_autocomplete_trigger(body: &str) -> Option<(usize, AutocompleteKind, String)> {
     if body.is_empty() {
         return None;
@@ -74,7 +175,10 @@ pub fn detect_autocomplete_trigger(body: &str) -> Option<(usize, AutocompleteKin
         .unwrap_or(0);
     let token = body.get(token_start..)?;
     if let Some(rest) = token.strip_prefix('@') {
-        if rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        {
             return Some((token_start, AutocompleteKind::Mention, rest.to_lowercase()));
         }
     } else if let Some(rest) = token.strip_prefix('#') {
@@ -89,24 +193,28 @@ pub fn detect_autocomplete_trigger(body: &str) -> Option<(usize, AutocompleteKin
     None
 }
 
-pub fn compute_composer_autocomplete(ws: &CommunityWorkspace) -> Option<(usize, Vec<AutocompleteSuggestion>)> {
-    if ws.state.composer.autocomplete_dismissed {
+/// Pure state-level autocomplete computation shared by `compute_composer_autocomplete` and UI probes.
+pub fn compute_composer_autocomplete_from_state(
+    state: &CommunityWorkspaceState,
+    lang: &str,
+) -> Option<(usize, Vec<AutocompleteSuggestion>)> {
+    if state.composer.autocomplete_dismissed {
         return None;
     }
-    let (start_idx, kind, query) = detect_autocomplete_trigger(&ws.state.composer.body)?;
+    let (start_idx, kind, query) = detect_autocomplete_trigger(&state.composer.body)?;
     let mut items = Vec::new();
     match kind {
         AutocompleteKind::Mention => {
             let mut seen = HashSet::new();
             let mut pool: Vec<&CommunityActorDto> = Vec::new();
-            if let Some(ids) = ws.state.identities.as_ref() {
+            if let Some(ids) = state.identities.as_ref() {
                 pool.extend(ids.all_actors.iter());
                 pool.extend(ids.bot_actors.iter());
                 if let Some(h) = ids.human_actor.as_ref() {
                     pool.push(h);
                 }
             }
-            pool.extend(ws.state.recommended_actors.iter());
+            pool.extend(state.recommended_actors.iter());
             for a in pool {
                 if !seen.insert(a.handle.to_lowercase()) {
                     continue;
@@ -115,11 +223,21 @@ pub fn compute_composer_autocomplete(ws: &CommunityWorkspace) -> Option<(usize, 
                     || a.handle.to_lowercase().contains(&query)
                     || a.display_name.to_lowercase().contains(&query)
                 {
+                    let subtitle = if a.actor_kind.is_bot_like() {
+                        let model = a
+                            .bot_model
+                            .as_deref()
+                            .or(a.bot_badge.as_deref())
+                            .unwrap_or("AI Bot");
+                        format!("{} · BOT ({model})", a.display_name)
+                    } else {
+                        a.display_name.clone()
+                    };
                     items.push(AutocompleteSuggestion {
                         kind: AutocompleteKind::Mention,
                         insert_token: format!("@{} ", a.handle),
                         display_label: format!("@{}", a.handle),
-                        subtitle: a.display_name.clone(),
+                        subtitle,
                     });
                     if items.len() >= 6 {
                         break;
@@ -128,9 +246,8 @@ pub fn compute_composer_autocomplete(ws: &CommunityWorkspace) -> Option<(usize, 
             }
         }
         AutocompleteKind::Hashtag => {
-            let lang = ws.language_id.as_str();
             let mut seen = HashSet::new();
-            for t in &ws.state.trending {
+            for t in &state.trending {
                 let raw = t.slug_or_tag.trim_start_matches('#');
                 if raw.is_empty() || !seen.insert(raw.to_lowercase()) {
                     continue;
@@ -161,7 +278,7 @@ pub fn compute_composer_autocomplete(ws: &CommunityWorkspace) -> Option<(usize, 
             }
         }
         AutocompleteKind::Community => {
-            for c in &ws.state.communities {
+            for c in &state.communities {
                 if query.is_empty()
                     || c.slug.to_lowercase().contains(&query)
                     || c.name.to_lowercase().contains(&query)
@@ -184,6 +301,10 @@ pub fn compute_composer_autocomplete(ws: &CommunityWorkspace) -> Option<(usize, 
     } else {
         Some((start_idx, items))
     }
+}
+
+pub fn compute_composer_autocomplete(ws: &CommunityWorkspace) -> Option<(usize, Vec<AutocompleteSuggestion>)> {
+    compute_composer_autocomplete_from_state(&ws.state, ws.language_id.as_str())
 }
 
 fn apply_markdown_format_snippet(body: &mut String, kind: TextStyleKind) {
@@ -243,6 +364,107 @@ pub fn validate_composer_link_url(raw: &str) -> Result<String, &'static str> {
         .filter(|h| !h.is_empty())
         .ok_or("missing_host")?;
     Ok(host.to_string())
+}
+
+/// Renders Bluesky's `30px` circular `CharProgress` ring via GPUI `canvas` + `PathBuilder`:
+/// - `<= 300` graphemes: `primary_500` progress arc + remaining tabular count
+/// - `> 300` graphemes: filled `#E60000` warning pie + negative tabular count.
+pub fn render_bsky_char_progress_ring(grapheme_count: usize, bsky: &BlueskyPalette) -> Div {
+    let remaining = BSKY_COMPOSER_MAX_GRAPHEMES as isize - grapheme_count as isize;
+    let over_limit = remaining < 0;
+    let ratio = (grapheme_count as f32 / BSKY_COMPOSER_MAX_GRAPHEMES as f32).clamp(0.0, 1.0);
+    let track_hex = bsky.border_contrast_low;
+    let arc_hex = if over_limit {
+        BSKY_COMPOSER_OVER_300_PIE_HEX
+    } else {
+        bsky.primary_500
+    };
+    let text_hex = if over_limit {
+        BSKY_COMPOSER_OVER_300_PIE_HEX
+    } else if remaining <= 20 {
+        bsky.negative_500
+    } else {
+        bsky.text_contrast_medium
+    };
+
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(bsky.fs(12.5))
+                .font_weight(if over_limit {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(rgb(text_hex))
+                .child(remaining.to_string()),
+        )
+        .child(
+            div().w(px(30.0)).h(px(30.0)).flex_shrink_0().child(
+                canvas(
+                    |_bounds, _window, _cx| {},
+                    move |bounds, _, window, _cx| {
+                        let cx_pt = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+                        let cy_pt = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+                        let r = (f32::from(bounds.size.width).min(f32::from(bounds.size.height)) * 0.5 - 3.0)
+                            .max(6.0);
+                        let segs = 36usize;
+                        let start_angle = -std::f32::consts::FRAC_PI_2;
+                        let pt_at = |a: f32| point(px(cx_pt + r * a.cos()), px(cy_pt + r * a.sin()));
+
+                        // Track circle
+                        let mut track = PathBuilder::stroke(px(2.5));
+                        for i in 0..=segs {
+                            let a = start_angle + (i as f32 / segs as f32) * std::f32::consts::TAU;
+                            let p = pt_at(a);
+                            if i == 0 {
+                                track.move_to(p);
+                            } else {
+                                track.line_to(p);
+                            }
+                        }
+                        if let Ok(path) = track.build() {
+                            window.paint_path(path, Hsla::from(rgb(track_hex)));
+                        }
+
+                        if over_limit {
+                            // Filled #E60000 warning pie when > 300 graphemes
+                            let mut pie = PathBuilder::fill();
+                            pie.move_to(point(px(cx_pt), px(cy_pt)));
+                            for i in 0..=segs {
+                                let a = start_angle + (i as f32 / segs as f32) * std::f32::consts::TAU;
+                                pie.line_to(pt_at(a));
+                            }
+                            pie.close();
+                            if let Ok(path) = pie.build() {
+                                window.paint_path(path, Hsla::from(rgb(BSKY_COMPOSER_OVER_300_PIE_HEX)));
+                            }
+                        } else if ratio > 0.001 {
+                            // Progress arc in primary_500
+                            let steps = ((segs as f32 * ratio).ceil() as usize).max(2);
+                            let mut arc = PathBuilder::stroke(px(2.5));
+                            for i in 0..=steps {
+                                let frac = i as f32 / steps as f32;
+                                let a = start_angle + frac * ratio * std::f32::consts::TAU;
+                                let p = pt_at(a);
+                                if i == 0 {
+                                    arc.move_to(p);
+                                } else {
+                                    arc.line_to(p);
+                                }
+                            }
+                            if let Ok(path) = arc.build() {
+                                window.paint_path(path, Hsla::from(rgb(arc_hex)));
+                            }
+                        }
+                    },
+                )
+                .size_full(),
+            ),
+        )
 }
 
 impl CommunityWorkspace {
@@ -1295,13 +1517,28 @@ pub fn render_composer_modal(
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let pal = ws.palette;
+    let bsky = ws.bsky_palette();
     let lang = ws.language_id.as_str();
     let c = &ws.state.composer;
     let active_actor = ws.state.active_actor().cloned();
     let is_editing = c.editing_post_id.is_some();
     let drafts_count = c.drafts.len();
     let show_drafts = c.show_drafts_drawer;
-    let hover_bg = pal.row_hover_rgba();
+    let hover_bg = rgb(bsky.bg_contrast_25);
+    let is_thread_mode = c.tab == ComposerFormatTab::Thread && !c.thread_parts.is_empty();
+    let bsky_publish_ok = match c.tab {
+        ComposerFormatTab::Micro | ComposerFormatTab::Thread | ComposerFormatTab::Quote => {
+            bsky_composer_validate_publish(
+                &c.body,
+                &c.media_items,
+                ws.state.bsky_require_alt_text,
+                false,
+            )
+            .is_ok()
+        }
+        _ => true,
+    };
+    let can_post_now = !c.submitting && bsky_publish_ok;
 
     let format_tabs: [(ComposerFormatTab, &'static str, &'static str); 8] = [
         (ComposerFormatTab::Micro, "动态", "Micro"),
@@ -1328,20 +1565,23 @@ pub fn render_composer_modal(
     let card = macos_modal_card("community-composer-modal-card", pal)
         .w(px(pal.scaled_px(680.0).min(740.0)))
         .max_w_full()
-        .h(px(680.0))
+        .h(px(690.0))
         .max_h_full()
+        .bg(rgb(bsky.bg))
+        .border_1()
+        .border_color(rgb(bsky.border_contrast_low))
         .flex()
         .flex_col()
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        // Modal Header: Title + Act-As Switcher + Drafts Toggle + Close
+        // Bluesky Top Action Bar: Cancel | Act-As Human/Bot Switcher | Drafts (N) | Post / Post all
         .child(
             div()
                 .flex_shrink_0()
-                .px(px(16.0))
-                .py(px(12.0))
+                .px(px(14.0))
+                .py(px(10.0))
                 .border_b_1()
-                .border_color(pal.separator_rgba())
+                .border_color(rgb(bsky.border_contrast_low))
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -1352,17 +1592,25 @@ pub fn render_composer_modal(
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .child(tg_icon(IconName::ComposePen, 15.0, pal.accent))
                         .child(
                             div()
-                                .text_size(px(14.5))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(pal.text_primary))
-                                .child(if is_editing {
-                                    tr_str(lang, "编辑社区帖子", "Edit Community Post")
-                                } else {
-                                    tr_str(lang, "富文本多格式创作器", "Rich Community Composer")
-                                }),
+                                .id("composer-modal-close")
+                                .cursor_pointer()
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded_full()
+                                .hover(move |s| s.bg(hover_bg))
+                                .text_size(bsky.fs(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(bsky.text_link))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close_composer_modal(cx);
+                                    }),
+                                )
+                                .child(tr_str(lang, "取消", "Cancel")),
                         )
                         .child(
                             div()
@@ -1371,7 +1619,9 @@ pub fn render_composer_modal(
                                 .px(px(9.0))
                                 .py(px(4.0))
                                 .rounded_full()
-                                .bg(pal.service_pill_rgba())
+                                .bg(rgb(bsky.bg_contrast_25))
+                                .border_1()
+                                .border_color(rgb(bsky.border_contrast_low))
                                 .hover(move |s| s.bg(hover_bg))
                                 .flex()
                                 .items_center()
@@ -1384,51 +1634,65 @@ pub fn render_composer_modal(
                                     }),
                                 )
                                 .when_some(active_actor, |row, actor| {
-                                    row.child(render_actor_avatar(
+                                    let is_bot_owned = actor.actor_kind.is_bot_like()
+                                        && bsky_composer_can_act_as_bot(
+                                            &actor.actor_id,
+                                            &ws.state.known_owned_actor_ids,
+                                        );
+                                    row.child(render_bsky_user_avatar(
                                         &actor.actor_id,
                                         &actor.display_name,
                                         actor.actor_kind,
+                                        BskyAvatarKind::User,
                                         actor.avatar_media_id.as_deref(),
                                         &actor.avatar_shape,
                                         &actor.avatar_color,
-                                        18.0,
-                                        pal.modal_bg,
+                                        20.0,
+                                        false,
+                                        false,
                                         &ws.media_base_url,
-                                        true,
+                                        &bsky,
                                         &pal,
                                     ))
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(bsky.fs(12.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(pal.text_primary))
+                                            .text_color(rgb(bsky.text))
                                             .child(format!("@{}", actor.handle)),
                                     )
+                                    .when(is_bot_owned, |r| {
+                                        r.child(tg_icon(IconName::BotRobot, 11.0, bsky.primary_500))
+                                    })
                                 })
-                                .child(tg_icon(IconName::ChevronDown, 11.0, pal.text_secondary)),
+                                .child(tg_icon(IconName::ChevronDown, 11.0, bsky.text_contrast_medium)),
                         ),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(8.0))
                         .child(
                             div()
                                 .id("composer-drafts-toggle")
                                 .cursor_pointer()
-                                .px(px(9.0))
-                                .py(px(4.5))
+                                .px(px(10.0))
+                                .py(px(5.0))
                                 .rounded_full()
                                 .bg(if show_drafts {
-                                    TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.18)
+                                    rgb(bsky.primary_50)
                                 } else {
-                                    pal.service_pill_rgba()
+                                    rgb(bsky.bg_contrast_25)
                                 })
                                 .hover(move |s| s.bg(hover_bg))
-                                .text_size(px(11.5))
+                                .text_size(bsky.fs(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(if show_drafts { pal.accent } else { pal.text_primary }))
+                                .text_color(rgb(if show_drafts {
+                                    bsky.primary_500
+                                } else {
+                                    bsky.text_link
+                                }))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
@@ -1441,26 +1705,45 @@ pub fn render_composer_modal(
                                         cx.notify();
                                     }),
                                 )
-                                .child(format!(
-                                    "{} ({drafts_count})",
-                                    tr_str(lang, "草稿与定时", "Drafts & Scheduled")
-                                )),
+                                .child(format!("{} ({drafts_count})", tr_str(lang, "草稿", "Drafts"))),
                         )
                         .child(
                             div()
-                                .id("composer-modal-close")
-                                .cursor_pointer()
-                                .p(px(5.0))
+                                .id("composer-top-post-btn")
+                                .when(can_post_now, |d| {
+                                    let ph = rgb(bsky.primary_hover);
+                                    d.cursor_pointer().hover(move |s| s.bg(ph))
+                                })
+                                .when(!can_post_now, |d| d.opacity(0.45))
+                                .px(px(16.0))
+                                .py(px(6.0))
                                 .rounded_full()
-                                .hover(move |s| s.bg(hover_bg))
+                                .bg(rgb(bsky.primary_500))
+                                .text_size(bsky.fs(13.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0xFFFFFF))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
+                                    cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.close_composer_modal(cx);
+                                        if !can_post_now {
+                                            return;
+                                        }
+                                        let status = if this.state.composer.schedule_enabled {
+                                            PostStatus::Scheduled
+                                        } else {
+                                            PostStatus::Published
+                                        };
+                                        this.submit_composer(status, cx);
                                     }),
                                 )
-                                .child(tg_icon(IconName::Close, 14.0, pal.text_secondary)),
+                                .child(if is_editing {
+                                    tr_str(lang, "保存", "Save")
+                                } else if is_thread_mode {
+                                    tr_str(lang, "发布全部", "Post all")
+                                } else {
+                                    tr_str(lang, "发布", "Post")
+                                }),
                         ),
                 ),
         )
@@ -1495,14 +1778,14 @@ pub fn render_composer_modal(
                                 .py(px(5.0))
                                 .rounded_full()
                                 .bg(if active {
-                                    rgb(pal.accent).into()
+                                    rgb(bsky.primary_500)
                                 } else {
-                                    pal.service_pill_rgba()
+                                    rgb(bsky.bg_contrast_25)
                                 })
                                 .when(!locked, |d| {
                                     d.hover(move |s| {
                                         if active {
-                                            s.bg(rgb(pal.accent_hover))
+                                            s.bg(rgb(bsky.primary_hover))
                                         } else {
                                             s.bg(hover_bg)
                                         }
@@ -1515,14 +1798,14 @@ pub fn render_composer_modal(
                                         }),
                                     )
                                 })
-                                .text_size(px(11.5))
+                                .text_size(bsky.fs(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(if active {
-                                    pal.active_button_fg
+                                    0xFFFFFF
                                 } else if locked {
-                                    pal.text_secondary
+                                    bsky.text_contrast_low
                                 } else {
-                                    pal.text_primary
+                                    bsky.text_contrast_high
                                 }))
                                 .child(tr_str(lang, zh, en))
                         })),
@@ -1535,9 +1818,9 @@ pub fn render_composer_modal(
                             .px(px(10.0))
                             .py(px(7.0))
                             .rounded(px(8.0))
-                            .bg(TdesktopThemePalette::rgba_with_alpha(pal.danger, 0.12))
-                            .text_size(px(11.5))
-                            .text_color(rgb(pal.danger))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(bsky.negative_500, 0.12))
+                            .text_size(bsky.fs(11.5))
+                            .text_color(rgb(bsky.negative_500))
                             .child(tr_str(
                                 lang,
                                 "⚠️ 当前社区禁止 Bot 身份发帖 (allow_bots = false)，请切换为人类身份或更换社区。",
@@ -1547,6 +1830,8 @@ pub fn render_composer_modal(
                 })
                 // Main format-specific inputs
                 .child(render_composer_fields_section(ws, cx))
+                // Bluesky Interaction & Safety Toolbar (Threadgate/Postgate, Self-Labels, Language) + First-Class AI Bot Tools
+                .child(render_bsky_interaction_and_bot_tools(ws, cx))
                 // Flags (NSFW / Spoiler) & Schedule Picker
                 .child(render_flags_and_schedule_bar(ws, cx)),
         )
@@ -1934,14 +2219,15 @@ fn render_composer_fields_section(
     cx: &mut Context<CommunityWorkspace>,
 ) -> Div {
     let pal = ws.palette;
+    let bsky = ws.bsky_palette();
     let lang = ws.language_id.as_str();
     let c = &ws.state.composer;
     let tab = c.tab;
-    let body_chars = c.body.chars().count();
-    let max_chars = if tab == ComposerFormatTab::Article { 40_000 } else { 2_000 };
+    let body_graphemes = bsky_composer_grapheme_count(&c.body);
+    let detected_link = bsky_detect_first_link_url(&c.body);
     let title_chars = c.title.chars().count();
     let autocomplete = compute_composer_autocomplete(ws);
-    let hover_bg = pal.row_hover_rgba();
+    let hover_bg = rgb(bsky.bg_contrast_25);
 
     let fmt_bar = FormattingBar {
         is_visible: true,
@@ -2131,11 +2417,53 @@ fn render_composer_fields_section(
                 .flex()
                 .items_center()
                 .justify_between()
-                .text_size(px(10.5))
-                .text_color(rgb(if body_chars > max_chars { pal.danger } else { pal.text_secondary }))
-                .child(tr_str(lang, "输入 @ / # / c/ 触发实时自动补全", "Type @ / # / c/ for live autocomplete"))
-                .child(format!("{body_chars} / {max_chars}")),
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(bsky.fs(11.0))
+                        .text_color(rgb(bsky.text_contrast_medium))
+                        .child(tr_str(
+                            lang,
+                            "输入 @提及 (含 AI Bot) / #话题 / c/社区 触发自动补全",
+                            "Type @mention (Humans & AI Bots) / #tag / c/ for live autocomplete",
+                        )),
+                )
+                .child(render_bsky_char_progress_ring(body_graphemes, &bsky)),
         )
+        // Auto-detected Link Preview Card
+        .when_some(detected_link, |col, link_url| {
+            let domain = validate_composer_link_url(&link_url).unwrap_or_else(|_| link_url.clone());
+            col.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(bsky.bg_contrast_25))
+                    .border_1()
+                    .border_color(rgb(bsky.border_contrast_low))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(tg_icon(IconName::Paperclip, 13.0, bsky.primary_500))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(bsky.fs(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(bsky.text_link))
+                                    .child(format!("Link card: {domain}")),
+                            ),
+                    ),
+            )
+        })
         // Live @ / # / c/ Autocomplete Popover List
         .when_some(autocomplete, |col, (start_idx, suggestions)| {
             col.child(
@@ -2275,7 +2603,7 @@ fn render_media_subpanel(
                         .text_color(rgb(pal.text_primary))
                         .child(format!("{} ({count}/4)", tr_str(lang, "媒体附件 (1–4 项)", "Media Attachments (1–4)"))),
                 )
-                .when(count < 4, |row| {
+                .when(bsky_composer_can_add_image(count), |row| {
                     row.child(
                         div()
                             .id("composer-media-add")
@@ -2291,7 +2619,7 @@ fn render_media_subpanel(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    if this.state.composer.media_items.len() < 4 {
+                                    if bsky_composer_can_add_image(this.state.composer.media_items.len()) {
                                         this.state.composer.media_items.push(ComposerMediaDraft::default());
                                         cx.notify();
                                     }
@@ -2403,12 +2731,29 @@ fn render_media_subpanel(
                 .child(render_composer_input_box(
                     format!("composer-media-alt-{i}"),
                     &item.alt_text,
-                    tr_str(lang, "图片说明 / Alt 文本（可选）…", "Caption / Alt text (optional)…"),
+                    tr_str(
+                        lang,
+                        "图片 ALT 无障碍说明（最多 2000 字）…",
+                        "ALT text description (max 2000 chars)…",
+                    ),
                     ActiveCommunityInput::ComposerMediaAlt(i),
                     30.0,
                     ws,
                     cx,
                 ))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(if item.alt_text.chars().count() > BSKY_COMPOSER_MAX_ALT_TEXT {
+                            pal.danger
+                        } else {
+                            pal.text_secondary
+                        }))
+                        .child(format!(
+                            "ALT: {} / {BSKY_COMPOSER_MAX_ALT_TEXT}",
+                            item.alt_text.chars().count()
+                        )),
+                )
         }))
 }
 
@@ -2700,7 +3045,9 @@ fn render_thread_subpanel(
                 ),
         )
         .children(ws.state.composer.thread_parts.iter().enumerate().map(|(i, part)| {
-            let num = i + 2;
+            let bsky = ws.bsky_palette();
+            let part_label = bsky_composer_thread_numbering(i + 1, total);
+            let part_g = bsky_composer_grapheme_count(part);
             div()
                 .flex()
                 .flex_col()
@@ -2712,39 +3059,46 @@ fn render_thread_subpanel(
                         .justify_between()
                         .child(
                             div()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(pal.accent))
-                                .child(format!("{num}/{total}")),
+                                .text_size(bsky.fs(11.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(bsky.primary_500))
+                                .child(part_label),
                         )
-                        .when(ws.state.composer.thread_parts.len() > 1, |row| {
-                            row.child(
-                                div()
-                                    .id(SharedString::from(format!("composer-thread-rm-{i}")))
-                                    .cursor_pointer()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(pal.danger))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            if this.state.composer.thread_parts.len() > 1
-                                                && i < this.state.composer.thread_parts.len()
-                                            {
-                                                this.state.composer.thread_parts.remove(i);
-                                                if matches!(
-                                                    this.state.active_input,
-                                                    ActiveCommunityInput::ComposerThreadPart(_)
-                                                ) {
-                                                    this.state.blur_input();
-                                                }
-                                                cx.notify();
-                                            }
-                                        }),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(render_bsky_char_progress_ring(part_g, &bsky))
+                                .when(ws.state.composer.thread_parts.len() > 1, |row| {
+                                    row.child(
+                                        div()
+                                            .id(SharedString::from(format!("composer-thread-rm-{i}")))
+                                            .cursor_pointer()
+                                            .text_size(bsky.fs(11.0))
+                                            .text_color(rgb(bsky.negative_500))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if this.state.composer.thread_parts.len() > 1
+                                                        && i < this.state.composer.thread_parts.len()
+                                                    {
+                                                        this.state.composer.thread_parts.remove(i);
+                                                        if matches!(
+                                                            this.state.active_input,
+                                                            ActiveCommunityInput::ComposerThreadPart(_)
+                                                        ) {
+                                                            this.state.blur_input();
+                                                        }
+                                                        cx.notify();
+                                                    }
+                                                }),
+                                            )
+                                            .child(tr_str(lang, "删除此节", "Remove")),
                                     )
-                                    .child(tr_str(lang, "删除此节", "Remove")),
-                            )
-                        }),
+                                }),
+                        ),
                 )
                 .child(render_composer_input_box(
                     format!("composer-thread-part-{i}"),
@@ -2756,6 +3110,282 @@ fn render_thread_subpanel(
                     cx,
                 ))
         }))
+}
+
+fn render_bsky_interaction_and_bot_tools(
+    ws: &CommunityWorkspace,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Div {
+    let bsky = ws.bsky_palette();
+    let lang = ws.language_id.as_str();
+    let c = &ws.state.composer;
+    let tg_cfg = BskyThreadgateConfig {
+        mode: c.bsky.threadgate_mode.clone(),
+        hidden_replies: Vec::new(),
+        reply_disabled_for_viewer: false,
+    };
+    let tg_lbl = if c.bsky.disable_quotes {
+        format!("{} · No quotes", tg_cfg.summary_label())
+    } else {
+        tg_cfg.summary_label().to_string()
+    };
+    let labels_count = c.bsky.self_labels.len();
+    let lang_code = c.bsky.langs.first().map(String::as_str).unwrap_or("en").to_uppercase();
+    let bots = ws.collect_composer_bots();
+    let first_bot_handle = bots.first().map(|b| b.handle.clone());
+    let suggestion = c.bot_coauthor_suggestion.clone();
+    let hover_bg = rgb(bsky.bg_contrast_50);
+
+    div()
+        .p(px(10.0))
+        .rounded(px(10.0))
+        .bg(rgb(bsky.bg_contrast_25))
+        .border_1()
+        .border_color(rgb(bsky.border_contrast_low))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        // Row 1: Bluesky ThreadgateBtn + LabelsBtn + PostLanguageSelect + Require ALT toggle
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("bsky-composer-threadgate-btn")
+                        .cursor_pointer()
+                        .px(px(10.0))
+                        .py(px(4.5))
+                        .rounded_full()
+                        .bg(rgb(bsky.primary_50))
+                        .hover(move |s| s.bg(hover_bg))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(bsky.fs(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(bsky.primary_500))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_popover(CommunityPopover::ComposerThreadgateModal, cx);
+                            }),
+                        )
+                        .child(tg_icon(IconName::Lock, 11.5, bsky.primary_500))
+                        .child(tg_lbl),
+                )
+                .child(
+                    div()
+                        .id("bsky-composer-labels-btn")
+                        .cursor_pointer()
+                        .px(px(10.0))
+                        .py(px(4.5))
+                        .rounded_full()
+                        .bg(if labels_count > 0 {
+                            rgb(bsky.primary_50)
+                        } else {
+                            rgb(bsky.bg)
+                        })
+                        .border_1()
+                        .border_color(rgb(bsky.border_contrast_low))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(bsky.fs(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(if labels_count > 0 {
+                            bsky.labeler_purple
+                        } else {
+                            bsky.text_contrast_high
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_popover(CommunityPopover::ComposerLabelsModal, cx);
+                            }),
+                        )
+                        .child(tg_icon(IconName::ShieldMod, 11.5, bsky.labeler_purple))
+                        .child(if labels_count > 0 {
+                            format!("{} ({labels_count})", tr_str(lang, "标签", "Labels"))
+                        } else {
+                            tr_str(lang, "自标标签", "Labels").to_string()
+                        }),
+                )
+                .child(
+                    div()
+                        .id("bsky-composer-lang-btn")
+                        .cursor_pointer()
+                        .px(px(10.0))
+                        .py(px(4.5))
+                        .rounded_full()
+                        .bg(rgb(bsky.bg))
+                        .border_1()
+                        .border_color(rgb(bsky.border_contrast_low))
+                        .text_size(bsky.fs(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(bsky.text_link))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_popover(CommunityPopover::ComposerLanguagePicker, cx);
+                            }),
+                        )
+                        .child(lang_code),
+                ),
+        )
+        // Row 2: First-Class AI Bot Compose Tools (Co-draft, Summon @bot, Attach Bot Creation/Feed)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("bsky-composer-codraft-btn")
+                        .cursor_pointer()
+                        .px(px(10.0))
+                        .py(px(4.5))
+                        .rounded_full()
+                        .bg(rgb(bsky.primary_50))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(bsky.fs(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(bsky.primary_500))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.generate_bot_coauthor_suggestion(cx);
+                            }),
+                        )
+                        .child(tg_icon(IconName::BotRobot, 12.0, bsky.primary_500))
+                        .child(tr_str(lang, "AI Bot 协作起草", "Co-draft with Bot")),
+                )
+                .when_some(first_bot_handle, |row, bh| {
+                    let insert_h = bh.clone();
+                    row.child(
+                        div()
+                            .id("bsky-composer-summon-bot-chip")
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .py(px(4.5))
+                            .rounded_full()
+                            .bg(rgb(bsky.bg))
+                            .border_1()
+                            .border_color(rgb(bsky.border_contrast_low))
+                            .text_size(bsky.fs(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(bsky.text_contrast_high))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if !this.state.composer.body.is_empty()
+                                        && !this.state.composer.body.ends_with([' ', '\n'])
+                                    {
+                                        this.state.composer.body.push(' ');
+                                    }
+                                    this.state.composer.body.push_str(&format!("@{insert_h} "));
+                                    cx.notify();
+                                }),
+                            )
+                            .child(format!("{} @{bh}", tr_str(lang, "召唤", "Summon"))),
+                    )
+                })
+                .child(
+                    div()
+                        .id("bsky-composer-attach-creation-btn")
+                        .cursor_pointer()
+                        .px(px(10.0))
+                        .py(px(4.5))
+                        .rounded_full()
+                        .bg(if c.bsky.attached_creation_id.is_some() {
+                            rgb(bsky.primary_50)
+                        } else {
+                            rgb(bsky.bg)
+                        })
+                        .border_1()
+                        .border_color(rgb(bsky.border_contrast_low))
+                        .text_size(bsky.fs(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(if c.bsky.attached_creation_id.is_some() {
+                            bsky.primary_500
+                        } else {
+                            bsky.text_contrast_high
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                if this.state.composer.bsky.attached_creation_id.is_some() {
+                                    this.state.composer.bsky.attached_creation_id = None;
+                                } else {
+                                    this.state.composer.bsky.attached_creation_id =
+                                        Some("bot-creation-featured".to_string());
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(if c.bsky.attached_creation_id.is_some() {
+                            tr_str(lang, "✓ 已附加 Bot 作品/信息流", "✓ Bot creation attached")
+                        } else {
+                            tr_str(lang, "+ 附加 Bot 作品/信息流", "+ Attach Bot creation/feed")
+                        }),
+                ),
+        )
+        .when_some(suggestion, |col, draft_text| {
+            let apply_txt = draft_text.clone();
+            col.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(bsky.bg))
+                    .border_1()
+                    .border_color(rgb(bsky.border_contrast_low))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(bsky.fs(12.0))
+                            .text_color(rgb(bsky.text_contrast_high))
+                            .child(draft_text),
+                    )
+                    .child(
+                        div()
+                            .id("bsky-composer-apply-codraft")
+                            .cursor_pointer()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .bg(rgb(bsky.primary_500))
+                            .text_size(bsky.fs(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.composer.body = apply_txt.clone();
+                                    this.state.composer.bot_coauthor_suggestion = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tr_str(lang, "采用", "Use")),
+                    ),
+            )
+        })
 }
 
 fn render_flags_and_schedule_bar(

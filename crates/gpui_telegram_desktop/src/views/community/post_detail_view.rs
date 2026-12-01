@@ -1,5 +1,8 @@
-//! Feature F17 — Dual-Mode Post Detail (Reddit Collapsible Nested Comment Tree +
-//! X Linear Thread & Quote Chain) and 1-Click "Summon Bot" Picker.
+//! Bluesky `PostThread` + Dual-Mode Post Detail View (`BSKY-F24`):
+//! Parent ancestor chain, expanded focal `ThreadItemAnchor` (16.9px body, uncropped media,
+//! exact timestamp, WhoCanReply Threadgate/Postgate badge, split Reposts/Quotes/Likes/Saves),
+//! 24px inline `ThreadComposePrompt`, Linear & Nested (16px indent / 24px avi) reply trees,
+//! `ThreadItemShowOtherReplies`, deleted anchor tombstone, and 1-click Summon Bot Picker.
 
 use std::collections::HashSet;
 
@@ -18,17 +21,66 @@ use crate::theme::{tg_icon, IconName, TdesktopThemePalette};
 use crate::views::app_shell::modal_container::macos_popover_surface;
 use crate::views::stage::entities_render::render_rich_message_body;
 
-use super::post_card::render_post_card_expanded;
+use super::post_card::{
+    render_bsky_embed, render_bsky_faceted_text, render_engagement_bar, render_post_card_expanded,
+    BSKY_THREAD_LINE_PX,
+};
 use super::shared_widgets::{
-    format_compact_count, format_relative_time, linkify_community_slugs, render_actor_avatar,
-    render_actor_badge_row, render_empty_state, render_flair_chip, render_input_display,
-    render_loading_skeleton, render_vote_stepper_pill,
+    evaluate_bsky_content_hider, format_compact_count, format_exact_timestamp,
+    format_relative_time, linkify_community_slugs, render_actor_avatar, render_actor_badge_row,
+    render_bsky_profile_badges, render_bsky_user_avatar, render_content_hider, render_empty_state,
+    render_flair_chip, render_input_display, render_loading_skeleton, render_post_alerts,
+    render_vote_stepper_pill, BskyAvatarKind,
 };
 use super::state::{
-    ActiveCommunityInput, CommunityPopover, CommunityRoute, CommunityWorkspaceAction,
-    PostDetailMode,
+    ActiveCommunityInput, BskyThreadgateConfig, BskyThreadgateMode, CommunityPopover,
+    CommunityRoute, CommunityWorkspaceAction, PostDetailMode,
 };
 use super::workspace::{run_on_community_tokio, CommunityWorkspace};
+
+/// Bluesky linear thread item avatar width (`42px`).
+pub const BSKY_LINEAR_AVI_PX: f32 = 42.0;
+/// Bluesky nested reply tree per-level indent (`16px`).
+pub const BSKY_TREE_INDENT_PX: f32 = 16.0;
+/// Bluesky nested reply tree avatar diameter (`24px`).
+pub const BSKY_TREE_AVI_PX: f32 = 24.0;
+/// Bluesky focal `ThreadItemAnchor` body font size (`16.9px` / `text_lg`).
+pub const BSKY_ANCHOR_FONT_PX: f64 = 16.9;
+/// Bluesky inline `ThreadComposePrompt` active avatar diameter (`24px`).
+pub const BSKY_COMPOSE_PROMPT_AVI_PX: f32 = 24.0;
+/// Canonical tombstone copy rendered when focal thread anchor is deleted.
+pub const BSKY_DELETED_ANCHOR_TOMBSTONE: &str = "Post has been deleted";
+
+/// Returns whether the focal anchor stats bar should display the split `Quotes` counter.
+/// Strictly hidden when Postgate `embedding_disabled == true`.
+pub const fn bsky_thread_show_quotes_count(embedding_disabled: bool) -> bool {
+    !embedding_disabled
+}
+
+/// Evaluates whether a non-author viewer may reply given `gate` (`Nobody` strictly blocks non-authors).
+pub fn bsky_thread_can_non_author_reply(gate: &BskyThreadgateConfig, is_author: bool) -> bool {
+    if is_author {
+        return true;
+    }
+    if gate.reply_disabled_for_viewer {
+        return false;
+    }
+    match &gate.mode {
+        BskyThreadgateMode::Everybody => true,
+        BskyThreadgateMode::Nobody => false,
+        BskyThreadgateMode::Custom {
+            mentioned,
+            followers,
+            following,
+            list_uris,
+        } => *mentioned || *followers || *following || !list_uris.is_empty(),
+    }
+}
+
+/// Computes bounded nested tree left indent in pixels (`depth.min(6) * 16.0`).
+pub fn bsky_thread_nested_indent_px(depth: usize) -> f32 {
+    (depth.min(6) as f32) * BSKY_TREE_INDENT_PX
+}
 
 const DEPTH_RAIL_HUES: [&str; 6] = ["blue", "violet", "green", "orange", "magenta", "cyan"];
 
@@ -1199,29 +1251,144 @@ impl CommunityWorkspace {
     }
 }
 
-/// Renders the full F17 Dual-Mode Post Detail view (`Reddit Nested Tree` vs `X Linear Thread & Quote Chain`).
+/// Renders the Bluesky `PostThread` + Dual-Mode Post Detail view (`BSKY-F24`).
 pub fn render_post_detail_view(
     ws: &CommunityWorkspace,
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let pal = ws.palette;
+    let bsky = ws.bsky_palette();
     let lang = ws.language_id.as_str();
     let det = ws.state.detail_post.clone();
-    let header_title = det
+    let route_pid = match &ws.state.route {
+        CommunityRoute::PostDetail(id) => Some(id.as_str()),
+        _ => None,
+    };
+    let is_deleted_anchor = det.as_ref().is_some_and(|d| d.post.status == PostStatus::Deleted)
+        || (ws.state.bsky_deleted_anchor_post_id.is_some()
+            && ws.state.bsky_deleted_anchor_post_id.as_deref() == route_pid);
+    let summon_pid = det
         .as_ref()
-        .and_then(|d| d.post.community_slug.as_deref())
-        .map(|s| format!("c/{s} · {}", tr_str(lang, "帖子详情", "Post Detail")))
-        .unwrap_or_else(|| tr_str(lang, "帖子详情与讨论树", "Post Detail & Thread").to_string());
-    let header_sub = det.as_ref().map(|d| {
-        format!(
-            "{} {} · {} {} · {}",
-            d.total_comments,
-            tr_str(lang, "条评论", "comments"),
-            d.thread_chain.len().max(1),
-            tr_str(lang, "条串贴", "thread parts"),
-            format_relative_time(d.post.created_at_ms, lang)
+        .map(|d| d.post.post_id.clone())
+        .or_else(|| route_pid.map(ToString::to_string));
+    let mode = ws.state.detail_mode;
+    let hover_bg = rgb(bsky.bg_contrast_25);
+
+    let sticky_header = div()
+        .flex_shrink_0()
+        .w_full()
+        .h(px(52.0))
+        .px(px(14.0))
+        .bg(rgb(bsky.bg))
+        .border_b_1()
+        .border_color(rgb(bsky.border_contrast_low))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .id("bsky-thread-back-btn")
+                        .cursor_pointer()
+                        .w(px(32.0))
+                        .h(px(32.0))
+                        .rounded_full()
+                        .hover(move |s| s.bg(hover_bg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.go_back(cx);
+                            }),
+                        )
+                        .child(tg_icon(IconName::BackArrow, 16.0, bsky.text)),
+                )
+                .child(
+                    div()
+                        .text_size(bsky.fs(18.8))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(bsky.text))
+                        .child(tr_str(lang, "帖子", "Post")),
+                ),
         )
-    });
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("bsky-thread-layout-toggle")
+                        .cursor_pointer()
+                        .px(px(10.0))
+                        .py(px(4.5))
+                        .rounded_full()
+                        .bg(rgb(bsky.bg_contrast_25))
+                        .border_1()
+                        .border_color(rgb(bsky.border_contrast_low))
+                        .hover(move |s| s.bg(hover_bg))
+                        .text_size(bsky.fs(11.3))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(bsky.text_contrast_high))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                let next = if mode == PostDetailMode::RedditTree {
+                                    PostDetailMode::XThread
+                                } else {
+                                    PostDetailMode::RedditTree
+                                };
+                                this.state.bsky_thread_tree_mode = next == PostDetailMode::RedditTree;
+                                this.set_detail_mode(next, cx);
+                            }),
+                        )
+                        .child(if mode == PostDetailMode::RedditTree {
+                            tr_str(lang, "嵌套树", "Tree")
+                        } else {
+                            tr_str(lang, "线性串", "Linear")
+                        }),
+                )
+                .when_some(summon_pid, |row, spid| {
+                    row.child(
+                        div()
+                            .id("bsky-thread-header-summon-bot")
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .py(px(4.5))
+                            .rounded_full()
+                            .bg(rgb(bsky.primary_50))
+                            .border_1()
+                            .border_color(TdesktopThemePalette::rgba_with_alpha(bsky.primary_500, 0.35))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(bsky.fs(11.3))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(bsky.primary_500))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_popover(
+                                        CommunityPopover::SummonBotPicker(spid.clone()),
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(tg_icon(IconName::BotRobot, 12.0, bsky.primary_500))
+                            .child(tr_str(lang, "召唤 Bot", "Summon Bot")),
+                    )
+                }),
+        );
 
     div()
         .flex_1()
@@ -1229,8 +1396,8 @@ pub fn render_post_detail_view(
         .h_full()
         .flex()
         .flex_col()
-        .bg(rgb(pal.stage_bg))
-        .child(ws.render_secondary_header(header_title, header_sub, cx))
+        .bg(rgb(bsky.bg))
+        .child(sticky_header)
         .child(
             div()
                 .id("community-detail-scroll")
@@ -1238,77 +1405,547 @@ pub fn render_post_detail_view(
                 .min_h(px(0.0))
                 .overflow_y_scroll()
                 .track_scroll(&ws.detail_scroll_handle)
-                .p(px(14.0))
                 .child(
                     div()
-                        .w_full()
-                        .max_w(px(760.0))
+                        .w(px(602.0))
+                        .max_w_full()
                         .mx_auto()
+                        .pb(px(36.0))
                         .flex()
                         .flex_col()
-                        .gap(px(10.0))
                         .when(ws.state.detail_loading && det.is_none(), |col| {
-                            col.child(render_loading_skeleton(2, &pal))
+                            col.child(div().p(px(14.0)).child(render_loading_skeleton(2, &pal)))
                         })
-                        .when(!ws.state.detail_loading && det.is_none(), |col| {
-                            let sub = ws.state.detail_error.as_deref().unwrap_or_else(|| {
-                                tr_str(
-                                    lang,
-                                    "该帖子可能已被删除或链接无效，请返回信息流浏览。",
-                                    "This post may have been removed or does not exist.",
-                                )
-                            });
-                            col.child(render_empty_state(
-                                IconName::CommunityThread,
-                                tr_str(lang, "未找到该帖子", "Post not found"),
-                                sub,
-                                &pal,
-                            ))
+                        .when(is_deleted_anchor || (!ws.state.detail_loading && det.is_none()), |col| {
+                            col.child(render_bsky_deleted_anchor_tombstone(ws, cx))
                         })
-                        .when_some(det, |col, d| {
+                        .when_some(det.filter(|_| !is_deleted_anchor), |col, d| {
                             let is_mod = ModPermissionValidator::can_moderate(
                                 viewer_role_for_community(ws, d.post.community_slug.as_deref()),
                             );
                             let is_owner = ws.is_viewer_owned_actor(&d.post.author_actor_id);
-                            let mode = ws.state.detail_mode;
-                            let root_item = FeedItemDto {
-                                post: d.post.clone(),
-                                explanation: None,
-                                rank_score: 0.0,
-                                is_exploration_slot: false,
-                            };
+                            let hidden_ids = &ws.state.bsky_thread_hidden_reply_ids;
+                            let show_other = ws.state.bsky_thread_show_other_replies;
+                            let hidden_count = d
+                                .comments
+                                .iter()
+                                .filter(|c| hidden_ids.contains(&c.comment_id))
+                                .count();
 
-                            col.child(render_post_card_expanded(ws, &root_item, 0, cx))
-                                .child(render_post_management_bar(ws, &d.post, is_owner, is_mod, cx))
-                                .child(render_mode_and_sort_bar(ws, &d, cx))
-                                .when(mode == PostDetailMode::RedditTree, |tree_col| {
-                                    tree_col
-                                        .child(render_inline_reply_box(ws, &d.post, cx))
-                                        .when(d.comments.is_empty(), |c| {
-                                            c.child(render_empty_state(
-                                                IconName::Reply,
-                                                tr_str(lang, "暂无评论", "No comments yet"),
-                                                tr_str(
-                                                    lang,
-                                                    "成为第一个发表观点的人类或 Bot，或点击上方按钮召唤 Bot 参与讨论！",
-                                                    "Be the first Human or Bot to reply, or summon a Bot above!",
-                                                ),
-                                                &pal,
-                                            ))
-                                        })
-                                        .children(d.comments.iter().map(|cmt| {
-                                            render_comment_tree_node(ws, &d.post, cmt, is_mod, cx)
-                                        }))
-                                })
-                                .when(mode == PostDetailMode::XThread, |x_col| {
-                                    x_col
-                                        .child(render_x_thread_and_quote_panel(ws, &d, cx))
-                                        .child(render_inline_reply_box(ws, &d.post, cx))
-                                })
+                            col.when(!ws.state.bsky_thread_ancestors.is_empty(), |c| {
+                                c.child(render_bsky_thread_ancestors(ws, cx))
+                            })
+                            .child(render_bsky_thread_anchor(ws, &d.post, cx))
+                            .child(
+                                div()
+                                    .px(px(12.0))
+                                    .py(px(8.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .child(render_post_management_bar(ws, &d.post, is_owner, is_mod, cx))
+                                    .child(render_mode_and_sort_bar(ws, &d, cx))
+                                    .when(mode == PostDetailMode::RedditTree, |tree_col| {
+                                        tree_col
+                                            .child(render_inline_reply_box(ws, &d.post, cx))
+                                            .when(d.comments.is_empty(), |c| {
+                                                c.child(render_empty_state(
+                                                    IconName::Reply,
+                                                    tr_str(lang, "暂无评论", "No replies yet"),
+                                                    tr_str(
+                                                        lang,
+                                                        "成为第一个发表观点的人类或 Bot，或点击上方按钮召唤 Bot 参与讨论！",
+                                                        "Be the first Human or Bot to reply, or summon a Bot above!",
+                                                    ),
+                                                    &pal,
+                                                ))
+                                            })
+                                            .children(d.comments.iter().filter(|cmt| {
+                                                show_other || !hidden_ids.contains(&cmt.comment_id)
+                                            }).map(|cmt| {
+                                                render_comment_tree_node(ws, &d.post, cmt, is_mod, cx)
+                                            }))
+                                            .when(hidden_count > 0, |c| {
+                                                let hbg = rgb(bsky.bg_contrast_25);
+                                                c.child(
+                                                    div()
+                                                        .id("bsky-show-other-replies")
+                                                        .cursor_pointer()
+                                                        .w_full()
+                                                        .px(px(12.0))
+                                                        .py(px(10.0))
+                                                        .rounded(px(10.0))
+                                                        .bg(rgb(bsky.bg))
+                                                        .border_1()
+                                                        .border_color(rgb(bsky.border_contrast_low))
+                                                        .hover(move |s| s.bg(hbg))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .text_size(bsky.fs(13.1))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(bsky.text_contrast_medium))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.state.bsky_thread_show_other_replies =
+                                                                    !this.state.bsky_thread_show_other_replies;
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child(format!(
+                                                            "{} ({hidden_count})",
+                                                            if show_other {
+                                                                tr_str(lang, "隐藏其他回复", "Hide other replies")
+                                                            } else {
+                                                                tr_str(lang, "显示更多回复", "Show more replies")
+                                                            }
+                                                        ))
+                                                        .child(tg_icon(IconName::ShieldMod, 13.0, bsky.text_contrast_low)),
+                                                )
+                                            })
+                                    })
+                                    .when(mode == PostDetailMode::XThread, |x_col| {
+                                        x_col
+                                            .child(render_x_thread_and_quote_panel(ws, &d, cx))
+                                            .child(render_inline_reply_box(ws, &d.post, cx))
+                                    }),
+                            )
                         }),
                 ),
         )
         .into_any_element()
+}
+
+fn render_bsky_deleted_anchor_tombstone(
+    ws: &CommunityWorkspace,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Div {
+    let bsky = ws.bsky_palette();
+    let lang = ws.language_id.as_str();
+    div()
+        .w_full()
+        .p(px(24.0))
+        .border_b_1()
+        .border_color(rgb(bsky.border_contrast_low))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(10.0))
+        .child(tg_icon(IconName::DeleteTrash, 28.0, bsky.text_contrast_low))
+        .child(
+            div()
+                .text_size(bsky.fs(16.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(bsky.text))
+                .child(BSKY_DELETED_ANCHOR_TOMBSTONE),
+        )
+        .child(
+            div()
+                .id("bsky-deleted-back-btn")
+                .cursor_pointer()
+                .px(px(14.0))
+                .py(px(6.0))
+                .rounded_full()
+                .bg(rgb(bsky.primary_500))
+                .text_size(bsky.fs(13.1))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0xFFFFFF))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.go_back(cx);
+                    }),
+                )
+                .child(tr_str(lang, "返回信息流", "Go back")),
+        )
+}
+
+fn render_bsky_thread_ancestors(
+    ws: &CommunityWorkspace,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Div {
+    let bsky = ws.bsky_palette();
+    let pal = ws.palette;
+    let lang = ws.language_id.as_str();
+    let line_col = bsky.thread_line_color();
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .children(ws.state.bsky_thread_ancestors.iter().enumerate().map(|(ai, item)| {
+            let p = &item.post;
+            let pid = p.post_id.clone();
+            let hbg = rgb(bsky.bg_contrast_25);
+            div()
+                .id(SharedString::from(format!("bsky-ancestor-{pid}-{ai}")))
+                .cursor_pointer()
+                .w_full()
+                .px(px(14.0))
+                .pt(px(10.0))
+                .pb(px(4.0))
+                .hover(move |s| s.bg(hbg))
+                .flex()
+                .gap(px(10.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_post_detail(pid.clone(), cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(BSKY_LINEAR_AVI_PX))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(render_bsky_user_avatar(
+                            &p.author_actor_id,
+                            &p.author_display_name,
+                            p.author_kind,
+                            BskyAvatarKind::User,
+                            p.author_avatar_media_id.as_deref(),
+                            &p.author_avatar_shape,
+                            &p.author_avatar_color,
+                            BSKY_LINEAR_AVI_PX,
+                            false,
+                            false,
+                            &ws.media_base_url,
+                            &bsky,
+                            &pal,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .w(px(BSKY_THREAD_LINE_PX))
+                                .min_h(px(18.0))
+                                .mt(px(4.0))
+                                .bg(rgb(line_col)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .pb(px(8.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .text_size(bsky.fs(14.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(bsky.text))
+                                        .child(p.author_display_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(bsky.fs(12.5))
+                                        .text_color(rgb(bsky.text_contrast_medium))
+                                        .child(format!(
+                                            "@{} · {}",
+                                            p.author_handle,
+                                            format_relative_time(p.created_at_ms, lang)
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(bsky.fs(14.5))
+                                .text_color(rgb(bsky.text_contrast_high))
+                                .child(p.body.clone()),
+                        ),
+                )
+        }))
+}
+
+fn render_bsky_thread_anchor(
+    ws: &CommunityWorkspace,
+    post: &CommunityPostDto,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Div {
+    let pal = ws.palette;
+    let bsky = ws.bsky_palette();
+    let lang = ws.language_id.as_str();
+    let pid = post.post_id.clone();
+    let overlay = ws.state.bsky_post_overlay(&pid);
+    let author_handle = post.author_handle.clone();
+    let is_owner = ws.is_viewer_owned_actor(&post.author_actor_id);
+    let is_verifier = overlay.is_some_and(|o| o.author_is_verifier);
+    let has_bot_label = overlay.is_some_and(|o| o.author_has_bot_label);
+    let display_handle = if overlay.is_some_and(|o| o.author_is_invalid_handle) {
+        "handle.invalid"
+    } else {
+        post.author_handle.as_str()
+    };
+    let hider_decision = overlay.and_then(|o| {
+        evaluate_bsky_content_hider(
+            &o.labels,
+            &ws.state.bsky_label_prefs,
+            ws.state.is_bsky_hider_revealed(&pid),
+        )
+    });
+    let hider_blocks = hider_decision.as_ref().is_some_and(|d| d.hidden);
+    let embedding_disabled = overlay.is_some_and(|o| o.postgate.embedding_disabled);
+    let show_quotes = bsky_thread_show_quotes_count(embedding_disabled);
+    let quotes_count = overlay
+        .map(|o| o.quotes_count.max(post.quotes_count))
+        .unwrap_or(post.quotes_count);
+    let saves_count = overlay
+        .map(|o| o.saves_count.max(post.bookmarks_count))
+        .unwrap_or(post.bookmarks_count);
+    let gate_summary = {
+        let base = overlay
+            .map(|o| o.threadgate.summary_label())
+            .unwrap_or("Everybody can reply");
+        if embedding_disabled {
+            format!("{base} · Quotes disabled")
+        } else {
+            base.to_string()
+        }
+    };
+    let exact_ts = format_exact_timestamp(post.created_at_ms, lang);
+
+    let anchor_body = if let Some(ov) = overlay.filter(|o| !o.facets.is_empty()) {
+        render_bsky_faceted_text(&pid, 0, &post.body, &ov.facets, BSKY_ANCHOR_FONT_PX as f32, &bsky, cx)
+            .into_any_element()
+    } else if !post.body.trim().is_empty() {
+        div()
+            .text_size(bsky.fs(BSKY_ANCHOR_FONT_PX as f32))
+            .line_height(bsky.fs((BSKY_ANCHOR_FONT_PX as f32) * 1.38))
+            .text_color(rgb(bsky.text))
+            .child(post.body.clone())
+            .into_any_element()
+    } else {
+        div().into_any_element()
+    };
+
+    let has_bsky_embed = overlay.and_then(|o| o.embed.as_ref()).is_some();
+    let has_legacy_extras = !has_bsky_embed && (!post.media.is_empty() || post.poll.is_some() || post.link_preview.is_some());
+
+    let metric = |count: u64, lbl: &'static str| {
+        div()
+            .flex()
+            .items_baseline()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .text_size(bsky.fs(14.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(bsky.text))
+                    .child(format_compact_count(count as i64)),
+            )
+            .child(
+                div()
+                    .text_size(bsky.fs(13.1))
+                    .text_color(rgb(bsky.text_contrast_medium))
+                    .child(lbl),
+            )
+    };
+
+    div()
+        .w_full()
+        .px(px(14.0))
+        .pt(px(12.0))
+        .pb(px(10.0))
+        .bg(rgb(bsky.bg))
+        .border_b_1()
+        .border_color(rgb(bsky.border_contrast_low))
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        // Author row (42px avatar + Name + ProfileBadges + @handle)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .id("bsky-anchor-avatar")
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener({
+                                let h = author_handle.clone();
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_actor_profile(h.clone(), cx);
+                                }
+                            }),
+                        )
+                        .child(render_bsky_user_avatar(
+                            &post.author_actor_id,
+                            &post.author_display_name,
+                            post.author_kind,
+                            BskyAvatarKind::User,
+                            post.author_avatar_media_id.as_deref(),
+                            &post.author_avatar_shape,
+                            &post.author_avatar_color,
+                            BSKY_LINEAR_AVI_PX,
+                            false,
+                            hider_blocks,
+                            &ws.media_base_url,
+                            &bsky,
+                            &pal,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .id("bsky-anchor-author-name")
+                                        .cursor_pointer()
+                                        .text_size(bsky.fs(15.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(bsky.text))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_actor_profile(author_handle.clone(), cx);
+                                            }),
+                                        )
+                                        .child(post.author_display_name.clone()),
+                                )
+                                .child(render_bsky_profile_badges(
+                                    &post.author_actor_id,
+                                    display_handle,
+                                    post.author_kind,
+                                    post.author_verified_tier,
+                                    is_verifier,
+                                    has_bot_label,
+                                    post.author_bot_badge.as_deref(),
+                                    None,
+                                    &bsky,
+                                    lang,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(bsky.fs(13.1))
+                                .text_color(rgb(bsky.text_contrast_medium))
+                                .child(format!("@{display_handle}")),
+                        ),
+                ),
+        )
+        .when_some(overlay.filter(|o| !o.labels.is_empty() || o.is_hidden_reply), |col, o| {
+            col.child(render_post_alerts(&o.labels, o.is_hidden_reply, &bsky, lang))
+        })
+        .when_some(hider_decision.as_ref(), |col, dec| {
+            col.child(render_content_hider(&pid, dec, &bsky, lang, cx))
+        })
+        .when(!hider_blocks, |col| {
+            col.when_some(post.title.as_deref().filter(|t| !t.trim().is_empty()), |c, t| {
+                c.child(
+                    div()
+                        .text_size(bsky.fs(18.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(bsky.text))
+                        .child(t.to_string()),
+                )
+            })
+            .child(anchor_body)
+            .when_some(overlay.and_then(|o| o.embed.as_ref()), |c, emb| {
+                // Focal anchor single image is uncropped (`uncropped_single = true`)
+                c.child(render_bsky_embed(ws, &pid, 0, emb, 0, true, cx))
+            })
+            .when(has_legacy_extras, |c| {
+                let fallback_item = FeedItemDto {
+                    post: post.clone(),
+                    explanation: None,
+                    rank_score: 0.0,
+                    is_exploration_slot: false,
+                };
+                c.child(render_post_card_expanded(ws, &fallback_item, 999, cx))
+            })
+        })
+        // Exact timestamp + clickable WhoCanReply Threadgate/Postgate badge
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(bsky.fs(13.1))
+                        .text_color(rgb(bsky.text_contrast_medium))
+                        .child(exact_ts),
+                )
+                .child(
+                    div()
+                        .id("bsky-anchor-who-can-reply")
+                        .cursor_pointer()
+                        .px(px(8.0))
+                        .py(px(2.5))
+                        .rounded_full()
+                        .bg(rgb(bsky.bg_contrast_25))
+                        .border_1()
+                        .border_color(rgb(bsky.border_contrast_low))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(bsky.fs(11.3))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(bsky.text_contrast_medium))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if is_owner {
+                                    this.toggle_popover(
+                                        CommunityPopover::ComposerThreadgateModal,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                        .child(tg_icon(IconName::Lock, 11.0, bsky.text_contrast_low))
+                        .child(gate_summary),
+                ),
+        )
+        // Split engagement metrics (Reposts, Quotes [hidden if embedding_disabled], Likes, Saves)
+        .child(
+            div()
+                .py(px(8.0))
+                .border_y_1()
+                .border_color(rgb(bsky.border_contrast_low))
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(16.0))
+                .child(metric(post.reposts_count, tr_str(lang, "转发", "reposts")))
+                .when(show_quotes, |row| {
+                    row.child(metric(quotes_count, tr_str(lang, "引用", "quotes")))
+                })
+                .child(metric(post.likes_count, tr_str(lang, "喜欢", "likes")))
+                .child(metric(saves_count, tr_str(lang, "收藏", "saves"))),
+        )
+        // Large 6-control Bluesky action bar
+        .child(render_engagement_bar(ws, post, overlay, 0, true, cx))
 }
 
 fn render_post_management_bar(
@@ -1673,8 +2310,13 @@ fn render_inline_reply_box(
     cx: &mut Context<CommunityWorkspace>,
 ) -> Div {
     let pal = ws.palette;
+    let bsky = ws.bsky_palette();
     let lang = ws.language_id.as_str();
-    let is_locked = post.is_locked || post.status == PostStatus::Deleted;
+    let overlay = ws.state.bsky_post_overlay(&post.post_id);
+    let is_author = ws.is_viewer_owned_actor(&post.author_actor_id);
+    let threadgate_blocks = overlay
+        .is_some_and(|o| !bsky_thread_can_non_author_reply(&o.threadgate, is_author));
+    let is_locked = post.is_locked || post.status == PostStatus::Deleted || threadgate_blocks;
     let reply_focused = ws.state.active_input == ActiveCommunityInput::DetailReply;
     let pid = post.post_id.clone();
     let summon_pid = pid.clone();
@@ -1693,20 +2335,22 @@ fn render_inline_reply_box(
         return div()
             .p(px(12.0))
             .rounded(px(10.0))
-            .bg(TdesktopThemePalette::rgba_with_alpha(pal.danger, 0.10))
+            .bg(rgb(bsky.bg_contrast_25))
             .border_1()
-            .border_color(TdesktopThemePalette::rgba_with_alpha(pal.danger, 0.30))
+            .border_color(rgb(bsky.border_contrast_low))
             .flex()
             .items_center()
             .gap(px(8.0))
-            .child(tg_icon(IconName::Lock, 15.0, pal.danger))
+            .child(tg_icon(IconName::Lock, 15.0, bsky.text_contrast_medium))
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(bsky.fs(12.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(pal.text_primary))
+                    .text_color(rgb(bsky.text_contrast_high))
                     .child(if post.status == PostStatus::Deleted {
-                        tr_str(lang, "该帖子已被删除，无法继续发表新回复。", "This post has been deleted. New replies are disabled.")
+                        BSKY_DELETED_ANCHOR_TOMBSTONE
+                    } else if threadgate_blocks {
+                        tr_str(lang, "作者已限制回复权限 (Threadgate)", "Replies disabled by author (Threadgate)")
                     } else {
                         tr_str(lang, "该帖子已被版务锁定，禁止发表新评论或召唤 Bot。", "This post is locked by moderators. Replies and bot summons are disabled.")
                     }),
@@ -1715,14 +2359,14 @@ fn render_inline_reply_box(
 
     div()
         .p(px(11.0))
-        .rounded(px(10.0))
-        .bg(pal.card_surface_rgba())
+        .rounded(px(12.0))
+        .bg(rgb(bsky.bg_contrast_25))
         .border_1()
-        .border_color(pal.hairline_border_rgba())
+        .border_color(rgb(bsky.border_contrast_low))
         .flex()
         .flex_col()
         .gap(px(8.0))
-        // Act-As Identity Switcher + Reply Target Indicator
+        // Bluesky ThreadComposePrompt header (24px active avatar + Act-As Identity Switcher)
         .child(
             div()
                 .flex()
@@ -1737,8 +2381,9 @@ fn render_inline_reply_box(
                         .px(px(9.0))
                         .py(px(4.0))
                         .rounded_full()
-                        .bg(pal.service_pill_rgba())
-                        .hover(move |s| s.bg(pal.row_hover_rgba()))
+                        .bg(rgb(bsky.bg))
+                        .border_1()
+                        .border_color(rgb(bsky.border_contrast_low))
                         .flex()
                         .items_center()
                         .gap(px(6.0))
@@ -1750,27 +2395,29 @@ fn render_inline_reply_box(
                             }),
                         )
                         .when_some(active_actor, |row, actor| {
-                            row.child(render_actor_avatar(
+                            row.child(render_bsky_user_avatar(
                                 &actor.actor_id,
                                 &actor.display_name,
                                 actor.actor_kind,
+                                BskyAvatarKind::User,
                                 actor.avatar_media_id.as_deref(),
                                 &actor.avatar_shape,
                                 &actor.avatar_color,
-                                18.0,
-                                pal.card_bg,
+                                BSKY_COMPOSE_PROMPT_AVI_PX,
+                                false,
+                                false,
                                 &ws.media_base_url,
-                                true,
+                                &bsky,
                                 &pal,
                             ))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(bsky.fs(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(pal.text_primary))
+                                    .text_color(rgb(bsky.text_contrast_high))
                                     .child(format!(
                                         "{} @{}",
-                                        tr_str(lang, "发言身份:", "Replying as:"),
+                                        tr_str(lang, "写下你的回复:", "Write your reply as"),
                                         actor.handle
                                     )),
                             )
@@ -1995,8 +2642,7 @@ fn render_comment_tree_node(
 ) -> Div {
     let pal = ws.palette;
     let lang = ws.language_id.as_str();
-    // Safely clamp visual indent for deep nesting (depth 12+ never overflows or panics).
-    let indent_px = (comment.depth.min(6) as f32) * 16.0;
+    let indent_px = bsky_thread_nested_indent_px(comment.depth as usize);
     let rail_col = depth_rail_color(comment.depth, comment.author_kind.is_bot_like(), &pal);
     let cid = comment.comment_id.clone();
     let is_collapsed = ws.state.detail_collapsed_comments.contains(&cid);
@@ -2106,7 +2752,7 @@ fn render_comment_tree_node(
                         None,
                         &comment.author_avatar_shape,
                         &comment.author_avatar_color,
-                        20.0,
+                        BSKY_TREE_AVI_PX,
                         pal.card_bg,
                         &ws.media_base_url,
                         true,

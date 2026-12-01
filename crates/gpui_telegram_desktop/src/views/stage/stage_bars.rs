@@ -181,6 +181,63 @@ pub fn render_stage_top_bar_with_group<V: 'static>(
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, TopBarUiAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
+    render_stage_top_bar_with_group_ext(
+        chat_id,
+        title,
+        subtitle,
+        initials,
+        avatar_url,
+        active_fabushi_bot,
+        is_bot_chat,
+        is_group_chat,
+        group_member_tiles,
+        bot_activity_state,
+        select_mode_active,
+        selected_count,
+        message_ttl_seconds,
+        search_open,
+        search_query,
+        search_match_cursor,
+        search_match_total,
+        is_inspector_open,
+        is_bot_companion_open,
+        more_menu_open,
+        false,
+        palette,
+        lang_id,
+        cx,
+        on_action,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_stage_top_bar_with_group_ext<V: 'static>(
+    chat_id: Option<u64>,
+    title: &str,
+    subtitle: &str,
+    initials: &str,
+    avatar_url: Option<&str>,
+    active_fabushi_bot: Option<&FabushiBotSummaryDto>,
+    is_bot_chat: bool,
+    is_group_chat: bool,
+    group_member_tiles: Option<&[(String, u32)]>,
+    bot_activity_state: &str,
+    select_mode_active: bool,
+    selected_count: usize,
+    message_ttl_seconds: u32,
+    search_open: bool,
+    search_query: &str,
+    search_match_cursor: usize,
+    search_match_total: usize,
+    is_inspector_open: bool,
+    is_bot_companion_open: bool,
+    more_menu_open: bool,
+    no_forwards: bool,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, TopBarUiAction, &mut Context<V>) + Clone + 'static,
+) -> AnyElement {
     let is_apple = palette.is_apple_style();
     let ob = palette.openbot_palette();
     let bar_h = px(if is_apple {
@@ -259,50 +316,54 @@ pub fn render_stage_top_bar_with_group<V: 'static>(
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .child(
-                    div()
-                        .id("ms-fwd-btn")
-                        .h(px(28.0))
-                        .px(px(12.0))
-                        .rounded(pill_r)
-                        .bg(primary_bg)
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.88))
-                        .on_click(cx.listener(move |this, _, _, cx| a_fwd(this, TopBarUiAction::ForwardSelected, cx)))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(primary_fg)
-                                .child(format!("{} {}", tr_key_or(lang_id, "lng_context_forward_msg", "Forward"), count_str)),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("ms-copy-btn")
-                        .h(px(28.0))
-                        .px(px(10.0))
-                        .rounded(pill_r)
-                        .bg(secondary_bg)
-                        .when(is_apple, |el| el.border_1().border_color(ob.border_hairline()))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(ctl_hover))
-                        .on_click(cx.listener(move |this, _, _, cx| a_cpy(this, TopBarUiAction::CopySelected, cx)))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(openbot_stage_icon(OpenBotStageIcon::Copy, 13.0, secondary_fg))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(secondary_fg)
-                                .child(tr_key_or(lang_id, "lng_copy", "Copy")),
-                        ),
-                )
+                .when(!no_forwards, |el| {
+                    el.child(
+                        div()
+                            .id("ms-fwd-btn")
+                            .h(px(28.0))
+                            .px(px(12.0))
+                            .rounded(pill_r)
+                            .bg(primary_bg)
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.88))
+                            .on_click(cx.listener(move |this, _, _, cx| a_fwd(this, TopBarUiAction::ForwardSelected, cx)))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(primary_fg)
+                                    .child(format!("{} {}", tr_key_or(lang_id, "lng_context_forward_msg", "Forward"), count_str)),
+                            ),
+                    )
+                })
+                .when(!no_forwards, |el| {
+                    el.child(
+                        div()
+                            .id("ms-copy-btn")
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(pill_r)
+                            .bg(secondary_bg)
+                            .when(is_apple, |el| el.border_1().border_color(ob.border_hairline()))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(ctl_hover))
+                            .on_click(cx.listener(move |this, _, _, cx| a_cpy(this, TopBarUiAction::CopySelected, cx)))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(openbot_stage_icon(OpenBotStageIcon::Copy, 13.0, secondary_fg))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(secondary_fg)
+                                    .child(tr_key_or(lang_id, "lng_copy", "Copy")),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .id("ms-del-btn")

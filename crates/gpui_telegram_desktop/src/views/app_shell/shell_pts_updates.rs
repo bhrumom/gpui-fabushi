@@ -17,15 +17,19 @@ use crate::views::app_shell::shell_actions::{map_chat_members_to_inspector, peer
 use crate::views::app_shell::shell_settings_sync::apply_folders_to_shell;
 use crate::views::app_shell::shell_state::reconcile_stage_message_list;
 use crate::views::app_shell::shell_truth::{
-    decode_inline_keyboard_json, derive_initials, overlay_rich_message_metadata,
-    proto_keyboard_to_stage, ClientCallFence, SessionRequestFence,
+    apply_poll_card_meta, decode_inline_keyboard_json, decode_service_action_type, derive_initials,
+    overlay_rich_message_metadata, proto_keyboard_to_stage, proto_poll_card_to_stage_content,
+    ClientCallFence, SessionRequestFence,
 };
+use crate::views::chat_sidebar::DialogDeliveryStatus;
 use crate::views::conversation_stage::PinnedBannerEntry;
 use crate::views::shell::AppShell;
 use crate::views::stage::cards::{
-    DeliveryStatus, InlineKeyboardButton, MessageContent, MessageDirection, MessageItemModel,
-    ReactionItem, ServiceType,
+    AlbumItem, CallDirection, CallType, DeliveryStatus, InlineKeyboardButton, InvoiceStatus,
+    MediaType, MessageContent, MessageDirection, MessageItemModel, ReactionItem, ServiceType,
 };
+use crate::views::stage::entities::proto_entity_to_rich;
+use crate::views::stage::rich_meta::ForwardHeader;
 use crate::views::{CallOverlay, ConversationStage};
 
 fn with_initials(name: String, color: u32) -> (String, String, u32) {
@@ -431,6 +435,28 @@ fn extract_stage_message_snippet(msg: &MessageItemModel) -> Option<String> {
         MessageContent::LocalBotAssistCard(_) => Some("[安全存储卡片]".to_string()),
         MessageContent::AgentPlanCard(plan) => Some(plan.summary_text(true)),
         MessageContent::ContextCompactionMarker(marker) => Some(marker.summary_text(true)),
+        MessageContent::Document { file_name, caption, .. } => {
+            Some(caption.clone().unwrap_or_else(|| format!("📄 {file_name}")))
+        }
+        MessageContent::Audio { title, performer, .. } => Some(format!(
+            "🎵 {}",
+            title.as_deref().or(performer.as_deref()).unwrap_or("Audio")
+        )),
+        MessageContent::Sticker { emoji, .. } => Some(format!("{emoji} Sticker")),
+        MessageContent::Animation { caption, .. } => {
+            Some(caption.clone().unwrap_or_else(|| "GIF".to_string()))
+        }
+        MessageContent::Contact { first_name, .. } => Some(format!("👤 {first_name}")),
+        MessageContent::LiveLocation { .. } => Some("📍 Live Location".to_string()),
+        MessageContent::Venue { title, .. } => Some(format!("📍 {title}")),
+        MessageContent::WebPage { title, url, .. } => {
+            Some(title.clone().unwrap_or_else(|| url.clone()))
+        }
+        MessageContent::Dice { emoji, value } => Some(format!("{emoji} ({value})")),
+        MessageContent::Todo(todo) => Some(format!("☑️ {}", todo.title)),
+        MessageContent::HtmlWidget { title, .. } => {
+            Some(title.clone().unwrap_or_else(|| "Interactive Widget".to_string()))
+        }
         _ => Some("Pinned message".to_string()),
     }
 }
@@ -933,49 +959,151 @@ impl AppShell {
                     .as_deref()
                     .map(proto_keyboard_to_stage);
                 let mut triggers_provider_refresh = false;
-                if let gpui_telegram_proto::message::MessageContent::Text { text, .. } = msg.content
-                {
-                    triggers_provider_refresh = text.contains("PROVIDER_ERROR")
-                        || text.contains("OAuth token refresh failed")
-                        || text.contains("invalid_grant");
-                    let mut is_latest_message = false;
-                    let mut has_history_for_chat = false;
-                    self.stage.update(cx, |st, st_cx| {
-                        has_history_for_chat = st.active_chat_id == Some(chat_u64)
-                            || st.chat_histories.contains_key(&chat_u64);
-                        is_latest_message =
-                            apply_text_edit_to_stage(st, chat_u64, target_id, &text, updated_kb);
-                        st_cx.notify();
-                    });
-                    if chat_u64 > 0 && target_id > 0 {
-                        let preview_snippet = format_sidebar_preview(&text);
-                        self.client.local_store.update_cached_historical_message_text(
-                            chat_u64,
-                            target_id,
-                            text.clone(),
-                        );
-                        if is_latest_message {
-                            self.client.local_store.update_cached_dialog_preview(
+                let edit_date_str = msg
+                    .edit_date
+                    .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string())
+                    .unwrap_or_else(|| chrono::Local::now().format("%H:%M").to_string());
+                match msg.content {
+                    gpui_telegram_proto::message::MessageContent::Text { text, entities } => {
+                        triggers_provider_refresh = text.contains("PROVIDER_ERROR")
+                            || text.contains("OAuth token refresh failed")
+                            || text.contains("invalid_grant");
+                        let rich_entities: Vec<_> =
+                            entities.iter().map(proto_entity_to_rich).collect();
+                        let mut is_latest_message = false;
+                        let mut has_history_for_chat = false;
+                        self.stage.update(cx, |st, st_cx| {
+                            has_history_for_chat = st.active_chat_id == Some(chat_u64)
+                                || st.chat_histories.contains_key(&chat_u64);
+                            if target_id > 0 {
+                                let meta = st.message_meta.entry(target_id).or_default();
+                                meta.entities = rich_entities;
+                                meta.edit_date = Some(edit_date_str.clone());
+                            }
+                            is_latest_message = apply_text_edit_to_stage(
+                                st,
                                 chat_u64,
-                                preview_snippet.clone(),
-                                chrono::Utc::now().timestamp_millis(),
-                                None,
+                                target_id,
+                                &text,
+                                updated_kb,
                             );
-                        }
-                        self.sidebar.update(cx, |sb, sb_cx| {
-                            if let Some(dialog) = sb.dialogs.iter_mut().find(|d| d.id == chat_u64) {
-                                let is_streaming_placeholder = dialog.last_message.is_empty()
-                                    || dialog.last_message.trim_start().starts_with("💭")
-                                    || dialog.last_message.trim_start().starts_with("🔧");
-                                if is_latest_message
-                                    || (!has_history_for_chat && is_streaming_placeholder)
+                            st_cx.notify();
+                        });
+                        if chat_u64 > 0 && target_id > 0 {
+                            let preview_snippet = format_sidebar_preview(&text);
+                            self.client.local_store.update_cached_historical_message_text(
+                                chat_u64,
+                                target_id,
+                                text.clone(),
+                            );
+                            if is_latest_message {
+                                self.client.local_store.update_cached_dialog_preview(
+                                    chat_u64,
+                                    preview_snippet.clone(),
+                                    chrono::Utc::now().timestamp_millis(),
+                                    None,
+                                );
+                            }
+                            self.sidebar.update(cx, |sb, sb_cx| {
+                                if let Some(dialog) =
+                                    sb.dialogs.iter_mut().find(|d| d.id == chat_u64)
                                 {
-                                    dialog.last_message = preview_snippet;
-                                    sb_cx.notify();
+                                    let is_streaming_placeholder = dialog.last_message.is_empty()
+                                        || dialog.last_message.trim_start().starts_with("💭")
+                                        || dialog.last_message.trim_start().starts_with("🔧");
+                                    if is_latest_message
+                                        || (!has_history_for_chat && is_streaming_placeholder)
+                                    {
+                                        dialog.last_message = preview_snippet;
+                                        sb_cx.notify();
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    gpui_telegram_proto::message::MessageContent::Todo(todo) => {
+                        self.stage.update(cx, |st, st_cx| {
+                            if st.active_chat_id == Some(chat_u64) {
+                                if let Some(m) = st.messages.iter_mut().find(|m| m.id == target_id) {
+                                    m.content = MessageContent::Todo(todo.clone());
+                                    st.row_height_cache.mark_dirty();
                                 }
                             }
+                            if let Some(hist) = st.chat_histories.get_mut(&chat_u64) {
+                                if let Some(m) = hist.iter_mut().find(|m| m.id == target_id) {
+                                    m.content = MessageContent::Todo(todo);
+                                }
+                            }
+                            st_cx.notify();
                         });
                     }
+                    gpui_telegram_proto::message::MessageContent::LiveLocation(ll) => {
+                        let new_content = MessageContent::LiveLocation {
+                            latitude: ll.latitude,
+                            longitude: ll.longitude,
+                            heading: ll.heading,
+                            live_period_seconds: ll.live_period_seconds,
+                            expires_at_ms: ll.expires_at_ms,
+                        };
+                        self.stage.update(cx, |st, st_cx| {
+                            if st.active_chat_id == Some(chat_u64) {
+                                if let Some(m) = st.messages.iter_mut().find(|m| m.id == target_id) {
+                                    m.content = new_content.clone();
+                                }
+                            }
+                            if let Some(hist) = st.chat_histories.get_mut(&chat_u64) {
+                                if let Some(m) = hist.iter_mut().find(|m| m.id == target_id) {
+                                    m.content = new_content;
+                                }
+                            }
+                            st_cx.notify();
+                        });
+                    }
+                    gpui_telegram_proto::message::MessageContent::Photo { caption, .. }
+                    | gpui_telegram_proto::message::MessageContent::Video { caption, .. } => {
+                        self.stage.update(cx, |st, st_cx| {
+                            if target_id > 0 {
+                                st.message_meta.entry(target_id).or_default().edit_date =
+                                    Some(edit_date_str.clone());
+                            }
+                            if st.active_chat_id == Some(chat_u64) {
+                                if let Some(m) = st.messages.iter_mut().find(|m| m.id == target_id) {
+                                    if let MessageContent::Media { caption: ref mut c, .. } = m.content {
+                                        *c = caption.clone();
+                                    }
+                                    st.row_height_cache.mark_dirty();
+                                }
+                            }
+                            if let Some(hist) = st.chat_histories.get_mut(&chat_u64) {
+                                if let Some(m) = hist.iter_mut().find(|m| m.id == target_id) {
+                                    if let MessageContent::Media { caption: ref mut c, .. } = m.content {
+                                        *c = caption;
+                                    }
+                                }
+                            }
+                            st_cx.notify();
+                        });
+                    }
+                    gpui_telegram_proto::message::MessageContent::Animation(anim) => {
+                        self.stage.update(cx, |st, st_cx| {
+                            if st.active_chat_id == Some(chat_u64) {
+                                if let Some(m) = st.messages.iter_mut().find(|m| m.id == target_id) {
+                                    if let MessageContent::Animation { caption: ref mut c, .. } = m.content {
+                                        *c = anim.caption.clone();
+                                    }
+                                }
+                            }
+                            if let Some(hist) = st.chat_histories.get_mut(&chat_u64) {
+                                if let Some(m) = hist.iter_mut().find(|m| m.id == target_id) {
+                                    if let MessageContent::Animation { caption: ref mut c, .. } = m.content {
+                                        *c = anim.caption;
+                                    }
+                                }
+                            }
+                            st_cx.notify();
+                        });
+                    }
+                    _ => {}
                 }
                 if triggers_provider_refresh {
                     self.refresh_magpie_state(cx);
@@ -1179,6 +1307,23 @@ impl AppShell {
                         })
                         .collect();
                     if chat_u64 > 0 && msg_u64 > 0 {
+                        let active_emojis: HashSet<String> =
+                            mapped.iter().map(|r| r.emoji.clone()).collect();
+                        let meta = st.message_meta.entry(msg_u64).or_default();
+                        meta.reaction_voters.retain(|k, _| active_emojis.contains(k));
+                        if ev.user_id.0 > 0 {
+                            for r in &mapped {
+                                let entry = meta
+                                    .reaction_voters
+                                    .entry(r.emoji.clone())
+                                    .or_default();
+                                if (entry.len() as u32) < r.count && !entry.contains(&ev.user_id.0) {
+                                    entry.push(ev.user_id.0);
+                                } else if (entry.len() as u32) > r.count {
+                                    entry.retain(|&u| u != ev.user_id.0);
+                                }
+                            }
+                        }
                         persisted_counts = Some(
                             mapped
                                 .iter()
@@ -1238,7 +1383,39 @@ impl AppShell {
                 let target_u64 = u64::try_from(target_chat.0).unwrap_or(0);
                 if target_u64 > 0 {
                     if ev.is_outbox {
+                        let max_u64 = u64::try_from(ev.max_id.0).unwrap_or(0);
                         self.client.local_store.mark_read_outbox(target_chat, ev.max_id);
+                        self.stage.update(cx, |st, st_cx| {
+                            if st.active_chat_id == Some(target_u64) {
+                                for m in &mut st.messages {
+                                    if m.is_outgoing()
+                                        && m.id <= max_u64
+                                        && m.delivery_status == DeliveryStatus::Sent
+                                    {
+                                        m.delivery_status = DeliveryStatus::Read;
+                                    }
+                                }
+                            }
+                            if let Some(hist) = st.chat_histories.get_mut(&target_u64) {
+                                for m in hist {
+                                    if m.is_outgoing()
+                                        && m.id <= max_u64
+                                        && m.delivery_status == DeliveryStatus::Sent
+                                    {
+                                        m.delivery_status = DeliveryStatus::Read;
+                                    }
+                                }
+                            }
+                            st_cx.notify();
+                        });
+                        self.sidebar.update(cx, |sb, sb_cx| {
+                            if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == target_u64) {
+                                if d.delivery_status == DialogDeliveryStatus::Sent {
+                                    d.delivery_status = DialogDeliveryStatus::Read;
+                                }
+                            }
+                            sb_cx.notify();
+                        });
                     } else {
                         self.client
                             .local_store
@@ -1254,6 +1431,51 @@ impl AppShell {
                 }
                 cx.notify();
             }
+            UpdateEvent::ReadHistoryOut { max_id } => {
+                let target_u64 = u64::try_from(chat_id.0)
+                    .ok()
+                    .filter(|&c| c > 0)
+                    .or_else(|| self.stage.read(cx).active_chat_id)
+                    .unwrap_or(0);
+                if target_u64 > 0 {
+                    let max_u64 = u64::try_from(max_id.0).unwrap_or(0);
+                    self.client
+                        .local_store
+                        .mark_read_outbox(ChatId(target_u64 as i64), max_id);
+                    self.stage.update(cx, |st, st_cx| {
+                        if st.active_chat_id == Some(target_u64) {
+                            for m in &mut st.messages {
+                                if m.is_outgoing()
+                                    && m.id <= max_u64
+                                    && m.delivery_status == DeliveryStatus::Sent
+                                {
+                                    m.delivery_status = DeliveryStatus::Read;
+                                }
+                            }
+                        }
+                        if let Some(hist) = st.chat_histories.get_mut(&target_u64) {
+                            for m in hist {
+                                if m.is_outgoing()
+                                    && m.id <= max_u64
+                                    && m.delivery_status == DeliveryStatus::Sent
+                                {
+                                    m.delivery_status = DeliveryStatus::Read;
+                                }
+                            }
+                        }
+                        st_cx.notify();
+                    });
+                    self.sidebar.update(cx, |sb, sb_cx| {
+                        if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == target_u64) {
+                            if d.delivery_status == DialogDeliveryStatus::Sent {
+                                d.delivery_status = DialogDeliveryStatus::Read;
+                            }
+                        }
+                        sb_cx.notify();
+                    });
+                }
+                cx.notify();
+            }
             UpdateEvent::FolderChanged { folder } => {
                 self.client.local_store.upsert_folder(folder);
                 let cached = self.client.local_store.get_folders();
@@ -1263,11 +1485,55 @@ impl AppShell {
                 self.refresh_folders(cx);
             }
             UpdateEvent::PollUpdated {
-                chat_id: ev_chat, ..
+                chat_id: ev_chat,
+                message_id,
+                poll,
             } => {
-                if self.stage.read(cx).active_chat_id == Some(ev_chat.0 as u64) {
-                    self.load_historical_messages(ev_chat.0 as u64, cx);
-                }
+                let target_chat_u64 = u64::try_from(ev_chat.0).unwrap_or(0);
+                let target_msg_u64 = u64::try_from(message_id.0).unwrap_or(0);
+                let new_content = proto_poll_card_to_stage_content(&poll);
+                self.stage.update(cx, |st, st_cx| {
+                    if target_msg_u64 > 0 {
+                        let meta = st.message_meta.entry(target_msg_u64).or_default();
+                        apply_poll_card_meta(meta, &poll);
+                    }
+                    if st.active_chat_id == Some(target_chat_u64) {
+                        if let Some(m) = st.messages.iter_mut().find(|m| m.id == target_msg_u64) {
+                            m.content = new_content.clone();
+                            st.row_height_cache.mark_dirty();
+                        }
+                    }
+                    if let Some(hist) = st.chat_histories.get_mut(&target_chat_u64) {
+                        if let Some(m) = hist.iter_mut().find(|m| m.id == target_msg_u64) {
+                            m.content = new_content;
+                        }
+                    }
+                    st_cx.notify();
+                });
+                cx.notify();
+            }
+            UpdateEvent::TodoUpdated {
+                chat_id: ev_chat,
+                message_id,
+                todo,
+            } => {
+                let target_chat_u64 = u64::try_from(ev_chat.0).unwrap_or(0);
+                let target_msg_u64 = u64::try_from(message_id.0).unwrap_or(0);
+                self.stage.update(cx, |st, st_cx| {
+                    if st.active_chat_id == Some(target_chat_u64) {
+                        if let Some(m) = st.messages.iter_mut().find(|m| m.id == target_msg_u64) {
+                            m.content = MessageContent::Todo(todo.clone());
+                            st.row_height_cache.mark_dirty();
+                        }
+                    }
+                    if let Some(hist) = st.chat_histories.get_mut(&target_chat_u64) {
+                        if let Some(m) = hist.iter_mut().find(|m| m.id == target_msg_u64) {
+                            m.content = MessageContent::Todo(todo);
+                        }
+                    }
+                    st_cx.notify();
+                });
+                cx.notify();
             }
             UpdateEvent::CallUpdated {
                 call_id,
@@ -1779,6 +2045,19 @@ impl AppShell {
         };
         let server_id = u64::try_from(msg.id.0).unwrap_or(0);
 
+        let outbox_read_max = self
+            .client
+            .local_store
+            .read_outbox_max_id(ChatId(chat_u64 as i64))
+            .and_then(|m| u64::try_from(m.0).ok());
+        let outgoing_delivery_status = if !is_outgoing {
+            DeliveryStatus::Read
+        } else if outbox_read_max.is_some_and(|max_u64| server_id > 0 && server_id <= max_u64) {
+            DeliveryStatus::Read
+        } else {
+            DeliveryStatus::Sent
+        };
+
         if let Some(nonce) = msg.client_nonce {
             let was_tracked = self
                 .session_sync
@@ -1798,7 +2077,7 @@ impl AppShell {
                     chat_u64,
                     nonce,
                     server_id,
-                    DeliveryStatus::Read,
+                    outgoing_delivery_status,
                     0,
                     cx,
                 );
@@ -1811,7 +2090,7 @@ impl AppShell {
                     chat_u64,
                     server_id,
                     server_id,
-                    DeliveryStatus::Read,
+                    outgoing_delivery_status,
                     0,
                     cx,
                 );
@@ -1981,14 +2260,270 @@ impl AppShell {
                     }
                 }
             }
-            _ => (
-                MessageContent::Text {
-                    text: "[Media attachment]".to_string(),
-                    is_edited: false,
+            gpui_telegram_proto::message::MessageContent::Document {
+                file_id,
+                file_name,
+                mime_type,
+                size_bytes,
+            } => (
+                MessageContent::Document {
+                    file_id: file_id.clone(),
+                    file_name: file_name.clone(),
+                    mime_type: mime_type.clone(),
+                    size_bytes: *size_bytes,
+                    caption: None,
                 },
-                "[Media attachment]".to_string(),
-                "[Media attachment]".to_string(),
+                format!("📄 {file_name}"),
+                format!("📄 {file_name}"),
             ),
+            gpui_telegram_proto::message::MessageContent::Audio {
+                file_id,
+                duration,
+                title,
+                performer,
+            } => {
+                let label = title
+                    .as_deref()
+                    .or(performer.as_deref())
+                    .unwrap_or("Audio");
+                (
+                    MessageContent::Audio {
+                        file_id: file_id.clone(),
+                        duration_secs: *duration,
+                        title: title.clone(),
+                        performer: performer.clone(),
+                        mime_type: "audio/mpeg".to_string(),
+                        size_bytes: 0,
+                        playback_position_secs: 0.0,
+                        is_playing: false,
+                        playback_speed: 1.0,
+                    },
+                    format!("🎵 {label}"),
+                    format!("🎵 {label}"),
+                )
+            }
+            gpui_telegram_proto::message::MessageContent::Sticker(s) => {
+                let emoji = s
+                    .emoji
+                    .as_deref()
+                    .filter(|e| !e.trim().is_empty())
+                    .unwrap_or("✨")
+                    .to_string();
+                let preview = format!("{emoji} Sticker");
+                (
+                    MessageContent::Sticker {
+                        file_id: s.file_id.clone(),
+                        emoji: emoji.clone(),
+                        width: if s.width > 0 { s.width } else { 192 },
+                        height: if s.height > 0 { s.height } else { 192 },
+                        is_animated: s.is_animated,
+                        is_video: s.is_video,
+                    },
+                    preview.clone(),
+                    preview,
+                )
+            }
+            gpui_telegram_proto::message::MessageContent::Animation(a) => {
+                let preview = a
+                    .caption
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|c| format!("GIF · {c}"))
+                    .unwrap_or_else(|| "GIF".to_string());
+                (
+                    MessageContent::Animation {
+                        file_id: a.file_id.clone(),
+                        width: if a.width > 0 { a.width } else { 320 },
+                        height: if a.height > 0 { a.height } else { 240 },
+                        duration_secs: a.duration_seconds,
+                        mime_type: a.mime_type.clone(),
+                        caption: a.caption.clone(),
+                    },
+                    a.caption.clone().unwrap_or_else(|| "GIF".to_string()),
+                    preview,
+                )
+            }
+            gpui_telegram_proto::message::MessageContent::Contact(c) => {
+                let full = match c.last_name.as_deref() {
+                    Some(ln) if !ln.trim().is_empty() => format!("{} {}", c.first_name, ln),
+                    _ => c.first_name.clone(),
+                };
+                let preview = format!("👤 {full}");
+                (
+                    MessageContent::Contact {
+                        phone_number: c.phone_number.clone(),
+                        first_name: c.first_name.clone(),
+                        last_name: c.last_name.clone(),
+                        user_id: c.user_id.and_then(|u| u64::try_from(u).ok()),
+                    },
+                    preview.clone(),
+                    preview,
+                )
+            }
+            gpui_telegram_proto::message::MessageContent::Location(loc) => (
+                MessageContent::Location {
+                    latitude: loc.latitude,
+                    longitude: loc.longitude,
+                    title: "Location".to_string(),
+                    address: format!("{:.4}, {:.4}", loc.latitude, loc.longitude),
+                },
+                "📍 Location".to_string(),
+                "📍 Location".to_string(),
+            ),
+            gpui_telegram_proto::message::MessageContent::LiveLocation(ll) => (
+                MessageContent::LiveLocation {
+                    latitude: ll.latitude,
+                    longitude: ll.longitude,
+                    heading: ll.heading,
+                    live_period_seconds: ll.live_period_seconds,
+                    expires_at_ms: ll.expires_at_ms,
+                },
+                "📍 Live Location".to_string(),
+                "📍 Live Location".to_string(),
+            ),
+            gpui_telegram_proto::message::MessageContent::Venue(v) => (
+                MessageContent::Venue {
+                    latitude: v.latitude,
+                    longitude: v.longitude,
+                    title: v.title.clone(),
+                    address: v.address.clone(),
+                    provider: v.foursquare_type.clone(),
+                    venue_id: v.foursquare_id.clone(),
+                },
+                format!("📍 {}", v.title),
+                format!("📍 {}", v.title),
+            ),
+            gpui_telegram_proto::message::MessageContent::WebPage(wp) => {
+                let preview = wp.title.clone().unwrap_or_else(|| wp.url.clone());
+                (
+                    MessageContent::WebPage {
+                        url: wp.url.clone(),
+                        display_url: wp.display_url.clone(),
+                        site_name: wp.site_name.clone(),
+                        title: wp.title.clone(),
+                        description: wp.description.clone(),
+                        image_file_id: wp.image_url.clone(),
+                        has_instant_view: wp.has_instant_view,
+                    },
+                    preview.clone(),
+                    preview,
+                )
+            }
+            gpui_telegram_proto::message::MessageContent::Dice(d) => {
+                let preview = format!("{} ({})", d.emoji, d.value);
+                (
+                    MessageContent::Dice {
+                        emoji: d.emoji.clone(),
+                        value: d.value,
+                    },
+                    preview.clone(),
+                    preview,
+                )
+            }
+            gpui_telegram_proto::message::MessageContent::Todo(todo) => {
+                let preview = format!("☑️ {}", todo.title);
+                (MessageContent::Todo(todo.clone()), preview.clone(), preview)
+            }
+            gpui_telegram_proto::message::MessageContent::Poll(poll) => {
+                let preview = format!("📊 {}", poll.question);
+                (
+                    proto_poll_card_to_stage_content(poll),
+                    poll.question.clone(),
+                    preview,
+                )
+            }
+            gpui_telegram_proto::message::MessageContent::Invoice(inv) => {
+                let status = match inv.status {
+                    gpui_telegram_proto::cards::PaymentStatus::Paid => InvoiceStatus::Paid,
+                    gpui_telegram_proto::cards::PaymentStatus::Refunded => InvoiceStatus::Refunded,
+                    _ => if inv.is_paid { InvoiceStatus::Paid } else { InvoiceStatus::Pending },
+                };
+                let preview = format!("⭐ {}", inv.title);
+                (
+                    MessageContent::Invoice {
+                        title: inv.title.clone(),
+                        description: inv.description.clone(),
+                        amount_stars: inv.total_amount.max(inv.amount_cents),
+                        currency: inv.currency.clone(),
+                        status,
+                        receipt_id: (!inv.invoice_id.trim().is_empty()).then(|| inv.invoice_id.clone()),
+                    },
+                    preview.clone(),
+                    preview,
+                )
+            }
+            gpui_telegram_proto::message::MessageContent::GenerativeCard(card) => {
+                let preview = card.title.clone();
+                (
+                    MessageContent::GenerativeCard(card.clone()),
+                    preview.clone(),
+                    preview,
+                )
+            }
+            gpui_telegram_proto::message::MessageContent::Call(call) => {
+                let dur = call.duration_seconds.unwrap_or(0);
+                let reason = call.discard_reason.as_deref().unwrap_or("");
+                let direction = if reason.eq_ignore_ascii_case("missed")
+                    || reason.eq_ignore_ascii_case("busy")
+                {
+                    CallDirection::Missed
+                } else if is_outgoing {
+                    CallDirection::Outgoing
+                } else {
+                    CallDirection::Incoming
+                };
+                let status_text = if !reason.is_empty() {
+                    reason.to_string()
+                } else if dur > 0 {
+                    format!("{}:{:02}", dur / 60, dur % 60)
+                } else {
+                    "Call".to_string()
+                };
+                (
+                    MessageContent::Call {
+                        call_type: if call.is_video {
+                            CallType::Video
+                        } else {
+                            CallType::Voice
+                        },
+                        direction,
+                        duration_secs: dur,
+                        status_text: status_text.clone(),
+                    },
+                    format!("📞 {status_text}"),
+                    format!("📞 {status_text}"),
+                )
+            }
+            gpui_telegram_proto::message::MessageContent::ServiceAction(sa) => (
+                MessageContent::Service {
+                    text: sa.text.clone(),
+                    service_type: decode_service_action_type(&sa.action),
+                },
+                sa.text.clone(),
+                sa.text.clone(),
+            ),
+            gpui_telegram_proto::message::MessageContent::HtmlWidget(w) => {
+                let body = w
+                    .fallback_text
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| w.widget_url.clone());
+                let preview = if w.title.is_empty() {
+                    "Widget".to_string()
+                } else {
+                    w.title.clone()
+                };
+                (
+                    MessageContent::HtmlWidget {
+                        html: body,
+                        title: (!w.title.is_empty()).then(|| w.title.clone()),
+                        height: w.height_px,
+                    },
+                    preview.clone(),
+                    preview,
+                )
+            }
         };
         let inline_kb = msg
             .inline_keyboard
@@ -2075,12 +2610,47 @@ impl AppShell {
                 MessageDirection::Incoming
             },
             timestamp: msg.date.with_timezone(&chrono::Local).format("%H:%M").to_string(),
-            delivery_status: DeliveryStatus::Read,
+            delivery_status: outgoing_delivery_status,
             reply_to: reply_ref,
             reactions: vec![],
             content: stage_content,
             bot_keyboard: inline_kb.clone(),
             is_pinned: false,
+        };
+
+        let mut incoming_meta = crate::views::stage::rich_meta::MessageRichMeta::default();
+        incoming_meta.timestamp_unix = msg.date.timestamp();
+        incoming_meta.grouped_id = msg.grouped_id;
+        incoming_meta.is_spoiler_media = msg.media_spoiler;
+        incoming_meta.invert_caption = msg.invert_caption;
+        if let Some(ed) = msg.edit_date {
+            incoming_meta.edit_date =
+                Some(ed.with_timezone(&chrono::Local).format("%H:%M").to_string());
+        }
+        if let Some(ref fi) = msg.forward_info {
+            let sender_label = fi
+                .from_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("{:?}", fi.from_id));
+            incoming_meta.forward_from = Some(ForwardHeader {
+                sender_name: sender_label,
+                peer_id: None,
+                origin_date: chrono::DateTime::<chrono::Utc>::from_timestamp(fi.date, 0)
+                    .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string()),
+                via_bot: None,
+            });
+        }
+        let msg_proto_entities = match &msg.content {
+            gpui_telegram_proto::message::MessageContent::Text { entities, .. } => {
+                incoming_meta.entities = entities.iter().map(proto_entity_to_rich).collect();
+                entities.clone()
+            }
+            gpui_telegram_proto::message::MessageContent::Poll(poll) => {
+                apply_poll_card_meta(&mut incoming_meta, poll);
+                Vec::new()
+            }
+            _ => Vec::new(),
         };
 
         let expires_at_opt = msg.expires_at_ms.or_else(|| {
@@ -2095,8 +2665,96 @@ impl AppShell {
             .active_runs
             .contains_key(&chat_u64);
 
+        let try_merge_into_album =
+            |list: &mut Vec<MessageItemModel>,
+             metas: &std::collections::HashMap<u64, crate::views::stage::rich_meta::MessageRichMeta>,
+             new_model: &MessageItemModel,
+             gid: i64|
+             -> bool {
+                let MessageContent::Media {
+                    media_type,
+                    url,
+                    width,
+                    height,
+                    caption,
+                    ..
+                } = &new_model.content
+                else {
+                    return false;
+                };
+                let Some(last) = list.last_mut() else {
+                    return false;
+                };
+                if last.sender_id != new_model.sender_id {
+                    return false;
+                }
+                let last_gid = metas.get(&last.id).and_then(|m| m.grouped_id);
+                if last_gid != Some(gid) {
+                    return false;
+                }
+                let aspect = if *height > 0 && *width > 0 {
+                    *width as f32 / *height as f32
+                } else {
+                    1.33
+                };
+                let new_item = AlbumItem {
+                    id: new_model.id,
+                    media_type: *media_type,
+                    url: url.clone(),
+                    aspect_ratio: aspect,
+                    preview_color: 0x1E293B,
+                    caption: caption.clone(),
+                };
+                match &mut last.content {
+                    MessageContent::Album { items, caption: alb_cap } if items.len() < 10 => {
+                        if alb_cap.is_none() {
+                            if let Some(c) = caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                *alb_cap = Some(c.to_string());
+                            }
+                        }
+                        items.push(new_item);
+                        true
+                    }
+                    MessageContent::Media {
+                        media_type: prev_mt,
+                        url: prev_url,
+                        width: prev_w,
+                        height: prev_h,
+                        caption: prev_cap,
+                        ..
+                    } => {
+                        let prev_aspect = if *prev_h > 0 && *prev_w > 0 {
+                            *prev_w as f32 / *prev_h as f32
+                        } else {
+                            1.33
+                        };
+                        let first_item = AlbumItem {
+                            id: last.id,
+                            media_type: *prev_mt,
+                            url: prev_url.clone(),
+                            aspect_ratio: prev_aspect,
+                            preview_color: 0x1E293B,
+                            caption: prev_cap.clone(),
+                        };
+                        let merged_caption = prev_cap
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| caption.clone().filter(|s| !s.trim().is_empty()));
+                        last.content = MessageContent::Album {
+                            items: vec![first_item, new_item],
+                            caption: merged_caption,
+                        };
+                        true
+                    }
+                    _ => false,
+                }
+            };
+
         if is_current_chat {
             self.stage.update(cx, |st, st_cx| {
+                if server_id > 0 {
+                    st.message_meta.insert(server_id, incoming_meta);
+                }
                 if let Some(exp) = expires_at_opt {
                     if server_id > 0 {
                         st.message_expirations.insert(server_id, exp);
@@ -2108,18 +2766,46 @@ impl AppShell {
                 {
                     st.set_bot_activity("idle", None);
                 }
-                st.add_message(model.clone());
+                let merged = msg
+                    .grouped_id
+                    .filter(|&g| g != 0)
+                    .is_some_and(|gid| try_merge_into_album(&mut st.messages, &st.message_meta, &model, gid));
+                if merged {
+                    st.row_height_cache.mark_dirty();
+                    if let Some(hist) = st.chat_histories.get_mut(&chat_u64) {
+                        if let Some(gid) = msg.grouped_id.filter(|&g| g != 0) {
+                            let _ = try_merge_into_album(hist, &st.message_meta, &model, gid);
+                        }
+                    }
+                } else {
+                    st.add_message(model.clone());
+                }
                 st_cx.notify();
             });
         } else {
             self.stage.update(cx, |st, _| {
+                if server_id > 0 {
+                    st.message_meta.insert(server_id, incoming_meta);
+                }
                 if let Some(exp) = expires_at_opt {
                     if server_id > 0 {
                         st.message_expirations.insert(server_id, exp);
                     }
                 }
+                let metas_snapshot = st.message_meta.clone();
                 let hist = st.chat_histories.entry(chat_u64).or_default();
-                if !reconcile_stage_message_list(hist, model.id, model.id, DeliveryStatus::Read) {
+                let merged = msg
+                    .grouped_id
+                    .filter(|&g| g != 0)
+                    .is_some_and(|gid| try_merge_into_album(hist, &metas_snapshot, &model, gid));
+                if !merged
+                    && !reconcile_stage_message_list(
+                        hist,
+                        model.id,
+                        model.id,
+                        outgoing_delivery_status,
+                    )
+                {
                     hist.push(model);
                 }
             });
@@ -2183,6 +2869,10 @@ impl AppShell {
                     ttl_seconds: msg.ttl_seconds,
                     expires_at_ms: expires_at_opt,
                     send_as_peer_id: None,
+                    grouped_id: msg.grouped_id,
+                    media_spoiler: msg.media_spoiler,
+                    invert_caption: msg.invert_caption,
+                    entities: msg_proto_entities,
                     reactions_authoritative: false,
                     ..Default::default()
                 },

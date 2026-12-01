@@ -571,6 +571,27 @@ impl ConversationStage {
         if self.expanded_long_msg_ids.remove(&local_id) {
             self.expanded_long_msg_ids.insert(server_id);
         }
+        if let Some(meta) = self.message_meta.remove(&local_id) {
+            self.message_meta.insert(server_id, meta);
+        }
+        let remapped_spoilers: Vec<usize> = self
+            .revealed_spoilers
+            .iter()
+            .filter_map(|&(mid, idx)| (mid == local_id).then_some(idx))
+            .collect();
+        for idx in remapped_spoilers {
+            self.revealed_spoilers.remove(&(local_id, idx));
+            self.revealed_spoilers.insert((server_id, idx));
+        }
+        let remapped_quotes: Vec<usize> = self
+            .expanded_quotes
+            .iter()
+            .filter_map(|&(mid, idx)| (mid == local_id).then_some(idx))
+            .collect();
+        for idx in remapped_quotes {
+            self.expanded_quotes.remove(&(local_id, idx));
+            self.expanded_quotes.insert((server_id, idx));
+        }
     }
 
     pub fn enqueue_reaction_toggle(&mut self, msg_id: u64, emoji: String) {
@@ -668,8 +689,17 @@ impl ConversationStage {
                     .fold(0.0_f32, f32::max);
                 max_line_px + 72.0
             }
-            MessageContent::Voice { .. } => 260.0,
+            MessageContent::Voice { .. } | MessageContent::Audio { .. } => 280.0,
             MessageContent::VideoNote { diameter, .. } => (*diameter as f32).clamp(180.0, 260.0),
+            MessageContent::Sticker { width, .. } => (*width as f32).clamp(140.0, 212.0),
+            MessageContent::Dice { .. } => 176.0,
+            MessageContent::Document { .. } | MessageContent::Contact { .. } => 300.0,
+            MessageContent::Animation { .. }
+            | MessageContent::WebPage { .. }
+            | MessageContent::Todo(_)
+            | MessageContent::HtmlWidget { .. }
+            | MessageContent::LiveLocation { .. }
+            | MessageContent::Venue { .. } => 330.0,
             MessageContent::Service { .. } | MessageContent::ContextCompactionMarker(_) => {
                 MSG_MIN_WIDTH
             }
@@ -816,9 +846,25 @@ impl ConversationStage {
     }
 
     pub fn copy_message_text(&self, msg_id: u64) -> Option<String> {
+        if self.no_forwards {
+            return None;
+        }
         self.messages.iter().find(|m| m.id == msg_id).and_then(|m| match &m.content {
             MessageContent::Text { text, .. } => Some(text.clone()),
-            MessageContent::Media { caption, .. } => caption.clone(),
+            MessageContent::Media { caption, .. }
+            | MessageContent::Album { caption, .. }
+            | MessageContent::Animation { caption, .. } => caption.clone(),
+            MessageContent::Document { file_name, caption, .. } => {
+                caption.clone().or_else(|| Some(file_name.clone()))
+            }
+            MessageContent::Todo(todo) => Some(todo.title.clone()),
+            MessageContent::WebPage { url, .. } => Some(url.clone()),
+            MessageContent::Venue { title, address, .. } => {
+                if address.is_empty() { Some(title.clone()) } else { Some(format!("{title} — {address}")) }
+            }
+            MessageContent::Contact { first_name, phone_number, .. } => {
+                Some(format!("{first_name} ({phone_number})"))
+            }
             _ => None,
         })
     }
@@ -1064,8 +1110,14 @@ impl ConversationStage {
         if total_msgs == 0 {
             return message_rows;
         }
+        let tag_filter_ids: Option<HashSet<u64>> = self.active_saved_tag_message_ids();
         for idx in start_idx..=end_idx.min(total_msgs.saturating_sub(1)) {
             let msg = &self.messages[idx];
+            if let Some(ref allowed) = tag_filter_ids {
+                if !allowed.contains(&msg.id) {
+                    continue;
+                }
+            }
             let (attached_prev, attached_next) = compute_attachment(&self.messages, idx);
             let is_outgoing = msg.direction == MessageDirection::Outgoing;
             let group = BubbleGroupLayout {
@@ -1191,7 +1243,28 @@ impl ConversationStage {
             .or_else(|| {
                 target_msg.and_then(|m| match &m.content {
                     MessageContent::Text { text, .. } => Some(text.lines().next().unwrap_or(text).to_string()),
-                    MessageContent::Media { caption, .. } | MessageContent::Album { caption, .. } => caption.clone(),
+                    MessageContent::Media { caption, .. }
+                    | MessageContent::Album { caption, .. }
+                    | MessageContent::Animation { caption, .. } => caption.clone(),
+                    MessageContent::Document { file_name, caption, .. } => {
+                        caption.clone().or_else(|| Some(format!("📄 {}", file_name)))
+                    }
+                    MessageContent::Audio { title, performer, .. } => Some(format!(
+                        "🎵 {}",
+                        title.as_deref().or(performer.as_deref()).unwrap_or("Audio")
+                    )),
+                    MessageContent::Sticker { emoji, .. } => Some(format!("{} Sticker", emoji)),
+                    MessageContent::Contact { first_name, .. } => Some(format!("👤 {}", first_name)),
+                    MessageContent::LiveLocation { .. } => Some("📍 Live Location".to_string()),
+                    MessageContent::Venue { title, .. } => Some(format!("📍 {}", title)),
+                    MessageContent::WebPage { title, url, .. } => {
+                        Some(title.clone().unwrap_or_else(|| url.clone()))
+                    }
+                    MessageContent::Dice { emoji, value } => Some(format!("{} ({})", emoji, value)),
+                    MessageContent::Todo(todo) => Some(format!("☑️ {}", todo.title)),
+                    MessageContent::HtmlWidget { title, .. } => {
+                        Some(title.clone().unwrap_or_else(|| "Widget".to_string()))
+                    }
                     _ => None,
                 })
             })
@@ -1207,6 +1280,8 @@ impl ConversationStage {
                 target_msg.and_then(|m| match &m.content {
                     MessageContent::Media { url, .. } => Some(url.clone()),
                     MessageContent::Album { items, .. } => items.first().map(|i| i.url.clone()),
+                    MessageContent::Animation { file_id, .. }
+                    | MessageContent::Sticker { file_id, .. } => (!file_id.is_empty()).then(|| file_id.clone()),
                     _ => None,
                 })
             });

@@ -16,7 +16,7 @@ use crate::views::stage::history_view_highlight_manager::SelectedQuote;
 use crate::views::stage::stage_bars::TopBarUiAction;
 use crate::views::stage::stage_bubble::BubbleUiAction;
 use crate::views::stage::stage_context_menu::{
-    render_message_context_menu, ContextMenuAction, ReactionOverlayMode,
+    render_message_context_menu_ext, ContextMenuAction, ReactionOverlayMode,
 };
 
 pub const K_REACTION_HOVER_GRACE_MS: u64 = 180;
@@ -72,11 +72,33 @@ impl ConversationStage {
         for msg in self.messages.iter().rev() {
             let hay = match &msg.content {
                 MessageContent::Text { text, .. } => text.clone(),
-                MessageContent::Media { caption, .. } | MessageContent::Album { caption, .. } => {
+                MessageContent::Media { caption, .. }
+                | MessageContent::Album { caption, .. }
+                | MessageContent::Animation { caption, .. } => {
                     caption.clone().unwrap_or_default()
                 }
+                MessageContent::Document { file_name, caption, .. } => {
+                    format!("{} {}", file_name, caption.as_deref().unwrap_or(""))
+                }
+                MessageContent::Audio { title, performer, .. } => {
+                    format!("{} {}", title.as_deref().unwrap_or(""), performer.as_deref().unwrap_or(""))
+                }
+                MessageContent::Contact { first_name, last_name, phone_number, .. } => {
+                    format!("{} {} {}", first_name, last_name.as_deref().unwrap_or(""), phone_number)
+                }
                 MessageContent::Poll { question, .. } => question.clone(),
-                MessageContent::Location { title, address, .. } => format!("{} {}", title, address),
+                MessageContent::Location { title, address, .. }
+                | MessageContent::Venue { title, address, .. } => format!("{} {}", title, address),
+                MessageContent::WebPage { title, description, url, .. } => {
+                    format!("{} {} {}", title.as_deref().unwrap_or(""), description.as_deref().unwrap_or(""), url)
+                }
+                MessageContent::Todo(todo) => {
+                    let items_txt: String = todo.items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>().join(" ");
+                    format!("{} {}", todo.title, items_txt)
+                }
+                MessageContent::HtmlWidget { title, html, .. } => {
+                    format!("{} {}", title.as_deref().unwrap_or(""), html)
+                }
                 MessageContent::LocalBotAssistCard(_) => "[安全存储卡片]".to_string(),
                 MessageContent::AgentPlanCard(plan) => {
                     let steps_txt = plan
@@ -382,20 +404,22 @@ impl ConversationStage {
                 self.selected_message_ids.clear();
             }
             TopBarUiAction::ForwardSelected => {
-                let remote_ids: Vec<u64> = self
-                    .selected_message_ids
-                    .iter()
-                    .copied()
-                    .filter(|id| {
-                        !self
-                            .messages
-                            .iter()
-                            .find(|m| m.id == *id)
-                            .is_some_and(MessageItemModel::is_local_only)
-                    })
-                    .collect();
-                if !remote_ids.is_empty() {
-                    self.pending_forward_message_ids = Some(remote_ids);
+                if !self.no_forwards {
+                    let remote_ids: Vec<u64> = self
+                        .selected_message_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            !self
+                                .messages
+                                .iter()
+                                .find(|m| m.id == *id)
+                                .is_some_and(MessageItemModel::is_local_only)
+                        })
+                        .collect();
+                    if !remote_ids.is_empty() {
+                        self.pending_forward_message_ids = Some(remote_ids);
+                    }
                 }
                 self.selected_message_ids.clear();
                 self.select_mode_active = false;
@@ -883,7 +907,31 @@ impl ConversationStage {
     }
 
     pub fn handle_topbar_action(&mut self, action: TopBarUiAction, cx: &mut Context<Self>) {
+        if matches!(action, TopBarUiAction::ForwardSelected) && self.no_forwards {
+            let toast = crate::i18n::tr_str(
+                &self.lang_id,
+                "此会话禁止转发和复制内容",
+                "Forwarding and copying are restricted in this chat",
+            )
+            .to_string();
+            self.selected_message_ids.clear();
+            self.select_mode_active = false;
+            self.show_toast_banner(toast, cx);
+            return;
+        }
         if matches!(action, TopBarUiAction::CopySelected) {
+            if self.no_forwards {
+                let toast = crate::i18n::tr_str(
+                    &self.lang_id,
+                    "此会话禁止转发和复制内容",
+                    "Forwarding and copying are restricted in this chat",
+                )
+                .to_string();
+                self.selected_message_ids.clear();
+                self.select_mode_active = false;
+                self.show_toast_banner(toast, cx);
+                return;
+            }
             let mut parts = Vec::new();
             for &id in &self.selected_message_ids {
                 if let Some(t) = self.copy_message_text(id) {
@@ -1261,6 +1309,20 @@ impl ConversationStage {
                                     });
                                 }
                             }
+                            MessageContent::Animation { file_id, duration_secs, caption, .. } => {
+                                if m.id == msg_id && file_id == &url {
+                                    start_idx = gallery.len();
+                                }
+                                gallery.push(crate::views::media_viewer::MediaViewerItem {
+                                    id: m.id,
+                                    url: file_id.clone(),
+                                    is_video: false,
+                                    caption: caption.clone(),
+                                    sender_name: m.sender_name.clone(),
+                                    date: m.timestamp.clone(),
+                                    duration_secs: Some(*duration_secs),
+                                });
+                            }
                             _ => {}
                         }
                     }
@@ -1279,8 +1341,8 @@ impl ConversationStage {
                     self.pending_media_viewer_items = Some((gallery, start_idx));
                 }
                 MediaCardAction::ToggleSpoilerMedia(msg_id) => {
-                    if let Some(meta) = self.message_meta.get_mut(&msg_id) {
-                        meta.is_spoiler_media = !meta.is_spoiler_media;
+                    if !self.revealed_spoilers.insert((msg_id, usize::MAX)) {
+                        self.revealed_spoilers.remove(&(msg_id, usize::MAX));
                     }
                 }
                 MediaCardAction::ToggleVoicePlay(msg_id) => {
@@ -1313,6 +1375,36 @@ impl ConversationStage {
                         }
                     }
                 }
+                MediaCardAction::ToggleAudioPlay(msg_id) => {
+                    if let Some(m) = self.messages.iter_mut().find(|m| m.id == msg_id) {
+                        if let MessageContent::Audio { ref mut is_playing, playback_position_secs, playback_speed, .. } = m.content {
+                            *is_playing = !*is_playing;
+                            self.pending_voice_playback = Some((msg_id, *is_playing, playback_position_secs, playback_speed));
+                        }
+                    }
+                }
+                MediaCardAction::CycleAudioSpeed(msg_id) => {
+                    if let Some(m) = self.messages.iter_mut().find(|m| m.id == msg_id) {
+                        if let MessageContent::Audio { ref mut playback_speed, is_playing, playback_position_secs, .. } = m.content {
+                            *playback_speed = if (*playback_speed - 1.0).abs() < 0.1 {
+                                1.5
+                            } else if (*playback_speed - 1.5).abs() < 0.1 {
+                                2.0
+                            } else {
+                                1.0
+                            };
+                            self.pending_voice_playback = Some((msg_id, is_playing, playback_position_secs, *playback_speed));
+                        }
+                    }
+                }
+                MediaCardAction::SeekAudio(msg_id, frac) => {
+                    if let Some(m) = self.messages.iter_mut().find(|m| m.id == msg_id) {
+                        if let MessageContent::Audio { duration_secs, ref mut playback_position_secs, is_playing, playback_speed, .. } = m.content {
+                            *playback_position_secs = (duration_secs as f32) * frac.clamp(0.0, 1.0);
+                            self.pending_voice_playback = Some((msg_id, is_playing, *playback_position_secs, playback_speed));
+                        }
+                    }
+                }
                 MediaCardAction::ToggleVideoNotePlay(msg_id) => {
                     if let Some(m) = self.messages.iter_mut().find(|m| m.id == msg_id) {
                         if let MessageContent::VideoNote { ref mut is_playing, is_muted, .. } = m.content {
@@ -1333,8 +1425,86 @@ impl ConversationStage {
             },
             BubbleUiAction::Interactive(ia) => match ia {
                 InteractiveCardAction::VotePoll(msg_id, option_id) => {
-                    self.vote_poll(msg_id, option_id);
-                    self.pending_poll_vote = Some((msg_id, option_id));
+                    let is_multi = self
+                        .message_meta
+                        .get(&msg_id)
+                        .is_some_and(|m| m.poll_allows_multiple);
+                    let already_voted = self
+                        .messages
+                        .iter()
+                        .find(|m| m.id == msg_id)
+                        .is_some_and(|m| match &m.content {
+                            MessageContent::Poll { selected_option_id, options, .. } => {
+                                selected_option_id.is_some() || options.iter().any(|o| o.is_selected)
+                            }
+                            _ => false,
+                        });
+                    if is_multi && !already_voted {
+                        let meta = self.message_meta.entry(msg_id).or_default();
+                        if let Some(pos) = meta.poll_selected_ids.iter().position(|&id| id == option_id) {
+                            meta.poll_selected_ids.remove(pos);
+                        } else {
+                            meta.poll_selected_ids.push(option_id);
+                        }
+                    } else {
+                        self.vote_poll(msg_id, option_id);
+                        self.pending_poll_vote = Some((msg_id, option_id));
+                    }
+                }
+                InteractiveCardAction::SubmitMultiPollVote(msg_id) => {
+                    let chosen: Vec<u8> = self
+                        .message_meta
+                        .get(&msg_id)
+                        .map(|m| m.poll_selected_ids.iter().map(|&id| id as u8).collect())
+                        .unwrap_or_default();
+                    if !chosen.is_empty() {
+                        if let Some(&first) = chosen.first() {
+                            self.vote_poll(msg_id, u32::from(first));
+                        }
+                        self.pending_poll_vote_multi = Some((msg_id, chosen));
+                    }
+                }
+                InteractiveCardAction::RetractPollVote(msg_id) => {
+                    if let Some(meta) = self.message_meta.get_mut(&msg_id) {
+                        meta.poll_selected_ids.clear();
+                    }
+                    self.pending_poll_retract = Some(msg_id);
+                }
+                InteractiveCardAction::ClosePoll(msg_id) => {
+                    self.pending_poll_close = Some(msg_id);
+                }
+                InteractiveCardAction::ViewPollVoters(msg_id) => {
+                    self.pending_poll_voters = Some(msg_id);
+                }
+                InteractiveCardAction::ToggleTodoItem {
+                    msg_id,
+                    item_id,
+                    completed,
+                } => {
+                    if let Some(m) = self.messages.iter_mut().find(|m| m.id == msg_id) {
+                        if let MessageContent::Todo(ref mut todo) = m.content {
+                            if let Some(it) = todo.items.iter_mut().find(|i| i.id == item_id) {
+                                it.completed = completed;
+                                it.completed_at_ms = completed.then(|| chrono::Utc::now().timestamp_millis());
+                            }
+                            todo.recalculate_completed();
+                        }
+                    }
+                    self.pending_todo_toggle = Some((msg_id, item_id, completed));
+                }
+                InteractiveCardAction::PromptAppendTodoItem(msg_id) => {
+                    self.pending_todo_append_prompt = Some(msg_id);
+                }
+                InteractiveCardAction::AppendTodoItem { msg_id, title } => {
+                    if !title.trim().is_empty() {
+                        self.pending_todo_append_prompt = Some(msg_id);
+                    }
+                }
+                InteractiveCardAction::OpenHtmlWidget(_msg_id, url) => {
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        self.pending_open_url = Some(url);
+                        self.pending_open_url_external = false;
+                    }
                 }
                 InteractiveCardAction::CallBack(_msg_id, video) => {
                     if video { self.pending_video_call = true; } else { self.pending_call_request = true; }
@@ -1449,7 +1619,15 @@ impl ConversationStage {
                 self.row_height_cache.mark_dirty();
             }
             BubbleUiAction::CopyMessageText(msg_id) => {
-                if let Some(t) = self
+                if self.no_forwards {
+                    let toast = crate::i18n::tr_str(
+                        &self.lang_id,
+                        "此会话禁止转发和复制内容",
+                        "Forwarding and copying are restricted in this chat",
+                    )
+                    .to_string();
+                    self.show_toast_banner(toast, cx);
+                } else if let Some(t) = self
                     .selected_text_for_message(msg_id)
                     .or_else(|| self.copy_message_text(msg_id))
                 {
@@ -1459,9 +1637,19 @@ impl ConversationStage {
                 }
             }
             BubbleUiAction::CopyRawText(raw) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(raw));
-                let msg = tr_key_or(&self.lang_id, "lng_copied_to_clipboard", "Copied to clipboard").to_string();
-                self.show_toast_banner(msg, cx);
+                if self.no_forwards {
+                    let toast = crate::i18n::tr_str(
+                        &self.lang_id,
+                        "此会话禁止转发和复制内容",
+                        "Forwarding and copying are restricted in this chat",
+                    )
+                    .to_string();
+                    self.show_toast_banner(toast, cx);
+                } else {
+                    cx.write_to_clipboard(ClipboardItem::new_string(raw));
+                    let msg = tr_key_or(&self.lang_id, "lng_copied_to_clipboard", "Copied to clipboard").to_string();
+                    self.show_toast_banner(msg, cx);
+                }
             }
             BubbleUiAction::OpenSenderDm {
                 user_id,
@@ -1517,6 +1705,12 @@ impl ConversationStage {
                     }
                     None => crate::views::conversation_stage::StageAction::OpenAiProvidersSettings,
                 });
+            }
+            BubbleUiAction::OpenReactionVoters(msg_id, emoji_filter) => {
+                self.pending_reaction_voters = Some((msg_id, emoji_filter));
+            }
+            BubbleUiAction::ClickViaBot(bot_id, handle) => {
+                self.pending_via_bot_click = Some((bot_id, handle));
             }
         }
         cx.notify();
@@ -1612,6 +1806,30 @@ impl ConversationStage {
                         MessageContent::ContextCompactionMarker(marker) => {
                             marker.summary_text(is_zh)
                         }
+                        MessageContent::Document { file_name, caption, .. } => {
+                            caption.clone().unwrap_or_else(|| format!("📄 {file_name}"))
+                        }
+                        MessageContent::Audio { title, performer, .. } => format!(
+                            "🎵 {}",
+                            title.as_deref().or(performer.as_deref()).unwrap_or("Audio")
+                        ),
+                        MessageContent::Sticker { emoji, .. } => format!("{emoji} Sticker"),
+                        MessageContent::Animation { caption, .. } => {
+                            caption.clone().unwrap_or_else(|| "GIF".to_string())
+                        }
+                        MessageContent::Contact { first_name, .. } => format!("👤 {first_name}"),
+                        MessageContent::LiveLocation { .. } => {
+                            if is_zh { "📍 实时位置".to_string() } else { "📍 Live Location".to_string() }
+                        }
+                        MessageContent::Venue { title, .. } => format!("📍 {title}"),
+                        MessageContent::WebPage { title, url, .. } => {
+                            title.clone().unwrap_or_else(|| url.clone())
+                        }
+                        MessageContent::Dice { emoji, value } => format!("{emoji} ({value})"),
+                        MessageContent::Todo(todo) => format!("☑️ {}", todo.title),
+                        MessageContent::HtmlWidget { title, .. } => {
+                            title.clone().unwrap_or_else(|| "Widget".to_string())
+                        }
                         _ => if is_zh { "消息".to_string() } else { "Message".to_string() },
                     };
                     let collapsed: String = raw_snippet
@@ -1665,7 +1883,15 @@ impl ConversationStage {
                 }
             }
             ContextMenuAction::CopySelectedText(msg_id) => {
-                if let Some(t) = self
+                if self.no_forwards {
+                    let toast = crate::i18n::tr_str(
+                        &self.lang_id,
+                        "此会话禁止转发和复制内容",
+                        "Forwarding and copying are restricted in this chat",
+                    )
+                    .to_string();
+                    self.show_toast_banner(toast, cx);
+                } else if let Some(t) = self
                     .selected_text_for_message(msg_id)
                     .or_else(|| self.selected_text_for_copy())
                 {
@@ -1675,14 +1901,30 @@ impl ConversationStage {
                 }
             }
             ContextMenuAction::CopyText(msg_id) => {
-                if let Some(t) = self.copy_message_text(msg_id) {
+                if self.no_forwards {
+                    let toast = crate::i18n::tr_str(
+                        &self.lang_id,
+                        "此会话禁止转发和复制内容",
+                        "Forwarding and copying are restricted in this chat",
+                    )
+                    .to_string();
+                    self.show_toast_banner(toast, cx);
+                } else if let Some(t) = self.copy_message_text(msg_id) {
                     cx.write_to_clipboard(ClipboardItem::new_string(t));
                     let msg = tr_key_or(&self.lang_id, "lng_copied_to_clipboard", "Copied to clipboard").to_string();
                     self.show_toast_banner(msg, cx);
                 }
             }
             ContextMenuAction::Forward(msg_id) => {
-                if !self
+                if self.no_forwards {
+                    let toast = crate::i18n::tr_str(
+                        &self.lang_id,
+                        "此会话禁止转发和复制内容",
+                        "Forwarding and copying are restricted in this chat",
+                    )
+                    .to_string();
+                    self.show_toast_banner(toast, cx);
+                } else if !self
                     .messages
                     .iter()
                     .find(|m| m.id == msg_id)
@@ -1700,6 +1942,19 @@ impl ConversationStage {
             ContextMenuAction::Select(msg_id) => {
                 self.clear_text_selection();
                 self.toggle_select_message(msg_id);
+            }
+            ContextMenuAction::ViewReactionVoters(msg_id) => {
+                self.pending_reaction_voters = Some((msg_id, None));
+            }
+            ContextMenuAction::AddSavedTag(msg_id) => {
+                self.pending_saved_tag_action = Some(
+                    crate::views::conversation_stage::SavedTagUiAction::PromptAdd(msg_id),
+                );
+            }
+            ContextMenuAction::RemoveSavedTag(msg_id, emoji) => {
+                self.pending_saved_tag_action = Some(
+                    crate::views::conversation_stage::SavedTagUiAction::Remove { msg_id, emoji },
+                );
             }
             ContextMenuAction::Delete(msg_id) => {
                 let is_local = self
@@ -1833,8 +2088,18 @@ impl ConversationStage {
                     .collect()
             })
             .unwrap_or_default();
+        let target_msg = self.messages.iter().find(|m| m.id == menu.message_id);
+        let has_reactions = target_msg.is_some_and(|m| !m.reactions.is_empty());
+        let saved_tag_on_msg = if self.is_saved_messages {
+            self.saved_tags
+                .iter()
+                .find(|t| t.message_ids.contains(&(menu.message_id as i64)))
+                .map(|t| t.emoji.as_str())
+        } else {
+            None
+        };
         let stage_size = self.resolved_stage_bounds().map(|b| b.size);
-        render_message_context_menu(
+        render_message_context_menu_ext(
             menu.message_id,
             menu.position,
             stage_size,
@@ -1845,6 +2110,10 @@ impl ConversationStage {
             has_selected_text,
             self.context_menu_reactions_expanded,
             &chosen_emojis,
+            self.no_forwards,
+            has_reactions,
+            self.is_saved_messages,
+            saved_tag_on_msg,
             &self.palette,
             &self.lang_id,
             cx,

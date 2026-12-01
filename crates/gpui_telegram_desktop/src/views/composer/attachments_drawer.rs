@@ -10,6 +10,7 @@ pub enum AttachmentKind {
     DocumentOrFile,
     AudioOrMusic,
     CreatePoll,
+    CreateTodo,
     ShareContact,
     SendLocation,
 }
@@ -52,6 +53,7 @@ impl AttachmentsDrawer {
             (AttachmentKind::DocumentOrFile, "📄", "File / Document", 0x2ECC71),
             (AttachmentKind::AudioOrMusic, "🎵", "Audio Track", 0x9B59B6),
             (AttachmentKind::CreatePoll, "📊", "Create Poll", 0xF39C12),
+            (AttachmentKind::CreateTodo, "☑️", "Create Checklist", 0x10B981),
             (AttachmentKind::ShareContact, "👤", "Share Contact", 0x1ABC9C),
             (AttachmentKind::SendLocation, "📍", "Send Location", 0xE74C3C),
         ];

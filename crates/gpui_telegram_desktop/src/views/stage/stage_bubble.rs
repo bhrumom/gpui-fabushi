@@ -26,12 +26,13 @@ use super::cards::models::{
     MessageItemModel,
 };
 use super::cards_interactive::{
-    render_call_card, render_inline_bot_keyboard, render_invoice_card, render_location_card,
-    render_poll_card, render_story_card, InteractiveCardAction,
+    render_call_card, render_dice_card, render_html_widget_card, render_inline_bot_keyboard,
+    render_invoice_card, render_live_location_card, render_location_card, render_poll_card,
+    render_story_card, render_todo_card, render_venue_card, InteractiveCardAction,
 };
 use super::cards_media::{
-    render_album_mosaic_card, render_media_bubble_card, render_video_note_card,
-    render_voice_waveform_card, MediaCardAction,
+    render_album_mosaic_card, render_animation_card, render_audio_card, render_media_bubble_card,
+    render_sticker_card, render_video_note_card, render_voice_waveform_card, MediaCardAction,
 };
 use super::document_contact_cards::{
     render_contact_card, render_document_card, render_webpage_preview_card,
@@ -45,7 +46,10 @@ use super::openbot_stage_chrome::{
     normalize_fabushi_plush_spec, openbot_stage_icon, OpenBotStageIcon,
 };
 use super::reactions::button::{sort_reaction_pills, ReactionKey, ReactionPill};
-use super::rich_meta::{format_view_count, resolve_image_source, MessageRichMeta};
+use super::rich_meta::{
+    format_view_count, resolve_image_source, ContactMeta, DocumentMeta, MessageRichMeta,
+    WebPageMeta,
+};
 use super::selectable_text::RichTextSelectionContext;
 use super::stage_context_menu::{
     render_hover_reaction_overlay, ContextMenuAction, ReactionOverlayLayout, ReactionOverlayMode,
@@ -283,6 +287,9 @@ pub enum BubbleUiAction {
     RefreshAndActivateProvider(String),
     RefreshAiProviders,
     OpenAiProvidersSettings(Option<String>),
+    // M4 messaging actions
+    OpenReactionVoters(u64, Option<String>),
+    ClickViaBot(Option<i64>, String),
 }
 
 /// Optional OpenBot-specific per-row context passed into `render_message_row_openbot`.
@@ -994,7 +1001,8 @@ pub fn render_message_row_openbot<V: 'static>(
             if matches!(c.payload, bot_browser::AssistCardPayload::BrowserLivePreview { .. })
     );
     let is_agent_plan_card = matches!(msg.content, MessageContent::AgentPlanCard(_));
-    let is_frameless_ui_card = is_agent_plan_card || is_browser_takeover_card;
+    let is_sticker_card = matches!(msg.content, MessageContent::Sticker { .. });
+    let is_frameless_ui_card = is_agent_plan_card || is_browser_takeover_card || is_sticker_card;
     let structured_error = if is_apple && !is_outgoing {
         match &msg.content {
             MessageContent::Text { text, .. } => extract_structured_error_payload(text),
@@ -1016,10 +1024,13 @@ pub fn render_message_row_openbot<V: 'static>(
             MessageContent::Media { .. }
                 | MessageContent::Album { .. }
                 | MessageContent::VideoNote { .. }
+                | MessageContent::Animation { .. }
         );
     let is_apple_media_no_caption = is_apple_fullbleed_media
         && match &msg.content {
-            MessageContent::Media { caption, .. } | MessageContent::Album { caption, .. } => {
+            MessageContent::Media { caption, .. }
+            | MessageContent::Album { caption, .. }
+            | MessageContent::Animation { caption, .. } => {
                 caption.as_deref().map_or(true, |c| c.trim().is_empty())
             }
             MessageContent::VideoNote { .. } => true,
@@ -1268,6 +1279,50 @@ pub fn render_message_row_openbot<V: 'static>(
         );
     }
 
+    if let Some(m) = meta {
+        if m.via_bot_id.is_some() || m.via_bot_username.is_some() {
+            let bot_handle = m
+                .via_bot_username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|u| {
+                    if u.starts_with('@') {
+                        u.to_string()
+                    } else {
+                        format!("@{u}")
+                    }
+                })
+                .unwrap_or_else(|| format!("@bot{}", m.via_bot_id.unwrap_or(0)));
+            let bot_id = m.via_bot_id;
+            let handle_for_click = bot_handle.clone();
+            let act_via = on_action.clone();
+            let via_color = if is_apple_out {
+                palette.msg_out_secondary_fg
+            } else {
+                palette.accent
+            };
+            bubble = bubble.child(
+                div()
+                    .id(SharedString::from(format!("via-bot-{msg_id}")))
+                    .mb(px(2.0))
+                    .text_size(px(palette.scaled_px(11.5)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(via_color))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        act_via(
+                            this,
+                            BubbleUiAction::ClickViaBot(bot_id, handle_for_click.clone()),
+                            cx,
+                        );
+                    }))
+                    .child(format!("via {bot_handle}")),
+            );
+        }
+    }
+
     if let Some(reply) = &msg.reply_to {
         let target_id = reply.message_id;
         let act_reply = on_action.clone();
@@ -1420,9 +1475,20 @@ pub fn render_message_row_openbot<V: 'static>(
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
+                            cx.listener({
+                                let em_l = em.clone();
+                                let act_l = act_rx.clone();
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    act_l(this, BubbleUiAction::ToggleReaction(msg_id, em_l.clone()), cx);
+                                }
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                act_rx(this, BubbleUiAction::ToggleReaction(msg_id, em.clone()), cx);
+                                act_rx(this, BubbleUiAction::OpenReactionVoters(msg_id, Some(em.clone())), cx);
                             }),
                         )
                         .text_size(px(14.0))
@@ -1475,9 +1541,20 @@ pub fn render_message_row_openbot<V: 'static>(
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
+                            cx.listener({
+                                let em_l = em.clone();
+                                let act_l = act_rx.clone();
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    act_l(this, BubbleUiAction::ToggleReaction(msg_id, em_l.clone()), cx);
+                                }
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                act_rx(this, BubbleUiAction::ToggleReaction(msg_id, em.clone()), cx);
+                                act_rx(this, BubbleUiAction::OpenReactionVoters(msg_id, Some(em.clone())), cx);
                             }),
                         )
                         .text_size(px(12.0))
@@ -2475,19 +2552,23 @@ fn render_bubble_inner_content_ext<V: 'static>(
         } => {
             let local_path = meta.and_then(|m| m.local_media_path.as_deref());
             let is_spoiler = meta.map_or(false, |m| m.is_spoiler_media);
+            let invert_caption = meta.map_or(false, |m| m.invert_caption);
             let a_m = on_action.clone();
             render_media_bubble_card(
                 msg_id, *media_type, url, local_path, *width, *height, *duration_secs,
-                *file_size_bytes, caption.as_deref(), *is_streaming, is_spoiler,
+                *file_size_bytes, caption.as_deref(), *is_streaming, is_spoiler, invert_caption,
                 revealed_spoilers, expanded_quotes, copied_code_msg, explicit_entities,
                 palette, lang_id, is_outgoing, text_selection, cx,
                 move |this, ma, cx| a_m(this, BubbleUiAction::Media(ma), cx),
             )
         }
         MessageContent::Album { items, caption } => {
+            let is_spoiler = meta.map_or(false, |m| m.is_spoiler_media);
+            let invert_caption = meta.map_or(false, |m| m.invert_caption);
             let a_m = on_action.clone();
             render_album_mosaic_card(
-                msg_id, items, caption.as_deref(), revealed_spoilers, expanded_quotes,
+                msg_id, items, caption.as_deref(), is_spoiler, invert_caption,
+                revealed_spoilers, expanded_quotes,
                 copied_code_msg, explicit_entities, palette, lang_id, is_outgoing, text_selection, cx,
                 move |this, ma, cx| a_m(this, BubbleUiAction::Media(ma), cx),
             )
@@ -2516,11 +2597,10 @@ fn render_bubble_inner_content_ext<V: 'static>(
         MessageContent::Poll {
             question, poll_type, options, total_votes, is_closed, selected_option_id,
         } => {
-            let expl = meta.and_then(|m| m.quiz_explanation.as_deref());
             let a_i = on_action.clone();
             render_poll_card(
                 msg_id, question, *poll_type, options, *total_votes, *is_closed,
-                *selected_option_id, expl, palette, lang_id, cx,
+                *selected_option_id, meta, is_outgoing, palette, lang_id, cx,
                 move |this, ia, cx| a_i(this, BubbleUiAction::Interactive(ia), cx),
             )
         }
@@ -2597,6 +2677,216 @@ fn render_bubble_inner_content_ext<V: 'static>(
             .child(marker.summary_text(lang_id.starts_with("zh")))
             .into_any_element(),
         MessageContent::Service { text, .. } => div().text_size(px(12.0)).child(text.clone()).into_any_element(),
+        MessageContent::Document {
+            file_id,
+            file_name,
+            mime_type,
+            size_bytes,
+            caption,
+        } => {
+            let doc_meta = DocumentMeta {
+                file_name: file_name.clone(),
+                mime_type: mime_type.clone(),
+                file_size_bytes: *size_bytes,
+                download_url: file_id.clone(),
+                local_path: meta
+                    .and_then(|m| m.local_media_path.clone())
+                    .or_else(|| {
+                        super::rich_meta::lookup_local_media_path(file_id)
+                            .map(|p| p.display().to_string())
+                    }),
+                is_downloading: meta.and_then(|m| m.document.as_ref()).is_some_and(|d| d.is_downloading),
+                download_progress: meta
+                    .and_then(|m| m.document.as_ref())
+                    .map(|d| d.download_progress)
+                    .unwrap_or(0.0),
+            };
+            let a_d = on_action.clone();
+            let mut col = div().flex().flex_col().gap(px(4.0)).child(render_document_card(
+                msg_id,
+                &doc_meta,
+                palette,
+                cx,
+                move |this, mid, u, n, cx| a_d(this, BubbleUiAction::DownloadDoc(mid, u, n), cx),
+            ));
+            if let Some(cap) = caption.as_deref().filter(|c| !c.trim().is_empty()) {
+                let a_rt = on_action.clone();
+                col = col.child(render_rich_message_body_with_selection(
+                    msg_id, cap, explicit_entities, revealed_spoilers, expanded_quotes,
+                    copied_code_msg, palette, lang_id, is_outgoing, text_selection, cx,
+                    move |this, r, cx| a_rt(this, BubbleUiAction::RichText(r), cx),
+                ));
+            }
+            col.into_any_element()
+        }
+        MessageContent::Audio {
+            duration_secs,
+            title,
+            performer,
+            size_bytes,
+            playback_position_secs,
+            is_playing,
+            playback_speed,
+            ..
+        } => {
+            let a_m = on_action.clone();
+            render_audio_card(
+                msg_id,
+                *duration_secs,
+                title.as_deref(),
+                performer.as_deref(),
+                *size_bytes,
+                *playback_position_secs,
+                *is_playing,
+                *playback_speed,
+                palette,
+                is_outgoing,
+                cx,
+                move |this, ma, cx| a_m(this, BubbleUiAction::Media(ma), cx),
+            )
+        }
+        MessageContent::Sticker {
+            file_id,
+            emoji,
+            width,
+            height,
+            is_animated,
+            is_video,
+        } => {
+            let local_path = meta.and_then(|m| m.local_media_path.as_deref());
+            render_sticker_card(
+                msg_id, file_id, local_path, emoji, *width, *height, *is_animated, *is_video, palette,
+            )
+        }
+        MessageContent::Animation {
+            file_id,
+            width,
+            height,
+            duration_secs,
+            caption,
+            ..
+        } => {
+            let local_path = meta.and_then(|m| m.local_media_path.as_deref());
+            let is_spoiler = meta.map_or(false, |m| m.is_spoiler_media);
+            let invert_caption = meta.map_or(false, |m| m.invert_caption);
+            let a_m = on_action.clone();
+            render_animation_card(
+                msg_id,
+                file_id,
+                local_path,
+                *width,
+                *height,
+                *duration_secs,
+                caption.as_deref(),
+                is_spoiler,
+                invert_caption,
+                revealed_spoilers,
+                expanded_quotes,
+                copied_code_msg,
+                explicit_entities,
+                palette,
+                lang_id,
+                is_outgoing,
+                text_selection,
+                cx,
+                move |this, ma, cx| a_m(this, BubbleUiAction::Media(ma), cx),
+            )
+        }
+        MessageContent::Contact {
+            phone_number,
+            first_name,
+            last_name,
+            user_id,
+        } => {
+            let contact_meta = ContactMeta {
+                first_name: first_name.clone(),
+                last_name: last_name.clone().unwrap_or_default(),
+                phone_number: phone_number.clone(),
+                user_id: *user_id,
+            };
+            let a_c = on_action.clone();
+            render_contact_card(msg_id, &contact_meta, palette, lang_id, cx, move |this, uid, cx| {
+                a_c(this, BubbleUiAction::OpenContact(uid), cx);
+            })
+        }
+        MessageContent::LiveLocation {
+            latitude,
+            longitude,
+            heading,
+            live_period_seconds,
+            expires_at_ms,
+        } => render_live_location_card(
+            *latitude,
+            *longitude,
+            *heading,
+            *live_period_seconds,
+            *expires_at_ms,
+            palette,
+            lang_id,
+        ),
+        MessageContent::Venue {
+            latitude,
+            longitude,
+            title,
+            address,
+            provider,
+            ..
+        } => render_venue_card(
+            *latitude,
+            *longitude,
+            title,
+            address,
+            provider.as_deref(),
+            palette,
+        ),
+        MessageContent::WebPage {
+            url,
+            display_url,
+            site_name,
+            title,
+            description,
+            image_file_id,
+            has_instant_view,
+        } => {
+            let wp_meta = WebPageMeta {
+                url: url.clone(),
+                site_name: site_name.clone().or_else(|| display_url.clone()),
+                title: title.clone().unwrap_or_else(|| url.clone()),
+                description: description.clone().unwrap_or_default(),
+                thumb_url: image_file_id.clone(),
+                has_instant_view: *has_instant_view,
+            };
+            let a_url = on_action.clone();
+            let a_iv = on_action.clone();
+            render_webpage_preview_card(
+                msg_id,
+                &wp_meta,
+                palette,
+                lang_id,
+                cx,
+                move |this, u, cx| a_url(this, BubbleUiAction::OpenWebUrl(u), cx),
+                move |this, u, t, cx| a_iv(this, BubbleUiAction::OpenInstantView(u, t), cx),
+            )
+        }
+        MessageContent::Dice { emoji, value } => render_dice_card(emoji, *value, palette, lang_id),
+        MessageContent::Todo(todo) => {
+            let a_i = on_action.clone();
+            render_todo_card(msg_id, todo, palette, lang_id, cx, move |this, ia, cx| {
+                a_i(this, BubbleUiAction::Interactive(ia), cx);
+            })
+        }
+        MessageContent::HtmlWidget { html, title, .. } => {
+            let a_i = on_action.clone();
+            render_html_widget_card(
+                msg_id,
+                html,
+                title.as_deref(),
+                palette,
+                lang_id,
+                cx,
+                move |this, ia, cx| a_i(this, BubbleUiAction::Interactive(ia), cx),
+            )
+        }
     }
 }
 
@@ -2833,6 +3123,11 @@ fn render_bottom_meta_strip(
     let is_edited = matches!(msg.content, MessageContent::Text { is_edited: true, .. })
         || meta.and_then(|m| m.edit_date.as_ref()).is_some();
     let views = meta.and_then(|m| m.views_count);
+    let post_author = meta
+        .and_then(|m| m.post_author.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let is_zh = lang_id.starts_with("zh");
     let meta_font = px(palette.scaled_px(10.5));
 
@@ -2843,6 +3138,15 @@ fn render_bottom_meta_strip(
         .items_center()
         .justify_end()
         .gap(px(palette.scaled_px(5.0)))
+        .when_some(post_author, |el, author| {
+            el.child(
+                div()
+                    .text_size(meta_font)
+                    .italic()
+                    .text_color(rgb(fg))
+                    .child(format!("{author},")),
+            )
+        })
         .when_some(views, |el, vc| {
             let vlabel = if is_zh {
                 format!("{} 次浏览", format_view_count(vc))

@@ -177,6 +177,70 @@ pub fn map_stage_media_to_gallery(
                     duration_sec: *duration_secs,
                 });
             }
+            MessageContent::Document { file_name, size_bytes, .. } => {
+                let ext = file_name
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("FILE")
+                    .to_ascii_uppercase();
+                files.push(SharedFileItem {
+                    name: file_name.clone(),
+                    size_text: crate::views::stage::rich_meta::format_file_size(*size_bytes),
+                    extension: ext,
+                    date: msg.timestamp.clone(),
+                });
+            }
+            MessageContent::Audio { duration_secs, title, performer, .. } => {
+                let label = match (performer.as_deref(), title.as_deref()) {
+                    (Some(p), Some(t)) if !p.is_empty() && !t.is_empty() => format!("{p} — {t}"),
+                    (_, Some(t)) if !t.is_empty() => t.to_string(),
+                    (Some(p), _) if !p.is_empty() => p.to_string(),
+                    _ => format!("Audio #{}", msg.id),
+                };
+                voices.push(SharedVoiceItem {
+                    id: msg.id,
+                    title: label,
+                    duration_sec: *duration_secs,
+                    date: msg.timestamp.clone(),
+                });
+            }
+            MessageContent::Animation { file_id, duration_secs, caption, .. } => {
+                viewer.push(MediaViewerItem {
+                    id: msg.id,
+                    url: file_id.clone(),
+                    is_video: false,
+                    caption: caption.clone(),
+                    sender_name: msg.sender_name.clone(),
+                    date: msg.timestamp.clone(),
+                    duration_secs: Some(*duration_secs),
+                });
+                media.push(SharedMediaItem {
+                    id: msg.id,
+                    url: file_id.clone(),
+                    local_path: None,
+                    caption: caption.clone().unwrap_or_else(|| "GIF".to_string()),
+                    is_video: false,
+                    duration_sec: *duration_secs,
+                });
+            }
+            MessageContent::WebPage { url, title, site_name, .. } => {
+                let domain = site_name
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        url.trim_start_matches("https://")
+                            .trim_start_matches("http://")
+                            .split('/')
+                            .next()
+                            .unwrap_or("")
+                            .to_string()
+                    });
+                links.push(SharedLinkItem {
+                    title: title.clone().unwrap_or_else(|| msg.sender_name.clone()),
+                    url: url.clone(),
+                    domain,
+                });
+            }
             MessageContent::Text { text, .. } => {
                 if let Some(url_start) = text.find("http://").or_else(|| text.find("https://")) {
                     let raw = text[url_start..].split_whitespace().next().unwrap_or("").to_string();

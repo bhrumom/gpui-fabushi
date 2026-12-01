@@ -10,15 +10,43 @@ use super::emoji_list_widget::{EmojiListWidget, EmojiSection};
 use super::gifs_list_widget::GifsListWidget;
 use super::stickers_list_widget::StickersListWidget;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingStickerSend {
+    pub file_id: String,
+    pub emoji: String,
+    pub set_name: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub is_animated: bool,
+    pub is_video: bool,
+    pub mime_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingGifSend {
+    pub document_id: u64,
+    pub file_id: String,
+    pub title: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub duration_secs: u32,
+    pub mime_type: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum SelectorUiAction {
     SwitchTab(u8),
     SelectEmojiSection(EmojiSection),
     PickEmoji(String),
     PickSticker(String),
+    PickStickerTyped(PendingStickerSend),
     PickDice(String),
     PickGif(u64, String),
+    PickGifTyped(PendingGifSend),
     SelectStickerSet(u64),
+    ToggleInstallStickerSet { set_id: String, installed: bool },
+    PromptCreateStickerSet,
+    PromptUploadGif,
     FocusSearch,
     ClearSearch,
 }
@@ -260,58 +288,342 @@ fn render_stickers_body<V: 'static>(
                 .child(d),
         );
     }
-    let items = stickers_list.prepare_stickers(false);
-    let mut grid = Vec::new();
-    for (idx, st) in items.iter().enumerate() {
-        if !q.is_empty() && !st.alt_emoticon.to_lowercase().contains(&q) {
-            continue;
+    let is_zh = lang_id.starts_with("zh");
+    let mut body = div().flex().flex_col().child(dice_row);
+
+    if !stickers_list.sets.is_empty() {
+        for set in &stickers_list.sets {
+            let matching: Vec<_> = set
+                .stickers
+                .iter()
+                .filter(|st| {
+                    q.is_empty()
+                        || st.alt_emoticon.to_lowercase().contains(&q)
+                        || set.title.to_lowercase().contains(&q)
+                        || set.short_name.to_lowercase().contains(&q)
+                })
+                .collect();
+            if matching.is_empty() && !q.is_empty() {
+                continue;
+            }
+            let server_id = stickers_list
+                .server_set_ids
+                .get(&set.id)
+                .cloned()
+                .unwrap_or_else(|| set.short_name.clone());
+            let next_installed = !set.installed;
+            let act_inst = on_action.clone();
+            let mut pack_grid = div().px(px(10.0)).pb(px(8.0)).flex().flex_wrap().gap(px(6.0));
+            for (idx, st) in matching.iter().enumerate() {
+                let meta = stickers_list.item_meta.get(&st.id);
+                let file_id = meta
+                    .map(|m| m.file_id.clone())
+                    .or_else(|| st.thumbnail_url.clone())
+                    .unwrap_or_else(|| format!("sticker_{}_{}", set.id, st.id));
+                let payload = PendingStickerSend {
+                    file_id: file_id.clone(),
+                    emoji: st.alt_emoticon.clone(),
+                    set_name: Some(set.short_name.clone()),
+                    width: meta.map(|m| m.width).unwrap_or(192),
+                    height: meta.map(|m| m.height).unwrap_or(192),
+                    is_animated: st.is_lottie,
+                    is_video: st.is_webm,
+                    mime_type: meta
+                        .map(|m| m.mime_type.clone())
+                        .unwrap_or_else(|| "image/webp".to_string()),
+                };
+                let img_src = st
+                    .thumbnail_url
+                    .as_deref()
+                    .and_then(|u| resolve_image_source(u, None));
+                let a = on_action.clone();
+                pack_grid = pack_grid.child(
+                    div()
+                        .id(SharedString::from(format!("stk-it-{}-{}", set.id, idx)))
+                        .w(px(64.0))
+                        .h(px(64.0))
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(palette.menu_hover_bg)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .overflow_hidden()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            a(this, SelectorUiAction::PickStickerTyped(payload.clone()), cx);
+                        }))
+                        .when_some(img_src.clone(), |el, s| {
+                            el.child(img(s).size_full().object_fit(ObjectFit::Contain))
+                        })
+                        .when(img_src.is_none(), |el| {
+                            el.text_size(px(30.0)).child(st.alt_emoticon.clone())
+                        }),
+                );
+            }
+            body = body
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .pt(px(8.0))
+                        .pb(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.text_secondary))
+                                .child(set.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("stk-inst-{}", set.id)))
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(if set.installed {
+                                    TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.35)
+                                } else {
+                                    TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.16)
+                                })
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(if set.installed {
+                                    palette.text_secondary
+                                } else {
+                                    palette.accent
+                                }))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    act_inst(
+                                        this,
+                                        SelectorUiAction::ToggleInstallStickerSet {
+                                            set_id: server_id.clone(),
+                                            installed: next_installed,
+                                        },
+                                        cx,
+                                    );
+                                }))
+                                .child(if set.installed {
+                                    if is_zh { "已安装" } else { "Remove" }
+                                } else if is_zh {
+                                    "安装"
+                                } else {
+                                    "Add"
+                                }),
+                        ),
+                )
+                .child(pack_grid);
         }
-        let em = st.alt_emoticon.clone();
-        let img_src = st.thumbnail_url.as_deref().and_then(|u| resolve_image_source(u, None));
-        let a = on_action.clone();
-        grid.push(
-            div().id(SharedString::from(format!("stk-it-{}", idx))).w(px(70.0)).h(px(70.0)).rounded(px(8.0)).cursor_pointer()
-                .hover(|s| s.bg(rgb(palette.menu_hover_bg))).flex().items_center().justify_center().overflow_hidden()
-                .on_click(cx.listener(move |this, _, _, cx| a(this, SelectorUiAction::PickSticker(em.clone()), cx)))
-                .when_some(img_src, |el, s| el.child(img(s).size_full().object_fit(ObjectFit::Contain)))
-                .when(st.thumbnail_url.is_none(), |el| el.text_size(px(32.0)).child(st.alt_emoticon.clone()))
-                .into_any_element(),
+    } else {
+        let items = stickers_list.prepare_stickers(false);
+        let mut grid = Vec::new();
+        for (idx, st) in items.iter().enumerate() {
+            if !q.is_empty() && !st.alt_emoticon.to_lowercase().contains(&q) {
+                continue;
+            }
+            let payload = PendingStickerSend {
+                file_id: st
+                    .thumbnail_url
+                    .clone()
+                    .unwrap_or_else(|| format!("sticker_local_{}", st.id)),
+                emoji: st.alt_emoticon.clone(),
+                set_name: None,
+                width: 192,
+                height: 192,
+                is_animated: st.is_lottie,
+                is_video: st.is_webm,
+                mime_type: "image/webp".to_string(),
+            };
+            let img_src = st
+                .thumbnail_url
+                .as_deref()
+                .and_then(|u| resolve_image_source(u, None));
+            let a = on_action.clone();
+            grid.push(
+                div()
+                    .id(SharedString::from(format!("stk-it-{}", idx)))
+                    .w(px(64.0))
+                    .h(px(64.0))
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(palette.menu_hover_bg)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        a(this, SelectorUiAction::PickStickerTyped(payload.clone()), cx);
+                    }))
+                    .when_some(img_src.clone(), |el, s| {
+                        el.child(img(s).size_full().object_fit(ObjectFit::Contain))
+                    })
+                    .when(img_src.is_none(), |el| {
+                        el.text_size(px(30.0)).child(st.alt_emoticon.clone())
+                    })
+                    .into_any_element(),
+            );
+        }
+        body = body.child(
+            div()
+                .p(px(10.0))
+                .flex()
+                .flex_wrap()
+                .gap(px(6.0))
+                .when(grid.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(palette.text_secondary))
+                            .child(tr_key_or(
+                                lang_id,
+                                "lng_stickers_default_hint",
+                                "Tap an animated dice above or add sticker packs",
+                            )),
+                    )
+                })
+                .children(grid),
         );
     }
-    div().flex().flex_col().child(dice_row).child(
-        div().p(px(10.0)).flex().flex_wrap().gap(px(6.0))
-            .when(grid.is_empty(), |el| el.child(div().text_size(px(12.0)).text_color(rgb(palette.text_secondary)).child(tr_key_or(lang_id, "lng_stickers_default_hint", "Tap an animated dice above or add sticker packs"))))
-            .children(grid),
-    ).into_any_element()
+
+    let act_create = on_action;
+    body.child(
+        div()
+            .px(px(10.0))
+            .pb(px(10.0))
+            .pt(px(4.0))
+            .child(
+                div()
+                    .id("stk-create-pack-btn")
+                    .w_full()
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.45))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        act_create(this, SelectorUiAction::PromptCreateStickerSet, cx);
+                    }))
+                    .child(if is_zh { "+ 创建贴纸包" } else { "+ Create Pack" }),
+            ),
+    )
+    .into_any_element()
 }
 
 fn render_gifs_body<V: 'static>(
     query: &str, gifs_list: &GifsListWidget, palette: &TdesktopThemePalette, lang_id: &str,
     cx: &mut Context<V>, on_action: impl Fn(&mut V, SelectorUiAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
+    let is_zh = lang_id.starts_with("zh");
     let q = query.trim().to_lowercase();
     let mut cards = Vec::new();
     for (idx, gif) in gifs_list.visible_items().iter().enumerate() {
-        if !q.is_empty() && !gif.stream_url.to_lowercase().contains(&q) {
+        let meta = gifs_list.item_meta.get(&gif.document_id);
+        let title_matches = meta.is_some_and(|m| m.title.to_lowercase().contains(&q));
+        if !q.is_empty() && !gif.stream_url.to_lowercase().contains(&q) && !title_matches {
             continue;
         }
         let thumb = resolve_image_source(&gif.thumbnail_url, None);
-        let did = gif.document_id;
-        let url = gif.stream_url.clone();
+        let payload = PendingGifSend {
+            document_id: gif.document_id,
+            file_id: meta
+                .map(|m| m.file_id.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| gif.stream_url.clone()),
+            title: meta.map(|m| m.title.clone()).filter(|s| !s.is_empty()),
+            width: gif.width,
+            height: gif.height,
+            duration_secs: gif.duration_seconds.round().max(1.0) as u32,
+            mime_type: meta
+                .map(|m| m.mime_type.clone())
+                .unwrap_or_else(|| "image/gif".to_string()),
+        };
         let a = on_action.clone();
         cards.push(
-            div().id(SharedString::from(format!("gif-it-{}", idx))).w(px(100.0)).h(px(72.0)).rounded(px(8.0))
-                .bg(rgb(palette.input_bg)).overflow_hidden().cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| a(this, SelectorUiAction::PickGif(did, url.clone()), cx)))
+            div()
+                .id(SharedString::from(format!("gif-it-{}", idx)))
+                .w(px(100.0))
+                .h(px(72.0))
+                .rounded(px(8.0))
+                .bg(rgb(palette.input_bg))
+                .overflow_hidden()
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    a(this, SelectorUiAction::PickGifTyped(payload.clone()), cx);
+                }))
                 .relative()
                 .when_some(thumb, |el, s| el.child(img(s).size_full().object_fit(ObjectFit::Cover)))
-                .child(div().absolute().top(px(4.0)).left(px(4.0)).px(px(5.0)).py(px(1.0)).rounded(px(4.0))
-                    .bg(TdesktopThemePalette::rgba_with_alpha(0x000000, 0.55)).text_size(px(9.5)).text_color(rgb(0xFFFFFF)).child("GIF"))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(4.0))
+                        .left(px(4.0))
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(TdesktopThemePalette::rgba_with_alpha(0x000000, 0.55))
+                        .text_size(px(9.5))
+                        .text_color(rgb(0xFFFFFF))
+                        .child("GIF"),
+                )
                 .into_any_element(),
         );
     }
-    div().p(px(10.0)).flex().flex_wrap().gap(px(6.0))
-        .when(cards.is_empty(), |el| el.child(div().w_full().py(px(32.0)).flex().justify_center().text_size(px(12.5)).text_color(rgb(palette.text_secondary)).child(tr_key_or(lang_id, "lng_gifs_no_saved", "No saved GIFs yet"))))
-        .children(cards)
+    let act_upload = on_action;
+    div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .p(px(10.0))
+                .flex()
+                .flex_wrap()
+                .gap(px(6.0))
+                .when(cards.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .py(px(24.0))
+                            .flex()
+                            .justify_center()
+                            .text_size(px(12.5))
+                            .text_color(rgb(palette.text_secondary))
+                            .child(tr_key_or(lang_id, "lng_gifs_no_saved", "No saved GIFs yet")),
+                    )
+                })
+                .children(cards),
+        )
+        .child(
+            div()
+                .px(px(10.0))
+                .pb(px(10.0))
+                .child(
+                    div()
+                        .id("gif-upload-btn")
+                        .w_full()
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.45))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.accent))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            act_upload(this, SelectorUiAction::PromptUploadGif, cx);
+                        }))
+                        .child(if is_zh { "+ 上传 GIF" } else { "+ Upload GIF" }),
+                ),
+        )
         .into_any_element()
 }

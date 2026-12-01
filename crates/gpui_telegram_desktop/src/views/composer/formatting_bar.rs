@@ -13,6 +13,9 @@ pub enum TextStyleKind {
     Underline,
     Spoiler,
     Link,
+    Blockquote,
+    PreCode,
+    ClearFormatting,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +40,10 @@ impl FormattingBar {
     }
 
     pub fn toggle_style(&mut self, style: TextStyleKind) {
+        if style == TextStyleKind::ClearFormatting {
+            self.active_styles.clear();
+            return;
+        }
         if let Some(pos) = self.active_styles.iter().position(|s| *s == style) {
             self.active_styles.remove(pos);
         } else {
@@ -52,11 +59,14 @@ impl FormattingBar {
         let buttons = [
             (TextStyleKind::Bold, "B", "Bold (Cmd+B)"),
             (TextStyleKind::Italic, "I", "Italic (Cmd+I)"),
-            (TextStyleKind::Monospace, "<>", "Monospace (Cmd+Shift+M)"),
-            (TextStyleKind::Strikethrough, "S̶", "Strikethrough"),
-            (TextStyleKind::Underline, "U̲", "Underline"),
-            (TextStyleKind::Spoiler, "👁", "Spoiler"),
-            (TextStyleKind::Link, "🔗", "Add Link"),
+            (TextStyleKind::Underline, "U̲", "Underline (Cmd+U)"),
+            (TextStyleKind::Strikethrough, "S̶", "Strikethrough (Cmd+Shift+X)"),
+            (TextStyleKind::Monospace, "<>", "Inline Code (Cmd+M)"),
+            (TextStyleKind::PreCode, "```", "Code Block (Cmd+Shift+M)"),
+            (TextStyleKind::Blockquote, "❝", "Blockquote (Cmd+Shift+.)"),
+            (TextStyleKind::Spoiler, "👁", "Spoiler (Cmd+Shift+P)"),
+            (TextStyleKind::Link, "🔗", "Add Link (Cmd+K)"),
+            (TextStyleKind::ClearFormatting, "Tx", "Clear Formatting"),
         ];
 
         div()

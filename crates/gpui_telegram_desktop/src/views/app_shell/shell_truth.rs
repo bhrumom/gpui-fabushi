@@ -9,9 +9,12 @@ use gpui_telegram_client::TelegramClient;
 use crate::views::chat_sidebar::{DialogDeliveryStatus, DialogItemModel};
 use crate::views::shell::AppShell;
 use crate::views::stage::cards::{
-    DeliveryStatus, InlineButtonType, InlineKeyboardButton, MediaType, MessageContent,
-    MessageDirection, MessageItemModel, PollOption, PollType, ReactionItem, ReplyReference,
+    AlbumItem, CallDirection, CallType, DeliveryStatus, InlineButtonType, InlineKeyboardButton,
+    InvoiceStatus, MediaType, MessageContent, MessageDirection, MessageItemModel, PollOption,
+    PollType, ReactionItem, ReplyReference, ServiceType,
 };
+use crate::views::stage::entities::proto_entity_to_rich;
+use crate::views::stage::rich_meta::{ForwardHeader, MessageRichMeta};
 use crate::views::{CanonicalComposer, ChatSidebar, ContextInspector, ConversationStage};
 use gpui_telegram_client::net::hermes_client::{HermesInlineButtonDto, HermesRichMessageDto};
 use gpui_telegram_client::net::http_client::HistoricalMessage;
@@ -846,6 +849,147 @@ pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
                 is_streaming: false,
             }
         }
+        Some("document") => MessageContent::Document {
+            file_id: payload
+                .get("file_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            file_name: payload
+                .get("file_name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Document")
+                .to_string(),
+            mime_type: payload
+                .get("mime_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("application/octet-stream")
+                .to_string(),
+            size_bytes: payload
+                .get("size_bytes")
+                .or_else(|| payload.get("file_size_bytes"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            caption: payload
+                .get("caption")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+        },
+        Some("audio") => MessageContent::Audio {
+            file_id: payload
+                .get("file_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            duration_secs: payload
+                .get("duration")
+                .or_else(|| payload.get("duration_seconds"))
+                .or_else(|| payload.get("duration_secs"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32,
+            title: payload
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            performer: payload
+                .get("performer")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            mime_type: payload
+                .get("mime_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("audio/mpeg")
+                .to_string(),
+            size_bytes: payload
+                .get("size_bytes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            playback_position_secs: 0.0,
+            is_playing: false,
+            playback_speed: 1.0,
+        },
+        Some("sticker") => {
+            let file_id = payload
+                .get("file_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let emoji = payload
+                .get("emoji")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("✨")
+                .to_string();
+            let w = payload.get("width").and_then(|v| v.as_u64()).unwrap_or(192) as u32;
+            let h = payload.get("height").and_then(|v| v.as_u64()).unwrap_or(192) as u32;
+            MessageContent::Sticker {
+                file_id,
+                emoji,
+                width: if w > 0 { w } else { 192 },
+                height: if h > 0 { h } else { 192 },
+                is_animated: payload.get("is_animated").and_then(|v| v.as_bool()).unwrap_or(false),
+                is_video: payload.get("is_video").and_then(|v| v.as_bool()).unwrap_or(false),
+            }
+        }
+        Some("animation") => {
+            let file_id = payload
+                .get("file_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let w = payload.get("width").and_then(|v| v.as_u64()).unwrap_or(320) as u32;
+            let h = payload.get("height").and_then(|v| v.as_u64()).unwrap_or(240) as u32;
+            MessageContent::Animation {
+                file_id,
+                width: if w > 0 { w } else { 320 },
+                height: if h > 0 { h } else { 240 },
+                duration_secs: payload
+                    .get("duration")
+                    .or_else(|| payload.get("duration_seconds"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32,
+                mime_type: payload
+                    .get("mime_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("image/gif")
+                    .to_string(),
+                caption: payload
+                    .get("caption")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+            }
+        }
+        Some("contact") => MessageContent::Contact {
+            phone_number: payload
+                .get("phone_number")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            first_name: payload
+                .get("first_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Contact")
+                .to_string(),
+            last_name: payload
+                .get("last_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            user_id: payload
+                .get("user_id")
+                .and_then(|v| v.as_i64())
+                .and_then(|id| u64::try_from(id).ok()),
+        },
         Some("location") => MessageContent::Location {
             latitude: payload.get("latitude").and_then(|v| v.as_f64()).unwrap_or(0.0),
             longitude: payload.get("longitude").and_then(|v| v.as_f64()).unwrap_or(0.0),
@@ -859,6 +1003,201 @@ pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
+        },
+        Some("livelocation") | Some("live_location") => MessageContent::LiveLocation {
+            latitude: payload.get("latitude").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            longitude: payload.get("longitude").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            heading: payload.get("heading").and_then(|v| v.as_u64()).map(|n| n as u16),
+            live_period_seconds: payload
+                .get("live_period_seconds")
+                .or_else(|| payload.get("live_period"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(900) as u32,
+            expires_at_ms: payload.get("expires_at_ms").and_then(|v| v.as_i64()),
+        },
+        Some("venue") => MessageContent::Venue {
+            latitude: payload.get("latitude").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            longitude: payload.get("longitude").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            title: payload
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Venue")
+                .to_string(),
+            address: payload
+                .get("address")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            provider: payload
+                .get("provider")
+                .or_else(|| payload.get("foursquare_type"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            venue_id: payload
+                .get("venue_id")
+                .or_else(|| payload.get("foursquare_id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+        },
+        Some("webpage") | Some("web_page") => MessageContent::WebPage {
+            url: payload
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&hm.text)
+                .to_string(),
+            display_url: payload
+                .get("display_url")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
+            site_name: payload
+                .get("site_name")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
+            title: payload
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
+            description: payload
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
+            image_file_id: payload
+                .get("image_file_id")
+                .or_else(|| payload.get("image_url"))
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
+            has_instant_view: payload
+                .get("has_instant_view")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        },
+        Some("dice") => MessageContent::Dice {
+            emoji: payload
+                .get("emoji")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("🎲")
+                .to_string(),
+            value: payload.get("value").and_then(|v| v.as_u64()).unwrap_or(1) as u8,
+        },
+        Some("todo") => {
+            if let Ok(todo) = serde_json::from_value::<gpui_telegram_proto::cards::TodoCard>(payload.clone()) {
+                MessageContent::Todo(todo)
+            } else {
+                MessageContent::Text {
+                    text: hm.text.clone(),
+                    is_edited: false,
+                }
+            }
+        }
+        Some("invoice") => {
+            let status_str = payload
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("pending")
+                .to_ascii_lowercase();
+            let status = match status_str.as_str() {
+                "paid" => InvoiceStatus::Paid,
+                "refunded" => InvoiceStatus::Refunded,
+                _ => InvoiceStatus::Pending,
+            };
+            MessageContent::Invoice {
+                title: payload
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Invoice")
+                    .to_string(),
+                description: payload
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                amount_stars: payload
+                    .get("amount_stars")
+                    .or_else(|| payload.get("total_amount"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                currency: payload
+                    .get("currency")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("XTR")
+                    .to_string(),
+                status,
+                receipt_id: payload
+                    .get("receipt_id")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+            }
+        }
+        Some("call") => {
+            let is_video = payload.get("is_video").and_then(|v| v.as_bool()).unwrap_or(false);
+            let dur = payload
+                .get("duration_seconds")
+                .or_else(|| payload.get("duration_secs"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
+            let reason = payload
+                .get("discard_reason")
+                .or_else(|| payload.get("reason"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let direction = if reason.eq_ignore_ascii_case("missed") || reason.eq_ignore_ascii_case("busy") {
+                CallDirection::Missed
+            } else if hm.is_outgoing.unwrap_or(false) {
+                CallDirection::Outgoing
+            } else {
+                CallDirection::Incoming
+            };
+            let status_text = if !reason.is_empty() {
+                reason.to_string()
+            } else if dur > 0 {
+                format!("{}:{:02}", dur / 60, dur % 60)
+            } else {
+                "Call".to_string()
+            };
+            MessageContent::Call {
+                call_type: if is_video { CallType::Video } else { CallType::Voice },
+                direction,
+                duration_secs: dur,
+                status_text,
+            }
+        }
+        Some("serviceaction") | Some("service_action") => {
+            let action_str = payload.get("action").and_then(|v| v.as_str()).unwrap_or("custom");
+            let svc_text = payload
+                .get("text")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&hm.text)
+                .to_string();
+            MessageContent::Service {
+                text: svc_text,
+                service_type: decode_service_action_type(action_str),
+            }
+        }
+        Some("htmlwidget") | Some("html_widget") => MessageContent::HtmlWidget {
+            html: payload
+                .get("html")
+                .or_else(|| payload.get("fallback_text"))
+                .or_else(|| payload.get("widget_url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            title: payload
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            height: payload
+                .get("height")
+                .or_else(|| payload.get("height_px"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u32),
         },
         Some("encrypted") => MessageContent::Text {
             text: if crate::views::app_shell::shell_e2ee::is_encrypted_placeholder_text(&hm.text) {
@@ -883,9 +1222,284 @@ pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
             is_edited: payload
                 .get("is_edited")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+                .unwrap_or(hm.edit_date_ms.is_some()),
         },
     }
+}
+
+pub fn decode_service_action_type(action: &str) -> ServiceType {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "chat_created" | "group_created" | "chatcreated" => ServiceType::GroupCreated,
+        "member_joined" | "user_joined" | "memberjoined" => ServiceType::UserJoined,
+        "member_left" | "user_left" | "memberleft" => ServiceType::UserLeft,
+        "title_changed" | "titlechanged" => ServiceType::TitleChanged,
+        "photo_changed" | "photochanged" => ServiceType::PhotoChanged,
+        "message_pinned" | "pinned_message" | "messagepinned" => ServiceType::PinnedMessage,
+        "topic_created" | "topiccreated" => ServiceType::TopicCreated,
+        "group_call_started" | "groupcallstarted" => ServiceType::GroupCallStarted,
+        "group_call_ended" | "call_ended" | "groupcallended" => ServiceType::CallEnded,
+        "ttl_changed" | "ttlchanged" => ServiceType::TtlChanged,
+        "boost_applied" | "boostapplied" => ServiceType::BoostApplied,
+        "security_key_changed" => ServiceType::SecurityKeyChanged,
+        _ => ServiceType::Custom,
+    }
+}
+
+pub fn proto_poll_card_to_stage_content(poll: &gpui_telegram_proto::cards::PollCard) -> MessageContent {
+    let poll_type = if poll.is_quiz {
+        PollType::Quiz
+    } else if poll.is_anonymous {
+        PollType::Anonymous
+    } else {
+        PollType::Regular
+    };
+    let options: Vec<PollOption> = poll
+        .options
+        .iter()
+        .map(|o| PollOption {
+            id: u32::from(o.option_id),
+            text: o.text.clone(),
+            votes: o.vote_count,
+            percentage: o.percentage,
+            is_selected: o.is_chosen,
+            is_correct: poll.correct_option_id == Some(o.option_id),
+        })
+        .collect();
+    let total_votes = poll
+        .total_voters
+        .max(poll.total_votes)
+        .max(options.iter().map(|o| o.votes).sum());
+    let selected_option_id = options.iter().find(|o| o.is_selected).map(|o| o.id);
+    MessageContent::Poll {
+        question: poll.question.clone(),
+        poll_type,
+        options,
+        total_votes,
+        is_closed: poll.is_closed,
+        selected_option_id,
+    }
+}
+
+pub fn apply_poll_card_meta(meta: &mut MessageRichMeta, poll: &gpui_telegram_proto::cards::PollCard) {
+    let pid = if poll.poll_id > 0 {
+        Some(poll.poll_id)
+    } else {
+        poll.id.parse::<u64>().ok().filter(|&v| v > 0)
+    };
+    if let Some(id) = pid {
+        meta.poll_id = Some(id);
+    }
+    meta.poll_allows_multiple = poll.allows_multiple_answers;
+    meta.poll_is_anonymous = poll.is_anonymous;
+    meta.poll_close_date = poll.close_date;
+    meta.poll_selected_ids = poll
+        .options
+        .iter()
+        .filter(|o| o.is_chosen)
+        .map(|o| u32::from(o.option_id))
+        .collect();
+    if let Some(ref sol) = poll.solution {
+        let trimmed = sol.trim();
+        if !trimmed.is_empty() {
+            meta.quiz_explanation = Some(trimmed.to_string());
+        }
+    }
+}
+
+/// Extracts sidecar `MessageRichMeta` (entities, envelope flags, poll metadata, reaction voters)
+/// from an authoritative server `HistoricalMessage`.
+pub fn extract_historical_message_meta(hm: &HistoricalMessage) -> MessageRichMeta {
+    let mut meta = MessageRichMeta::default();
+    meta.timestamp_unix = hm.date.unwrap_or(0);
+    meta.grouped_id = hm.grouped_id;
+    meta.is_spoiler_media = hm.media_spoiler;
+    meta.invert_caption = hm.invert_caption;
+    meta.via_bot_id = hm.via_bot_id;
+    meta.views_count = hm.views.map(|v| v as u32);
+    meta.post_author = hm
+        .post_author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if let Some(ms) = hm.edit_date_ms {
+        meta.edit_date = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+            .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string())
+            .or_else(|| Some("edited".to_string()));
+    }
+    if let Some(fwd_cid) = hm.forward_from_chat_id {
+        meta.forward_from = Some(ForwardHeader {
+            sender_name: format!("Chat #{}", fwd_cid),
+            peer_id: u64::try_from(fwd_cid).ok(),
+            origin_date: None,
+            via_bot: None,
+        });
+    }
+    for r in &hm.reactions {
+        if !r.user_ids.is_empty() {
+            meta.reaction_voters.insert(r.emoji.clone(), r.user_ids.clone());
+        }
+    }
+
+    let proto_entities: Vec<gpui_telegram_proto::message::MessageEntity> = if !hm.entities.is_empty() {
+        hm.entities.clone()
+    } else if let Some(val) = hm.content.as_ref() {
+        let payload = val.get("data").unwrap_or(val);
+        payload
+            .get("entities")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    meta.entities = proto_entities.iter().map(proto_entity_to_rich).collect();
+
+    if let Some(val) = hm.content.as_ref() {
+        let kind_lower = val
+            .get("kind")
+            .or_else(|| val.get("type"))
+            .and_then(|v| v.as_str())
+            .map(str::to_ascii_lowercase);
+        let payload = val.get("data").unwrap_or(val);
+        if kind_lower.as_deref() == Some("poll") {
+            meta.poll_id = payload
+                .get("poll_id")
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    payload
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<u64>().ok())
+                })
+                .filter(|&id| id > 0);
+            meta.poll_allows_multiple = payload
+                .get("allows_multiple_answers")
+                .or_else(|| payload.get("multiple_choice"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            meta.poll_is_anonymous = payload
+                .get("is_anonymous")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            meta.poll_hide_results_until_close = payload
+                .get("hide_results_until_close")
+                .or_else(|| payload.get("hide_results_until_closes"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            meta.poll_close_date = payload.get("close_date").and_then(|v| v.as_i64());
+            meta.poll_revoting_disabled = payload
+                .get("revoting_disabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            meta.quiz_explanation = payload
+                .get("solution")
+                .or_else(|| payload.get("explanation"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if let Some(opts) = payload.get("options").and_then(|v| v.as_array()) {
+                meta.poll_selected_ids = opts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, o)| {
+                        let chosen = o
+                            .get("is_chosen")
+                            .or_else(|| o.get("chosen"))
+                            .or_else(|| o.get("is_selected"))
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        chosen.then(|| {
+                            o.get("option_id")
+                                .or_else(|| o.get("id"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(idx as u64) as u32
+                        })
+                    })
+                    .collect();
+            }
+        }
+    }
+    meta
+}
+
+/// Groups consecutive `MessageContent::Media` items sharing the same `sender_id` and non-zero
+/// `grouped_id` (up to 10 tiles) into a single `MessageContent::Album` bubble.
+pub fn group_album_messages(
+    models: Vec<MessageItemModel>,
+    metas: &HashMap<u64, MessageRichMeta>,
+) -> Vec<MessageItemModel> {
+    let mut out: Vec<MessageItemModel> = Vec::with_capacity(models.len());
+    let mut i = 0usize;
+    while i < models.len() {
+        let gid = metas
+            .get(&models[i].id)
+            .and_then(|m| m.grouped_id)
+            .filter(|&g| g != 0);
+        if let (Some(group_id), MessageContent::Media { .. }) = (gid, &models[i].content) {
+            let sender_id = models[i].sender_id;
+            let mut end = i + 1;
+            while end < models.len() && (end - i) < 10 {
+                let next_gid = metas
+                    .get(&models[end].id)
+                    .and_then(|m| m.grouped_id)
+                    .filter(|&g| g != 0);
+                if next_gid == Some(group_id)
+                    && models[end].sender_id == sender_id
+                    && matches!(models[end].content, MessageContent::Media { .. })
+                {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            if end - i >= 2 {
+                let mut first = models[i].clone();
+                let mut items = Vec::with_capacity(end - i);
+                let mut merged_caption: Option<String> = None;
+                for m in &models[i..end] {
+                    if let MessageContent::Media {
+                        media_type,
+                        url,
+                        width,
+                        height,
+                        caption,
+                        ..
+                    } = &m.content
+                    {
+                        if merged_caption.is_none() {
+                            if let Some(c) = caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                merged_caption = Some(c.to_string());
+                            }
+                        }
+                        let aspect = if *height > 0 && *width > 0 {
+                            *width as f32 / *height as f32
+                        } else {
+                            1.33
+                        };
+                        items.push(AlbumItem {
+                            id: m.id,
+                            media_type: *media_type,
+                            url: url.clone(),
+                            aspect_ratio: aspect,
+                            preview_color: 0x1E293B,
+                            caption: caption.clone(),
+                        });
+                    }
+                }
+                first.content = MessageContent::Album {
+                    items,
+                    caption: merged_caption,
+                };
+                out.push(first);
+                i = end;
+                continue;
+            }
+        }
+        out.push(models[i].clone());
+        i += 1;
+    }
+    out
 }
 
 /// Companion historical decoder that attempts live E2EE decryption when `E2eeManager` + state are provided.
@@ -986,6 +1600,35 @@ fn message_content_preview(content: &MessageContent) -> String {
         MessageContent::LocalBotAssistCard(_) => "[安全存储卡片]".to_string(),
         MessageContent::AgentPlanCard(plan) => plan.summary_text(true),
         MessageContent::ContextCompactionMarker(marker) => marker.summary_text(true),
+        MessageContent::Document { file_name, caption, .. } => {
+            caption.clone().unwrap_or_else(|| format!("📄 {file_name}"))
+        }
+        MessageContent::Audio { title, performer, duration_secs, .. } => {
+            let label = title
+                .as_deref()
+                .or(performer.as_deref())
+                .unwrap_or("Audio");
+            format!("🎵 {label} ({duration_secs}s)")
+        }
+        MessageContent::Sticker { emoji, .. } => format!("{emoji} Sticker"),
+        MessageContent::Animation { caption, .. } => {
+            caption.clone().unwrap_or_else(|| "GIF".to_string())
+        }
+        MessageContent::Contact { first_name, last_name, .. } => {
+            let full = match last_name.as_deref() {
+                Some(ln) if !ln.is_empty() => format!("{first_name} {ln}"),
+                _ => first_name.clone(),
+            };
+            format!("👤 {full}")
+        }
+        MessageContent::LiveLocation { .. } => "📍 Live Location".to_string(),
+        MessageContent::Venue { title, .. } => format!("📍 {title}"),
+        MessageContent::WebPage { title, url, .. } => title.clone().unwrap_or_else(|| url.clone()),
+        MessageContent::Dice { emoji, value } => format!("{emoji} ({value})"),
+        MessageContent::Todo(todo) => format!("☑️ {}", todo.title),
+        MessageContent::HtmlWidget { title, .. } => {
+            title.clone().unwrap_or_else(|| "Interactive Widget".to_string())
+        }
     }
 }
 
@@ -1153,6 +1796,40 @@ pub fn apply_fenced_history_response_preserving(
         return false;
     };
 
+    for hm in &messages {
+        let extracted = extract_historical_message_meta(hm);
+        if let Some(existing) = stage.message_meta.get_mut(&hm.message_id) {
+            existing.entities = extracted.entities;
+            existing.grouped_id = extracted.grouped_id.or(existing.grouped_id);
+            existing.is_spoiler_media = extracted.is_spoiler_media;
+            existing.invert_caption = extracted.invert_caption;
+            existing.via_bot_id = extracted.via_bot_id.or(existing.via_bot_id);
+            existing.views_count = extracted.views_count.or(existing.views_count);
+            existing.post_author = extracted.post_author.or_else(|| existing.post_author.clone());
+            existing.edit_date = extracted.edit_date.or_else(|| existing.edit_date.clone());
+            if extracted.forward_from.is_some() {
+                existing.forward_from = extracted.forward_from;
+            }
+            if !extracted.reaction_voters.is_empty() {
+                existing.reaction_voters = extracted.reaction_voters;
+            }
+            if extracted.poll_id.is_some() {
+                existing.poll_id = extracted.poll_id;
+                existing.poll_allows_multiple = extracted.poll_allows_multiple;
+                existing.poll_selected_ids = extracted.poll_selected_ids;
+                existing.poll_is_anonymous = extracted.poll_is_anonymous;
+                existing.poll_hide_results_until_close = extracted.poll_hide_results_until_close;
+                existing.poll_close_date = extracted.poll_close_date;
+                existing.poll_revoting_disabled = extracted.poll_revoting_disabled;
+                if extracted.quiz_explanation.is_some() {
+                    existing.quiz_explanation = extracted.quiz_explanation;
+                }
+            }
+        } else {
+            stage.message_meta.insert(hm.message_id, extracted);
+        }
+    }
+
     let mut models: Vec<MessageItemModel> = messages
         .iter()
         .map(|hm| {
@@ -1165,6 +1842,7 @@ pub fn apply_fenced_history_response_preserving(
             )
         })
         .collect();
+    models = group_album_messages(models, &stage.message_meta);
 
     let existing_refs: Vec<MessageItemModel> = if stage.active_chat_id == Some(chat_id) {
         stage.messages.clone()

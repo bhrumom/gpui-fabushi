@@ -1648,6 +1648,7 @@ impl AppShell {
                 draft_res,
                 stats_res,
                 send_as_res,
+                scheduled_res,
             ) = futures::join!(
                 call_fence.client.get_chat_with_token(&call_fence.token, call_fence.client_epoch, cid_i64),
                 call_fence.client.hermes.get_chat_rich(&call_fence.token, cid_i64),
@@ -1657,6 +1658,7 @@ impl AppShell {
                 call_fence.client.get_draft_with_token(&call_fence.token, call_fence.client_epoch, cid_i64),
                 call_fence.client.get_channel_statistics_with_token(&call_fence.token, call_fence.client_epoch, cid_i64),
                 call_fence.client.http_client.get_send_as_peers(&call_fence.token, cid_i64),
+                call_fence.client.http_client.list_scheduled_messages(&call_fence.token, cid_i64),
             );
             let details = details_res.ok();
             let rich_chat = rich_chat_res.ok();
@@ -1666,6 +1668,21 @@ impl AppShell {
             let draft = draft_res.ok().flatten();
             let stats = stats_res.ok();
             let send_as_dto = send_as_res.ok();
+            let scheduled_items = scheduled_res.ok().unwrap_or_default();
+            let is_saved_chat_hint = rich_chat
+                .as_ref()
+                .is_some_and(|rc| rc.chat_type == 5 || rc.kind.as_deref() == Some("saved"));
+            let saved_tags_items = if is_saved_chat_hint {
+                call_fence
+                    .client
+                    .http_client
+                    .list_saved_tags(&call_fence.token)
+                    .await
+                    .ok()
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
 
             if !call_fence.preflight_ui(&weak, app).await {
                 return;
@@ -1800,6 +1817,21 @@ impl AppShell {
                         }
                     });
                 }
+                if let Some(ref det) = details {
+                    shell.stage.update(cx, |st, st_cx| {
+                        st.set_chat_no_forwards(chat_id, det.no_forwards);
+                        st_cx.notify();
+                    });
+                }
+                shell.stage.update(cx, |st, st_cx| {
+                    if st.active_chat_id == Some(chat_id) {
+                        st.scheduled_messages = scheduled_items;
+                        if is_saved_chat_hint || st.is_saved_messages {
+                            st.saved_tags = saved_tags_items;
+                        }
+                        st_cx.notify();
+                    }
+                });
                 if let Some(about) = details
                     .as_ref()
                     .and_then(|d| d.about.as_deref())
@@ -2601,11 +2633,122 @@ impl AppShell {
         }
         if let Some(mid) = tr_id {
             if let Some(original_text) = self.stage.read(cx).copy_message_text(mid) {
-                let kind = ModalDialogKind::TranslateMessage { original_text };
-                self.open_modal_dialog(tr_str(lang, "翻译消息", "Translate Message"), kind, 420.0, 320.0, cx);
+                let target_lang_code = if lang.starts_with("zh") { "en" } else { "zh" };
+                let target_lang_label = if target_lang_code == "zh" { "简体中文" } else { "English" };
+                let kind = ModalDialogKind::TranslateMessage {
+                    original_text: original_text.clone(),
+                };
+                self.open_modal_dialog(
+                    tr_str(lang, "翻译消息", "Translate Message"),
+                    kind,
+                    440.0,
+                    340.0,
+                    cx,
+                );
+                self.modal_container.update(cx, |m, mcx| {
+                    m.dialog.target_lang = target_lang_label.to_string();
+                    m.dialog.translated_text = None;
+                    m.dialog.validation_error = None;
+                    mcx.notify();
+                });
+                if let Some(fence) = self.capture_client_fence() {
+                    let req = gpui_telegram_client::net::TranslateMessageRequest {
+                        text: Some(original_text),
+                        chat_id: active_chat.map(|c| c as i64),
+                        message_id: Some(mid as i64),
+                        target_lang: target_lang_code.to_string(),
+                        source_lang: None,
+                    };
+                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                        if !fence.preflight_ui(&weak, app).await {
+                            return;
+                        }
+                        let c = fence.client.clone();
+                        let tok = fence.token.clone();
+                        let res = fence
+                            .client
+                            .runtime()
+                            .spawn(async move { c.http_client.translate_message(&tok, &req).await })
+                            .await
+                            .unwrap_or_else(|e| {
+                                Err(gpui_telegram_client::HttpClientError::Api {
+                                    status: 500,
+                                    message: e.to_string(),
+                                })
+                            });
+                        let _ = weak.update(app, |s, cx| {
+                            if !fence.is_valid(s) {
+                                return;
+                            }
+                            let lang_id = s.active_lang_id().to_string();
+                            match res {
+                                Ok(resp) => {
+                                    let t_copy = resp.translated_text.clone();
+                                    s.modal_container.update(cx, |m, mcx| {
+                                        m.dialog.translated_text = Some(t_copy);
+                                        m.dialog.validation_error = None;
+                                        mcx.notify();
+                                    });
+                                    s.stage.update(cx, |st, scx| {
+                                        let meta = st.message_meta.entry(mid).or_default();
+                                        meta.translated_text = Some(resp.translated_text);
+                                        meta.show_translation = true;
+                                        scx.notify();
+                                    });
+                                }
+                                Err(err) => {
+                                    let err_msg = format!(
+                                        "{}: {}",
+                                        tr_str(&lang_id, "翻译服务暂不可用", "Translation unavailable"),
+                                        err
+                                    );
+                                    s.modal_container.update(cx, |m, mcx| {
+                                        m.dialog.translated_text = None;
+                                        m.dialog.validation_error = Some(err_msg);
+                                        mcx.notify();
+                                    });
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
             }
         }
+        let (
+            poll_vote_multi,
+            poll_retract,
+            poll_close,
+            poll_voters,
+            todo_toggle,
+            todo_append_prompt,
+            reaction_voters_req,
+            via_bot_click,
+            scheduled_action,
+            saved_tag_action,
+        ) = self.stage.update(cx, |st, _| {
+            (
+                st.pending_poll_vote_multi.take(),
+                st.pending_poll_retract.take(),
+                st.pending_poll_close.take(),
+                st.pending_poll_voters.take(),
+                st.pending_todo_toggle.take(),
+                st.pending_todo_append_prompt.take(),
+                st.pending_reaction_voters.take(),
+                st.pending_via_bot_click.take(),
+                st.pending_scheduled_action.take(),
+                st.pending_saved_tag_action.take(),
+            )
+        });
         if let Some((mid, opt)) = poll_vote {
+            let poll_id = self
+                .stage
+                .read(cx)
+                .message_meta
+                .get(&mid)
+                .and_then(|m| m.poll_id)
+                .unwrap_or(mid);
             self.stage.update(cx, |st, _| st.vote_poll(mid, opt));
             if let Some(fence) = self.capture_client_fence() {
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -2617,12 +2760,453 @@ impl AppShell {
                         .vote_poll_with_token(
                             &fence.token,
                             fence.client_epoch,
-                            mid,
+                            poll_id,
                             vec![opt as u8],
                         )
                         .await;
                 })
                 .detach();
+            }
+        }
+        if let Some((mid, option_ids)) = poll_vote_multi {
+            let poll_id = self
+                .stage
+                .read(cx)
+                .message_meta
+                .get(&mid)
+                .and_then(|m| m.poll_id)
+                .unwrap_or(mid);
+            if let Some(fence) = self.capture_client_fence() {
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let _ = fence
+                        .client
+                        .vote_poll_with_token(
+                            &fence.token,
+                            fence.client_epoch,
+                            poll_id,
+                            option_ids,
+                        )
+                        .await;
+                })
+                .detach();
+            }
+        }
+        if let Some(mid) = poll_retract {
+            let poll_id = self
+                .stage
+                .read(cx)
+                .message_meta
+                .get(&mid)
+                .and_then(|m| m.poll_id)
+                .unwrap_or(mid);
+            if let Some(fence) = self.capture_client_fence() {
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let c = fence.client.clone();
+                    let tok = fence.token.clone();
+                    let res = fence
+                        .client
+                        .runtime()
+                        .spawn(async move { c.http_client.retract_poll_vote(&tok, poll_id).await })
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
+                    if let Some(resp) = res {
+                        let _ = weak.update(app, |s, cx| {
+                            if fence.is_valid(s) {
+                                s.stage.update(cx, |st, scx| {
+                                    let meta = st.message_meta.entry(mid).or_default();
+                                    crate::views::app_shell::shell_truth::apply_poll_card_meta(
+                                        meta,
+                                        &resp.poll,
+                                    );
+                                    if let Some(m) = st.messages.iter_mut().find(|m| m.id == mid) {
+                                        m.content = crate::views::app_shell::shell_truth::proto_poll_card_to_stage_content(
+                                            &resp.poll,
+                                        );
+                                    }
+                                    scx.notify();
+                                });
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+        if let Some(mid) = poll_close {
+            let poll_id = self
+                .stage
+                .read(cx)
+                .message_meta
+                .get(&mid)
+                .and_then(|m| m.poll_id)
+                .unwrap_or(mid);
+            if let Some(fence) = self.capture_client_fence() {
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let c = fence.client.clone();
+                    let tok = fence.token.clone();
+                    let ok = fence
+                        .client
+                        .runtime()
+                        .spawn(async move { c.http_client.close_poll(&tok, poll_id).await.is_ok() })
+                        .await
+                        .unwrap_or(false);
+                    if ok {
+                        let _ = weak.update(app, |s, cx| {
+                            if fence.is_valid(s) {
+                                s.stage.update(cx, |st, scx| {
+                                    if let Some(m) = st.messages.iter_mut().find(|m| m.id == mid) {
+                                        if let MessageContent::Poll { ref mut is_closed, .. } = m.content {
+                                            *is_closed = true;
+                                        }
+                                    }
+                                    scx.notify();
+                                });
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+        if let Some(mid) = poll_voters {
+            let (poll_id, question, opt_labels) = {
+                let st = self.stage.read(cx);
+                let pid = st.message_meta.get(&mid).and_then(|m| m.poll_id).unwrap_or(mid);
+                let (q, labels) = st
+                    .messages
+                    .iter()
+                    .find(|m| m.id == mid)
+                    .map(|m| match &m.content {
+                        MessageContent::Poll { question, options, .. } => (
+                            question.clone(),
+                            options.iter().map(|o| (o.id as u8, o.text.clone())).collect::<Vec<_>>(),
+                        ),
+                        _ => (String::new(), Vec::new()),
+                    })
+                    .unwrap_or_default();
+                (pid, q, labels)
+            };
+            if let Some(fence) = self.capture_client_fence() {
+                let lang_owned = lang.to_string();
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let c = fence.client.clone();
+                    let tok = fence.token.clone();
+                    let res = fence
+                        .client
+                        .runtime()
+                        .spawn(async move {
+                            c.http_client
+                                .get_poll_voters(&tok, poll_id, None, Some(50), None)
+                                .await
+                        })
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
+                    let voters: Vec<(String, String)> = res
+                        .map(|r| {
+                            r.voters
+                                .into_iter()
+                                .map(|v| {
+                                    let opt_idx = v.option_id.or_else(|| v.option_ids.first().copied());
+                                    let opt_lbl = opt_idx
+                                        .and_then(|oid| {
+                                            opt_labels
+                                                .iter()
+                                                .find(|(id, _)| *id == oid || *id == oid.saturating_add(1))
+                                                .map(|(_, t)| t.clone())
+                                        })
+                                        .unwrap_or_else(|| format!("Option #{}", opt_idx.unwrap_or(0)));
+                                    let name = if !v.first_name.trim().is_empty() {
+                                        match v.last_name.as_deref().filter(|s| !s.trim().is_empty()) {
+                                            Some(ln) => format!("{} {}", v.first_name, ln),
+                                            None => v.first_name,
+                                        }
+                                    } else {
+                                        v.username
+                                            .map(|u| format!("@{u}"))
+                                            .unwrap_or_else(|| format!("User {}", v.user_id))
+                                    };
+                                    (opt_lbl, name)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let _ = weak.update(app, |s, cx| {
+                        if fence.is_valid(s) {
+                            s.open_modal_dialog(
+                                tr_str(&lang_owned, "投票详情", "Poll Voters"),
+                                ModalDialogKind::PollVoters { question, voters },
+                                420.0,
+                                380.0,
+                                cx,
+                            );
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        if let (Some((mid, item_id, completed)), Some(cid)) = (todo_toggle, active_chat) {
+            if let Some(fence) = self.capture_client_fence() {
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let c = fence.client.clone();
+                    let tok = fence.token.clone();
+                    let res = fence
+                        .client
+                        .runtime()
+                        .spawn(async move {
+                            c.http_client
+                                .toggle_todo_item(&tok, cid as i64, mid as i64, &item_id, completed)
+                                .await
+                        })
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
+                    if let Some(updated) = res {
+                        let _ = weak.update(app, |s, cx| {
+                            if fence.is_valid(s) {
+                                s.stage.update(cx, |st, scx| {
+                                    if let Some(m) = st.messages.iter_mut().find(|m| m.id == mid) {
+                                        m.content = MessageContent::Todo(updated.todo.clone());
+                                        st.row_height_cache.mark_dirty();
+                                    }
+                                    scx.notify();
+                                });
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+        if let Some(mid) = todo_append_prompt {
+            self.open_modal_dialog(
+                tr_str(lang, "添加任务项", "Add Checklist Item"),
+                ModalDialogKind::AppendTodoItem { msg_id: mid },
+                400.0,
+                300.0,
+                cx,
+            );
+        }
+        if let Some((mid, filter_emoji)) = reaction_voters_req {
+            let raw_map = self
+                .stage
+                .read(cx)
+                .message_meta
+                .get(&mid)
+                .map(|m| m.reaction_voters.clone())
+                .unwrap_or_default();
+            let my_uid = self.session_sync.user_id.unwrap_or(0);
+            let my_name = self
+                .session_sync
+                .username
+                .clone()
+                .unwrap_or_else(|| tr_str(lang, "我", "You").to_string());
+            let members = active_chat
+                .and_then(|cid| self.session_sync.chat_members_by_chat.get(&cid))
+                .cloned()
+                .unwrap_or_default();
+            let mut entries: Vec<(String, String)> = Vec::new();
+            for (emoji, uids) in raw_map {
+                for uid in uids {
+                    let display = if uid == my_uid {
+                        my_name.clone()
+                    } else if let Some(mem) = members.iter().find(|m| m.user_id == uid) {
+                        if let Some(fn_s) = mem.first_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            fn_s.to_string()
+                        } else if let Some(un_s) = mem.username.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            format!("@{un_s}")
+                        } else {
+                            format!("User {uid}")
+                        }
+                    } else {
+                        format!("User {uid}")
+                    };
+                    entries.push((emoji.clone(), display));
+                }
+            }
+            if entries.is_empty() {
+                if let Some(msg) = self.stage.read(cx).messages.iter().find(|m| m.id == mid) {
+                    for rx in &msg.reactions {
+                        if rx.user_reacted {
+                            entries.push((rx.emoji.clone(), my_name.clone()));
+                        } else if rx.count > 0 {
+                            entries.push((rx.emoji.clone(), format!("{} {}", rx.count, tr_str(lang, "位成员", "member(s)"))));
+                        }
+                    }
+                }
+            }
+            self.open_modal_dialog(
+                tr_str(lang, "回应成员列表", "Who Reacted"),
+                ModalDialogKind::ReactionVoters {
+                    message_id: mid,
+                    filter_emoji,
+                    entries,
+                },
+                400.0,
+                360.0,
+                cx,
+            );
+        }
+        if let Some((_bot_id, handle)) = via_bot_click {
+            let prefix = if handle.starts_with('@') {
+                format!("{handle} ")
+            } else {
+                format!("@{handle} ")
+            };
+            self.composer.update(cx, |c, ccx| {
+                c.set_text(prefix);
+                c.is_input_focused = true;
+                ccx.notify();
+            });
+        }
+        if let (Some(s_act), Some(cid)) = (scheduled_action, active_chat) {
+            use crate::views::conversation_stage::ScheduledQueueUiAction;
+            match s_act {
+                ScheduledQueueUiAction::Edit(sid) => {
+                    let existing_text = self
+                        .stage
+                        .read(cx)
+                        .scheduled_messages
+                        .iter()
+                        .find(|m| m.scheduled_id == sid)
+                        .map(|m| m.text.clone())
+                        .unwrap_or_default();
+                    self.open_modal_dialog(
+                        tr_str(lang, "编辑定时消息", "Edit Scheduled Message"),
+                        ModalDialogKind::ScheduleMessage {
+                            text: existing_text,
+                            editing_scheduled_id: Some(sid),
+                        },
+                        440.0,
+                        420.0,
+                        cx,
+                    );
+                }
+                ScheduledQueueUiAction::Refresh
+                | ScheduledQueueUiAction::SendNow(_)
+                | ScheduledQueueUiAction::Delete(_) => {
+                    if let Some(fence) = self.capture_client_fence() {
+                        let reload_hist = matches!(s_act, ScheduledQueueUiAction::SendNow(_));
+                        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                            if !fence.preflight_ui(&weak, app).await {
+                                return;
+                            }
+                            let c = fence.client.clone();
+                            let tok = fence.token.clone();
+                            let items = fence
+                                .client
+                                .runtime()
+                                .spawn(async move {
+                                    match s_act {
+                                        ScheduledQueueUiAction::SendNow(sid) => {
+                                            let _ = c
+                                                .http_client
+                                                .send_scheduled_now(&tok, cid as i64, sid)
+                                                .await;
+                                        }
+                                        ScheduledQueueUiAction::Delete(sid) => {
+                                            let _ = c
+                                                .http_client
+                                                .delete_scheduled_message(&tok, cid as i64, sid)
+                                                .await;
+                                        }
+                                        ScheduledQueueUiAction::Refresh
+                                        | ScheduledQueueUiAction::Edit(_) => {}
+                                    }
+                                    c.http_client
+                                        .list_scheduled_messages(&tok, cid as i64)
+                                        .await
+                                        .ok()
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                            let _ = weak.update(app, |s, cx| {
+                                if !fence.is_valid(s) {
+                                    return;
+                                }
+                                if let Some(list) = items {
+                                    s.stage.update(cx, |st, scx| {
+                                        if st.active_chat_id == Some(cid) {
+                                            st.scheduled_messages = list;
+                                            scx.notify();
+                                        }
+                                    });
+                                }
+                                if reload_hist && s.stage.read(cx).active_chat_id == Some(cid) {
+                                    s.load_historical_messages(cid, cx);
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                }
+            }
+        }
+        if let Some(tag_act) = saved_tag_action {
+            use crate::views::conversation_stage::SavedTagUiAction;
+            match tag_act {
+                SavedTagUiAction::PromptAdd(mid) => {
+                    self.open_modal_dialog(
+                        tr_str(lang, "为收藏消息添加标签", "Add Saved Tag"),
+                        ModalDialogKind::AddSavedTag { msg_id: mid },
+                        400.0,
+                        320.0,
+                        cx,
+                    );
+                }
+                SavedTagUiAction::Remove { msg_id, emoji } => {
+                    if let Some(fence) = self.capture_client_fence() {
+                        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                            if !fence.preflight_ui(&weak, app).await {
+                                return;
+                            }
+                            let c = fence.client.clone();
+                            let tok = fence.token.clone();
+                            let tags = fence
+                                .client
+                                .runtime()
+                                .spawn(async move {
+                                    let _ = c
+                                        .http_client
+                                        .delete_saved_tag(&tok, &emoji, Some(msg_id as i64))
+                                        .await;
+                                    c.http_client.list_saved_tags(&tok).await.ok()
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                            if let Some(tag_list) = tags {
+                                let _ = weak.update(app, |s, cx| {
+                                    if fence.is_valid(s) {
+                                        s.stage.update(cx, |st, scx| {
+                                            st.saved_tags = tag_list;
+                                            scx.notify();
+                                        });
+                                    }
+                                });
+                            }
+                        })
+                        .detach();
+                    }
+                }
             }
         }
         if let Some(cid) = active_chat {
@@ -3292,44 +3876,81 @@ impl AppShell {
             let mut tracks = Vec::new();
             let mut target_idx = 0usize;
             for m in &st.messages {
-                if let MessageContent::Voice {
-                    file_id,
-                    duration_secs,
-                    waveform_5bit,
-                    ..
-                } = &m.content
-                {
-                    let cleaned = file_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    if m.id == mid {
-                        found_fid = cleaned.clone();
-                    }
-                    if let Some(fid) = cleaned {
+                match &m.content {
+                    MessageContent::Voice {
+                        file_id,
+                        duration_secs,
+                        waveform_5bit,
+                        ..
+                    } => {
+                        let cleaned = file_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
                         if m.id == mid {
-                            target_idx = tracks.len();
+                            found_fid = cleaned.clone();
                         }
-                        tracks.push(AudioBarTrack {
-                            msg_id: m.id,
-                            chat_id,
-                            file_id: fid,
-                            title: if m.sender_name.is_empty() {
-                                tr_str(lang, "语音消息", "Voice message").to_string()
-                            } else {
-                                format!(
-                                    "{} · {}",
-                                    m.sender_name,
-                                    tr_str(lang, "语音", "Voice")
-                                )
-                            },
-                            performer: m.timestamp.clone(),
-                            duration_ms: (*duration_secs as i64) * 1000,
-                            is_voice: true,
-                            waveform_5bit: waveform_5bit.clone(),
-                        });
+                        if let Some(fid) = cleaned {
+                            if m.id == mid {
+                                target_idx = tracks.len();
+                            }
+                            tracks.push(AudioBarTrack {
+                                msg_id: m.id,
+                                chat_id,
+                                file_id: fid,
+                                title: if m.sender_name.is_empty() {
+                                    tr_str(lang, "语音消息", "Voice message").to_string()
+                                } else {
+                                    format!(
+                                        "{} · {}",
+                                        m.sender_name,
+                                        tr_str(lang, "语音", "Voice")
+                                    )
+                                },
+                                performer: m.timestamp.clone(),
+                                duration_ms: (*duration_secs as i64) * 1000,
+                                is_voice: true,
+                                waveform_5bit: waveform_5bit.clone(),
+                            });
+                        }
                     }
+                    MessageContent::Audio {
+                        file_id,
+                        duration_secs,
+                        title,
+                        performer,
+                        ..
+                    } => {
+                        let cleaned = Some(file_id.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        if m.id == mid {
+                            found_fid = cleaned.clone();
+                        }
+                        if let Some(fid) = cleaned {
+                            if m.id == mid {
+                                target_idx = tracks.len();
+                            }
+                            tracks.push(AudioBarTrack {
+                                msg_id: m.id,
+                                chat_id,
+                                file_id: fid,
+                                title: title
+                                    .clone()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| tr_str(lang, "音频", "Audio Track").to_string()),
+                                performer: performer
+                                    .clone()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| m.sender_name.clone()),
+                                duration_ms: (*duration_secs as i64) * 1000,
+                                is_voice: false,
+                                waveform_5bit: Vec::new(),
+                            });
+                        }
+                    }
+                    _ => {}
                 }
             }
             (found_fid, tracks, target_idx)
@@ -3338,17 +3959,18 @@ impl AppShell {
         let Some(fid) = file_id_opt else {
             self.stage.update(cx, |st, scx| {
                 if let Some(m) = st.messages.iter_mut().find(|m| m.id == mid) {
-                    if let MessageContent::Voice {
-                        ref mut is_playing, ..
-                    } = m.content
-                    {
-                        *is_playing = false;
-                        scx.notify();
+                    match &mut m.content {
+                        MessageContent::Voice { is_playing, .. }
+                        | MessageContent::Audio { is_playing, .. } => {
+                            *is_playing = false;
+                            scx.notify();
+                        }
+                        _ => {}
                     }
                 }
             });
             self.show_non_chat_toast(
-                tr_str(lang, "语音文件 ID 缺失", "Voice file ID unavailable"),
+                tr_str(lang, "语音/音频文件 ID 缺失", "Audio file ID unavailable"),
                 2200,
                 cx,
             );
@@ -3369,15 +3991,16 @@ impl AppShell {
             return;
         }
 
-        // Pause any other playing voice bubbles in stage.
+        // Pause any other playing voice/audio bubbles in stage.
         self.stage.update(cx, |st, scx| {
             for m in &mut st.messages {
                 if m.id != mid {
-                    if let MessageContent::Voice {
-                        ref mut is_playing, ..
-                    } = m.content
-                    {
-                        *is_playing = false;
+                    match &mut m.content {
+                        MessageContent::Voice { is_playing, .. }
+                        | MessageContent::Audio { is_playing, .. } => {
+                            *is_playing = false;
+                        }
+                        _ => {}
                     }
                 }
             }

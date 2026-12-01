@@ -64,6 +64,19 @@ pub struct MessageRichMeta {
     pub is_silent: bool,
     pub scheduled_at: Option<i64>,
     pub is_spoiler_media: bool,
+    pub grouped_id: Option<i64>,
+    pub invert_caption: bool,
+    pub via_bot_id: Option<i64>,
+    pub via_bot_username: Option<String>,
+    pub post_author: Option<String>,
+    pub poll_id: Option<u64>,
+    pub poll_allows_multiple: bool,
+    pub poll_selected_ids: Vec<u32>,
+    pub poll_is_anonymous: bool,
+    pub poll_hide_results_until_close: bool,
+    pub poll_close_date: Option<i64>,
+    pub poll_revoting_disabled: bool,
+    pub reaction_voters: HashMap<String, Vec<u64>>,
 }
 
 use std::collections::VecDeque;

@@ -9,10 +9,18 @@ impl ServiceMessageView {
     pub fn render(text: &str, service_type: ServiceType) -> impl IntoElement {
         let icon = match service_type {
             ServiceType::UserJoined => "👋 ",
+            ServiceType::UserLeft => "🚪 ",
             ServiceType::PinnedMessage => "📌 ",
             ServiceType::SecurityKeyChanged => "🔐 ",
             ServiceType::CallEnded => "📞 ",
             ServiceType::GroupCreated => "👥 ",
+            ServiceType::TitleChanged => "✏️ ",
+            ServiceType::PhotoChanged => "🖼️ ",
+            ServiceType::TopicCreated => "💬 ",
+            ServiceType::GroupCallStarted => "🎙️ ",
+            ServiceType::TtlChanged => "⏱️ ",
+            ServiceType::BoostApplied => "⚡ ",
+            ServiceType::Custom => "ℹ️ ",
             ServiceType::DateDivider => "",
         };
 

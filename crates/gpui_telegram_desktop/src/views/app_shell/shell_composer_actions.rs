@@ -644,15 +644,20 @@ impl AppShell {
         ) {
             return;
         }
+        let (wire_text, proto_entities) =
+            crate::views::stage::entities::parse_composer_markup_to_entities(&trimmed);
         let run_local_group = scheduled_at_ms.is_none()
             && self.is_group_chat_by_id(chat_id, cx)
             && self.should_run_local_group_orchestration(chat_id, cx);
-        let trimmed_for_group = trimmed.clone();
+        let trimmed_for_group = wire_text.clone();
         let req = RichSendMessageRequest {
             chat_id: chat_id as i64,
-            text: Some(trimmed.clone()),
-            content: Some(ProtoMessageContent::plain_text(trimmed.clone())),
-            entities: Vec::new(),
+            text: Some(wire_text.clone()),
+            content: Some(ProtoMessageContent::Text {
+                text: wire_text,
+                entities: proto_entities.clone(),
+            }),
+            entities: proto_entities,
             reply_to,
             quote_text,
             topic_id: None,
@@ -1039,6 +1044,27 @@ impl AppShell {
             }
         }
 
+        let (media_spoiler, invert_caption) = self.composer.update(cx, |c, _| {
+            let flags = (c.attachment_media_spoiler, c.attachment_invert_caption);
+            c.attachment_media_spoiler = false;
+            c.attachment_invert_caption = false;
+            flags
+        });
+        let media_file_count = paths
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "mp4" | "mov" | "webm"
+                )
+            })
+            .count();
+        let album_grouped_id: Option<i64> = if media_file_count >= 2 {
+            Some(self.client.next_client_nonce() as i64)
+        } else {
+            None
+        };
+
         let caption_for_bot = clean_caption.clone();
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             let mut remaining_caption = clean_caption;
@@ -1049,7 +1075,15 @@ impl AppShell {
                 let upload_client = fence.client.clone();
                 let exp_epoch = fence.client_epoch;
                 let exp_tok = fence.token.clone();
-                let caption_for_item = remaining_caption.take();
+                let raw_caption_for_item = remaining_caption.take();
+                let (caption_for_item, caption_entities) = match raw_caption_for_item {
+                    Some(raw) => {
+                        let (w, ents) =
+                            crate::views::stage::entities::parse_composer_markup_to_entities(&raw);
+                        (Some(w), ents)
+                    }
+                    None => (None, Vec::new()),
+                };
                 let path_for_upload = path.clone();
                 let filename = path_for_upload
                     .file_name()
@@ -1068,6 +1102,11 @@ impl AppShell {
                     "gif" => ("image/gif", "photo"),
                     "bmp" => ("image/bmp", "photo"),
                     "mp4" | "mov" | "webm" => ("video/mp4", "video"),
+                    "mp3" => ("audio/mpeg", "audio"),
+                    "ogg" | "opus" => ("audio/ogg", "audio"),
+                    "wav" => ("audio/wav", "audio"),
+                    "flac" => ("audio/flac", "audio"),
+                    "m4a" => ("audio/mp4", "audio"),
                     _ => ("application/octet-stream", "doc"),
                 };
                 const RESUMABLE_UPLOAD_THRESHOLD_BYTES: u64 = 512 * 1024;
@@ -1228,6 +1267,12 @@ impl AppShell {
                                 height: h,
                                 caption: caption_for_item,
                             },
+                            "audio" => ProtoMessageContent::Audio {
+                                file_id: up.file_id.clone(),
+                                duration: up.duration_seconds.unwrap_or(0),
+                                title: Some(filename_for_spawn.clone()),
+                                performer: None,
+                            },
                             _ => ProtoMessageContent::Document {
                                 file_id: up.file_id.clone(),
                                 file_name: filename_for_spawn.clone(),
@@ -1235,7 +1280,7 @@ impl AppShell {
                                 size_bytes: up.size_bytes,
                             },
                         };
-                        Some((text_field, content))
+                        Some((text_field, content, kind == "photo" || kind == "video"))
                     })
                     .await
                     .ok()
@@ -1264,7 +1309,7 @@ impl AppShell {
                     });
                 }
 
-                let Some((text_field, content)) = uploaded else {
+                let Some((text_field, content, is_visual_media)) = uploaded else {
                     continue;
                 };
                 if !fence.preflight_ui(&weak, app).await {
@@ -1273,6 +1318,7 @@ impl AppShell {
                 let send_client = fence.client.clone();
                 let exp_epoch = fence.client_epoch;
                 let exp_tok = fence.token.clone();
+                let item_grouped_id = if is_visual_media { album_grouped_id } else { None };
                 let _ = fence
                     .client
                     .runtime()
@@ -1283,11 +1329,11 @@ impl AppShell {
                         {
                             return;
                         }
-                        let req = RichSendMessageRequest {
+                        let mut req = RichSendMessageRequest {
                             chat_id: chat_id as i64,
                             text: Some(text_field),
                             content: Some(content),
-                            entities: Vec::new(),
+                            entities: caption_entities,
                             reply_to: None,
                             quote_text: None,
                             topic_id: None,
@@ -1301,6 +1347,9 @@ impl AppShell {
                             skip_server_bot_reply,
                             ..Default::default()
                         };
+                        req.grouped_id = item_grouped_id;
+                        req.media_spoiler = media_spoiler && is_visual_media;
+                        req.invert_caption = invert_caption && is_visual_media;
                         let _ = send_client
                             .send_message_durable_with_token(&exp_tok, exp_epoch, req)
                             .await;
@@ -1465,6 +1514,30 @@ impl AppShell {
             )
         });
 
+        let (
+            sticker_typed,
+            gif_typed,
+            open_todo,
+            refresh_stickers,
+            install_sticker_set,
+            open_create_sticker_set,
+            refresh_gifs,
+            open_upload_gif,
+            open_schedule_modal,
+        ) = self.composer.update(cx, |c, _| {
+            (
+                c.pending_send_sticker_typed.take(),
+                c.pending_send_gif_typed.take(),
+                std::mem::take(&mut c.pending_open_todo_modal),
+                c.pending_refresh_stickers.take(),
+                c.pending_install_sticker_set.take(),
+                std::mem::take(&mut c.pending_open_create_sticker_set_modal),
+                c.pending_refresh_gifs.take(),
+                std::mem::take(&mut c.pending_open_upload_gif_modal),
+                c.pending_open_schedule_modal.take(),
+            )
+        });
+
         if is_rec_ui && !self.rtc_talk.voice_recorder.is_recording() {
             self.toggle_voice_recording(true, cx);
         } else if !is_rec_ui && self.rtc_talk.voice_recorder.is_recording() {
@@ -1486,10 +1559,30 @@ impl AppShell {
             let sched_ms = chrono::Utc::now().timestamp_millis() + 60_000;
             self.send_rich_text_options(text, false, Some(sched_ms), cx);
         }
+        if let Some(text) = open_schedule_modal {
+            self.open_modal_dialog(
+                tr_str(lang, "定时发送消息", "Schedule Message"),
+                ModalDialogKind::ScheduleMessage {
+                    text,
+                    editing_scheduled_id: None,
+                },
+                440.0,
+                420.0,
+                cx,
+            );
+        }
         if let Some((mid, new_text)) = edit_commit {
             if let Some(cid) = active_chat {
-                self.stage
-                    .update(cx, |st, _| st.edit_message_text(mid, new_text.clone()));
+                let (wire_text, proto_entities) =
+                    crate::views::stage::entities::parse_composer_markup_to_entities(&new_text);
+                let rich_entities: Vec<_> = proto_entities
+                    .iter()
+                    .map(crate::views::stage::entities::proto_entity_to_rich)
+                    .collect();
+                self.stage.update(cx, |st, _| {
+                    st.edit_message_text(mid, wire_text.clone());
+                    st.message_meta.entry(mid).or_default().entities = rich_entities;
+                });
                 if let Some(fence) = self.capture_client_fence() {
                     cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                         if !fence.preflight_ui(&weak, app).await {
@@ -1508,8 +1601,8 @@ impl AppShell {
                                         exp_epoch,
                                         cid as i64,
                                         mid as i64,
-                                        new_text,
-                                        Vec::new(),
+                                        wire_text,
+                                        proto_entities,
                                     )
                                     .await;
                             })
@@ -1525,25 +1618,292 @@ impl AppShell {
         if let Some(emoji) = sticker {
             self.append_non_composer_outgoing_text(emoji, cx);
         }
-        if let Some(d) = dice {
-            self.append_non_composer_outgoing_text(d, cx);
+        if let Some(st_payload) = sticker_typed {
+            if let (Some(cid), Some(fence)) = (active_chat, self.capture_client_fence()) {
+                let content = ProtoMessageContent::Sticker(
+                    gpui_telegram_proto::message::StickerItem {
+                        file_id: st_payload.file_id.clone(),
+                        emoji: Some(st_payload.emoji.clone()),
+                        set_name: st_payload.set_name.clone(),
+                        width: st_payload.width,
+                        height: st_payload.height,
+                        is_animated: st_payload.is_animated,
+                        is_video: st_payload.is_video,
+                        mime_type: Some(st_payload.mime_type.clone()),
+                        thumbnail: None,
+                        size_bytes: 0,
+                    },
+                );
+                let preview = format!("{} Sticker", st_payload.emoji);
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let send_client = fence.client.clone();
+                    let tok = fence.token.clone();
+                    let ep = fence.client_epoch;
+                    let _ = fence
+                        .client
+                        .runtime()
+                        .spawn(async move {
+                            let req = RichSendMessageRequest {
+                                chat_id: cid as i64,
+                                text: Some(preview),
+                                content: Some(content),
+                                client_nonce: Some(send_client.next_client_nonce()),
+                                ..Default::default()
+                            };
+                            let _ = send_client
+                                .send_message_durable_with_token(&tok, ep, req)
+                                .await;
+                        })
+                        .await;
+                    let _ = weak.update(app, |s, cx| {
+                        if fence.is_valid(s) && s.stage.read(cx).active_chat_id == Some(cid) {
+                            s.load_historical_messages(cid, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
         }
-        if let Some((_id, title)) = gif {
-            self.append_non_composer_outgoing_text(title, cx);
+        if let Some(d) = dice {
+            if let (Some(cid), Some(fence)) = (active_chat, self.capture_client_fence()) {
+                let content = ProtoMessageContent::Dice(gpui_telegram_proto::message::DiceItem {
+                    emoji: d.clone(),
+                    value: 0,
+                });
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let send_client = fence.client.clone();
+                    let tok = fence.token.clone();
+                    let ep = fence.client_epoch;
+                    let _ = fence
+                        .client
+                        .runtime()
+                        .spawn(async move {
+                            let req = RichSendMessageRequest {
+                                chat_id: cid as i64,
+                                text: Some(d),
+                                content: Some(content),
+                                client_nonce: Some(send_client.next_client_nonce()),
+                                ..Default::default()
+                            };
+                            let _ = send_client
+                                .send_message_durable_with_token(&tok, ep, req)
+                                .await;
+                        })
+                        .await;
+                    let _ = weak.update(app, |s, cx| {
+                        if fence.is_valid(s) && s.stage.read(cx).active_chat_id == Some(cid) {
+                            s.load_historical_messages(cid, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        let resolved_gif = gif_typed.or_else(|| {
+            gif.map(|(doc_id, url)| crate::views::composer::selector_ui::PendingGifSend {
+                document_id: doc_id,
+                file_id: url,
+                title: None,
+                width: 320,
+                height: 240,
+                duration_secs: 3,
+                mime_type: "image/gif".to_string(),
+            })
+        });
+        if let Some(gf) = resolved_gif {
+            if let (Some(cid), Some(fence)) = (active_chat, self.capture_client_fence()) {
+                let content = ProtoMessageContent::Animation(
+                    gpui_telegram_proto::message::AnimationItem {
+                        file_id: gf.file_id.clone(),
+                        file_name: None,
+                        mime_type: gf.mime_type.clone(),
+                        width: gf.width,
+                        height: gf.height,
+                        duration_seconds: gf.duration_secs,
+                        size_bytes: 0,
+                        thumbnail: None,
+                        caption: gf.title.clone(),
+                    },
+                );
+                let preview = gf.title.clone().unwrap_or_else(|| "GIF".to_string());
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let send_client = fence.client.clone();
+                    let tok = fence.token.clone();
+                    let ep = fence.client_epoch;
+                    let _ = fence
+                        .client
+                        .runtime()
+                        .spawn(async move {
+                            let req = RichSendMessageRequest {
+                                chat_id: cid as i64,
+                                text: Some(preview),
+                                content: Some(content),
+                                client_nonce: Some(send_client.next_client_nonce()),
+                                ..Default::default()
+                            };
+                            let _ = send_client
+                                .send_message_durable_with_token(&tok, ep, req)
+                                .await;
+                        })
+                        .await;
+                    let _ = weak.update(app, |s, cx| {
+                        if fence.is_valid(s) && s.stage.read(cx).active_chat_id == Some(cid) {
+                            s.load_historical_messages(cid, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        if let Some(query_opt) = refresh_stickers {
+            if let Some(fence) = self.capture_client_fence() {
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let c = fence.client.clone();
+                    let tok = fence.token.clone();
+                    let sets = fence
+                        .client
+                        .runtime()
+                        .spawn(async move {
+                            c.http_client
+                                .list_sticker_sets(&tok, query_opt.as_deref())
+                                .await
+                        })
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
+                    if let Some(dtos) = sets {
+                        let _ = weak.update(app, |s, cx| {
+                            if fence.is_valid(s) {
+                                s.composer.update(cx, |comp, ccx| {
+                                    comp.stickers_list.hydrate_from_dtos(&dtos);
+                                    ccx.notify();
+                                });
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+        if let Some((set_id, installed)) = install_sticker_set {
+            if let Some(fence) = self.capture_client_fence() {
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let c = fence.client.clone();
+                    let tok = fence.token.clone();
+                    let refreshed = fence
+                        .client
+                        .runtime()
+                        .spawn(async move {
+                            let _ = c
+                                .http_client
+                                .install_sticker_set(&tok, &set_id, installed)
+                                .await;
+                            c.http_client.list_sticker_sets(&tok, None).await.ok()
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                    if let Some(dtos) = refreshed {
+                        let _ = weak.update(app, |s, cx| {
+                            if fence.is_valid(s) {
+                                s.composer.update(cx, |comp, ccx| {
+                                    comp.stickers_list.hydrate_from_dtos(&dtos);
+                                    ccx.notify();
+                                });
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+        if let Some(gif_q) = refresh_gifs {
+            if let Some(fence) = self.capture_client_fence() {
+                let for_search = !gif_q.trim().is_empty();
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let c = fence.client.clone();
+                    let tok = fence.token.clone();
+                    let gifs = fence
+                        .client
+                        .runtime()
+                        .spawn(async move { c.http_client.search_gifs(&tok, &gif_q, 32).await })
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
+                    if let Some(dtos) = gifs {
+                        let _ = weak.update(app, |s, cx| {
+                            if fence.is_valid(s) {
+                                s.composer.update(cx, |comp, ccx| {
+                                    comp.gifs_list.hydrate_from_dtos(&dtos, for_search);
+                                    ccx.notify();
+                                });
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+        if open_create_sticker_set {
+            self.open_modal_dialog(
+                tr_str(lang, "创建贴纸包", "Create Sticker Pack"),
+                ModalDialogKind::CreateStickerSet,
+                420.0,
+                380.0,
+                cx,
+            );
+        }
+        if open_upload_gif {
+            self.open_modal_dialog(
+                tr_str(lang, "上传 GIF", "Upload GIF"),
+                ModalDialogKind::UploadGif,
+                420.0,
+                380.0,
+                cx,
+            );
         }
         if open_poll {
             self.open_modal_dialog(
                 tr_str(lang, "创建投票", "Create Poll"),
                 ModalDialogKind::CreatePoll,
-                420.0,
-                480.0,
+                440.0,
+                540.0,
+                cx,
+            );
+        }
+        if open_todo {
+            self.open_modal_dialog(
+                tr_str(lang, "创建任务清单", "Create Checklist"),
+                ModalDialogKind::CreateTodo,
+                440.0,
+                460.0,
                 cx,
             );
         }
         if open_loc {
-            self.show_toast(
-                tr_str(lang, "请选择地图位置并发送", "Select a location to share"),
-                2200,
+            self.open_modal_dialog(
+                tr_str(lang, "发送位置", "Send Location"),
+                ModalDialogKind::SendLocation,
+                420.0,
+                420.0,
                 cx,
             );
         }
@@ -1551,9 +1911,9 @@ impl AppShell {
             self.refresh_contacts(cx);
             self.open_modal_dialog(
                 tr_str(lang, "分享联系人", "Share Contact"),
-                ModalDialogKind::Contacts,
+                ModalDialogKind::ShareContact,
                 420.0,
-                500.0,
+                440.0,
                 cx,
             );
         }

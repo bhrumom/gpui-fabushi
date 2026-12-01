@@ -48,6 +48,18 @@ pub struct ActiveModalDialog {
     pub export_status_path: Option<String>,
     pub forward_targets: Vec<(u64, String, String, u32)>,
     pub pending_outcome: Option<ModalActionOutcome>,
+    // M4 extended modal state
+    pub poll_hide_results_until_close: bool,
+    pub poll_revoting_disabled: bool,
+    pub poll_shuffle_options: bool,
+    pub poll_close_period_secs: Option<u32>,
+    pub forward_silent: bool,
+    pub schedule_when_online: bool,
+    pub schedule_preset_mins: i64,
+    pub schedule_repeat_secs: Option<u32>,
+    pub location_mode: u8, // 0 = Static Pin, 1 = Live Location, 2 = Venue
+    pub location_live_period_secs: u32,
+    pub selected_tag_emoji: String,
 }
 
 impl ActiveModalDialog {
@@ -93,6 +105,17 @@ impl ActiveModalDialog {
             export_status_path: None,
             forward_targets: Vec::new(),
             pending_outcome: None,
+            poll_hide_results_until_close: false,
+            poll_revoting_disabled: false,
+            poll_shuffle_options: false,
+            poll_close_period_secs: None,
+            forward_silent: false,
+            schedule_when_online: false,
+            schedule_preset_mins: 60,
+            schedule_repeat_secs: None,
+            location_mode: 0,
+            location_live_period_secs: 900,
+            selected_tag_emoji: "⭐".to_string(),
         }
     }
 
@@ -148,6 +171,42 @@ impl ActiveModalDialog {
                 self.media_spoiler = false;
             }
             ModalDialogKind::ConnectionProxy => self.secondary_input = "443".to_string(),
+            ModalDialogKind::CreatePoll => {
+                self.poll_options = vec![String::new(), String::new()];
+                self.poll_hide_results_until_close = false;
+                self.poll_revoting_disabled = false;
+                self.poll_shuffle_options = false;
+                self.poll_close_period_secs = None;
+            }
+            ModalDialogKind::ForwardMessages { .. } => {
+                self.flag_a = true;
+                self.flag_b = false;
+                self.forward_silent = false;
+            }
+            ModalDialogKind::ScheduleMessage { text, .. } => {
+                self.primary_input = "60".to_string();
+                self.secondary_input = text.clone();
+                self.schedule_when_online = false;
+                self.schedule_preset_mins = 60;
+                self.schedule_repeat_secs = None;
+                self.flag_b = false;
+            }
+            ModalDialogKind::SendLocation => {
+                self.primary_input = "37.7749".to_string();
+                self.secondary_input = "-122.4194".to_string();
+                self.tertiary_input.clear();
+                self.location_mode = 0;
+                self.location_live_period_secs = 900;
+            }
+            ModalDialogKind::CreateTodo => {
+                self.poll_options = vec![String::new(), String::new()];
+            }
+            ModalDialogKind::AddSavedTag { .. } => {
+                self.selected_tag_emoji = "⭐".to_string();
+            }
+            ModalDialogKind::CreateStickerSet => {
+                self.tertiary_input = "✨".to_string();
+            }
             _ => {}
         }
         self.kind = Some(kind);
@@ -211,7 +270,15 @@ impl ActiveModalDialog {
                 | ModalDialogKind::ReportMessage { .. }
                 | ModalDialogKind::PasscodeSetup
                 | ModalDialogKind::LanguagePicker
-                | ModalDialogKind::EditPeer { .. },
+                | ModalDialogKind::EditPeer { .. }
+                | ModalDialogKind::ScheduleMessage { .. }
+                | ModalDialogKind::SendLocation
+                | ModalDialogKind::ShareContact
+                | ModalDialogKind::CreateTodo
+                | ModalDialogKind::AppendTodoItem { .. }
+                | ModalDialogKind::AddSavedTag { .. }
+                | ModalDialogKind::CreateStickerSet
+                | ModalDialogKind::UploadGif,
             ) => true,
             Some(ModalDialogKind::StoriesViewer { .. }) => !self.stories.is_empty(),
             _ => false,

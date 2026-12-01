@@ -5,6 +5,15 @@
 //! - `Telegram/SourceFiles/chat_helpers/stickers_list_widget.cpp:L75-L160`
 
 use gpui::*;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StickerFileMeta {
+    pub file_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub mime_type: String,
+}
 
 /// Search request debounce in milliseconds (upstream: `kSearchRequestDelay = 400`).
 pub const K_SEARCH_REQUEST_DELAY_MS: u64 = 400;
@@ -88,6 +97,9 @@ pub struct StickersListWidget {
     pub loop_animated: bool,
     pub scroll_top: f32,
     pub updated_at: i64,
+    pub server_set_ids: HashMap<u64, String>,
+    pub item_meta: HashMap<u64, StickerFileMeta>,
+    pub hydrated: bool,
 }
 
 impl StickersListWidget {
@@ -104,7 +116,73 @@ impl StickersListWidget {
             loop_animated: true,
             scroll_top: 0.0,
             updated_at: chrono::Utc::now().timestamp(),
+            server_set_ids: HashMap::new(),
+            item_meta: HashMap::new(),
+            hydrated: false,
         }
+    }
+
+    pub fn hydrate_from_dtos(&mut self, dtos: &[gpui_telegram_proto::contracts::StickerSetDto]) {
+        self.sets.clear();
+        self.server_set_ids.clear();
+        self.item_meta.clear();
+        for (set_idx, dto) in dtos.iter().enumerate() {
+            let numeric_set_id = dto
+                .set_id
+                .parse::<u64>()
+                .unwrap_or_else(|_| {
+                    dto.set_id.bytes().fold(1000u64 + set_idx as u64, |acc, b| {
+                        acc.wrapping_mul(131).wrapping_add(u64::from(b))
+                    })
+                });
+            self.server_set_ids.insert(numeric_set_id, dto.set_id.clone());
+            let mut set = StickerSet::new(numeric_set_id, &dto.title, &dto.short_name);
+            set.installed = dto.is_installed;
+            for (s_idx, st) in dto.stickers.iter().enumerate() {
+                let st_num_id = st.id.parse::<u64>().unwrap_or_else(|_| {
+                    numeric_set_id
+                        .wrapping_mul(1000)
+                        .wrapping_add(s_idx as u64 + 1)
+                });
+                let mime = if !st.mime_type.trim().is_empty() {
+                    st.mime_type.clone()
+                } else if st.is_video {
+                    "video/webm".to_string()
+                } else if st.is_animated {
+                    "application/x-tgsticker".to_string()
+                } else {
+                    "image/webp".to_string()
+                };
+                let fid = st.file_id.clone().unwrap_or_default();
+                self.item_meta.insert(
+                    st_num_id,
+                    StickerFileMeta {
+                        file_id: fid.clone(),
+                        width: if st.width > 0 { st.width } else { 192 },
+                        height: if st.height > 0 { st.height } else { 192 },
+                        mime_type: mime,
+                    },
+                );
+                set.stickers.push(StickerItem {
+                    id: st_num_id,
+                    document_id: st_num_id,
+                    alt_emoticon: if st.emoji.trim().is_empty() {
+                        "✨".to_string()
+                    } else {
+                        st.emoji.clone()
+                    },
+                    is_premium: false,
+                    is_lottie: st.is_animated,
+                    is_webm: st.is_video,
+                    pack_id: numeric_set_id,
+                    thumbnail_url: (!fid.trim().is_empty()).then_some(fid),
+                });
+            }
+            set.count = set.stickers.len();
+            self.sets.push(set);
+        }
+        self.hydrated = true;
+        self.touch();
     }
 
     pub fn with_mode(mut self, mode: StickersListMode) -> Self {

@@ -64,7 +64,7 @@ use crate::views::stage::stage_bars::{
     render_muse_apple_stage_header, render_openbot_conversation_header,
     render_openbot_model_picker_popover, render_openbot_pinned_messages_popover,
     render_pinned_banner_46px, render_scroll_to_bottom_fab, render_side_chats_popover,
-    render_stage_more_menu_overlay, render_stage_search_bar, render_stage_top_bar_with_group,
+    render_stage_more_menu_overlay, render_stage_search_bar, render_stage_top_bar_with_group_ext,
     ChatSearchBarLayout, MuseStageHeaderProps, OpenBotHeaderProps,
     OpenBotModelPickerPopoverProps, TopBarUiAction,
 };
@@ -282,6 +282,27 @@ impl RowHeightCache {
                 }
             }
             MessageContent::ContextCompactionMarker(_) => 44.0 + margin,
+            MessageContent::Document { caption, .. } => {
+                let cap_h = caption.as_ref().map_or(0.0, |_| 22.0);
+                72.0 + cap_h + margin
+            }
+            MessageContent::Audio { .. } => 72.0 + margin,
+            MessageContent::Sticker { height, .. } => (*height as f32).clamp(112.0, 200.0) + margin,
+            MessageContent::Animation { caption, .. } => {
+                let cap_h = caption.as_ref().map_or(0.0, |_| 22.0);
+                210.0 + cap_h + margin
+            }
+            MessageContent::Contact { .. } => 76.0 + margin,
+            MessageContent::LiveLocation { .. } => 176.0 + margin,
+            MessageContent::Venue { .. } => 172.0 + margin,
+            MessageContent::WebPage { .. } => 148.0 + margin,
+            MessageContent::Dice { .. } => 112.0 + margin,
+            MessageContent::Todo(todo) => {
+                (76.0 + (todo.items.len() as f32 * 34.0) + 32.0 + margin).clamp(96.0, 560.0)
+            }
+            MessageContent::HtmlWidget { height, .. } => {
+                (height.unwrap_or(120) as f32).clamp(88.0, 320.0) + margin
+            }
         };
         estimated.clamp(24.0, 600.0)
     }
@@ -821,6 +842,37 @@ pub struct ConversationStage {
     pub draft_side_chat: bool,
     pub chat_thread_tabs: HashMap<u64, Vec<(String, String)>>,
     pub thread_messages: HashMap<(u64, String), Vec<MessageItemModel>>,
+    // M4 Messaging Parity: Protected content, Scheduled Queue, Saved Tags, Extended Polls/Todos/Reactions
+    pub no_forwards: bool,
+    pub chat_no_forwards: HashMap<u64, bool>,
+    pub scheduled_messages: Vec<gpui_telegram_client::net::ScheduledMessageDto>,
+    pub scheduled_queue_open: bool,
+    pub pending_scheduled_action: Option<ScheduledQueueUiAction>,
+    pub saved_tags: Vec<gpui_telegram_client::net::SavedTagDto>,
+    pub active_saved_tag_filter: Option<String>,
+    pub pending_saved_tag_action: Option<SavedTagUiAction>,
+    pub pending_poll_vote_multi: Option<(u64, Vec<u8>)>,
+    pub pending_poll_retract: Option<u64>,
+    pub pending_poll_close: Option<u64>,
+    pub pending_poll_voters: Option<u64>,
+    pub pending_todo_toggle: Option<(u64, String, bool)>,
+    pub pending_todo_append_prompt: Option<u64>,
+    pub pending_reaction_voters: Option<(u64, Option<String>)>,
+    pub pending_via_bot_click: Option<(Option<i64>, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduledQueueUiAction {
+    Refresh,
+    SendNow(i64),
+    Edit(i64),
+    Delete(i64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedTagUiAction {
+    PromptAdd(u64),
+    Remove { msg_id: u64, emoji: String },
 }
 
 impl ConversationStage {
@@ -1019,9 +1071,46 @@ impl ConversationStage {
             draft_side_chat: false,
             chat_thread_tabs: HashMap::new(),
             thread_messages: HashMap::new(),
+            no_forwards: false,
+            chat_no_forwards: HashMap::new(),
+            scheduled_messages: Vec::new(),
+            scheduled_queue_open: false,
+            pending_scheduled_action: None,
+            saved_tags: Vec::new(),
+            active_saved_tag_filter: None,
+            pending_saved_tag_action: None,
+            pending_poll_vote_multi: None,
+            pending_poll_retract: None,
+            pending_poll_close: None,
+            pending_poll_voters: None,
+            pending_todo_toggle: None,
+            pending_todo_append_prompt: None,
+            pending_reaction_voters: None,
+            pending_via_bot_click: None,
         };
         stage.row_height_cache.rebuild_prefix_sums(&stage.messages);
         stage
+    }
+
+    pub fn active_saved_tag_message_ids(&self) -> Option<HashSet<u64>> {
+        if !self.is_saved_messages {
+            return None;
+        }
+        let active = self.active_saved_tag_filter.as_deref()?;
+        let tag = self.saved_tags.iter().find(|t| t.emoji == active)?;
+        Some(
+            tag.message_ids
+                .iter()
+                .filter_map(|&id| u64::try_from(id).ok())
+                .collect(),
+        )
+    }
+
+    pub fn set_chat_no_forwards(&mut self, chat_id: u64, restricted: bool) {
+        self.chat_no_forwards.insert(chat_id, restricted);
+        if self.active_chat_id == Some(chat_id) {
+            self.no_forwards = restricted;
+        }
     }
 
     /// Closes the topic-switcher popover and resets its hover/pin tracking state cleanly.
@@ -2307,9 +2396,20 @@ impl ConversationStage {
                         text.lines().next().unwrap_or(text).to_string()
                     }
                     MessageContent::Media { caption, .. }
-                    | MessageContent::Album { caption, .. } => caption
+                    | MessageContent::Album { caption, .. }
+                    | MessageContent::Animation { caption, .. } => caption
                         .clone()
                         .unwrap_or_else(|| "Media".to_string()),
+                    MessageContent::Document { file_name, caption, .. } => {
+                        caption.clone().unwrap_or_else(|| format!("📄 {file_name}"))
+                    }
+                    MessageContent::Poll { question, .. } => question.clone(),
+                    MessageContent::Todo(todo) => format!("☑️ {}", todo.title),
+                    MessageContent::WebPage { title, url, .. } => {
+                        title.clone().unwrap_or_else(|| url.clone())
+                    }
+                    MessageContent::Venue { title, .. } => format!("📍 {title}"),
+                    MessageContent::Dice { emoji, value } => format!("{emoji} ({value})"),
                     _ => "Message".to_string(),
                 };
                 out.push((m.id, m.sender_name.clone(), snippet));
@@ -2652,6 +2752,10 @@ impl ConversationStage {
         self.search_query.clear();
         self.search_match_ids.clear();
         self.search_match_cursor = 0;
+        self.no_forwards = self.chat_no_forwards.get(&chat_id).copied().unwrap_or(false);
+        self.scheduled_queue_open = false;
+        self.scheduled_messages.clear();
+        self.active_saved_tag_filter = None;
 
         // 1. Cleanly load history without cross-chat bleeding
         self.messages = self.chat_histories.get(&chat_id).cloned().unwrap_or_default();
@@ -3072,8 +3176,14 @@ impl ConversationStage {
             && !self.is_bot_chat
             && self.active_fabushi_bot.is_none();
 
+        let tag_filter_ids = self.active_saved_tag_message_ids();
         for idx in start_idx..=end_idx.min(total_msgs.saturating_sub(1)) {
             let msg = &self.messages[idx];
+            if let Some(ref allowed) = tag_filter_ids {
+                if !allowed.contains(&msg.id) {
+                    continue;
+                }
+            }
             let (attached_prev, attached_next) = compute_attachment(&self.messages, idx);
             let is_outgoing = msg.direction == MessageDirection::Outgoing;
             let group = BubbleGroupLayout {
@@ -3577,7 +3687,7 @@ impl Render for ConversationStage {
             if in_multiselect {
                 let header_tiles = (!self.group_member_tiles.is_empty())
                     .then_some(self.group_member_tiles.as_slice());
-                root = root.child(render_stage_top_bar_with_group(
+                root = root.child(render_stage_top_bar_with_group_ext(
                     self.active_chat_id,
                     &self.chat_title,
                     &self.chat_subtitle,
@@ -3598,6 +3708,7 @@ impl Render for ConversationStage {
                     self.is_inspector_open,
                     self.is_bot_companion_open,
                     self.more_menu_open,
+                    self.no_forwards,
                     &self.palette,
                     &self.lang_id,
                     cx,
@@ -3655,7 +3766,7 @@ impl Render for ConversationStage {
             if show_top_chrome {
                 let header_tiles = (!self.group_member_tiles.is_empty())
                     .then_some(self.group_member_tiles.as_slice());
-                top_chrome_children.push(render_stage_top_bar_with_group(
+                top_chrome_children.push(render_stage_top_bar_with_group_ext(
                     self.active_chat_id,
                     &self.chat_title,
                     &self.chat_subtitle,
@@ -3676,6 +3787,7 @@ impl Render for ConversationStage {
                     self.is_inspector_open,
                     self.is_bot_companion_open,
                     self.more_menu_open,
+                    self.no_forwards,
                     &self.palette,
                     &self.lang_id,
                     cx,
@@ -4397,6 +4509,267 @@ impl Render for ConversationStage {
                 }))
             })
             .when_some(drag_overlay, |el, overlay| el.child(overlay));
+
+        if self.is_saved_messages && !self.saved_tags.is_empty() {
+            let is_zh = self.lang_id.starts_with("zh");
+            let active_tag = self.active_saved_tag_filter.clone();
+            let mut strip = div()
+                .id("stage-saved-tags-strip")
+                .w_full()
+                .px(px(12.0))
+                .py(px(6.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .overflow_x_hidden()
+                .border_b_1()
+                .border_color(TdesktopThemePalette::rgba_with_alpha(self.palette.border_fg, 0.45))
+                .bg(rgb(self.palette.topbar_bg));
+            let all_active = active_tag.is_none();
+            strip = strip.child(
+                div()
+                    .id("saved-tag-chip-all")
+                    .px(px(10.0))
+                    .py(px(3.5))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(if all_active {
+                        rgb(self.palette.accent).into()
+                    } else {
+                        TdesktopThemePalette::rgba_with_alpha(self.palette.border_fg, 0.35)
+                    })
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(if all_active { 0xFFFFFF } else { self.palette.text_primary }))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_saved_tag_filter = None;
+                        cx.notify();
+                    }))
+                    .child(if is_zh { "全部" } else { "All" }),
+            );
+            for (idx, tag) in self.saved_tags.iter().enumerate() {
+                let emoji = tag.emoji.clone();
+                let is_sel = active_tag.as_deref() == Some(emoji.as_str());
+                let label = match tag.title.as_deref().filter(|t| !t.trim().is_empty()) {
+                    Some(t) => format!("{} {} ({})", tag.emoji, t, tag.message_count),
+                    None => format!("{} {}", tag.emoji, tag.message_count),
+                };
+                strip = strip.child(
+                    div()
+                        .id(SharedString::from(format!("saved-tag-chip-{idx}")))
+                        .px(px(10.0))
+                        .py(px(3.5))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(if is_sel {
+                            rgb(self.palette.accent).into()
+                        } else {
+                            TdesktopThemePalette::rgba_with_alpha(self.palette.border_fg, 0.35)
+                        })
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(if is_sel { 0xFFFFFF } else { self.palette.text_primary }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.active_saved_tag_filter.as_deref() == Some(emoji.as_str()) {
+                                this.active_saved_tag_filter = None;
+                            } else {
+                                this.active_saved_tag_filter = Some(emoji.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(label),
+                );
+            }
+            root = root.child(strip);
+        }
+
+        if !self.scheduled_messages.is_empty() || self.scheduled_queue_open {
+            let is_zh = self.lang_id.starts_with("zh");
+            let count = self.scheduled_messages.len();
+            let toggle_lbl = if self.scheduled_queue_open {
+                if is_zh { format!("收起定时消息队列 ({count})") } else { format!("Hide Scheduled Queue ({count})") }
+            } else if is_zh {
+                format!("🕐 {count} 条定时消息待发送 — 点击管理")
+            } else {
+                format!("🕐 {count} Scheduled Messages — Click to manage")
+            };
+            root = root.child(
+                div()
+                    .id("stage-scheduled-queue-bar")
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .bg(TdesktopThemePalette::rgba_with_alpha(self.palette.accent, 0.12))
+                    .border_b_1()
+                    .border_color(TdesktopThemePalette::rgba_with_alpha(self.palette.accent, 0.3))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.scheduled_queue_open = !this.scheduled_queue_open;
+                        if this.scheduled_queue_open {
+                            this.pending_scheduled_action = Some(ScheduledQueueUiAction::Refresh);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(self.palette.accent))
+                            .child(toggle_lbl),
+                    ),
+            );
+        }
+
+        if self.scheduled_queue_open {
+            let is_zh = self.lang_id.starts_with("zh");
+            let mut drawer = div()
+                .id("stage-scheduled-queue-drawer")
+                .w_full()
+                .max_h(px(220.0))
+                .overflow_y_scroll()
+                .px(px(12.0))
+                .py(px(8.0))
+                .bg(rgb(self.palette.card_bg))
+                .border_b_1()
+                .border_color(rgb(self.palette.border_fg))
+                .flex()
+                .flex_col()
+                .gap(px(6.0));
+            if self.scheduled_messages.is_empty() {
+                drawer = drawer.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(self.palette.text_secondary))
+                        .child(if is_zh { "当前会话暂无定时消息" } else { "No scheduled messages in this chat." }),
+                );
+            } else {
+                for item in &self.scheduled_messages {
+                    let sid = item.scheduled_id;
+                    let when_label = if item.send_when_online {
+                        if is_zh { "对方上线时发送".to_string() } else { "When Online".to_string() }
+                    } else {
+                        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(item.scheduled_at_ms)
+                            .map(|dt| dt.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string())
+                            .unwrap_or_else(|| format!("ts:{}", item.scheduled_at_ms))
+                    };
+                    let repeat_tag = item.repeat_period_seconds.and_then(|sec| match sec {
+                        86_400 => Some(if is_zh { "每日" } else { "Daily" }),
+                        604_800 => Some(if is_zh { "每周" } else { "Weekly" }),
+                        2_592_000 => Some(if is_zh { "每月" } else { "Monthly" }),
+                        _ if sec > 0 => Some("Repeat"),
+                        _ => None,
+                    });
+                    let mut meta_str = when_label;
+                    if let Some(r) = repeat_tag {
+                        meta_str.push_str(" · ");
+                        meta_str.push_str(r);
+                    }
+                    if item.silent {
+                        meta_str.push_str(if is_zh { " · 静音" } else { " · Silent" });
+                    }
+                    let body_preview = if item.text.trim().is_empty() {
+                        "[Media]".to_string()
+                    } else {
+                        item.text.chars().take(72).collect()
+                    };
+                    drawer = drawer.child(
+                        div()
+                            .id(SharedString::from(format!("sched-item-{sid}")))
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(8.0))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(self.palette.border_fg, 0.22))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(rgb(self.palette.text_primary))
+                                            .truncate()
+                                            .child(body_preview),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(self.palette.text_secondary))
+                                            .child(meta_str),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("sched-send-now-{sid}")))
+                                            .px(px(8.0))
+                                            .py(px(3.5))
+                                            .rounded(px(6.0))
+                                            .bg(rgb(self.palette.accent))
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0xFFFFFF))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.pending_scheduled_action =
+                                                    Some(ScheduledQueueUiAction::SendNow(sid));
+                                                cx.notify();
+                                            }))
+                                            .child(if is_zh { "立即发送" } else { "Send Now" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("sched-edit-{sid}")))
+                                            .px(px(8.0))
+                                            .py(px(3.5))
+                                            .rounded(px(6.0))
+                                            .bg(TdesktopThemePalette::rgba_with_alpha(self.palette.border_fg, 0.45))
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(self.palette.text_primary))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.pending_scheduled_action =
+                                                    Some(ScheduledQueueUiAction::Edit(sid));
+                                                cx.notify();
+                                            }))
+                                            .child(if is_zh { "编辑" } else { "Edit" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("sched-del-{sid}")))
+                                            .px(px(8.0))
+                                            .py(px(3.5))
+                                            .rounded(px(6.0))
+                                            .bg(TdesktopThemePalette::rgba_with_alpha(self.palette.danger, 0.16))
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(self.palette.danger))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.pending_scheduled_action =
+                                                    Some(ScheduledQueueUiAction::Delete(sid));
+                                                cx.notify();
+                                            }))
+                                            .child(if is_zh { "删除" } else { "Delete" }),
+                                    ),
+                            ),
+                    );
+                }
+            }
+            root = root.child(drawer);
+        }
 
         root = root.child(transcript);
 

@@ -93,7 +93,18 @@ fn test_conversation_stage_demo_messages_cover_11_canonical_cards() {
             MessageContent::GenerativeCard(_) => {}
             MessageContent::LocalBotAssistCard(_)
             | MessageContent::AgentPlanCard(_)
-            | MessageContent::ContextCompactionMarker(_) => {}
+            | MessageContent::ContextCompactionMarker(_)
+            | MessageContent::Document { .. }
+            | MessageContent::Audio { .. }
+            | MessageContent::Sticker { .. }
+            | MessageContent::Animation { .. }
+            | MessageContent::Contact { .. }
+            | MessageContent::LiveLocation { .. }
+            | MessageContent::Venue { .. }
+            | MessageContent::WebPage { .. }
+            | MessageContent::Dice { .. }
+            | MessageContent::Todo(_)
+            | MessageContent::HtmlWidget { .. } => {}
         }
         if msg.bot_keyboard.is_some() {
             has_bot_keyboard = true;

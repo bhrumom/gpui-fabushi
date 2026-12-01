@@ -97,6 +97,30 @@ pub enum ModalDialogKind {
         peer_name: String,
         is_group: bool,
     },
+    ScheduleMessage {
+        text: String,
+        editing_scheduled_id: Option<i64>,
+    },
+    SendLocation,
+    ShareContact,
+    CreateTodo,
+    AppendTodoItem {
+        msg_id: u64,
+    },
+    PollVoters {
+        question: String,
+        voters: Vec<(String, String)>,
+    },
+    ReactionVoters {
+        message_id: u64,
+        filter_emoji: Option<String>,
+        entries: Vec<(String, String)>,
+    },
+    AddSavedTag {
+        msg_id: u64,
+    },
+    CreateStickerSet,
+    UploadGif,
 }
 
 #[derive(Debug, Clone)]
@@ -200,6 +224,78 @@ pub enum ModalActionOutcome {
     },
     ConfirmLeaveOrDeleteChat,
     CheckForUpdates,
+    CreatePollExtendedSubmitted {
+        question: String,
+        poll_type: PollType,
+        options: Vec<PollOption>,
+        allows_multiple_answers: bool,
+        is_anonymous: bool,
+        correct_option_id: Option<u8>,
+        solution: Option<String>,
+        close_period: Option<u32>,
+        hide_results_until_close: bool,
+        revoting_disabled: bool,
+        shuffle_options: bool,
+    },
+    ForwardMessagesExtended {
+        target_chat_id: u64,
+        message_ids: Vec<u64>,
+        show_sender: bool,
+        drop_media_captions: bool,
+        silent: bool,
+        extra_caption: String,
+    },
+    RequestTranslateLanguage {
+        original_text: String,
+        target_lang_label: String,
+        target_lang_code: String,
+    },
+    ScheduleMessageSubmitted {
+        text: String,
+        scheduled_at_ms: i64,
+        send_when_online: bool,
+        repeat_period_seconds: Option<u32>,
+        silent: bool,
+        editing_scheduled_id: Option<i64>,
+    },
+    SendLocationSubmitted {
+        latitude: f64,
+        longitude: f64,
+        live_period_seconds: Option<u32>,
+        venue_title: Option<String>,
+        venue_address: Option<String>,
+    },
+    ShareContactSubmitted {
+        phone_number: String,
+        first_name: String,
+        last_name: Option<String>,
+        user_id: Option<i64>,
+    },
+    CreateTodoSubmitted {
+        title: String,
+        items: Vec<String>,
+    },
+    AppendTodoItemSubmitted {
+        msg_id: u64,
+        title: String,
+        assignee: Option<String>,
+    },
+    AddSavedTagSubmitted {
+        msg_id: u64,
+        emoji: String,
+        title: Option<String>,
+    },
+    CreateStickerSetSubmitted {
+        short_name: String,
+        title: String,
+        emoji: String,
+        file_id_or_path: String,
+    },
+    UploadGifSubmitted {
+        title: String,
+        tags: Vec<String>,
+        file_id_or_path: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

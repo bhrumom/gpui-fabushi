@@ -16,7 +16,11 @@ use crate::views::boxes::modal_render_moderation::{
 use crate::views::boxes::modal_render_peers::{
     render_edit_peer, render_new_channel, render_new_group,
 };
-use crate::views::boxes::modal_render_poll_fwd::{render_create_poll, render_forward_box};
+use crate::views::boxes::modal_render_poll_fwd::{
+    render_add_saved_tag, render_append_todo_item, render_create_poll, render_create_sticker_set,
+    render_create_todo, render_forward_box, render_poll_voters, render_reaction_voters,
+    render_schedule_message, render_send_location, render_share_contact, render_upload_gif,
+};
 use crate::views::boxes::modal_render_security::{
     render_connection_proxy, render_edit_privacy, render_passcode_setup,
 };
@@ -126,6 +130,28 @@ pub fn render_dialog_overlay<V: 'static>(
         ModalDialogKind::LeaveOrDeleteChat { peer_name, is_group } => {
             render_leave_or_delete_chat(dlg, peer_name, is_group, access, on_close, cx)
         }
+        ModalDialogKind::ScheduleMessage { editing_scheduled_id, .. } => {
+            render_schedule_message(dlg, editing_scheduled_id, access, on_close, cx)
+        }
+        ModalDialogKind::SendLocation => render_send_location(dlg, access, on_close, cx),
+        ModalDialogKind::ShareContact => render_share_contact(dlg, access, on_close, cx),
+        ModalDialogKind::CreateTodo => render_create_todo(dlg, access, on_close, cx),
+        ModalDialogKind::AppendTodoItem { msg_id } => {
+            render_append_todo_item(dlg, msg_id, access, on_close, cx)
+        }
+        ModalDialogKind::PollVoters { question, voters } => {
+            render_poll_voters(dlg, question, voters, on_close, cx)
+        }
+        ModalDialogKind::ReactionVoters { filter_emoji, entries, .. } => {
+            render_reaction_voters(dlg, filter_emoji, entries, on_close, cx)
+        }
+        ModalDialogKind::AddSavedTag { msg_id } => {
+            render_add_saved_tag(dlg, msg_id, access, on_close, cx)
+        }
+        ModalDialogKind::CreateStickerSet => {
+            render_create_sticker_set(dlg, access, on_close, cx)
+        }
+        ModalDialogKind::UploadGif => render_upload_gif(dlg, access, on_close, cx),
     };
 
     div()

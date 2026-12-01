@@ -33,6 +33,9 @@ pub enum ContextMenuAction {
     Forward(u64),
     Translate(u64),
     Select(u64),
+    ViewReactionVoters(u64),
+    AddSavedTag(u64),
+    RemoveSavedTag(u64, String),
     Delete(u64),
     CloseMenu,
 }
@@ -579,12 +582,57 @@ pub fn render_message_context_menu<V: 'static>(
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, ContextMenuAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
+    render_message_context_menu_ext(
+        msg_id,
+        pos,
+        stage_size,
+        is_outgoing,
+        is_pinned,
+        can_edit,
+        is_translated,
+        has_selected_text,
+        reactions_expanded,
+        chosen_emojis,
+        false,
+        false,
+        false,
+        None,
+        palette,
+        lang_id,
+        cx,
+        on_action,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_message_context_menu_ext<V: 'static>(
+    msg_id: u64,
+    pos: Point<Pixels>,
+    stage_size: Option<Size<Pixels>>,
+    is_outgoing: bool,
+    is_pinned: bool,
+    can_edit: bool,
+    is_translated: bool,
+    has_selected_text: bool,
+    reactions_expanded: bool,
+    chosen_emojis: &[String],
+    no_forwards: bool,
+    has_reactions: bool,
+    is_saved_messages: bool,
+    saved_tag_on_msg: Option<&str>,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, ContextMenuAction, &mut Context<V>) + Clone + 'static,
+) -> AnyElement {
     let act_bg_left = on_action.clone();
     let act_bg_right = on_action.clone();
     let act_react = on_action.clone();
     let menu_w = if reactions_expanded { 286.0 } else { 248.0 };
     let est_menu_h = if reactions_expanded { 468.0 } else { 320.0 }
-        + if has_selected_text { 34.0 } else { 0.0 };
+        + if has_selected_text && !no_forwards { 34.0 } else { 0.0 }
+        + if has_reactions { 32.0 } else { 0.0 }
+        + if is_saved_messages { 32.0 } else { 0.0 };
     let stage_w = stage_size
         .map(|s| f32::from(s.width))
         .filter(|&w| w > 10.0)
@@ -805,7 +853,7 @@ pub fn render_message_context_menu<V: 'static>(
                 move |this, cx| a(this, ContextMenuAction::TogglePin(msg_id), cx)
             },
         ))
-        .when(has_selected_text, |el| {
+        .when(has_selected_text && !no_forwards, |el| {
             let a = on_action.clone();
             el.child(ctx_menu_item(
                 "ctx-copy-selected",
@@ -817,14 +865,76 @@ pub fn render_message_context_menu<V: 'static>(
                 move |this, cx| a(this, ContextMenuAction::CopySelectedText(msg_id), cx),
             ))
         })
-        .child(ctx_menu_item("ctx-copy", IconName::Copy, tr_key_or(lang_id, "lng_context_copy_text", "Copy Text"), false, palette, cx, {
+        .when(!no_forwards, |el| {
             let a = on_action.clone();
-            move |this, cx| a(this, ContextMenuAction::CopyText(msg_id), cx)
-        }))
-        .child(ctx_menu_item("ctx-forward", IconName::Forward, tr_key_or(lang_id, "lng_context_forward_msg", "Forward"), false, palette, cx, {
+            el.child(ctx_menu_item(
+                "ctx-copy",
+                IconName::Copy,
+                tr_key_or(lang_id, "lng_context_copy_text", "Copy Text"),
+                false,
+                palette,
+                cx,
+                move |this, cx| a(this, ContextMenuAction::CopyText(msg_id), cx),
+            ))
+        })
+        .when(!no_forwards, |el| {
             let a = on_action.clone();
-            move |this, cx| a(this, ContextMenuAction::Forward(msg_id), cx)
-        }))
+            el.child(ctx_menu_item(
+                "ctx-forward",
+                IconName::Forward,
+                tr_key_or(lang_id, "lng_context_forward_msg", "Forward"),
+                false,
+                palette,
+                cx,
+                move |this, cx| a(this, ContextMenuAction::Forward(msg_id), cx),
+            ))
+        })
+        .when(has_reactions, |el| {
+            let a = on_action.clone();
+            el.child(ctx_menu_item(
+                "ctx-who-reacted",
+                IconName::ContactsUsers,
+                crate::i18n::tr_str(lang_id, "查看回应成员", "Who Reacted"),
+                false,
+                palette,
+                cx,
+                move |this, cx| a(this, ContextMenuAction::ViewReactionVoters(msg_id), cx),
+            ))
+        })
+        .when(is_saved_messages, |el| {
+            let a_add = on_action.clone();
+            let el = el.child(ctx_menu_item(
+                "ctx-add-saved-tag",
+                IconName::Bookmark,
+                crate::i18n::tr_str(lang_id, "添加标签", "Add Tag"),
+                false,
+                palette,
+                cx,
+                move |this, cx| a_add(this, ContextMenuAction::AddSavedTag(msg_id), cx),
+            ));
+            if let Some(tag_emoji) = saved_tag_on_msg {
+                let tag_owned = tag_emoji.to_string();
+                let a_rem = on_action.clone();
+                let rem_lbl = format!(
+                    "{} {}",
+                    crate::i18n::tr_str(lang_id, "移除标签", "Remove Tag"),
+                    tag_emoji
+                );
+                el.child(ctx_menu_item(
+                    "ctx-remove-saved-tag",
+                    IconName::Close,
+                    &rem_lbl,
+                    false,
+                    palette,
+                    cx,
+                    move |this, cx| {
+                        a_rem(this, ContextMenuAction::RemoveSavedTag(msg_id, tag_owned.clone()), cx)
+                    },
+                ))
+            } else {
+                el
+            }
+        })
         .child(ctx_menu_item(
             "ctx-translate",
             IconName::Translate,

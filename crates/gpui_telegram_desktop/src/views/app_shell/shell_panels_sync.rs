@@ -1784,7 +1784,50 @@ impl AppShell {
                     .detach();
                 }
             }
-            SidebarContextAction::ToggleUnread(_) => {}
+            SidebarContextAction::ToggleUnread(id) => {
+                let marked_unread = self.sidebar.read(cx).unread_marked_ids.contains(&id);
+                if let Some(fence) = self.capture_client_fence() {
+                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                        if !fence.preflight_ui(&weak, app).await {
+                            return;
+                        }
+                        let task_client = fence.client.clone();
+                        let tok = fence.token.clone();
+                        let res = fence
+                            .client
+                            .runtime()
+                            .spawn(async move {
+                                task_client
+                                    .http_client
+                                    .mark_chat_unread(&tok, id as i64, marked_unread)
+                                    .await
+                            })
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
+                        let _ = weak.update(app, |s, cx| {
+                            if !fence.is_valid(s) {
+                                return;
+                            }
+                            if let Some(resp) = res {
+                                s.sidebar.update(cx, |sb, scx| {
+                                    if resp.marked_unread {
+                                        sb.unread_marked_ids.insert(id);
+                                    } else {
+                                        sb.unread_marked_ids.remove(&id);
+                                        if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == id) {
+                                            d.unread_count = resp.unread_count;
+                                        }
+                                    }
+                                    sb.recompute_folder_badges();
+                                    scx.notify();
+                                });
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
             SidebarContextAction::MoveToFolder(_) => {
                 self.navigate_settings_to(
                     crate::views::settings::settings_type::SettingsSectionType::Folders,
@@ -1795,6 +1838,26 @@ impl AppShell {
                 let arch = self.sidebar.read(cx).archived_ids.contains(&id);
                 if let Some(rc) = self.session_sync.rich_chats_by_id.get_mut(&id) {
                     rc.is_archived = arch;
+                }
+                if let Some(fence) = self.capture_client_fence() {
+                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                        if !fence.preflight_ui(&weak, app).await {
+                            return;
+                        }
+                        let c = fence.client.clone();
+                        let tok = fence.token.clone();
+                        let ep = fence.client_epoch;
+                        let _ = fence
+                            .client
+                            .runtime()
+                            .spawn(async move {
+                                let _ = c
+                                    .set_chat_archived_with_token(&tok, ep, id as i64, arch)
+                                    .await;
+                            })
+                            .await;
+                    })
+                    .detach();
                 }
             }
             SidebarContextAction::OpenSettings(id) => {

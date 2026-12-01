@@ -514,14 +514,63 @@ impl CanonicalComposer {
     }
 
     fn apply_style_wrap(&mut self, style: TextStyleKind) {
+        match style {
+            TextStyleKind::ClearFormatting => {
+                if let Some((start, end)) = self.editor.selected_range(self.ime_machine.cursor_index) {
+                    let selected = self.ime_machine.text_buffer[start..end].to_string();
+                    let stripped = crate::views::stage::entities::strip_composer_formatting(&selected);
+                    self.editor.push_undo(&self.ime_machine);
+                    self.ime_machine.text_buffer.replace_range(start..end, &stripped);
+                    self.ime_machine.cursor_index = start + stripped.len();
+                    self.editor.selection_anchor = None;
+                } else {
+                    let full = self.ime_machine.text_buffer.clone();
+                    let stripped = crate::views::stage::entities::strip_composer_formatting(&full);
+                    if stripped != full {
+                        self.editor.push_undo(&self.ime_machine);
+                        self.ime_machine.text_buffer = stripped;
+                        self.ime_machine.cursor_index = self.ime_machine.text_buffer.len();
+                    }
+                }
+                self.formatting_bar.toggle_style(TextStyleKind::ClearFormatting);
+                return;
+            }
+            TextStyleKind::Blockquote => {
+                if let Some((start, end)) = self.editor.selected_range(self.ime_machine.cursor_index) {
+                    let selected = self.ime_machine.text_buffer[start..end].to_string();
+                    let quoted = selected
+                        .split('\n')
+                        .map(|l| format!("> {l}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.editor.push_undo(&self.ime_machine);
+                    self.ime_machine.text_buffer.replace_range(start..end, &quoted);
+                    self.ime_machine.cursor_index = start + quoted.len();
+                    self.editor.selection_anchor = None;
+                } else {
+                    self.editor.insert_at_cursor(&mut self.ime_machine, "> ");
+                }
+                self.formatting_bar.toggle_style(style);
+                return;
+            }
+            TextStyleKind::PreCode => {
+                self.editor.wrap_selection(&mut self.ime_machine, "```\n", "\n```");
+                self.formatting_bar.toggle_style(style);
+                return;
+            }
+            _ => {}
+        }
         let (pre, suf) = match style {
             TextStyleKind::Bold => ("**", "**"),
-            TextStyleKind::Italic => ("__", "__"),
+            TextStyleKind::Italic => ("*", "*"),
             TextStyleKind::Underline => ("<u>", "</u>"),
             TextStyleKind::Strikethrough => ("~~", "~~"),
             TextStyleKind::Monospace => ("`", "`"),
             TextStyleKind::Spoiler => ("||", "||"),
             TextStyleKind::Link => ("[", "](https://)"),
+            TextStyleKind::Blockquote | TextStyleKind::PreCode | TextStyleKind::ClearFormatting => {
+                unreachable!()
+            }
         };
         self.editor.wrap_selection(&mut self.ime_machine, pre, suf);
         self.formatting_bar.toggle_style(style);
@@ -634,6 +683,15 @@ impl CanonicalComposer {
                 self.emoji_list.search(&q);
                 self.stickers_list.set_search_query(&q);
                 self.gifs_list.set_search_query(&q);
+                match self.selector_tab {
+                    SelectorTabKind::Stickers => {
+                        self.pending_refresh_stickers = Some((!q.trim().is_empty()).then_some(q));
+                    }
+                    SelectorTabKind::Gifs => {
+                        self.pending_refresh_gifs = Some(q);
+                    }
+                    _ => {}
+                }
             } else if !cmd {
                 if let Some(ref ch) = ks.key_char {
                     let q = format!("{}{}", self.tabbed_selector.search_query, ch);
@@ -641,6 +699,15 @@ impl CanonicalComposer {
                     self.emoji_list.search(&q);
                     self.stickers_list.set_search_query(&q);
                     self.gifs_list.set_search_query(&q);
+                    match self.selector_tab {
+                        SelectorTabKind::Stickers => {
+                            self.pending_refresh_stickers = Some((!q.trim().is_empty()).then_some(q));
+                        }
+                        SelectorTabKind::Gifs => {
+                            self.pending_refresh_gifs = Some(q);
+                        }
+                        _ => {}
+                    }
                 } else {
                     return;
                 }
@@ -666,6 +733,7 @@ impl CanonicalComposer {
                         return;
                     }
                 }
+                "x" if shift => self.apply_style_wrap(TextStyleKind::Strikethrough),
                 "x" => {
                     if let Some(sel) = self.editor.selected_text(&self.ime_machine) {
                         cx.write_to_clipboard(ClipboardItem::new_string(sel.to_string()));
@@ -691,7 +759,11 @@ impl CanonicalComposer {
                 "i" => self.apply_style_wrap(TextStyleKind::Italic),
                 "u" => self.apply_style_wrap(TextStyleKind::Underline),
                 "k" => self.apply_style_wrap(TextStyleKind::Link),
+                "m" if shift => self.apply_style_wrap(TextStyleKind::PreCode),
                 "m" => self.apply_style_wrap(TextStyleKind::Monospace),
+                "p" if shift => self.apply_style_wrap(TextStyleKind::Spoiler),
+                "." if shift => self.apply_style_wrap(TextStyleKind::Blockquote),
+                "n" if shift => self.apply_style_wrap(TextStyleKind::ClearFormatting),
                 _ => return,
             }
             self.sync_autocomplete();
@@ -1031,6 +1103,7 @@ impl CanonicalComposer {
                     | AttachmentKind::DocumentOrFile
                     | AttachmentKind::AudioOrMusic => self.prompt_native_files(cx),
                     AttachmentKind::CreatePoll => self.pending_open_poll_modal = true,
+                    AttachmentKind::CreateTodo => self.pending_open_todo_modal = true,
                     AttachmentKind::SendLocation => self.pending_open_location_modal = true,
                     AttachmentKind::ShareContact => self.pending_open_contact_modal = true,
                 }
@@ -1057,7 +1130,7 @@ impl CanonicalComposer {
                 self.editor.send_options_open = false;
                 let msg = self.text().trim().to_string();
                 if !msg.is_empty() {
-                    self.pending_schedule_message = Some(msg);
+                    self.pending_open_schedule_modal = Some(msg);
                     self.clear();
                 }
             }
@@ -1113,8 +1186,16 @@ impl CanonicalComposer {
             SelectorUiAction::SwitchTab(t) => {
                 self.selector_tab = match t {
                     0 => SelectorTabKind::Emoji,
-                    1 => SelectorTabKind::Stickers,
-                    _ => SelectorTabKind::Gifs,
+                    1 => {
+                        let q = self.tabbed_selector.search_query.trim().to_string();
+                        self.pending_refresh_stickers = Some((!q.is_empty()).then_some(q));
+                        SelectorTabKind::Stickers
+                    }
+                    _ => {
+                        let q = self.tabbed_selector.search_query.trim().to_string();
+                        self.pending_refresh_gifs = Some(q);
+                        SelectorTabKind::Gifs
+                    }
                 };
             }
             SelectorUiAction::SelectEmojiSection(sec) => self.emoji_list.switch_section(sec),
@@ -1122,8 +1203,24 @@ impl CanonicalComposer {
                 self.editor.insert_at_cursor(&mut self.ime_machine, &em);
             }
             SelectorUiAction::PickSticker(em) => {
-                self.pending_send_sticker_emoji = Some(em.clone());
+                self.pending_send_sticker_typed = Some(
+                    crate::views::composer::selector_ui::PendingStickerSend {
+                        file_id: format!("sticker_emoji_{}", em.chars().next().map(|c| c as u32).unwrap_or(0)),
+                        emoji: em.clone(),
+                        set_name: None,
+                        width: 192,
+                        height: 192,
+                        is_animated: false,
+                        is_video: false,
+                        mime_type: "image/webp".to_string(),
+                    },
+                );
                 self.submitted_attachment = Some(format!("sticker:{}", em));
+                self.is_emoji_picker_open = false;
+            }
+            SelectorUiAction::PickStickerTyped(sticker) => {
+                self.submitted_attachment = Some(format!("sticker:{}", sticker.emoji));
+                self.pending_send_sticker_typed = Some(sticker);
                 self.is_emoji_picker_open = false;
             }
             SelectorUiAction::PickDice(d) => {
@@ -1136,13 +1233,34 @@ impl CanonicalComposer {
                 self.submitted_attachment = Some(format!("gif:{}", id));
                 self.is_emoji_picker_open = false;
             }
+            SelectorUiAction::PickGifTyped(gif) => {
+                self.submitted_attachment = Some(format!("gif:{}", gif.document_id));
+                self.pending_send_gif_typed = Some(gif);
+                self.is_emoji_picker_open = false;
+            }
             SelectorUiAction::SelectStickerSet(id) => self.stickers_list.show_sticker_set(id),
+            SelectorUiAction::ToggleInstallStickerSet { set_id, installed } => {
+                self.pending_install_sticker_set = Some((set_id, installed));
+            }
+            SelectorUiAction::PromptCreateStickerSet => {
+                self.pending_open_create_sticker_set_modal = true;
+                self.is_emoji_picker_open = false;
+            }
+            SelectorUiAction::PromptUploadGif => {
+                self.pending_open_upload_gif_modal = true;
+                self.is_emoji_picker_open = false;
+            }
             SelectorUiAction::FocusSearch => self.editor.selector_search_focused = true,
             SelectorUiAction::ClearSearch => {
                 self.tabbed_selector.set_search_query("");
                 self.emoji_list.search("");
                 self.stickers_list.set_search_query("");
                 self.gifs_list.set_search_query("");
+                match self.selector_tab {
+                    SelectorTabKind::Stickers => self.pending_refresh_stickers = Some(None),
+                    SelectorTabKind::Gifs => self.pending_refresh_gifs = Some(String::new()),
+                    _ => {}
+                }
             }
         }
         cx.notify();

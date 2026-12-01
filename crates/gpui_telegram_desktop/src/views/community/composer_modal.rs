@@ -195,6 +195,9 @@ fn apply_markdown_format_snippet(body: &mut String, kind: TextStyleKind) {
         TextStyleKind::Monospace => "`inline_code`",
         TextStyleKind::Spoiler => "||spoiler text||",
         TextStyleKind::Link => "[link label](https://example.com)",
+        TextStyleKind::Blockquote => "> quoted text",
+        TextStyleKind::PreCode => "```\ncode block\n```",
+        TextStyleKind::ClearFormatting => "",
     };
     if !body.is_empty() && !body.ends_with([' ', '\n']) {
         body.push(' ');

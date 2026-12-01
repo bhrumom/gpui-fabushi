@@ -273,6 +273,18 @@ pub struct CanonicalComposer {
     pub measured_editor_height: Rc<Cell<f32>>,
     pub wrapped_expanded_sticky: bool,
     pub(crate) last_caret_scroll_sig: (usize, usize, usize),
+    // M4 Composer Parity: typed Sticker/GIF, Todo, Sticker/GIF hydration, media spoiler & invert_caption
+    pub pending_send_sticker_typed: Option<crate::views::composer::selector_ui::PendingStickerSend>,
+    pub pending_send_gif_typed: Option<crate::views::composer::selector_ui::PendingGifSend>,
+    pub pending_open_todo_modal: bool,
+    pub pending_refresh_stickers: Option<Option<String>>,
+    pub pending_install_sticker_set: Option<(String, bool)>,
+    pub pending_open_create_sticker_set_modal: bool,
+    pub pending_refresh_gifs: Option<String>,
+    pub pending_open_upload_gif_modal: bool,
+    pub pending_open_schedule_modal: Option<String>,
+    pub attachment_media_spoiler: bool,
+    pub attachment_invert_caption: bool,
 }
 
 impl CanonicalComposer {
@@ -364,6 +376,17 @@ impl CanonicalComposer {
             measured_editor_height: Rc::new(Cell::new(0.0)),
             wrapped_expanded_sticky: false,
             last_caret_scroll_sig: (0, 0, 0),
+            pending_send_sticker_typed: None,
+            pending_send_gif_typed: None,
+            pending_open_todo_modal: false,
+            pending_refresh_stickers: None,
+            pending_install_sticker_set: None,
+            pending_open_create_sticker_set_modal: false,
+            pending_refresh_gifs: None,
+            pending_open_upload_gif_modal: false,
+            pending_open_schedule_modal: None,
+            attachment_media_spoiler: false,
+            attachment_invert_caption: false,
         }
     }
 
@@ -1443,14 +1466,72 @@ impl Render for CanonicalComposer {
                     cx,
                     |this, act, cx| this.handle_bar_action(act, cx),
                 );
-                if let Some(notice_el) = compaction_notice {
+                let media_flags_strip = (!self.editor.attachments.is_empty()).then(|| {
+                    let is_zh = self.lang_id.starts_with("zh");
+                    let sp_on = self.attachment_media_spoiler;
+                    let inv_on = self.attachment_invert_caption;
+                    let pal = self.palette;
                     div()
+                        .id("composer-media-flags-bar")
                         .w_full()
+                        .px(px(12.0))
+                        .pb(px(4.0))
                         .flex()
-                        .flex_col()
-                        .child(wrap_center(notice_el, false))
-                        .child(input_strip)
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("composer-toggle-media-spoiler")
+                                .px(px(9.0))
+                                .py(px(3.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(if sp_on {
+                                    rgb(pal.accent).into()
+                                } else {
+                                    TdesktopThemePalette::rgba_with_alpha(pal.border_fg, 0.35)
+                                })
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(if sp_on { 0xFFFFFF } else { pal.text_primary }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.attachment_media_spoiler = !this.attachment_media_spoiler;
+                                    cx.notify();
+                                }))
+                                .child(if is_zh { "👁 剧透遮罩" } else { "👁 Hide with Spoiler" }),
+                        )
+                        .child(
+                            div()
+                                .id("composer-toggle-invert-caption")
+                                .px(px(9.0))
+                                .py(px(3.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(if inv_on {
+                                    rgb(pal.accent).into()
+                                } else {
+                                    TdesktopThemePalette::rgba_with_alpha(pal.border_fg, 0.35)
+                                })
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(if inv_on { 0xFFFFFF } else { pal.text_primary }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.attachment_invert_caption = !this.attachment_invert_caption;
+                                    cx.notify();
+                                }))
+                                .child(if is_zh { "⬆️ 说明文字置顶" } else { "⬆️ Caption Above" }),
+                        )
                         .into_any_element()
+                });
+                if compaction_notice.is_some() || media_flags_strip.is_some() {
+                    let mut col = div().w_full().flex().flex_col();
+                    if let Some(notice_el) = compaction_notice {
+                        col = col.child(wrap_center(notice_el, false));
+                    }
+                    if let Some(flags_el) = media_flags_strip {
+                        col = col.child(wrap_center(flags_el, false));
+                    }
+                    col.child(input_strip).into_any_element()
                 } else {
                     input_strip
                 }

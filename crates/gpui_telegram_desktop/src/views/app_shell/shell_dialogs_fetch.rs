@@ -998,6 +998,11 @@ impl AppShell {
                         let (visible_msgs, _) =
                             shell.decrypt_and_filter_historical_messages(chat_id, msgs, cx);
                         let msgs_for_bg = visible_msgs.clone();
+                        let outbox_read_max = shell
+                            .client
+                            .local_store
+                            .read_outbox_max_id(gpui_telegram_core::types::ChatId(chat_id as i64))
+                            .and_then(|m| u64::try_from(m.0).ok());
                         let ok = shell.sidebar.update(cx, |sb, sb_cx| {
                             shell.stage.update(sb_cx, |st, st_cx| {
                                 let res = apply_fenced_history_response_preserving(
@@ -1024,13 +1029,35 @@ impl AppShell {
                                             overlay_rich_message_metadata(hist, rich);
                                         }
                                     }
+                                    if let Some(max_read) = outbox_read_max {
+                                        for m in &mut st.messages {
+                                            if m.is_outgoing() && m.id > 0 {
+                                                m.delivery_status = if m.id <= max_read {
+                                                    crate::views::stage::cards::DeliveryStatus::Read
+                                                } else {
+                                                    crate::views::stage::cards::DeliveryStatus::Sent
+                                                };
+                                            }
+                                        }
+                                        if let Some(hist) = st.chat_histories.get_mut(&chat_id) {
+                                            for m in hist {
+                                                if m.is_outgoing() && m.id > 0 {
+                                                    m.delivery_status = if m.id <= max_read {
+                                                        crate::views::stage::cards::DeliveryStatus::Read
+                                                    } else {
+                                                        crate::views::stage::cards::DeliveryStatus::Sent
+                                                    };
+                                                }
+                                            }
+                                        }
+                                    }
                                     sb.recompute_folder_badges();
                                     st_cx.notify();
                                 } else if st.active_chat_id != Some(chat_id) {
                                     // User switched rapidly to another chat within the same valid session:
                                     // retain the completed fetch in background `chat_histories` for 0ms return.
                                     if let Some(dlg) = sb.dialogs.iter().find(|d| d.id == chat_id) {
-                                        let models = build_cached_history_models(
+                                        let mut models = build_cached_history_models(
                                             &msgs_for_bg,
                                             rich_msgs.as_deref().unwrap_or(&[]),
                                             fence.user_id,
@@ -1038,6 +1065,24 @@ impl AppShell {
                                             &dlg.avatar_initials,
                                             dlg.avatar_color,
                                         );
+                                        if let Some(max_read) = outbox_read_max {
+                                            for m in &mut models {
+                                                if m.is_outgoing() && m.id > 0 {
+                                                    m.delivery_status = if m.id <= max_read {
+                                                        crate::views::stage::cards::DeliveryStatus::Read
+                                                    } else {
+                                                        crate::views::stage::cards::DeliveryStatus::Sent
+                                                    };
+                                                }
+                                            }
+                                        }
+                                        for hm in &msgs_for_bg {
+                                            let mid = hm.message_id;
+                                            if mid > 0 {
+                                                let meta = crate::views::app_shell::shell_truth::extract_historical_message_meta(hm);
+                                                st.message_meta.insert(mid, meta);
+                                            }
+                                        }
                                         st.chat_histories.insert(chat_id, models);
                                         st.loaded_history_chats.insert(chat_id);
                                     }

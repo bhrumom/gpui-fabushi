@@ -550,6 +550,7 @@ pub fn render_attachments_drawer_with_apps<V: 'static>(
         (AttachmentKind::PhotoOrVideo, IconName::Camera, 0x0A84FFu32, tr_key_or(lang_id, "lng_attach_photo_video", "Photo or Video")),
         (AttachmentKind::DocumentOrFile, IconName::FileDoc, 0x5E5CE6u32, tr_key_or(lang_id, "lng_attach_file", "File")),
         (AttachmentKind::CreatePoll, IconName::Poll, 0xFF9F0Au32, tr_key_or(lang_id, "lng_polls_create", "Poll")),
+        (AttachmentKind::CreateTodo, IconName::SelectCheck, 0x10B981u32, tr_str(lang_id, "任务清单", "Checklist")),
         (AttachmentKind::SendLocation, IconName::LocationPin, 0x30D158u32, tr_key_or(lang_id, "lng_attach_location", "Location")),
         (AttachmentKind::ShareContact, IconName::ContactsUsers, 0x64D2FFu32, tr_key_or(lang_id, "lng_attach_contact", "Contact")),
     ];
@@ -663,10 +664,11 @@ pub fn render_attachments_drawer_with_apps<V: 'static>(
             }
         }
         box_el = box_el.child(div().w_full().h(px(1.0)).my(px(4.0)).bg(ob.border_hairline()));
-        let extra_tools: [(ComposerPopupAction, &str, &str); 5] = [
+        let extra_tools: [(ComposerPopupAction, &str, &str); 6] = [
             (ComposerPopupAction::OpenBotAdd(ComposerOpenBotAddAction::EmojiPicker), "😊", tr_str(lang_id, "表情 / 贴纸", "Emoji & Stickers")),
             (ComposerPopupAction::OpenBotAdd(ComposerOpenBotAddAction::Formatting), "Aa", tr_str(lang_id, "文字格式", "Formatting")),
             (ComposerPopupAction::ChooseAttachment(AttachmentKind::CreatePoll), "📊", tr_key_or(lang_id, "lng_polls_create", "Poll")),
+            (ComposerPopupAction::ChooseAttachment(AttachmentKind::CreateTodo), "☑️", tr_str(lang_id, "任务清单", "Checklist")),
             (ComposerPopupAction::ChooseAttachment(AttachmentKind::SendLocation), "📍", tr_key_or(lang_id, "lng_attach_location", "Location")),
             (ComposerPopupAction::ChooseAttachment(AttachmentKind::ShareContact), "👤", tr_key_or(lang_id, "lng_attach_contact", "Contact")),
         ];
@@ -877,8 +879,11 @@ pub fn render_formatting_toolbar<V: 'static>(
         (TextStyleKind::Underline, "U"),
         (TextStyleKind::Strikethrough, "S"),
         (TextStyleKind::Monospace, "</>"),
+        (TextStyleKind::PreCode, "```"),
+        (TextStyleKind::Blockquote, "❝"),
         (TextStyleKind::Spoiler, "||"),
         (TextStyleKind::Link, "Link"),
+        (TextStyleKind::ClearFormatting, "Tx"),
     ];
     let hbg = palette.menu_hover_bg;
     let is_apple = palette.is_apple_style();

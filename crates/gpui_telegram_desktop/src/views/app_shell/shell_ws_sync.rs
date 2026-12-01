@@ -114,10 +114,17 @@ impl AppShell {
             .map(|r| r.snippet.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let (wire_text, proto_entities) =
+            crate::views::stage::entities::parse_composer_markup_to_entities(&text);
+        let rich_entities: Vec<_> = proto_entities
+            .iter()
+            .map(crate::views::stage::entities::proto_entity_to_rich)
+            .collect();
+
         if self.try_dispatch_encrypted_outgoing_text(
             active_chat_id,
             my_user_id,
-            text.clone(),
+            wire_text.clone(),
             clear_composer_draft,
             reply_ref.clone(),
             cx,
@@ -126,6 +133,9 @@ impl AppShell {
         }
 
         self.stage.update(cx, |st, st_cx| {
+            if !rich_entities.is_empty() {
+                st.message_meta.entry(msg_id).or_default().entities = rich_entities;
+            }
             st.add_message(MessageItemModel {
                 id: msg_id,
                 sender_id: my_user_id,
@@ -138,7 +148,7 @@ impl AppShell {
                 reply_to: reply_ref.clone(),
                 reactions: vec![],
                 content: MessageContent::Text {
-                    text: text.clone(),
+                    text: wire_text.clone(),
                     is_edited: false,
                 },
                 bot_keyboard: None,
@@ -169,7 +179,7 @@ impl AppShell {
                 && self.stage.read(cx).is_group_chat);
         self.sidebar.update(cx, |sb, sb_cx| {
             if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == active_chat_id) {
-                d.last_message = super::shell_pts_updates::format_sidebar_preview(&text);
+                d.last_message = super::shell_pts_updates::format_sidebar_preview(&wire_text);
                 d.timestamp = now_ts.clone();
                 d.delivery_status = DialogDeliveryStatus::Sending;
             }
@@ -205,11 +215,12 @@ impl AppShell {
         {
             let http_req = RichSendMessageRequest {
                 chat_id: active_chat_id as i64,
-                text: Some(text.clone()),
-                content: Some(gpui_telegram_proto::message::MessageContent::plain_text(
-                    text.clone(),
-                )),
-                entities: Vec::new(),
+                text: Some(wire_text.clone()),
+                content: Some(gpui_telegram_proto::message::MessageContent::Text {
+                    text: wire_text.clone(),
+                    entities: proto_entities.clone(),
+                }),
+                entities: proto_entities,
                 reply_to: reply_to_id,
                 quote_text,
                 topic_id: None,

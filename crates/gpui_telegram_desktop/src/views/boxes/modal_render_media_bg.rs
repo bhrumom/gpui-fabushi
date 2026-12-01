@@ -18,12 +18,25 @@ pub fn render_translate_box<V: 'static>(
 ) -> AnyElement {
     let pal = dlg.palette;
     let lang = &dlg.language_id;
-    let targets = ["English", "简体中文", "Русский", "Español", "日本語"];
+    let targets = [
+        ("English", "en"),
+        ("简体中文", "zh"),
+        ("Русский", "ru"),
+        ("Español", "es"),
+        ("日本語", "ja"),
+    ];
+    let has_translation = dlg
+        .translated_text
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     let translated_display = dlg
         .translated_text
         .clone()
-        .unwrap_or_else(|| format!("[{}] {}", dlg.target_lang, original_text));
-    let copy_payload = translated_display.clone();
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| dlg.validation_error.clone())
+        .unwrap_or_else(|| tr_str(lang, "正在翻译…", "Translating...").to_string());
+    let copy_payload = dlg.translated_text.clone().unwrap_or_default();
+    let orig_for_req = original_text.clone();
 
     modal_card(440.0, pal)
         .child(modal_header(
@@ -38,9 +51,11 @@ pub fn render_translate_box<V: 'static>(
                 .flex()
                 .flex_wrap()
                 .gap(px(6.0))
-                .children(targets.into_iter().map(|t| {
+                .children(targets.into_iter().map(|(t, code)| {
                     let active = dlg.target_lang == t;
                     let ts = t.to_string();
+                    let code_s = code.to_string();
+                    let orig_s = orig_for_req.clone();
                     div()
                         .cursor_pointer()
                         .px(px(10.0))
@@ -52,7 +67,16 @@ pub fn render_translate_box<V: 'static>(
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _e, _w, cx| {
-                                access(this).target_lang = ts.clone();
+                                let d = access(this);
+                                d.target_lang = ts.clone();
+                                d.translated_text = None;
+                                d.validation_error = None;
+                                d.pending_outcome =
+                                    Some(ModalActionOutcome::RequestTranslateLanguage {
+                                        original_text: orig_s.clone(),
+                                        target_lang_label: ts.clone(),
+                                        target_lang_code: code_s.clone(),
+                                    });
                                 cx.notify();
                             }),
                         )
@@ -74,9 +98,19 @@ pub fn render_translate_box<V: 'static>(
                 .rounded(px(8.0))
                 .bg(rgb(pal.card_bg))
                 .border_1()
-                .border_color(rgb(pal.border_fg))
+                .border_color(rgb(if dlg.validation_error.is_some() {
+                    pal.danger
+                } else {
+                    pal.border_fg
+                }))
                 .text_size(px(13.5))
-                .text_color(rgb(pal.text_primary))
+                .text_color(rgb(if dlg.validation_error.is_some() {
+                    pal.danger
+                } else if has_translation {
+                    pal.text_primary
+                } else {
+                    pal.text_secondary
+                }))
                 .child(translated_display),
         )
         .child(
@@ -91,17 +125,23 @@ pub fn render_translate_box<V: 'static>(
                         .px(px(14.0))
                         .py(px(7.0))
                         .rounded(px(8.0))
-                        .bg(rgb(pal.accent))
+                        .bg(rgb(if has_translation { pal.accent } else { pal.input_bg }))
                         .text_size(px(13.0))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(pal.active_button_fg))
+                        .text_color(rgb(if has_translation {
+                            pal.active_button_fg
+                        } else {
+                            pal.text_secondary
+                        }))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _e, _w, cx| {
-                                access(this).pending_outcome =
-                                    Some(ModalActionOutcome::CopyToClipboard(copy_payload.clone()));
-                                on_close(this);
-                                cx.notify();
+                                if !copy_payload.trim().is_empty() {
+                                    access(this).pending_outcome =
+                                        Some(ModalActionOutcome::CopyToClipboard(copy_payload.clone()));
+                                    on_close(this);
+                                    cx.notify();
+                                }
                             }),
                         )
                         .child(tr_str(lang, "复制译文", "Copy Translation").to_string()),

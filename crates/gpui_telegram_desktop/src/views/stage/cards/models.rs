@@ -69,10 +69,18 @@ pub struct PollOption {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServiceType {
     UserJoined,
+    UserLeft,
     PinnedMessage,
     SecurityKeyChanged,
     CallEnded,
     GroupCreated,
+    TitleChanged,
+    PhotoChanged,
+    TopicCreated,
+    GroupCallStarted,
+    TtlChanged,
+    BoostApplied,
+    Custom,
     DateDivider,
 }
 
@@ -269,6 +277,91 @@ pub enum MessageContent {
     AgentPlanCard(AgentPlanCardModel),
     /// 15. Inline OpenBot-aligned context compaction timeline marker (`上下文已压缩`)
     ContextCompactionMarker(crate::views::openbot::ContextCompactionMarkerModel),
+    /// 16. Typed Document / File Attachment Card
+    Document {
+        file_id: String,
+        file_name: String,
+        mime_type: String,
+        size_bytes: u64,
+        caption: Option<String>,
+    },
+    /// 17. Typed Audio Track Card
+    Audio {
+        file_id: String,
+        duration_secs: u32,
+        title: Option<String>,
+        performer: Option<String>,
+        mime_type: String,
+        size_bytes: u64,
+        playback_position_secs: f32,
+        is_playing: bool,
+        playback_speed: f32,
+    },
+    /// 18. Typed Sticker Card (borderless transparent framing)
+    Sticker {
+        file_id: String,
+        emoji: String,
+        width: u32,
+        height: u32,
+        is_animated: bool,
+        is_video: bool,
+    },
+    /// 19. Typed Animation / GIF Card
+    Animation {
+        file_id: String,
+        width: u32,
+        height: u32,
+        duration_secs: u32,
+        mime_type: String,
+        caption: Option<String>,
+    },
+    /// 20. Typed Contact Card
+    Contact {
+        phone_number: String,
+        first_name: String,
+        last_name: Option<String>,
+        user_id: Option<u64>,
+    },
+    /// 21. Typed Live Location Card (pulsing LIVE badge + heading + expiry countdown)
+    LiveLocation {
+        latitude: f64,
+        longitude: f64,
+        heading: Option<u16>,
+        live_period_seconds: u32,
+        expires_at_ms: Option<i64>,
+    },
+    /// 22. Typed Venue Card (location + venue title/address/provider)
+    Venue {
+        latitude: f64,
+        longitude: f64,
+        title: String,
+        address: String,
+        provider: Option<String>,
+        venue_id: Option<String>,
+    },
+    /// 23. Typed WebPage Preview Card
+    WebPage {
+        url: String,
+        display_url: Option<String>,
+        site_name: Option<String>,
+        title: Option<String>,
+        description: Option<String>,
+        image_file_id: Option<String>,
+        has_instant_view: bool,
+    },
+    /// 24. Typed Animated Dice / Dart / Slot Card (server-rolled value)
+    Dice {
+        emoji: String,
+        value: u8,
+    },
+    /// 25. Typed Interactive Checklist / Todo Card
+    Todo(gpui_telegram_proto::cards::TodoCard),
+    /// 26. Typed Safe Structured HtmlWidget Card Preview
+    HtmlWidget {
+        html: String,
+        title: Option<String>,
+        height: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

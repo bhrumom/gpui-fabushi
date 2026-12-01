@@ -6,7 +6,10 @@ use std::collections::HashSet;
 
 use crate::theme::{tg_icon, IconName, TdesktopThemePalette};
 use crate::i18n::tr_key_or;
-use super::entities::{parse_rich_blocks, push_sanitized_no_breaks, RichBlock, RichEntity, StyledSegment};
+use super::entities::{
+    parse_rich_blocks, push_sanitized_no_breaks, DiffEntityKind, RichBlock, RichEntity,
+    StyledSegment,
+};
 use super::openbot_stage_chrome::{
     openbot_stage_icon, render_openbot_reference_chip, OpenBotStageIcon,
 };
@@ -913,7 +916,7 @@ fn render_inline_text_run<V: 'static>(
                 }
             }
             Some(RichTextAction::ToggleSpoiler(msg_id, sid))
-        } else if f.code {
+        } else if f.code || f.bank_card.is_some() {
             let mut clean = String::new();
             push_sanitized_no_breaks(&mut clean, &seg.text);
             if !clean.is_empty() {
@@ -921,11 +924,39 @@ fn render_inline_text_run<V: 'static>(
                 full_text.push_str(&clean);
                 full_text.push(' ');
             }
-            f.link_url.clone().map(RichTextAction::OpenUrl)
+            if let Some(card) = f.bank_card.clone() {
+                Some(RichTextAction::CopyCode(card))
+            } else {
+                f.link_url.clone().map(RichTextAction::OpenUrl)
+            }
+        } else if let Some((ts, ref fmt)) = f.formatted_date {
+            let formatted = chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0)
+                .map(|dt| {
+                    let local = dt.with_timezone(&chrono::Local);
+                    match fmt.as_deref() {
+                        Some("t") => local.format("%H:%M").to_string(),
+                        Some("d") => local.format("%Y-%m-%d").to_string(),
+                        _ => local.format("%Y-%m-%d %H:%M").to_string(),
+                    }
+                })
+                .unwrap_or_else(|| seg.text.clone());
+            push_sanitized_no_breaks(&mut full_text, &formatted);
+            Some(RichTextAction::CopyCode(formatted))
         } else {
+            if let Some(DiffEntityKind::Insert) = f.diff_kind {
+                full_text.push_str("+ ");
+            } else if let Some(DiffEntityKind::Delete) = f.diff_kind {
+                full_text.push_str("- ");
+            }
             push_sanitized_no_breaks(&mut full_text, &seg.text);
             if let Some(url) = f.link_url.clone() {
                 Some(RichTextAction::OpenUrl(url))
+            } else if let Some(email) = f.email.clone() {
+                Some(RichTextAction::OpenUrlExternal(format!("mailto:{}", email)))
+            } else if let Some(phone) = f.phone.clone() {
+                Some(RichTextAction::CopyCode(phone))
+            } else if let Some(cash) = f.cashtag.clone() {
+                Some(RichTextAction::ClickHashtag(cash))
             } else if let Some(m) = f.mention.clone() {
                 Some(RichTextAction::ClickMention(m))
             } else if let Some(h) = f.hashtag.clone() {
@@ -947,9 +978,16 @@ fn render_inline_text_run<V: 'static>(
             clickable_actions.push(action);
         }
 
-        let is_link = interactive_action.is_some() && !f.spoiler;
+        let is_link = interactive_action.is_some()
+            && !f.spoiler
+            && f.bank_card.is_none()
+            && f.formatted_date.is_none();
         let has_style = f.spoiler
             || f.code
+            || f.bank_card.is_some()
+            || f.formatted_date.is_some()
+            || f.custom_emoji_id.is_some()
+            || f.diff_kind.is_some()
             || is_link
             || f.bold
             || f.italic
@@ -982,7 +1020,7 @@ fn render_inline_text_run<V: 'static>(
                 } else {
                     rgb(palette.text_secondary)
                 }));
-            } else if f.code {
+            } else if f.code || f.bank_card.is_some() {
                 if is_apple_out {
                     hs.color = Some(Hsla::from(rgb(palette.msg_out_fg)));
                     hs.background_color = Some(Hsla::from(
@@ -1016,7 +1054,7 @@ fn render_inline_text_run<V: 'static>(
                 if f.italic {
                     hs.font_style = Some(FontStyle::Italic);
                 }
-                if f.underline || f.link_url.is_some() || (is_apple_out && is_link) {
+                if f.underline || f.link_url.is_some() || f.email.is_some() || (is_apple_out && is_link) {
                     hs.underline = Some(UnderlineStyle {
                         thickness: px(1.0),
                         color: Some(Hsla::from(rgb(if is_link {
@@ -1027,11 +1065,33 @@ fn render_inline_text_run<V: 'static>(
                         wavy: false,
                     });
                 }
-                if f.strike {
+                if f.strike || matches!(f.diff_kind, Some(DiffEntityKind::Delete)) {
                     hs.strikethrough = Some(StrikethroughStyle {
                         thickness: px(1.0),
                         color: Some(Hsla::from(rgb(base_fg_hex))),
                     });
+                }
+                if f.formatted_date.is_some() {
+                    hs.background_color = Some(Hsla::from(
+                        TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.14),
+                    ));
+                    hs.color = Some(Hsla::from(rgb(link_fg_hex)));
+                }
+                if f.custom_emoji_id.is_some() {
+                    hs.background_color = Some(Hsla::from(
+                        TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.12),
+                    ));
+                }
+                if let Some(dk) = f.diff_kind {
+                    let (bg_hex, fg_hex) = match dk {
+                        DiffEntityKind::Insert => (0x22C55E, 0x16A34A),
+                        DiffEntityKind::Delete => (0xEF4444, 0xDC2626),
+                        DiffEntityKind::Replace => (0xF59E0B, 0xD97706),
+                    };
+                    hs.background_color = Some(Hsla::from(
+                        TdesktopThemePalette::rgba_with_alpha(bg_hex, 0.22),
+                    ));
+                    hs.color = Some(Hsla::from(rgb(fg_hex)));
                 }
             }
             highlights.push((start..end, hs));

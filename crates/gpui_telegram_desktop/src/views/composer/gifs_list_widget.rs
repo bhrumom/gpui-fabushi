@@ -7,11 +7,19 @@
 //!
 //! Subsystem: chat_helpers, Feature: TCG-N11
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 pub const K_SEARCH_REQUEST_DELAY: Duration = Duration::from_millis(400);
 pub const K_MIN_REPAINT_DELAY: Duration = Duration::from_millis(33);
 pub const K_MIN_AFTER_SCROLL_DELAY: Duration = Duration::from_millis(33);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GifFileMeta {
+    pub file_id: String,
+    pub title: String,
+    pub mime_type: String,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GifItem {
@@ -34,6 +42,8 @@ pub struct GifsListWidget {
     pub search_query: String,
     pub hovered_document_id: Option<u64>,
     pub selected_document_id: Option<u64>,
+    pub item_meta: HashMap<u64, GifFileMeta>,
+    pub hydrated: bool,
 }
 
 impl Default for GifsListWidget {
@@ -45,6 +55,8 @@ impl Default for GifsListWidget {
             search_query: String::new(),
             hovered_document_id: None,
             selected_document_id: None,
+            item_meta: HashMap::new(),
+            hydrated: false,
         }
     }
 }
@@ -52,6 +64,55 @@ impl Default for GifsListWidget {
 impl GifsListWidget {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn hydrate_from_dtos(
+        &mut self,
+        dtos: &[gpui_telegram_proto::contracts::GifResultDto],
+        for_search: bool,
+    ) {
+        let mut items = Vec::with_capacity(dtos.len());
+        for (idx, dto) in dtos.iter().enumerate() {
+            let doc_id = dto.id.parse::<u64>().unwrap_or_else(|_| {
+                dto.id.bytes().fold(2000u64 + idx as u64, |acc, b| {
+                    acc.wrapping_mul(131).wrapping_add(u64::from(b))
+                })
+            });
+            let file_id = if !dto.url.trim().is_empty() {
+                dto.url.clone()
+            } else {
+                dto.id.clone()
+            };
+            self.item_meta.insert(
+                doc_id,
+                GifFileMeta {
+                    file_id: file_id.clone(),
+                    title: dto.title.clone(),
+                    mime_type: "image/gif".to_string(),
+                },
+            );
+            items.push(GifItem {
+                document_id: doc_id,
+                width: if dto.width > 0 { dto.width } else { 320 },
+                height: if dto.height > 0 { dto.height } else { 240 },
+                duration_seconds: 3.0,
+                is_saved: !for_search,
+                thumbnail_url: if !dto.preview_url.trim().is_empty() {
+                    dto.preview_url.clone()
+                } else {
+                    file_id.clone()
+                },
+                stream_url: file_id,
+            });
+        }
+        if for_search {
+            self.search_results = items;
+            self.is_searching = true;
+        } else {
+            self.saved_gifs = items;
+            self.is_searching = false;
+        }
+        self.hydrated = true;
     }
 
     /// Toggle saved state for GIF item per `gifs_list_widget.cpp:L58-L89`

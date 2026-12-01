@@ -1,5 +1,12 @@
 //! Full UTF-16 Message Entities & Rich Text Parser for Telegram Desktop ConversationStage.
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffEntityKind {
+    Insert,
+    Delete,
+    Replace,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntityKind {
     Bold,
@@ -18,6 +25,13 @@ pub enum EntityKind {
     BotCommand,
     Cashtag,
     CustomEmoji { document_id: u64 },
+    Email,
+    Phone,
+    BankCard,
+    FormattedDate { timestamp: i64, format: Option<String> },
+    DiffInsert,
+    DiffDelete,
+    DiffReplace,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,8 +51,16 @@ pub struct InlineStyleFlags {
     pub spoiler: bool,
     pub link_url: Option<String>,
     pub mention: Option<String>,
+    pub mention_user_id: Option<u64>,
     pub hashtag: Option<String>,
+    pub cashtag: Option<String>,
     pub bot_command: Option<String>,
+    pub email: Option<String>,
+    pub phone: Option<String>,
+    pub bank_card: Option<String>,
+    pub custom_emoji_id: Option<u64>,
+    pub formatted_date: Option<(i64, Option<String>)>,
+    pub diff_kind: Option<DiffEntityKind>,
     /// OpenBot inline ReferenceChip `(kind, id, display_label)` for `@[Name](kind:id)` / `$skill:*` / `@everyone`.
     pub reference_chip: Option<(String, String, String)>,
 }
@@ -54,8 +76,16 @@ impl Default for InlineStyleFlags {
             spoiler: false,
             link_url: None,
             mention: None,
+            mention_user_id: None,
             hashtag: None,
+            cashtag: None,
             bot_command: None,
+            email: None,
+            phone: None,
+            bank_card: None,
+            custom_emoji_id: None,
+            formatted_date: None,
+            diff_kind: None,
             reference_chip: None,
         }
     }
@@ -335,12 +365,29 @@ fn slice_inline_with_entities(
                     }
                     EntityKind::Url => flags.link_url = Some(text[*ms..*me].to_string()),
                     EntityKind::TextUrl { url } => flags.link_url = Some(url.clone()),
-                    EntityKind::Mention | EntityKind::MentionName { .. } => {
+                    EntityKind::Mention => {
                         flags.mention = Some(text[*ms..*me].to_string());
                     }
+                    EntityKind::MentionName { user_id } => {
+                        flags.mention = Some(text[*ms..*me].to_string());
+                        flags.mention_user_id = Some(*user_id);
+                    }
                     EntityKind::Hashtag => flags.hashtag = Some(text[*ms..*me].to_string()),
+                    EntityKind::Cashtag => flags.cashtag = Some(text[*ms..*me].to_string()),
                     EntityKind::BotCommand => flags.bot_command = Some(text[*ms..*me].to_string()),
-                    _ => {}
+                    EntityKind::Email => flags.email = Some(text[*ms..*me].to_string()),
+                    EntityKind::Phone => flags.phone = Some(text[*ms..*me].to_string()),
+                    EntityKind::BankCard => flags.bank_card = Some(text[*ms..*me].to_string()),
+                    EntityKind::CustomEmoji { document_id } => {
+                        flags.custom_emoji_id = Some(*document_id);
+                    }
+                    EntityKind::FormattedDate { timestamp, format } => {
+                        flags.formatted_date = Some((*timestamp, format.clone()));
+                    }
+                    EntityKind::DiffInsert => flags.diff_kind = Some(DiffEntityKind::Insert),
+                    EntityKind::DiffDelete => flags.diff_kind = Some(DiffEntityKind::Delete),
+                    EntityKind::DiffReplace => flags.diff_kind = Some(DiffEntityKind::Replace),
+                    EntityKind::Pre { .. } | EntityKind::Blockquote { .. } => {}
                 }
             }
         }
@@ -737,6 +784,19 @@ fn parse_inline_markdown(text: &str, spoiler_id: &mut usize) -> Vec<StyledSegmen
                 continue;
             }
         }
+        if let Some(after_u) = rem.strip_prefix("<u>") {
+            if let Some(close_u) = after_u.find("</u>") {
+                if close_u > 0 {
+                    let inner = &after_u[..close_u];
+                    for mut inner_seg in parse_inline_markdown(inner, spoiler_id) {
+                        inner_seg.flags.underline = true;
+                        push_segment_coalesced(&mut segs, inner_seg);
+                    }
+                    pos += 3 + close_u + 4;
+                    continue;
+                }
+            }
+        }
         let matched = [("**", 0), ("__", 1), ("~~", 2), ("||", 3), ("`", 4)]
             .into_iter()
             .find_map(|(delim, kind)| {
@@ -926,4 +986,479 @@ fn parse_inline_markdown(text: &str, spoiler_id: &mut usize) -> Vec<StyledSegmen
         pos = next;
     }
     segs
+}
+
+/// Converts a wire/protocol `MessageEntity` (UTF-16 offsets) to desktop `RichEntity`.
+pub fn proto_entity_to_rich(e: &gpui_telegram_proto::message::MessageEntity) -> RichEntity {
+    use gpui_telegram_proto::message::MessageEntityType as P;
+    let kind = match &e.entity_type {
+        P::Bold => EntityKind::Bold,
+        P::Italic => EntityKind::Italic,
+        P::Underline => EntityKind::Underline,
+        P::Strikethrough => EntityKind::Strikethrough,
+        P::Spoiler => EntityKind::Spoiler,
+        P::Code => EntityKind::Code,
+        P::Pre { language } => EntityKind::Pre {
+            language: language.clone().unwrap_or_default(),
+        },
+        P::Url => EntityKind::Url,
+        P::TextUrl { url } => EntityKind::TextUrl { url: url.clone() },
+        P::Mention => EntityKind::Mention,
+        P::MentionName { user_id } => EntityKind::MentionName {
+            user_id: (*user_id).max(0) as u64,
+        },
+        P::Hashtag => EntityKind::Hashtag,
+        P::BotCommand => EntityKind::BotCommand,
+        P::Cashtag => EntityKind::Cashtag,
+        P::CustomEmoji { document_id } => EntityKind::CustomEmoji {
+            document_id: *document_id,
+        },
+        P::Blockquote { collapsed } => EntityKind::Blockquote {
+            collapsed: *collapsed,
+        },
+        P::Email => EntityKind::Email,
+        P::Phone => EntityKind::Phone,
+        P::BankCard => EntityKind::BankCard,
+        P::FormattedDate { timestamp, format } => EntityKind::FormattedDate {
+            timestamp: *timestamp,
+            format: format.clone(),
+        },
+        P::DiffInsert => EntityKind::DiffInsert,
+        P::DiffDelete => EntityKind::DiffDelete,
+        P::DiffReplace => EntityKind::DiffReplace,
+    };
+    RichEntity {
+        offset_utf16: e.offset as usize,
+        length_utf16: e.length as usize,
+        kind,
+    }
+}
+
+/// Converts a desktop `RichEntity` back to a wire/protocol `MessageEntity`.
+pub fn rich_entity_to_proto(e: &RichEntity) -> gpui_telegram_proto::message::MessageEntity {
+    use gpui_telegram_proto::message::{MessageEntity, MessageEntityType as P};
+    let entity_type = match &e.kind {
+        EntityKind::Bold => P::Bold,
+        EntityKind::Italic => P::Italic,
+        EntityKind::Underline => P::Underline,
+        EntityKind::Strikethrough => P::Strikethrough,
+        EntityKind::Spoiler => P::Spoiler,
+        EntityKind::Code => P::Code,
+        EntityKind::Pre { language } => P::Pre {
+            language: (!language.is_empty()).then(|| language.clone()),
+        },
+        EntityKind::Url => P::Url,
+        EntityKind::TextUrl { url } => P::TextUrl { url: url.clone() },
+        EntityKind::Mention => P::Mention,
+        EntityKind::MentionName { user_id } => P::MentionName {
+            user_id: *user_id as i64,
+        },
+        EntityKind::Hashtag => P::Hashtag,
+        EntityKind::BotCommand => P::BotCommand,
+        EntityKind::Cashtag => P::Cashtag,
+        EntityKind::CustomEmoji { document_id } => P::CustomEmoji {
+            document_id: *document_id,
+        },
+        EntityKind::Blockquote { collapsed } => P::Blockquote {
+            collapsed: *collapsed,
+        },
+        EntityKind::Email => P::Email,
+        EntityKind::Phone => P::Phone,
+        EntityKind::BankCard => P::BankCard,
+        EntityKind::FormattedDate { timestamp, format } => P::FormattedDate {
+            timestamp: *timestamp,
+            format: format.clone(),
+        },
+        EntityKind::DiffInsert => P::DiffInsert,
+        EntityKind::DiffDelete => P::DiffDelete,
+        EntityKind::DiffReplace => P::DiffReplace,
+    };
+    MessageEntity::new(e.offset_utf16 as u32, e.length_utf16 as u32, entity_type)
+}
+
+fn push_entity_if_nonempty(
+    out_entities: &mut Vec<gpui_telegram_proto::message::MessageEntity>,
+    start_u16: usize,
+    end_u16: usize,
+    entity_type: gpui_telegram_proto::message::MessageEntityType,
+) {
+    if end_u16 > start_u16 {
+        out_entities.push(gpui_telegram_proto::message::MessageEntity::new(
+            start_u16 as u32,
+            (end_u16 - start_u16) as u32,
+            entity_type,
+        ));
+    }
+}
+
+fn extract_email_prefix(rem: &str) -> Option<&str> {
+    let bytes = rem.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'_' | b'%' | b'+' | b'-'))
+    {
+        i += 1;
+    }
+    if i == 0 || i >= bytes.len() || bytes[i] != b'@' {
+        return None;
+    }
+    let at_pos = i;
+    i += 1;
+    let domain_start = i;
+    let mut dot_count = 0usize;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'-'))
+    {
+        if bytes[i] == b'.' {
+            dot_count += 1;
+        }
+        i += 1;
+    }
+    let raw = rem[..i].trim_end_matches('.');
+    let domain = raw.get(domain_start..)?;
+    if at_pos >= 1
+        && dot_count >= 1
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && domain.split('.').last().is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()))
+    {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+fn extract_phone_prefix(rem: &str) -> Option<&str> {
+    if !rem.starts_with('+') {
+        return None;
+    }
+    let bytes = rem.as_bytes();
+    let mut i = 1usize;
+    let mut digits = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'0'..=b'9' => {
+                digits += 1;
+                i += 1;
+            }
+            b'-' | b' ' | b'(' | b')' => {
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    let trimmed = rem[..i].trim_end_matches(|c: char| matches!(c, '-' | ' ' | '('));
+    if (7..=15).contains(&digits) && trimmed.len() >= 8 {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+fn extract_cashtag_prefix(rem: &str) -> Option<&str> {
+    if !rem.starts_with('$') || rem.len() < 3 {
+        return None;
+    }
+    let after = &rem[1..];
+    let len = after
+        .bytes()
+        .take_while(|b| b.is_ascii_uppercase())
+        .count();
+    if !(2..=8).contains(&len) {
+        return None;
+    }
+    if after.as_bytes().get(len).is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_')) {
+        return None;
+    }
+    Some(&rem[..1 + len])
+}
+
+fn parse_inline_composer_markup(
+    input: &str,
+    out_text: &mut String,
+    out_u16: &mut usize,
+    out_entities: &mut Vec<gpui_telegram_proto::message::MessageEntity>,
+) {
+    use gpui_telegram_proto::message::MessageEntityType as P;
+    let mut pos = 0usize;
+    let bytes = input.as_bytes();
+    while pos < bytes.len() {
+        let rem = &input[pos..];
+        // Preserve OpenBot @[Name](kind:id) tokens verbatim
+        if rem.starts_with("@[") {
+            if let Some(close_br) = rem[2..].find("](") {
+                let after_lp = &rem[2 + close_br + 2..];
+                if let Some(close_p) = after_lp.find(')') {
+                    let consumed = 2 + close_br + 2 + close_p + 1;
+                    let tok = &rem[..consumed];
+                    out_text.push_str(tok);
+                    *out_u16 += tok.encode_utf16().count();
+                    pos += consumed;
+                    continue;
+                }
+            }
+        }
+        // Preserve OpenBot $skill:slug / $workflow:slug / $routine:slug / $mcp:slug verbatim
+        if rem.starts_with('$')
+            && (pos == 0 || input[..pos].ends_with(|c: char| c.is_whitespace() || c == '(' || c == '（'))
+            && rem.len() > 2
+        {
+            let token_len = 1 + rem[1..]
+                .find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | ':' | '.'))
+                .unwrap_or(rem.len() - 1);
+            if token_len > 2 {
+                let tok = &rem[..token_len];
+                if let Some((kind_raw, slug)) = tok[1..].split_once(':') {
+                    let kind_lc = kind_raw.to_ascii_lowercase();
+                    if matches!(kind_lc.as_str(), "skill" | "workflow" | "routine" | "mcp") && !slug.is_empty() {
+                        out_text.push_str(tok);
+                        *out_u16 += tok.encode_utf16().count();
+                        pos += token_len;
+                        continue;
+                    }
+                }
+            }
+        }
+        // [label](url) -> TextUrl
+        if rem.starts_with('[') {
+            if let Some((label, url, consumed)) = try_parse_markdown_link(rem) {
+                let start_u16 = *out_u16;
+                parse_inline_composer_markup(label, out_text, out_u16, out_entities);
+                push_entity_if_nonempty(out_entities, start_u16, *out_u16, P::TextUrl { url });
+                pos += consumed;
+                continue;
+            }
+        }
+        // <u>underline</u> -> Underline
+        if let Some(after_u) = rem.strip_prefix("<u>") {
+            if let Some(close_u) = after_u.find("</u>") {
+                if close_u > 0 {
+                    let start_u16 = *out_u16;
+                    parse_inline_composer_markup(&after_u[..close_u], out_text, out_u16, out_entities);
+                    push_entity_if_nonempty(out_entities, start_u16, *out_u16, P::Underline);
+                    pos += 3 + close_u + 4;
+                    continue;
+                }
+            }
+        }
+        // **bold**, __italic__, ~~strike~~, ||spoiler||, `code`
+        let matched = [("**", 0), ("__", 1), ("~~", 2), ("||", 3), ("`", 4)]
+            .into_iter()
+            .find_map(|(delim, kind)| {
+                rem.strip_prefix(delim).and_then(|after| {
+                    after.find(delim).filter(|&end| end > 0).map(|end| (delim.len(), end, kind))
+                })
+            });
+        if let Some((dlen, inner_len, kind)) = matched {
+            let inner = &rem[dlen..dlen + inner_len];
+            let start_u16 = *out_u16;
+            if kind == 4 {
+                out_text.push_str(inner);
+                *out_u16 += inner.encode_utf16().count();
+                push_entity_if_nonempty(out_entities, start_u16, *out_u16, P::Code);
+            } else {
+                parse_inline_composer_markup(inner, out_text, out_u16, out_entities);
+                let et = match kind {
+                    0 => P::Bold,
+                    1 => P::Italic,
+                    2 => P::Strikethrough,
+                    _ => P::Spoiler,
+                };
+                push_entity_if_nonempty(out_entities, start_u16, *out_u16, et);
+            }
+            pos += dlen * 2 + inner_len;
+            continue;
+        }
+        // *italic*
+        if rem.starts_with('*') && !rem.starts_with("**") {
+            if let Some(inner_len) = find_closing_single_asterisk(&rem[1..]) {
+                let inner = &rem[1..1 + inner_len];
+                let start_u16 = *out_u16;
+                parse_inline_composer_markup(inner, out_text, out_u16, out_entities);
+                push_entity_if_nonempty(out_entities, start_u16, *out_u16, P::Italic);
+                pos += 2 + inner_len;
+                continue;
+            }
+        }
+        // Bare URL
+        if let Some(url) = extract_bare_url_prefix(rem) {
+            let start_u16 = *out_u16;
+            out_text.push_str(url);
+            *out_u16 += url.encode_utf16().count();
+            push_entity_if_nonempty(out_entities, start_u16, *out_u16, P::Url);
+            pos += url.len();
+            continue;
+        }
+        let leading_ok = pos == 0
+            || input[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace() || matches!(c, '(' | '（' | '[' | '<' | ',' | ';'));
+        if leading_ok {
+            if let Some(email) = extract_email_prefix(rem) {
+                let start_u16 = *out_u16;
+                out_text.push_str(email);
+                *out_u16 += email.encode_utf16().count();
+                push_entity_if_nonempty(out_entities, start_u16, *out_u16, P::Email);
+                pos += email.len();
+                continue;
+            }
+            if let Some(phone) = extract_phone_prefix(rem) {
+                let start_u16 = *out_u16;
+                out_text.push_str(phone);
+                *out_u16 += phone.encode_utf16().count();
+                push_entity_if_nonempty(out_entities, start_u16, *out_u16, P::Phone);
+                pos += phone.len();
+                continue;
+            }
+            if let Some(cash) = extract_cashtag_prefix(rem) {
+                let start_u16 = *out_u16;
+                out_text.push_str(cash);
+                *out_u16 += cash.encode_utf16().count();
+                push_entity_if_nonempty(out_entities, start_u16, *out_u16, P::Cashtag);
+                pos += cash.len();
+                continue;
+            }
+        }
+        if (rem.starts_with('#')
+            || (rem.starts_with('@') && leading_ok)
+            || (rem.starts_with('/') && leading_ok))
+            && rem.len() > 1
+        {
+            let prefix = rem.chars().next().unwrap();
+            let token_len = 1 + rem[1..]
+                .find(|c: char| !c.is_alphanumeric() && c != '_')
+                .unwrap_or(rem.len() - 1);
+            if token_len > 1 {
+                let tok = &rem[..token_len];
+                let start_u16 = *out_u16;
+                out_text.push_str(tok);
+                *out_u16 += tok.encode_utf16().count();
+                let et = match prefix {
+                    '@' => P::Mention,
+                    '#' => P::Hashtag,
+                    _ => P::BotCommand,
+                };
+                push_entity_if_nonempty(out_entities, start_u16, *out_u16, et);
+                pos += token_len;
+                continue;
+            }
+        }
+        let ch = rem.chars().next().unwrap();
+        out_text.push(ch);
+        *out_u16 += ch.len_utf16();
+        pos += ch.len_utf8();
+    }
+}
+
+/// Parses composer rich-text markup into plain wire text + validated UTF-16 `MessageEntity` spans.
+/// Leaves plain text without explicit markup delimiters 100% untouched while detecting bare
+/// URLs, `@mentions`, `#hashtags`, `$CASHTAGS`, `/commands`, emails, and international phones.
+pub fn parse_composer_markup_to_entities(
+    raw: &str,
+) -> (String, Vec<gpui_telegram_proto::message::MessageEntity>) {
+    use gpui_telegram_proto::message::{validate_message_entities, MessageEntityType as P};
+    if raw.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let lines: Vec<&str> = raw.split('\n').collect();
+    let mut out_text = String::with_capacity(raw.len());
+    let mut out_u16 = 0usize;
+    let mut entities = Vec::new();
+    let mut i = 0usize;
+    let mut emitted_any = false;
+
+    while i < lines.len() {
+        let line = lines[i].trim_end_matches('\r');
+        // Fenced code block ```lang\n...\n```
+        if let Some(rest) = line.trim_start().strip_prefix("```") {
+            let lang = rest.trim().to_string();
+            let mut j = i + 1;
+            let mut found_close = false;
+            let mut code_lines = Vec::new();
+            while j < lines.len() {
+                let candidate = lines[j].trim_end_matches('\r');
+                if candidate.trim_start().starts_with("```") {
+                    found_close = true;
+                    break;
+                }
+                code_lines.push(candidate);
+                j += 1;
+            }
+            if found_close {
+                if emitted_any {
+                    out_text.push('\n');
+                    out_u16 += 1;
+                }
+                let start_u16 = out_u16;
+                let code_body = code_lines.join("\n");
+                out_text.push_str(&code_body);
+                out_u16 += code_body.encode_utf16().count();
+                push_entity_if_nonempty(
+                    &mut entities,
+                    start_u16,
+                    out_u16,
+                    P::Pre {
+                        language: (!lang.is_empty()).then_some(lang),
+                    },
+                );
+                emitted_any = true;
+                i = j + 1;
+                continue;
+            }
+        }
+        // Blockquote lines (> ...)
+        if line.trim_start().starts_with("> ") || line.trim_start() == ">" {
+            if emitted_any {
+                out_text.push('\n');
+                out_u16 += 1;
+            }
+            let start_u16 = out_u16;
+            let mut quote_lines = 0usize;
+            while i < lines.len() {
+                let raw_q = lines[i].trim_end_matches('\r');
+                let trimmed_q = raw_q.trim_start();
+                let Some(after_gt) = trimmed_q.strip_prefix('>') else {
+                    break;
+                };
+                let clean_q = after_gt.strip_prefix(' ').unwrap_or(after_gt);
+                if quote_lines > 0 {
+                    out_text.push('\n');
+                    out_u16 += 1;
+                }
+                parse_inline_composer_markup(clean_q, &mut out_text, &mut out_u16, &mut entities);
+                quote_lines += 1;
+                i += 1;
+            }
+            push_entity_if_nonempty(
+                &mut entities,
+                start_u16,
+                out_u16,
+                P::Blockquote {
+                    collapsed: quote_lines > 4,
+                },
+            );
+            emitted_any = true;
+            continue;
+        }
+
+        if emitted_any {
+            out_text.push('\n');
+            out_u16 += 1;
+        }
+        parse_inline_composer_markup(line, &mut out_text, &mut out_u16, &mut entities);
+        emitted_any = true;
+        i += 1;
+    }
+
+    let utf16_units: Vec<u16> = out_text.encode_utf16().collect();
+    entities.retain(|e| e.validate_utf16_units(&utf16_units).is_ok());
+    debug_assert!(validate_message_entities(&out_text, &entities).is_ok());
+    (out_text, entities)
+}
+
+/// Strips inline/block markdown formatting markers for composer Clear Formatting action.
+pub fn strip_composer_formatting(raw: &str) -> String {
+    parse_composer_markup_to_entities(raw).0
 }

@@ -26,13 +26,16 @@ use crate::i18n::tr_str;
 use crate::theme::{tg_icon_rgba, IconName, TdesktopThemePalette};
 use crate::views::stage::entities_render::RichTextAction;
 
-use super::actor_profile_view::{render_actor_profile_view, render_edit_profile_modal};
+use super::actor_profile_view::{
+    render_actor_profile_view, render_cant_subscribe_prompt_modal, render_edit_profile_modal,
+};
 use super::bookmarks_lists_view::render_bookmarks_lists_view;
 use super::bot_studio_view::render_bot_studio_view;
 use super::community_page_view::{render_community_page_view, render_create_community_modal};
 use super::composer_modal::{compute_composer_autocomplete, render_composer_modal};
 use super::explore_search_view::{
-    build_search_request, filter_search_result_by_operators, render_explore_search_view,
+    build_search_request, filter_search_result_by_operators, render_advanced_search_modal,
+    render_explore_search_view,
 };
 use super::feed_view::{
     render_algo_tuner_popover, render_feed_view, render_quick_post_community_picker_popover,
@@ -535,6 +538,7 @@ impl CommunityWorkspace {
                 if !is_self {
                     self.state.unread_notifications =
                         self.state.unread_notifications.saturating_add(1);
+                    self.state.bsky_notif_refresh_pill_visible = true;
                     let next = self.state.unread_notifications;
                     self.emit_action(CommunityWorkspaceAction::UnreadCountChanged(next), cx);
                 }
@@ -878,11 +882,20 @@ impl CommunityWorkspace {
                         self.submit_create_community(cx);
                     }
                     ActiveCommunityInput::ProfileEditDisplayName
+                    | ActiveCommunityInput::ProfileEditPronouns
                     | ActiveCommunityInput::ProfileEditLocation
                     | ActiveCommunityInput::ProfileEditWebsite
                     | ActiveCommunityInput::ProfileEditBotBadge
                     | ActiveCommunityInput::ProfileEditBotModel => {
                         self.submit_edit_profile(cx);
+                    }
+                    ActiveCommunityInput::AdvSearchFrom
+                    | ActiveCommunityInput::AdvSearchMentions
+                    | ActiveCommunityInput::AdvSearchSince
+                    | ActiveCommunityInput::AdvSearchUntil
+                    | ActiveCommunityInput::AdvSearchDomain
+                    | ActiveCommunityInput::AdvSearchLang => {
+                        self.apply_advanced_search_modal(cx);
                     }
                     ActiveCommunityInput::None => return false,
                 }
@@ -902,6 +915,9 @@ impl CommunityWorkspace {
                         ActiveCommunityInput::CreateCommSlug
                     }
                     ActiveCommunityInput::ProfileEditDisplayName => {
+                        ActiveCommunityInput::ProfileEditPronouns
+                    }
+                    ActiveCommunityInput::ProfileEditPronouns => {
                         ActiveCommunityInput::ProfileEditBio
                     }
                     ActiveCommunityInput::ProfileEditBio => {
@@ -913,6 +929,12 @@ impl CommunityWorkspace {
                     ActiveCommunityInput::ProfileEditWebsite => {
                         ActiveCommunityInput::ProfileEditDisplayName
                     }
+                    ActiveCommunityInput::AdvSearchFrom => ActiveCommunityInput::AdvSearchMentions,
+                    ActiveCommunityInput::AdvSearchMentions => ActiveCommunityInput::AdvSearchSince,
+                    ActiveCommunityInput::AdvSearchSince => ActiveCommunityInput::AdvSearchUntil,
+                    ActiveCommunityInput::AdvSearchUntil => ActiveCommunityInput::AdvSearchDomain,
+                    ActiveCommunityInput::AdvSearchDomain => ActiveCommunityInput::AdvSearchLang,
+                    ActiveCommunityInput::AdvSearchLang => ActiveCommunityInput::AdvSearchFrom,
                     ActiveCommunityInput::ListEditorName => ActiveCommunityInput::ListEditorDesc,
                     ActiveCommunityInput::ListEditorDesc => ActiveCommunityInput::ListEditorName,
                     ActiveCommunityInput::AutoModRuleName => {
@@ -996,6 +1018,12 @@ impl CommunityWorkspace {
                         self.state.blur_input();
                     }
                 }
+                CommunityModal::AdvancedSearch => {
+                    if self.state.active_input.is_advanced_search_input() {
+                        self.state.blur_input();
+                    }
+                }
+                CommunityModal::CantSubscribePrompt => {}
             }
             cx.notify();
             return true;
@@ -1012,6 +1040,10 @@ impl CommunityWorkspace {
         if self.state.active_input != ActiveCommunityInput::None {
             self.state.blur_input();
             cx.notify();
+            return true;
+        }
+        if !self.state.route_stack.is_empty() || self.state.route != CommunityRoute::Feed {
+            self.go_back(cx);
             return true;
         }
         false
@@ -3753,6 +3785,7 @@ impl CommunityWorkspace {
                     return;
                 }
                 this.state.notifications_loading = false;
+                this.state.bsky_notif_refresh_pill_visible = false;
                 if let Ok(Ok(resp)) = res {
                     let unread = resp.unread_count.min(u32::MAX as u64) as u32;
                     this.state.notifications = resp.notifications;
@@ -4919,6 +4952,8 @@ impl CommunityWorkspace {
             CommunityModal::Composer => render_composer_modal(self, cx),
             CommunityModal::CreateCommunity => render_create_community_modal(self, cx),
             CommunityModal::EditProfile => render_edit_profile_modal(self, cx),
+            CommunityModal::CantSubscribePrompt => render_cant_subscribe_prompt_modal(self, cx),
+            CommunityModal::AdvancedSearch => render_advanced_search_modal(self, cx),
         }
     }
 

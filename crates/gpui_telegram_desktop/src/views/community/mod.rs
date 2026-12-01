@@ -32,6 +32,17 @@ pub mod shared_widgets;
 pub mod state;
 pub mod workspace;
 
+pub use actor_profile_view::{
+    build_chat_with_bot_action, compute_bsky_profile_visibility,
+    format_bsky_handle_or_invalid_badge, render_cant_subscribe_prompt_modal,
+    resolve_bsky_profile_kind, resolve_bsky_profile_tabs, try_subscribe_bsky_labeler,
+    validate_bsky_profile_edit_limits, BskyProfileHeaderGeometry, BskyProfileKind,
+    BskyProfileVisibility, BSKY_INVALID_HANDLE_BADGE, BSKY_LABELER_AVATAR_RADIUS_PX,
+    BSKY_LABELER_SUB_CAP, BSKY_MAX_BIO_G, BSKY_MAX_DISPLAY_NAME_G, BSKY_MAX_PRONOUNS_G,
+    BSKY_PROFILE_AVATAR_FRAME_PX, BSKY_PROFILE_AVATAR_LEFT_PX, BSKY_PROFILE_AVATAR_PX,
+    BSKY_PROFILE_AVATAR_TOP_PX, BSKY_PROFILE_BANNER_HEIGHT_PX, BSKY_PROFILE_LIVE_RING_HEX,
+    BSKY_PROFILE_LIVE_RING_RGB,
+};
 pub use composer_modal::{
     bsky_composer_can_act_as_bot, bsky_composer_can_add_image, bsky_composer_grapheme_count,
     bsky_composer_thread_numbering, bsky_composer_validate_publish, bsky_detect_first_link_url,
@@ -40,6 +51,10 @@ pub use composer_modal::{
     BSKY_COMPOSER_MAX_GALLERY_IMAGES, BSKY_COMPOSER_MAX_GRAPHEMES,
     BSKY_COMPOSER_OVER_300_PIE_HEX, BSKY_SELF_LABEL_VALUES, BSKY_THREADGATE_RULE_NAMES,
 };
+pub use explore_search_view::{
+    compose_advanced_search_query, has_post_only_search_filters, render_advanced_search_modal,
+    resolve_bsky_search_tabs, BSKY_EXPLORE_SECTIONS, BSKY_POST_ONLY_SEARCH_TABS, BSKY_SEARCH_TABS,
+};
 pub use feed_view::{
     BSKY_BUTTERFLY_SIZE_PX, BSKY_LOAD_LATEST_BTN_PX, BSKY_TAB_ACTIVE_UNDERLINE_PX,
     BSKY_TAB_BAR_WIDTH_PX,
@@ -47,6 +62,10 @@ pub use feed_view::{
 pub use left_nav::{
     BSKY_COMPOSE_CTA_TEXT, BSKY_COMPOSE_MINIMAL_PX, BSKY_LEFT_NAV_ITEMS_COUNT,
     BSKY_LEFT_NAV_MINIMAL_WIDTH_PX, BSKY_LEFT_NAV_STANDARD_WIDTH_PX, BSKY_PROFILE_CARD_AVATAR_PX,
+};
+pub use notifications_view::{
+    apply_bsky_mark_all_seen, group_bsky_notifications, trigger_bsky_notifications_refresh_pill,
+    BskyGroupedNotificationRow, BskyNotificationGroupKind, BSKY_NOTIF_TABS,
 };
 pub use post_card::{
     bsky_image_grid_layout, bsky_interact_blocked_error, bsky_placeholder_label,
@@ -71,13 +90,14 @@ pub use shared_widgets::{
     BlueskyThemeMode, BskyAvatarKind, BskyContentHiderDecision,
 };
 pub use state::{
-    default_bsky_pinned_feeds, sanitize_algo_prefs, sanitize_unit_f64, ActiveCommunityInput,
-    ActorProfileTab, AutoModRuleDraft, BlueskyBreakpoint, BlueskyFontScale, BlueskyLayoutSpec,
-    BlueskyThemeVariant, BookmarksListsSection, BotStudioEditDraft, BskyComposerExtraState,
-    BskyEmbedView, BskyExternalEmbed, BskyFeedGeneratorEmbed, BskyImageEmbedItem, BskyListEmbed,
-    BskyPinnedFeedItem, BskyPinnedFeedKind, BskyPostFeedReason, BskyPostLabel,
-    BskyPostMetaOverlay, BskyPostgateConfig, BskyRecordPlaceholderKind, BskyRecordQuoteEmbed,
-    BskyStarterPackEmbed, BskyThreadgateConfig, BskyThreadgateMode, BskyVideoEmbed,
+    default_bsky_pinned_feeds, sanitize_algo_prefs, sanitize_unit_f64, verify_escape_cascade_order,
+    ActiveCommunityInput, ActorProfileTab, AutoModRuleDraft, BlueskyBreakpoint, BlueskyFontScale,
+    BlueskyLayoutSpec, BlueskyThemeVariant, BookmarksListsSection, BotStudioEditDraft,
+    BskyAdvancedSearchFilters, BskyComposerExtraState, BskyEmbedView, BskyExternalEmbed,
+    BskyFeedGeneratorEmbed, BskyImageEmbedItem, BskyListEmbed, BskyPinnedFeedItem,
+    BskyPinnedFeedKind, BskyPostFeedReason, BskyPostLabel, BskyPostMetaOverlay,
+    BskyPostgateConfig, BskyRecordPlaceholderKind, BskyRecordQuoteEmbed, BskyStarterPackEmbed,
+    BskyThreadgateConfig, BskyThreadgateMode, BskyVideoEmbed, CommunityEscapeStep,
     CommunityLayoutMode, CommunityModal, CommunityPageTab, CommunityPopover, CommunityRoute,
     CommunityWorkspaceAction, CommunityWorkspaceState, ComposerFormatTab, ComposerMediaDraft,
     ComposerModalState, CreateCommunityDraft, EditProfileDraft, FeedDensity, ListEditorDraft,

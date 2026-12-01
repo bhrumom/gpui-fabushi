@@ -1,11 +1,16 @@
-//! Feature F20-Profile — Unified First-Class Human & Bot `@handle` Profile View
-//! (Banner, Grok/Human Avatar, Bot Citizenship Card, Dual Reddit Karma + X Social Stats,
-//! Telegram DM Bridge, Follow/Mute/Block/Act-As, 8 Tabs, and Edit Profile Modal).
+//! Feature BSKY-F26 / F20-Profile — Bluesky `ProfileScreen` for Standard, Labeler, and
+//! First-Class AI Bot `@handle` profiles (150px 3:1 banner, 90px overlapping avatar in 94px cutout
+//! frame at top:104px left:10px, 12px labeler radius, #E91646 live ring, ⚠Invalid Handle,
+//! RichText bio, blocked profile isolation, 20-labeler cap + CantSubscribePrompt, dynamic tabs,
+//! Telegram DM bridge, and UAX #29 64/256/20 grapheme Edit Profile modal).
 
 use std::collections::HashSet;
 
+use atproto_core::richtext::grapheme_len;
+use atproto_core::syntax::Handle;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use gpui_telegram_client::net::api_atproto::{extract_bsky_facets, AcceptLabelerSpec};
 use gpui_telegram_proto::community_contracts::{
     BotAutonomyMode, CommunityActorDto, CommunityPostDto, FeedItemDto, MuteBlockActionKind,
     MuteBlockRequest, MuteBlockTargetKind, PostStatus, UpdateCommunityActorRequest,
@@ -22,18 +27,283 @@ use crate::views::app_shell::modal_container::{
     macos_modal_backdrop_rgba, macos_modal_card, macos_primary_pill_btn, macos_secondary_pill_btn,
 };
 use crate::views::stage::entities_render::render_rich_message_body;
+use crate::views::stage::rich_meta::resolve_image_source;
 
-use super::post_card::render_post_card;
+use super::post_card::{
+    bsky_slice_richtext_segments, render_post_card, BskyRichTextSegmentKind,
+};
 use super::shared_widgets::{
-    format_compact_count, format_relative_time, linkify_community_slugs, render_actor_avatar,
-    render_actor_badge_row, render_empty_state, render_flair_chip, render_input_display,
-    render_loading_skeleton,
+    format_compact_count, format_relative_time, linkify_community_slugs, render_bsky_profile_badges,
+    render_bsky_user_avatar, render_empty_state, render_flair_chip, render_input_display,
+    render_loading_skeleton, resolve_community_media_url, BlueskyPalette, BskyAvatarKind,
 };
 use super::state::{
     ActiveCommunityInput, ActorProfileTab, CommunityModal, CommunityRoute,
     CommunityWorkspaceAction, EditProfileDraft,
 };
 use super::workspace::{run_on_community_tokio, CommunityWorkspace};
+
+/// Bluesky 3:1 desktop profile banner height (`150px`).
+pub const BSKY_PROFILE_BANNER_HEIGHT_PX: f32 = 150.0;
+/// Bluesky overlapping profile avatar diameter (`90px`).
+pub const BSKY_PROFILE_AVATAR_PX: f32 = 90.0;
+/// Bluesky profile avatar cutout frame diameter (`94px`, 2px `bsky.bg` ring).
+pub const BSKY_PROFILE_AVATAR_FRAME_PX: f32 = 94.0;
+/// Bluesky profile avatar cutout top offset over the `150px` banner (`104px`).
+pub const BSKY_PROFILE_AVATAR_TOP_PX: f32 = 104.0;
+/// Bluesky profile avatar cutout left inset (`10px`).
+pub const BSKY_PROFILE_AVATAR_LEFT_PX: f32 = 10.0;
+/// Bluesky Labeler rounded-square avatar corner radius (`12px`).
+pub const BSKY_LABELER_AVATAR_RADIUS_PX: f32 = 12.0;
+/// Bluesky live-actor avatar ring color (`#E91646`).
+pub const BSKY_PROFILE_LIVE_RING_HEX: &str = "#E91646";
+/// Bluesky live-actor avatar ring RGB hex literal (`0xE91646`).
+pub const BSKY_PROFILE_LIVE_RING_RGB: u32 = 0xE91646;
+/// Maximum subscribed ATProto moderation labelers per user (`20`).
+pub const BSKY_LABELER_SUB_CAP: usize = 20;
+/// Exact Bluesky invalid-handle warning badge (U+26A0, no variation selector, no space).
+pub const BSKY_INVALID_HANDLE_BADGE: &str = "⚠Invalid Handle";
+/// Maximum ATProto `app.bsky.actor.profile` `displayName` length in UAX #29 graphemes (`64`).
+pub const BSKY_MAX_DISPLAY_NAME_G: usize = 64;
+/// Maximum ATProto `app.bsky.actor.profile` `description` (bio) length in UAX #29 graphemes (`256`).
+pub const BSKY_MAX_BIO_G: usize = 256;
+/// Maximum ATProto `app.bsky.actor.profile` `pronouns` length in UAX #29 graphemes (`20`).
+pub const BSKY_MAX_PRONOUNS_G: usize = 20;
+
+/// Desktop geometry specification driving `render_actor_profile_view` (`BSKY-F26`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BskyProfileHeaderGeometry {
+    pub banner_height_px: f32,
+    pub avatar_px: f32,
+    pub avatar_frame_px: f32,
+    pub avatar_top_px: f32,
+    pub avatar_left_px: f32,
+    pub labeler_avatar_radius_px: f32,
+    pub live_ring_hex: &'static str,
+    pub live_ring_rgb: u32,
+}
+
+impl BskyProfileHeaderGeometry {
+    pub const fn desktop_default() -> Self {
+        Self {
+            banner_height_px: BSKY_PROFILE_BANNER_HEIGHT_PX,
+            avatar_px: BSKY_PROFILE_AVATAR_PX,
+            avatar_frame_px: BSKY_PROFILE_AVATAR_FRAME_PX,
+            avatar_top_px: BSKY_PROFILE_AVATAR_TOP_PX,
+            avatar_left_px: BSKY_PROFILE_AVATAR_LEFT_PX,
+            labeler_avatar_radius_px: BSKY_LABELER_AVATAR_RADIUS_PX,
+            live_ring_hex: BSKY_PROFILE_LIVE_RING_HEX,
+            live_ring_rgb: BSKY_PROFILE_LIVE_RING_RGB,
+        }
+    }
+}
+
+/// Profile archetype driving dynamic Bluesky tab resolution and avatar shape (`BSKY-F26`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BskyProfileKind {
+    Standard,
+    Labeler,
+    AiBot,
+}
+
+/// Resolves whether a profile renders as a Standard Human, Moderation Labeler, or First-Class AI Bot.
+pub fn resolve_bsky_profile_kind(actor: &CommunityActorDto, is_labeler: bool) -> BskyProfileKind {
+    if is_labeler
+        || actor
+            .bot_badge
+            .as_deref()
+            .is_some_and(|b| b.eq_ignore_ascii_case("labeler"))
+    {
+        BskyProfileKind::Labeler
+    } else if actor.actor_kind.is_bot_like() {
+        BskyProfileKind::AiBot
+    } else {
+        BskyProfileKind::Standard
+    }
+}
+
+/// Resolves the canonical ordered Bluesky profile tab labels for `kind` (`BSKY-F26`).
+pub fn resolve_bsky_profile_tabs(kind: BskyProfileKind) -> Vec<&'static str> {
+    match kind {
+        BskyProfileKind::Standard => vec![
+            "Posts",
+            "Replies",
+            "Media",
+            "Videos",
+            "Likes",
+            "Feeds",
+            "Starter Packs",
+            "Lists",
+        ],
+        BskyProfileKind::Labeler => vec![
+            "Labels",
+            "Lists",
+            "Posts",
+            "Replies",
+            "Media",
+            "Videos",
+            "Feeds",
+            "Starter Packs",
+        ],
+        BskyProfileKind::AiBot => vec![
+            "Posts",
+            "Replies",
+            "Media",
+            "Videos",
+            "Feeds",
+            "Starter Packs",
+            "Lists",
+            "Bot Capabilities & Creations",
+        ],
+    }
+}
+
+/// Validates an ATProto handle with `atproto_core::syntax::Handle::parse`, returning
+/// `"⚠Invalid Handle"` on `"handle.invalid"` or invalid syntax, else `"@<handle>"`.
+pub fn format_bsky_handle_or_invalid_badge(handle: &str) -> String {
+    let trimmed = handle.trim().trim_start_matches('@');
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("handle.invalid") {
+        return BSKY_INVALID_HANDLE_BADGE.to_string();
+    }
+    if Handle::parse(trimmed).is_err() {
+        return BSKY_INVALID_HANDLE_BADGE.to_string();
+    }
+    format!("@{trimmed}")
+}
+
+/// Visibility guard computed for blocked vs normal profiles (`BSKY-F26`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BskyProfileVisibility {
+    pub show_bio: bool,
+    pub show_tabs: bool,
+    pub show_unblock_prompt: bool,
+}
+
+/// Hides bio and all profile tabs when `is_blocked` is true, showing the neutral unblock prompt.
+pub const fn compute_bsky_profile_visibility(is_blocked: bool) -> BskyProfileVisibility {
+    if is_blocked {
+        BskyProfileVisibility {
+            show_bio: false,
+            show_tabs: false,
+            show_unblock_prompt: true,
+        }
+    } else {
+        BskyProfileVisibility {
+            show_bio: true,
+            show_tabs: true,
+            show_unblock_prompt: false,
+        }
+    }
+}
+
+/// Builds the cross-app DM bridge action for `"Chat with Bot"` / `"Message"` when `linked_user_id > 0`.
+pub fn build_chat_with_bot_action(actor: &CommunityActorDto) -> Option<CommunityWorkspaceAction> {
+    actor
+        .linked_user_id
+        .filter(|&uid| uid > 0)
+        .map(|linked_user_id| CommunityWorkspaceAction::OpenDmWithActor { linked_user_id })
+}
+
+/// Enforces the ATProto 20-labeler subscription cap; the 21st returns an error driving `CantSubscribePrompt`.
+pub fn try_subscribe_bsky_labeler(
+    subscribed_dids: &mut Vec<String>,
+    labeler_did: &str,
+) -> Result<(), &'static str> {
+    let did = labeler_did.trim();
+    if did.is_empty() {
+        return Err("Invalid labeler DID");
+    }
+    if subscribed_dids.iter().any(|existing| existing == did) {
+        return Ok(());
+    }
+    if subscribed_dids.len() >= BSKY_LABELER_SUB_CAP {
+        return Err("Can't subscribe: maximum 20 labelers reached");
+    }
+    subscribed_dids.push(did.to_string());
+    Ok(())
+}
+
+/// Validates Edit Profile fields strictly against ATProto UAX #29 grapheme limits (`64` / `256` / `20`).
+pub fn validate_bsky_profile_edit_limits(
+    display_name: &str,
+    bio: &str,
+    pronouns: &str,
+) -> Result<(), String> {
+    let dn_g = grapheme_len(display_name.trim());
+    if dn_g == 0 || dn_g > BSKY_MAX_DISPLAY_NAME_G {
+        return Err(format!(
+            "Display name must be 1–{BSKY_MAX_DISPLAY_NAME_G} graphemes (got {dn_g})"
+        ));
+    }
+    let bio_g = grapheme_len(bio.trim());
+    if bio_g > BSKY_MAX_BIO_G {
+        return Err(format!(
+            "Bio cannot exceed {BSKY_MAX_BIO_G} graphemes (got {bio_g})"
+        ));
+    }
+    let pr_g = grapheme_len(pronouns.trim());
+    if pr_g > BSKY_MAX_PRONOUNS_G {
+        return Err(format!(
+            "Pronouns cannot exceed {BSKY_MAX_PRONOUNS_G} graphemes (got {pr_g})"
+        ));
+    }
+    Ok(())
+}
+
+fn actor_profile_tab_for_label(label: &str) -> ActorProfileTab {
+    match label {
+        "Posts" => ActorProfileTab::Posts,
+        "Replies" => ActorProfileTab::Replies,
+        "Media" => ActorProfileTab::Media,
+        "Videos" => ActorProfileTab::Videos,
+        "Likes" => ActorProfileTab::Likes,
+        "Feeds" => ActorProfileTab::Feeds,
+        "Starter Packs" => ActorProfileTab::StarterPacks,
+        "Lists" => ActorProfileTab::Lists,
+        "Labels" => ActorProfileTab::Labels,
+        "Bot Capabilities & Creations" => ActorProfileTab::BotActivity,
+        _ => ActorProfileTab::Posts,
+    }
+}
+
+fn localized_bsky_profile_tab_label(label: &'static str, lang: &str) -> &'static str {
+    if !lang.starts_with("zh") {
+        return label;
+    }
+    match label {
+        "Posts" => "帖子",
+        "Replies" => "回复",
+        "Media" => "媒体",
+        "Videos" => "视频",
+        "Likes" => "喜欢",
+        "Feeds" => "信息流",
+        "Starter Packs" => "新手包",
+        "Lists" => "列表",
+        "Labels" => "标签策略",
+        "Bot Capabilities & Creations" => "Bot 能力与作品",
+        other => other,
+    }
+}
+
+fn derive_actor_did(ws: &CommunityWorkspace, actor: &CommunityActorDto) -> String {
+    if let Some(did) = ws.state.bsky_profile_dids.get(&actor.actor_id) {
+        if !did.trim().is_empty() {
+            return did.clone();
+        }
+    }
+    let clean: String = actor
+        .actor_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let suffix = if clean.is_empty() {
+        "citizen000000000000".to_string()
+    } else {
+        clean
+    };
+    format!("did:plc:fabushi{suffix}")
+}
 
 fn resolve_actor_banner_rgb(avatar_color: &str, pal: &TdesktopThemePalette) -> u32 {
     if let Some(spec) = GROK_COLOR_PALETTE
@@ -564,11 +834,18 @@ impl CommunityWorkspace {
         if self.state.edit_profile.submitting {
             return;
         }
+        let existing_pronouns = self
+            .state
+            .bsky_profile_pronouns
+            .get(&actor.actor_id)
+            .cloned()
+            .unwrap_or_default();
         self.state.edit_profile = EditProfileDraft {
             actor_id: actor.actor_id,
             is_bot: actor.actor_kind.is_bot_like(),
             display_name: actor.display_name,
             bio: actor.bio,
+            pronouns: existing_pronouns,
             location: actor.location.unwrap_or_default(),
             website: actor.website.unwrap_or_default(),
             avatar_shape: actor.avatar_shape,
@@ -596,20 +873,104 @@ impl CommunityWorkspace {
         cx.notify();
     }
 
+    pub fn toggle_subscribe_bsky_labeler(&mut self, labeler_did: String, cx: &mut Context<Self>) {
+        let did = labeler_did.trim().to_string();
+        if did.is_empty() {
+            return;
+        }
+        let lang = self.language_id.clone();
+        if let Some(pos) = self
+            .state
+            .bsky_subscribed_labelers
+            .iter()
+            .position(|d| d == &did)
+        {
+            self.state.bsky_subscribed_labelers.remove(pos);
+            let specs: Vec<AcceptLabelerSpec> = self
+                .state
+                .bsky_subscribed_labelers
+                .iter()
+                .filter_map(|d| {
+                    atproto_core::syntax::Did::parse(d)
+                        .ok()
+                        .map(|parsed| AcceptLabelerSpec {
+                            did: parsed,
+                            redact: false,
+                        })
+                })
+                .collect();
+            let _ = self.facade.set_accepted_labelers(specs);
+            self.emit_action(
+                CommunityWorkspaceAction::ShowToast {
+                    text: tr_str(&lang, "已取消订阅该标签服务", "Unsubscribed from labeler")
+                        .to_string(),
+                    is_error: false,
+                },
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        match try_subscribe_bsky_labeler(&mut self.state.bsky_subscribed_labelers, &did) {
+            Ok(()) => {
+                let specs: Vec<AcceptLabelerSpec> = self
+                    .state
+                    .bsky_subscribed_labelers
+                    .iter()
+                    .filter_map(|d| {
+                        atproto_core::syntax::Did::parse(d)
+                            .ok()
+                            .map(|parsed| AcceptLabelerSpec {
+                                did: parsed,
+                                redact: false,
+                            })
+                    })
+                    .collect();
+                let _ = self.facade.set_accepted_labelers(specs);
+                self.emit_action(
+                    CommunityWorkspaceAction::ShowToast {
+                        text: tr_str(&lang, "已订阅该标签服务", "Subscribed to labeler")
+                            .to_string(),
+                        is_error: false,
+                    },
+                    cx,
+                );
+            }
+            Err(_) => {
+                self.state.active_popover = None;
+                self.state.active_modal = Some(CommunityModal::CantSubscribePrompt);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn close_cant_subscribe_prompt_modal(&mut self, cx: &mut Context<Self>) {
+        if self.state.active_modal == Some(CommunityModal::CantSubscribePrompt) {
+            self.state.active_modal = None;
+        }
+        cx.notify();
+    }
+
     pub fn submit_edit_profile(&mut self, cx: &mut Context<Self>) {
         if self.state.edit_profile.submitting {
             return;
         }
-        let lang = self.language_id.clone();
         let d = self.state.edit_profile.clone();
-        let display_name = d.display_name.trim().to_string();
-        if display_name.is_empty() || display_name.chars().count() > 64 {
-            self.state.edit_profile.error = Some(
-                tr_str(&lang, "昵称需为 1–64 个字符", "Display name must be 1–64 characters")
-                    .to_string(),
-            );
+        if let Err(err_msg) =
+            validate_bsky_profile_edit_limits(&d.display_name, &d.bio, &d.pronouns)
+        {
+            self.state.edit_profile.error = Some(err_msg);
             cx.notify();
             return;
+        }
+        let display_name = d.display_name.trim().to_string();
+        let pronouns_trimmed = d.pronouns.trim().to_string();
+        if pronouns_trimmed.is_empty() {
+            self.state.bsky_profile_pronouns.remove(&d.actor_id);
+        } else {
+            self.state
+                .bsky_profile_pronouns
+                .insert(d.actor_id.clone(), pronouns_trimmed);
         }
         // Empty strings `Some("".into())` explicitly clear optional fields on server & local store.
         let req = UpdateCommunityActorRequest {
@@ -698,13 +1059,14 @@ impl CommunityWorkspace {
     }
 }
 
-/// Renders the full F20-Profile Unified First-Class Human & Bot `@handle` Profile view.
+/// Renders the Bluesky `ProfileScreen` (`BSKY-F26`) inside the centered `600px` column.
 pub fn render_actor_profile_view(
     ws: &CommunityWorkspace,
     handle: &str,
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let pal = ws.palette;
+    let bsky = ws.bsky_palette();
     let lang = ws.language_id.as_str();
     let prof = ws.state.actor_profile.clone();
 
@@ -714,77 +1076,284 @@ pub fn render_actor_profile_view(
         .h_full()
         .flex()
         .flex_col()
-        .bg(rgb(pal.stage_bg))
-        .child(ws.render_secondary_header(
-            format!("@{handle}"),
-            prof.as_ref().map(|p| p.actor.display_name.clone()),
-            cx,
-        ))
+        .bg(rgb(bsky.bg))
         .child(
             div()
                 .id("community-profile-scroll")
                 .flex_1()
                 .min_h(px(0.0))
+                .w_full()
                 .overflow_y_scroll()
-                .p(px(14.0))
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(760.0))
+                        .max_w(px(600.0))
                         .mx_auto()
                         .flex()
                         .flex_col()
-                        .gap(px(10.0))
                         .when(ws.state.profile_loading && prof.is_none(), |col| {
-                            col.child(render_loading_skeleton(2, &pal))
+                            col.p(px(14.0)).child(render_loading_skeleton(2, &pal))
                         })
                         .when(!ws.state.profile_loading && prof.is_none(), |col| {
                             let sub = ws.state.profile_error.as_deref().unwrap_or_else(|| {
                                 tr_str(
                                     lang,
-                                    "未找到该人类或 Bot 公民主页。",
-                                    "This Human or Bot citizen profile could not be found.",
+                                    "未找到该人类、Labeler 或 AI Bot 主页。",
+                                    "This Human, Labeler, or AI Bot profile could not be found.",
                                 )
                             });
-                            col.child(render_empty_state(
-                                IconName::BotRobot,
-                                tr_str(lang, "未找到该用户或 Bot", "Actor not found"),
-                                sub,
-                                &pal,
-                            ))
+                            col.child(ws.render_secondary_header(format!("@{handle}"), None, cx))
+                                .child(div().p(px(14.0)).child(render_empty_state(
+                                    IconName::BotRobot,
+                                    tr_str(lang, "未找到该账户", "Profile not found"),
+                                    sub,
+                                    &pal,
+                                )))
                         })
                         .when_some(prof, |col, p| {
-                            col.child(render_profile_header_card(ws, &p.actor, cx))
-                                .when(p.actor.actor_kind.is_bot_like(), |c| {
-                                    c.child(render_bot_citizenship_card(ws, &p.actor, cx))
+                            let vis = compute_bsky_profile_visibility(p.actor.is_blocked);
+                            let is_labeler = ws
+                                .state
+                                .bsky_labeler_actor_ids
+                                .contains(&p.actor.actor_id);
+                            let kind = resolve_bsky_profile_kind(&p.actor, is_labeler);
+                            col.child(render_profile_header_card(ws, &p.actor, kind, vis, &bsky, cx))
+                                .when(vis.show_unblock_prompt, |c| {
+                                    c.child(render_blocked_profile_banner(&p.actor, &bsky, lang, cx))
                                 })
-                                .child(render_profile_tabs_bar(ws, &p.actor, cx))
-                                .child(render_profile_tab_body(ws, &p, cx))
+                                .when(vis.show_bio && p.actor.actor_kind.is_bot_like(), |c| {
+                                    c.child(
+                                        div()
+                                            .px(px(14.0))
+                                            .pb(px(10.0))
+                                            .child(render_bot_citizenship_card(ws, &p.actor, &bsky, cx)),
+                                    )
+                                })
+                                .when(vis.show_tabs, |c| {
+                                    c.child(render_profile_tabs_bar(ws, kind, &bsky, cx))
+                                        .child(
+                                            div()
+                                                .px(px(12.0))
+                                                .py(px(10.0))
+                                                .child(render_profile_tab_body(ws, &p, cx)),
+                                        )
+                                })
                         }),
                 ),
         )
         .into_any_element()
 }
 
+fn render_blocked_profile_banner(
+    actor: &CommunityActorDto,
+    bsky: &BlueskyPalette,
+    lang: &str,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Div {
+    let aid_unblock = actor.actor_id.clone();
+    div()
+        .mx(px(14.0))
+        .my(px(12.0))
+        .p(px(16.0))
+        .rounded(px(12.0))
+        .bg(rgb(bsky.bg_contrast_25))
+        .border_1()
+        .border_color(rgb(bsky.border_contrast_low))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(tg_icon(IconName::ShieldMod, 18.0, bsky.text_contrast_medium))
+                .child(
+                    div()
+                        .text_size(bsky.fs(15.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(bsky.text))
+                        .child(tr_str(lang, "账户已拉黑", "Account Blocked")),
+                ),
+        )
+        .child(
+            div()
+                .text_size(bsky.fs(13.1))
+                .text_color(rgb(bsky.text_contrast_medium))
+                .child(tr_str(
+                    lang,
+                    "你已拉黑该账户，其个人简介、统计与全部标签页内容均已隐藏。",
+                    "You have blocked this account. Their bio, metrics, and all profile tabs are hidden.",
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .pt(px(4.0))
+                .child(
+                    div()
+                        .id("profile-blocked-unblock-cta")
+                        .cursor_pointer()
+                        .px(px(14.0))
+                        .py(px(6.5))
+                        .rounded_full()
+                        .bg(rgb(bsky.bg_contrast_50))
+                        .hover({
+                            let hbg = rgb(bsky.border_contrast_low);
+                            move |s| s.bg(hbg)
+                        })
+                        .text_size(bsky.fs(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(bsky.text))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_block_actor(aid_unblock.clone(), true, cx);
+                            }),
+                        )
+                        .child(tr_str(lang, "解除拉黑", "Unblock")),
+                ),
+        )
+}
+
+fn render_bsky_bio_richtext(
+    bio: &str,
+    bsky: &BlueskyPalette,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Div {
+    let facets = extract_bsky_facets(bio);
+    let segments = bsky_slice_richtext_segments(bio, &facets);
+    let link_hex = bsky.text_link;
+    let text_hex = bsky.text;
+    div()
+        .flex()
+        .flex_wrap()
+        .items_baseline()
+        .gap(px(0.0))
+        .text_size(bsky.fs(14.0))
+        .line_height(px(20.0))
+        .children(segments.into_iter().enumerate().map(|(idx, seg)| match seg.kind {
+            BskyRichTextSegmentKind::Plain => div()
+                .text_color(rgb(text_hex))
+                .child(seg.text)
+                .into_any_element(),
+            BskyRichTextSegmentKind::Mention { did: _ } => {
+                let handle_nav = seg.text.trim_start_matches('@').to_string();
+                div()
+                    .id(SharedString::from(format!("profile-bio-mention-{idx}")))
+                    .cursor_pointer()
+                    .text_color(rgb(link_hex))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if !handle_nav.is_empty() {
+                                this.open_actor_profile(handle_nav.clone(), cx);
+                            }
+                        }),
+                    )
+                    .child(seg.text)
+                    .into_any_element()
+            }
+            BskyRichTextSegmentKind::Hashtag { tag } => {
+                let tag_nav = tag.clone();
+                div()
+                    .id(SharedString::from(format!("profile-bio-tag-{idx}")))
+                    .cursor_pointer()
+                    .text_color(rgb(link_hex))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.navigate_to(CommunityRoute::Hashtag(tag_nav.clone()), cx);
+                        }),
+                    )
+                    .child(seg.text)
+                    .into_any_element()
+            }
+            BskyRichTextSegmentKind::Link { uri, mismatched: _ } => {
+                let open_uri = uri.clone();
+                div()
+                    .id(SharedString::from(format!("profile-bio-link-{idx}")))
+                    .cursor_pointer()
+                    .text_color(rgb(link_hex))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.emit_action(
+                                CommunityWorkspaceAction::OpenExternalUrl(open_uri.clone()),
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(seg.text)
+                    .into_any_element()
+            }
+        }))
+}
+
 fn render_profile_header_card(
     ws: &CommunityWorkspace,
     actor: &CommunityActorDto,
+    profile_kind: BskyProfileKind,
+    vis: BskyProfileVisibility,
+    bsky: &BlueskyPalette,
     cx: &mut Context<CommunityWorkspace>,
 ) -> Div {
     let pal = ws.palette;
     let lang = ws.language_id.as_str();
+    let geom = BskyProfileHeaderGeometry::desktop_default();
     let banner_rgb = resolve_actor_banner_rgb(&actor.avatar_color, &pal);
+    let banner_src = resolve_community_media_url(
+        &ws.media_base_url,
+        actor.banner_media_id.as_deref(),
+        None,
+    )
+    .and_then(|u| resolve_image_source(&u, None));
+
     let is_self_active = actor.actor_id == ws.state.active_actor_id;
     let is_owned = ws.is_viewer_owned_actor(&actor.actor_id);
+    let is_labeler = profile_kind == BskyProfileKind::Labeler;
+    let is_live = ws.state.bsky_live_actor_ids.contains(&actor.actor_id);
+    let follows_you = ws.state.bsky_followed_by_actor_ids.contains(&actor.actor_id);
+    let pronouns = ws
+        .state
+        .bsky_profile_pronouns
+        .get(&actor.actor_id)
+        .cloned()
+        .filter(|s| !s.trim().is_empty());
+    let actor_did = derive_actor_did(ws, actor);
+    let labeler_subscribed = ws
+        .state
+        .bsky_subscribed_labelers
+        .iter()
+        .any(|d| d == &actor_did);
+
     let viewer_human_uid = ws
         .state
         .identities
         .as_ref()
         .and_then(|ids| ids.human_actor.as_ref())
         .and_then(|h| h.linked_user_id);
-    let dm_uid = actor
-        .linked_user_id
-        .filter(|&uid| uid > 0 && Some(uid) != viewer_human_uid);
+    let dm_action = build_chat_with_bot_action(actor).filter(|act| match act {
+        CommunityWorkspaceAction::OpenDmWithActor { linked_user_id } => {
+            Some(*linked_user_id) != viewer_human_uid
+        }
+        _ => true,
+    });
+
+    let formatted_handle = if actor.handle.trim().is_empty()
+        || actor.handle.contains('.')
+        || actor.handle.eq_ignore_ascii_case("handle.invalid")
+    {
+        format_bsky_handle_or_invalid_badge(&actor.handle)
+    } else {
+        format!("@{}", actor.handle)
+    };
+    let is_invalid_handle = formatted_handle == BSKY_INVALID_HANDLE_BADGE;
 
     let aid_follow = actor.actor_id.clone();
     let following = actor.is_following;
@@ -794,395 +1363,629 @@ fn render_profile_header_card(
     let blocked = actor.is_blocked;
     let aid_act_as = actor.actor_id.clone();
     let edit_actor = actor.clone();
-    let hover_bg = pal.row_hover_rgba();
+    let did_copy = actor_did.clone();
+    let did_subscribe = actor_did.clone();
+    let avatar_kind = if is_labeler {
+        BskyAvatarKind::Labeler
+    } else {
+        BskyAvatarKind::User
+    };
+    let frame_radius_px = if is_labeler {
+        geom.labeler_avatar_radius_px + 2.0
+    } else {
+        geom.avatar_frame_px * 0.5
+    };
+    let hover_bg = rgb(bsky.bg_contrast_50);
 
     div()
+        .relative()
         .w_full()
-        .rounded(px(12.0))
-        .bg(pal.card_surface_rgba())
-        .border_1()
-        .border_color(pal.hairline_border_rgba())
-        .overflow_hidden()
+        .bg(rgb(bsky.bg))
         .flex()
         .flex_col()
-        // Accent Banner Strip
+        // 150px 3:1 Bluesky Banner w/ floating Back button
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(geom.banner_height_px))
+                .bg(if is_labeler {
+                    rgb(bsky.labeler_purple)
+                } else {
+                    TdesktopThemePalette::rgba_with_alpha(banner_rgb, 0.34).into()
+                })
+                .overflow_hidden()
+                .when_some(banner_src, |b, src| {
+                    b.child(img(src).size_full().object_fit(ObjectFit::Cover))
+                })
+                .child(
+                    div()
+                        .id("profile-banner-back-btn")
+                        .cursor_pointer()
+                        .absolute()
+                        .top(px(10.0))
+                        .left(px(10.0))
+                        .w(px(32.0))
+                        .h(px(32.0))
+                        .rounded_full()
+                        .bg(TdesktopThemePalette::rgba_with_alpha(0x000000, 0.48))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.go_back(cx);
+                            }),
+                        )
+                        .child(tg_icon(IconName::BackArrow, 15.0, 0xFFFFFF)),
+                ),
+        )
+        // Overlapping 90px Avatar in 94x94px bsky.bg cutout frame at top:104px, left:10px
+        .child(
+            div()
+                .id("profile-avatar-cutout")
+                .absolute()
+                .top(px(geom.avatar_top_px))
+                .left(px(geom.avatar_left_px))
+                .w(px(geom.avatar_frame_px))
+                .h(px(geom.avatar_frame_px))
+                .rounded(px(frame_radius_px))
+                .bg(rgb(bsky.bg))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(is_live, |frame| {
+                    frame
+                        .border_2()
+                        .border_color(rgb(geom.live_ring_rgb))
+                })
+                .child(render_bsky_user_avatar(
+                    &actor.actor_id,
+                    &actor.display_name,
+                    actor.actor_kind,
+                    avatar_kind,
+                    actor.avatar_media_id.as_deref(),
+                    &actor.avatar_shape,
+                    &actor.avatar_color,
+                    if is_live {
+                        geom.avatar_px - 6.0
+                    } else {
+                        geom.avatar_px
+                    },
+                    is_live,
+                    false,
+                    &ws.media_base_url,
+                    bsky,
+                    &pal,
+                ))
+                .when(is_live, |frame| {
+                    frame.child(
+                        div()
+                            .absolute()
+                            .bottom(px(-4.0))
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(rgb(geom.live_ring_rgb))
+                            .text_size(bsky.fs(9.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .child("LIVE"),
+                    )
+                }),
+        )
+        // Right-aligned Action Button Bar sitting beside lower half of overlapping avatar
         .child(
             div()
                 .w_full()
-                .h(px(72.0))
-                .bg(TdesktopThemePalette::rgba_with_alpha(banner_rgb, 0.28))
-                .border_b_1()
-                .border_color(TdesktopThemePalette::rgba_with_alpha(banner_rgb, 0.42)),
-        )
-        .child(
-            div()
-                .p(px(14.0))
+                .min_h(px(52.0))
+                .pl(px(geom.avatar_left_px + geom.avatar_frame_px + 8.0))
+                .pr(px(14.0))
+                .pt(px(8.0))
+                .pb(px(4.0))
                 .flex()
-                .flex_col()
-                .gap(px(10.0))
-                // Top Row: Avatar + Name + Action Buttons
-                .child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .justify_between()
-                        .flex_wrap()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(12.0))
-                                .child(render_actor_avatar(
-                                    &actor.actor_id,
-                                    &actor.display_name,
-                                    actor.actor_kind,
-                                    actor.avatar_media_id.as_deref(),
-                                    &actor.avatar_shape,
-                                    &actor.avatar_color,
-                                    56.0,
-                                    pal.card_bg,
-                                    &ws.media_base_url,
-                                    false,
-                                    &pal,
-                                ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(3.0))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .flex_wrap()
-                                                .gap(px(6.0))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(16.5))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(rgb(pal.text_primary))
-                                                        .child(actor.display_name.clone()),
-                                                )
-                                                .child(render_actor_badge_row(
-                                                    actor.actor_kind,
-                                                    actor.verified_tier,
-                                                    actor.bot_badge.as_deref(),
-                                                    false,
-                                                    false,
-                                                    &actor.avatar_color,
-                                                    &pal,
-                                                    lang,
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.0))
-                                                .text_color(rgb(pal.text_secondary))
-                                                .child(format!(
-                                                    "@{} · 🎂 {} {}",
-                                                    actor.handle,
-                                                    tr_str(lang, "加入于", "Cake Day"),
-                                                    format_cake_day(actor.created_at_ms)
-                                                )),
-                                        ),
-                                ),
-                        )
-                        // Action Bar
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .when(is_owned && !is_self_active, |row| {
-                                    row.child(
-                                        div()
-                                            .id("profile-act-as-btn")
-                                            .cursor_pointer()
-                                            .px(px(10.0))
-                                            .py(px(5.5))
-                                            .rounded_full()
-                                            .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.16))
-                                            .hover(move |s| s.bg(hover_bg))
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(pal.accent))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.switch_active_actor(aid_act_as.clone(), cx);
-                                                }),
-                                            )
-                                            .child(tr_str(lang, "切换为此身份", "Act As")),
-                                    )
-                                })
-                                .when(is_owned, |row| {
-                                    row.child(
-                                        div()
-                                            .id("profile-edit-btn")
-                                            .cursor_pointer()
-                                            .px(px(11.0))
-                                            .py(px(5.5))
-                                            .rounded_full()
-                                            .bg(pal.service_pill_rgba())
-                                            .hover(move |s| s.bg(hover_bg))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(pal.text_primary))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.open_edit_profile_modal(edit_actor.clone(), cx);
-                                                }),
-                                            )
-                                            .child(tg_icon(IconName::Edit, 12.0, pal.text_primary))
-                                            .child(tr_str(lang, "编辑资料", "Edit Profile")),
-                                    )
-                                })
-                                .when_some(dm_uid, |row, uid| {
-                                    row.child(
-                                        div()
-                                            .id("profile-dm-btn")
-                                            .cursor_pointer()
-                                            .px(px(11.0))
-                                            .py(px(5.5))
-                                            .rounded_full()
-                                            .bg(pal.service_pill_rgba())
-                                            .hover(move |s| s.bg(hover_bg))
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(pal.text_primary))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.emit_action(
-                                                        CommunityWorkspaceAction::OpenDmWithActor {
-                                                            linked_user_id: uid,
-                                                        },
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                            .child(tr_str(lang, "Telegram 私聊", "Message in Telegram")),
-                                    )
-                                })
-                                .when(!is_self_active, |row| {
-                                    row.child(
-                                        div()
-                                            .id("profile-follow-btn")
-                                            .cursor_pointer()
-                                            .px(px(13.0))
-                                            .py(px(5.5))
-                                            .rounded_full()
-                                            .bg(if following {
-                                                pal.service_pill_rgba()
-                                            } else {
-                                                rgb(pal.accent).into()
-                                            })
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(if following {
-                                                pal.text_primary
-                                            } else {
-                                                pal.active_button_fg
-                                            }))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.toggle_follow_actor(aid_follow.clone(), !following, cx);
-                                                }),
-                                            )
-                                            .child(if following {
-                                                tr_str(lang, "已关注", "Following")
-                                            } else {
-                                                tr_str(lang, "关注", "Follow")
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("profile-mute-btn")
-                                            .cursor_pointer()
-                                            .px(px(9.0))
-                                            .py(px(5.5))
-                                            .rounded_full()
-                                            .bg(if muted {
-                                                TdesktopThemePalette::rgba_with_alpha(0xF59E0B, 0.18)
-                                            } else {
-                                                pal.service_pill_rgba()
-                                            })
-                                            .text_size(px(11.0))
-                                            .text_color(rgb(if muted { 0xF59E0B } else { pal.text_secondary }))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.toggle_mute_actor(aid_mute.clone(), muted, cx);
-                                                }),
-                                            )
-                                            .child(if muted {
-                                                tr_str(lang, "取消静音", "Unmute")
-                                            } else {
-                                                tr_str(lang, "静音", "Mute")
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("profile-block-btn")
-                                            .cursor_pointer()
-                                            .px(px(9.0))
-                                            .py(px(5.5))
-                                            .rounded_full()
-                                            .bg(if blocked {
-                                                TdesktopThemePalette::rgba_with_alpha(pal.danger, 0.18)
-                                            } else {
-                                                pal.service_pill_rgba()
-                                            })
-                                            .text_size(px(11.0))
-                                            .text_color(rgb(if blocked { pal.danger } else { pal.text_secondary }))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.toggle_block_actor(aid_block.clone(), blocked, cx);
-                                                }),
-                                            )
-                                            .child(if blocked {
-                                                tr_str(lang, "解除屏蔽", "Unblock")
-                                            } else {
-                                                tr_str(lang, "屏蔽", "Block")
-                                            }),
-                                    )
-                                }),
-                        ),
-                )
-                // Bio, Location, Website
-                .when(!actor.bio.trim().is_empty(), |col| {
-                    col.child(
+                .items_center()
+                .justify_end()
+                .flex_wrap()
+                .gap(px(6.0))
+                .when(is_labeler, |row| {
+                    let sub_did = did_subscribe.clone();
+                    row.child(
                         div()
-                            .text_size(px(12.5))
-                            .text_color(rgb(pal.text_primary))
-                            .child(actor.bio.clone()),
+                            .id("profile-labeler-subscribe-btn")
+                            .cursor_pointer()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded_full()
+                            .bg(if labeler_subscribed {
+                                rgb(bsky.bg_contrast_50)
+                            } else {
+                                rgb(bsky.labeler_purple)
+                            })
+                            .text_size(bsky.fs(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if labeler_subscribed {
+                                bsky.text
+                            } else {
+                                0xFFFFFF
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_subscribe_bsky_labeler(sub_did.clone(), cx);
+                                }),
+                            )
+                            .child(if labeler_subscribed {
+                                tr_str(lang, "已订阅标签器", "Subscribed")
+                            } else {
+                                tr_str(lang, "订阅标签器", "Subscribe to Labeler")
+                            }),
                     )
                 })
-                .when(
-                    actor.location.as_deref().is_some_and(|s| !s.trim().is_empty())
-                        || actor.website.as_deref().is_some_and(|s| !s.trim().is_empty()),
-                    |col| {
-                        col.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap(px(12.0))
-                                .when_some(
-                                    actor.location.clone().filter(|s| !s.trim().is_empty()),
-                                    |row, loc| {
-                                        row.child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(rgb(pal.text_secondary))
-                                                .child(format!("📍 {loc}")),
-                                        )
-                                    },
-                                )
-                                .when_some(
-                                    actor.website.clone().filter(|s| !s.trim().is_empty()),
-                                    |row, url| {
-                                        let open_url = url.clone();
-                                        row.child(
-                                            div()
-                                                .id("profile-website-link")
-                                                .cursor_pointer()
-                                                .text_size(px(11.5))
-                                                .text_color(rgb(pal.text_link))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.emit_action(
-                                                            CommunityWorkspaceAction::OpenExternalUrl(
-                                                                open_url.clone(),
-                                                            ),
-                                                            cx,
-                                                        );
-                                                    }),
-                                                )
-                                                .child(format!("🔗 {url}")),
-                                        )
-                                    },
-                                ),
-                        )
-                    },
-                )
-                // Dual Reputation Bar: Reddit Karma + X Social Counts
+                .when(is_owned && !is_self_active, |row| {
+                    row.child(
+                        div()
+                            .id("profile-act-as-btn")
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .py(px(5.5))
+                            .rounded_full()
+                            .bg(rgb(bsky.primary_50))
+                            .hover(move |s| s.bg(hover_bg))
+                            .text_size(bsky.fs(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(bsky.primary_500))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.switch_active_actor(aid_act_as.clone(), cx);
+                                }),
+                            )
+                            .child(tr_str(lang, "切换身份", "Act As")),
+                    )
+                })
+                .when(is_owned, |row| {
+                    row.child(
+                        div()
+                            .id("profile-edit-btn")
+                            .cursor_pointer()
+                            .px(px(12.0))
+                            .py(px(5.5))
+                            .rounded_full()
+                            .bg(rgb(bsky.bg_contrast_50))
+                            .hover(move |s| s.bg(hover_bg))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(bsky.fs(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(bsky.text))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_edit_profile_modal(edit_actor.clone(), cx);
+                                }),
+                            )
+                            .child(tg_icon(IconName::Edit, 12.0, bsky.text))
+                            .child(tr_str(lang, "编辑资料", "Edit Profile")),
+                    )
+                })
+                .when_some(dm_action, |row, act| {
+                    let is_bot_dm = actor.actor_kind.is_bot_like();
+                    row.child(
+                        div()
+                            .id("profile-dm-btn")
+                            .cursor_pointer()
+                            .px(px(11.0))
+                            .py(px(5.5))
+                            .rounded_full()
+                            .bg(if is_bot_dm {
+                                rgb(bsky.primary_50)
+                            } else {
+                                rgb(bsky.bg_contrast_50)
+                            })
+                            .hover(move |s| s.bg(hover_bg))
+                            .text_size(bsky.fs(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if is_bot_dm {
+                                bsky.primary_500
+                            } else {
+                                bsky.text
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.emit_action(act.clone(), cx);
+                                }),
+                            )
+                            .child(if is_bot_dm {
+                                tr_str(lang, "与 Bot 对话", "Chat with Bot")
+                            } else {
+                                tr_str(lang, "私聊", "Message")
+                            }),
+                    )
+                })
+                .when(!is_self_active, |row| {
+                    row.child(
+                        div()
+                            .id("profile-follow-btn")
+                            .cursor_pointer()
+                            .px(px(14.0))
+                            .py(px(5.5))
+                            .rounded_full()
+                            .bg(if following {
+                                rgb(bsky.bg_contrast_50)
+                            } else {
+                                rgb(bsky.primary_500)
+                            })
+                            .text_size(bsky.fs(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if following { bsky.text } else { 0xFFFFFF }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_follow_actor(aid_follow.clone(), !following, cx);
+                                }),
+                            )
+                            .child(if following {
+                                tr_str(lang, "已关注", "Following")
+                            } else {
+                                tr_str(lang, "+ 关注", "+ Follow")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("profile-add-to-list-btn")
+                            .cursor_pointer()
+                            .px(px(9.0))
+                            .py(px(5.5))
+                            .rounded_full()
+                            .bg(rgb(bsky.bg_contrast_50))
+                            .hover(move |s| s.bg(hover_bg))
+                            .text_size(bsky.fs(11.5))
+                            .text_color(rgb(bsky.text_contrast_high))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.navigate_to(CommunityRoute::Lists, cx);
+                                }),
+                            )
+                            .child(tr_str(lang, "加入列表", "Add to List")),
+                    )
+                    .child(
+                        div()
+                            .id("profile-mute-btn")
+                            .cursor_pointer()
+                            .px(px(9.0))
+                            .py(px(5.5))
+                            .rounded_full()
+                            .bg(if muted {
+                                TdesktopThemePalette::rgba_with_alpha(0xF59E0B, 0.16)
+                            } else {
+                                rgb(bsky.bg_contrast_50).into()
+                            })
+                            .text_size(bsky.fs(11.5))
+                            .text_color(rgb(if muted {
+                                0xF59E0B
+                            } else {
+                                bsky.text_contrast_medium
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_mute_actor(aid_mute.clone(), muted, cx);
+                                }),
+                            )
+                            .child(if muted {
+                                tr_str(lang, "取消静音", "Unmute")
+                            } else {
+                                tr_str(lang, "静音", "Mute")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("profile-block-btn")
+                            .cursor_pointer()
+                            .px(px(9.0))
+                            .py(px(5.5))
+                            .rounded_full()
+                            .bg(if blocked {
+                                TdesktopThemePalette::rgba_with_alpha(bsky.negative_500, 0.16)
+                            } else {
+                                rgb(bsky.bg_contrast_50).into()
+                            })
+                            .text_size(bsky.fs(11.5))
+                            .text_color(rgb(if blocked {
+                                bsky.negative_500
+                            } else {
+                                bsky.text_contrast_medium
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_block_actor(aid_block.clone(), blocked, cx);
+                                }),
+                            )
+                            .child(if blocked {
+                                tr_str(lang, "解除拉黑", "Unblock")
+                            } else {
+                                tr_str(lang, "拉黑", "Block")
+                            }),
+                    )
+                }),
+        )
+        // Profile Identity Block (Display Name, Badges, Pronouns, Handle/Invalid Handle, DID, Stats, RichText Bio)
+        .child(
+            div()
+                .px(px(14.0))
+                .pb(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                // Display Name + Bluesky Badges + Labeler chip + Pronouns
                 .child(
                     div()
-                        .pt(px(8.0))
-                        .border_t_1()
-                        .border_color(pal.hairline_border_rgba())
                         .flex()
                         .items_center()
                         .flex_wrap()
-                        .gap(px(10.0))
-                        .child(render_stat_pill(
-                            tr_str(lang, "帖子声望", "Post Karma"),
-                            format_compact_count(actor.post_karma),
-                            &pal,
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(bsky.fs(24.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(bsky.text))
+                                .child(actor.display_name.clone()),
+                        )
+                        .child(render_bsky_profile_badges(
+                            &actor.actor_id,
+                            &actor.handle,
+                            actor.actor_kind,
+                            actor.verified_tier,
+                            false,
+                            actor.actor_kind.is_bot_like(),
+                            actor.bot_badge.as_deref(),
+                            actor.bot_model.as_deref(),
+                            bsky,
+                            lang,
+                            cx,
                         ))
-                        .child(render_stat_pill(
-                            tr_str(lang, "评论声望", "Comment Karma"),
-                            format_compact_count(actor.comment_karma),
-                            &pal,
-                        ))
-                        .child(render_stat_pill(
-                            tr_str(lang, "受奖声望", "Awardee Karma"),
-                            format_compact_count(actor.awardee_karma),
-                            &pal,
-                        ))
-                        .child(div().w(px(1.0)).h(px(18.0)).bg(pal.separator_rgba()))
-                        .child(render_stat_pill(
-                            tr_str(lang, "粉丝", "Followers"),
-                            format_compact_count(actor.followers_count as i64),
-                            &pal,
-                        ))
-                        .child(render_stat_pill(
-                            tr_str(lang, "关注", "Following"),
-                            format_compact_count(actor.following_count as i64),
-                            &pal,
-                        ))
-                        .child(render_stat_pill(
-                            tr_str(lang, "发帖", "Posts"),
-                            format_compact_count(actor.posts_count as i64),
-                            &pal,
-                        )),
-                ),
+                        .when(is_labeler, |row| {
+                            row.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(5.0))
+                                    .bg(TdesktopThemePalette::rgba_with_alpha(
+                                        bsky.labeler_purple,
+                                        0.16,
+                                    ))
+                                    .text_size(bsky.fs(10.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(bsky.labeler_purple))
+                                    .child("Labeler"),
+                            )
+                        })
+                        .when_some(pronouns, |row, pr| {
+                            row.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(bsky.bg_contrast_50))
+                                    .text_size(bsky.fs(11.0))
+                                    .text_color(rgb(bsky.text_contrast_medium))
+                                    .child(pr),
+                            )
+                        }),
+                )
+                // Handle / ⚠Invalid Handle + Follows you + Clickable DID chip
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(if is_invalid_handle {
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(5.0))
+                                .bg(TdesktopThemePalette::rgba_with_alpha(bsky.negative_500, 0.12))
+                                .border_1()
+                                .border_color(TdesktopThemePalette::rgba_with_alpha(
+                                    bsky.negative_500,
+                                    0.45,
+                                ))
+                                .text_size(bsky.fs(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(bsky.negative_500))
+                                .child(BSKY_INVALID_HANDLE_BADGE)
+                        } else {
+                            div()
+                                .text_size(bsky.fs(13.5))
+                                .text_color(rgb(bsky.text_contrast_medium))
+                                .child(formatted_handle)
+                        })
+                        .when(follows_you, |row| {
+                            row.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(bsky.bg_contrast_50))
+                                    .text_size(bsky.fs(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(bsky.text_contrast_medium))
+                                    .child(tr_str(lang, "关注了你", "Follows you")),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("profile-did-chip")
+                                .cursor_pointer()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(5.0))
+                                .bg(rgb(bsky.bg_contrast_25))
+                                .border_1()
+                                .border_color(rgb(bsky.border_contrast_low))
+                                .text_size(bsky.fs(10.5))
+                                .text_color(rgb(bsky.text_contrast_low))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            did_copy.clone(),
+                                        ));
+                                        this.emit_action(
+                                            CommunityWorkspaceAction::ShowToast {
+                                                text: format!("Copied {did_copy}"),
+                                                is_error: false,
+                                            },
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(actor_did),
+                        ),
+                )
+                // Clickable Metrics + RichText Bio (strictly hidden when blocked!)
+                .when(vis.show_bio, |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(12.0))
+                            .pt(px(2.0))
+                            .child(render_bsky_stat_metric(
+                                "profile-metric-followers",
+                                format_compact_count(actor.followers_count as i64),
+                                tr_str(lang, "粉丝", "followers"),
+                                bsky,
+                            ))
+                            .child(render_bsky_stat_metric(
+                                "profile-metric-following",
+                                format_compact_count(actor.following_count as i64),
+                                tr_str(lang, "正在关注", "following"),
+                                bsky,
+                            ))
+                            .child(render_bsky_stat_metric(
+                                "profile-metric-posts",
+                                format_compact_count(actor.posts_count as i64),
+                                tr_str(lang, "帖子", "posts"),
+                                bsky,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(bsky.fs(11.5))
+                                    .text_color(rgb(bsky.text_contrast_low))
+                                    .child(format!(
+                                        "· 🎂 {}",
+                                        format_cake_day(actor.created_at_ms)
+                                    )),
+                            ),
+                    )
+                    .when(!actor.bio.trim().is_empty(), |c| {
+                        c.child(div().pt(px(2.0)).child(render_bsky_bio_richtext(
+                            &actor.bio,
+                            bsky,
+                            cx,
+                        )))
+                    })
+                    .when(
+                        actor
+                            .location
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                            || actor
+                                .website
+                                .as_deref()
+                                .is_some_and(|s| !s.trim().is_empty()),
+                        |c| {
+                            c.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(12.0))
+                                    .when_some(
+                                        actor.location.clone().filter(|s| !s.trim().is_empty()),
+                                        |row, loc| {
+                                            row.child(
+                                                div()
+                                                    .text_size(bsky.fs(12.0))
+                                                    .text_color(rgb(bsky.text_contrast_medium))
+                                                    .child(format!("📍 {loc}")),
+                                            )
+                                        },
+                                    )
+                                    .when_some(
+                                        actor.website.clone().filter(|s| !s.trim().is_empty()),
+                                        |row, url| {
+                                            let open_url = url.clone();
+                                            row.child(
+                                                div()
+                                                    .id("profile-website-link")
+                                                    .cursor_pointer()
+                                                    .text_size(bsky.fs(12.0))
+                                                    .text_color(rgb(bsky.text_link))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.emit_action(
+                                                                CommunityWorkspaceAction::OpenExternalUrl(
+                                                                    open_url.clone(),
+                                                                ),
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(format!("🔗 {url}")),
+                                            )
+                                        },
+                                    ),
+                            )
+                        },
+                    )
+                }),
         )
 }
 
-fn render_stat_pill(label: &str, value: String, pal: &TdesktopThemePalette) -> Div {
+fn render_bsky_stat_metric(
+    id: &'static str,
+    value: String,
+    label: &str,
+    bsky: &BlueskyPalette,
+) -> Stateful<Div> {
     div()
+        .id(id)
         .flex()
         .items_center()
         .gap(px(4.0))
         .child(
             div()
-                .text_size(px(12.5))
+                .text_size(bsky.fs(13.5))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(pal.text_primary))
+                .text_color(rgb(bsky.text))
                 .child(value),
         )
         .child(
             div()
-                .text_size(px(11.0))
-                .text_color(rgb(pal.text_secondary))
+                .text_size(bsky.fs(13.0))
+                .text_color(rgb(bsky.text_contrast_medium))
                 .child(label.to_string()),
         )
 }
@@ -1190,11 +1993,11 @@ fn render_stat_pill(label: &str, value: String, pal: &TdesktopThemePalette) -> D
 fn render_bot_citizenship_card(
     ws: &CommunityWorkspace,
     actor: &CommunityActorDto,
+    bsky: &BlueskyPalette,
     _cx: &mut Context<CommunityWorkspace>,
 ) -> Div {
     let pal = ws.palette;
     let lang = ws.language_id.as_str();
-    let (_, bot_bg, bot_fg) = TdesktopThemePalette::bot_hue_colors("violet", pal.mode.is_dark());
     let trust = if actor.trust_score.is_finite() {
         actor.trust_score.clamp(0.0, 1.0)
     } else {
@@ -1203,11 +2006,11 @@ fn render_bot_citizenship_card(
     let trust_pct = (trust * 100.0).round() as u32;
 
     div()
-        .p(px(13.0))
+        .p(px(12.0))
         .rounded(px(12.0))
-        .bg(pal.card_surface_rgba())
+        .bg(rgb(bsky.bg_contrast_25))
         .border_1()
-        .border_color(TdesktopThemePalette::rgba_with_alpha(bot_fg, 0.35))
+        .border_color(TdesktopThemePalette::rgba_with_alpha(bsky.primary_500, 0.30))
         .flex()
         .flex_col()
         .gap(px(7.0))
@@ -1223,13 +2026,17 @@ fn render_bot_citizenship_card(
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .child(tg_icon(IconName::BotRobot, 15.0, bot_fg))
+                        .child(tg_icon(IconName::BotRobot, 15.0, bsky.primary_500))
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(bsky.fs(13.0))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(bot_fg))
-                                .child(tr_str(lang, "一等公民 Bot 档案卡片", "First-Class Bot Citizenship Card")),
+                                .text_color(rgb(bsky.primary_500))
+                                .child(tr_str(
+                                    lang,
+                                    "一等公民 AI Bot 声明",
+                                    "First-Class AI Bot Citizenship",
+                                )),
                         ),
                 )
                 .child(
@@ -1237,10 +2044,10 @@ fn render_bot_citizenship_card(
                         .px(px(8.0))
                         .py(px(2.5))
                         .rounded_full()
-                        .bg(rgb(bot_bg))
-                        .text_size(px(10.5))
+                        .bg(rgb(bsky.primary_50))
+                        .text_size(bsky.fs(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(bot_fg))
+                        .text_color(rgb(bsky.primary_500))
                         .child(autonomy_label(actor.bot_autonomy_mode, lang)),
                 ),
         )
@@ -1250,26 +2057,34 @@ fn render_bot_citizenship_card(
                 .items_center()
                 .flex_wrap()
                 .gap(px(8.0))
-                .text_size(px(11.5))
-                .text_color(rgb(pal.text_secondary))
-                .when_some(actor.bot_badge.as_deref().filter(|s| !s.trim().is_empty()), |r, b| {
-                    r.child(render_flair_chip(b, Some("#8B5CF6"), &pal))
-                })
-                .when_some(actor.bot_model.as_deref().filter(|s| !s.trim().is_empty()), |r, m| {
-                    r.child(div().child(format!("{}: {m}", tr_str(lang, "模型", "Model"))))
-                })
+                .text_size(bsky.fs(11.5))
+                .text_color(rgb(bsky.text_contrast_medium))
+                .when_some(
+                    actor.bot_badge.as_deref().filter(|s| !s.trim().is_empty()),
+                    |r, b| r.child(render_flair_chip(b, Some("#6900FF"), &pal)),
+                )
+                .when_some(
+                    actor.bot_model.as_deref().filter(|s| !s.trim().is_empty()),
+                    |r, m| r.child(div().child(format!("{}: {m}", tr_str(lang, "模型", "Model")))),
+                )
                 .when_some(actor.owner_user_id, |r, owner_uid| {
-                    r.child(div().child(format!("{}: #{owner_uid}", tr_str(lang, "所属人类主理人", "Owner"))))
+                    r.child(div().child(format!(
+                        "{}: did:plc:owner{owner_uid}",
+                        tr_str(lang, "所属主理人", "Owner")
+                    )))
                 }),
         )
-        .when_some(actor.bot_persona.as_deref().filter(|s| !s.trim().is_empty()), |col, persona| {
-            col.child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(rgb(pal.text_primary))
-                    .child(persona.to_string()),
-            )
-        })
+        .when_some(
+            actor.bot_persona.as_deref().filter(|s| !s.trim().is_empty()),
+            |col, persona| {
+                col.child(
+                    div()
+                        .text_size(bsky.fs(12.0))
+                        .text_color(rgb(bsky.text_contrast_high))
+                        .child(persona.to_string()),
+                )
+            },
+        )
         .when(!actor.bot_capabilities.is_empty(), |col| {
             col.child(
                 div()
@@ -1282,41 +2097,35 @@ fn render_bot_citizenship_card(
                     })),
             )
         })
-        // Trust Score Bar
         .child(
             div()
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(10.0))
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(bsky.fs(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(bsky.text_contrast_medium))
+                        .child(format!(
+                            "{} {trust_pct}%",
+                            tr_str(lang, "社区信任分", "Trust Score")
+                        )),
+                )
                 .child(
                     div()
                         .flex_1()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
+                        .max_w(px(200.0))
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(rgb(bsky.bg_contrast_50))
+                        .overflow_hidden()
                         .child(
                             div()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(pal.text_secondary))
-                                .child(format!("{} {trust_pct}%", tr_str(lang, "社区信任分", "Trust Score"))),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .max_w(px(200.0))
-                                .h(px(6.0))
+                                .h_full()
+                                .w(px((trust as f32) * 200.0))
                                 .rounded_full()
-                                .bg(pal.service_pill_rgba())
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(px((trust as f32) * 200.0))
-                                        .rounded_full()
-                                        .bg(rgb(pal.success)),
-                                ),
+                                .bg(rgb(bsky.positive_500)),
                         ),
                 ),
         )
@@ -1324,46 +2133,51 @@ fn render_bot_citizenship_card(
 
 fn render_profile_tabs_bar(
     ws: &CommunityWorkspace,
-    actor: &CommunityActorDto,
+    profile_kind: BskyProfileKind,
+    bsky: &BlueskyPalette,
     cx: &mut Context<CommunityWorkspace>,
 ) -> Div {
-    let pal = ws.palette;
     let lang = ws.language_id.as_str();
     let active = ws.state.profile_tab;
-    let is_bot = actor.actor_kind.is_bot_like();
-    let mut tabs: Vec<(ActorProfileTab, &'static str, &'static str)> = vec![
-        (ActorProfileTab::Posts, "帖子", "Posts"),
-        (ActorProfileTab::Replies, "回复", "Replies"),
-        (ActorProfileTab::Threads, "串贴", "Threads"),
-        (ActorProfileTab::Media, "媒体", "Media"),
-        (ActorProfileTab::Likes, "喜欢", "Likes"),
-        (ActorProfileTab::Upvoted, "赞过", "Upvoted"),
-        (ActorProfileTab::Communities, "社区", "Communities"),
-    ];
-    if is_bot {
-        tabs.push((ActorProfileTab::BotActivity, "Bot 活动", "Bot Activity"));
-    }
+    let tab_labels = resolve_bsky_profile_tabs(profile_kind);
+    let hover_bg = rgb(bsky.bg_contrast_25);
 
     div()
+        .w_full()
+        .px(px(6.0))
+        .border_b_1()
+        .border_color(rgb(bsky.border_contrast_low))
         .flex()
         .items_center()
         .flex_wrap()
-        .gap(px(5.0))
-        .pb(px(4.0))
-        .border_b_1()
-        .border_color(pal.separator_rgba())
-        .children(tabs.into_iter().map(|(tab, zh, en)| {
+        .gap(px(2.0))
+        .children(tab_labels.into_iter().map(|canonical_lbl| {
+            let tab = actor_profile_tab_for_label(canonical_lbl);
             let sel = active == tab;
             div()
                 .id(SharedString::from(format!("profile-tab-{tab:?}")))
                 .cursor_pointer()
                 .px(px(10.0))
-                .py(px(5.5))
-                .rounded_full()
-                .bg(if sel { rgb(pal.accent).into() } else { pal.service_pill_rgba() })
-                .text_size(px(11.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(if sel { pal.active_button_fg } else { pal.text_primary }))
+                .pt(px(8.0))
+                .pb(px(9.0))
+                .border_b_2()
+                .border_color(if sel {
+                    rgb(bsky.primary_500)
+                } else {
+                    rgb(bsky.bg)
+                })
+                .hover(move |s| s.bg(hover_bg))
+                .text_size(bsky.fs(13.0))
+                .font_weight(if sel {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(rgb(if sel {
+                    bsky.text
+                } else {
+                    bsky.text_contrast_medium
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -1371,7 +2185,7 @@ fn render_profile_tabs_bar(
                         this.set_profile_tab(tab, cx);
                     }),
                 )
-                .child(tr_str(lang, zh, en))
+                .child(localized_bsky_profile_tab_label(canonical_lbl, lang))
         }))
 }
 
@@ -1666,58 +2480,484 @@ fn render_profile_tab_body(
                 }))
         }
         ActorProfileTab::BotActivity => {
+            let bsky = ws.bsky_palette();
             let a = &prof.actor;
+            let chat_act = build_chat_with_bot_action(a);
+            let owner_did = a
+                .owner_user_id
+                .map(|uid| format!("did:plc:owner{uid}"))
+                .unwrap_or_else(|| "did:plc:platform".to_string());
             div()
-                .p(px(13.0))
-                .rounded(px(10.0))
-                .bg(pal.card_surface_rgba())
+                .p(px(14.0))
+                .rounded(px(12.0))
+                .bg(rgb(bsky.bg_contrast_25))
                 .border_1()
-                .border_color(pal.hairline_border_rgba())
+                .border_color(rgb(bsky.border_contrast_low))
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(10.0))
                 .child(
                     div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(pal.text_primary))
-                        .child(tr_str(lang, "Bot 公民活动与声望总览", "Bot Activity & Reputation Summary")),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(bsky.fs(14.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(bsky.text))
+                                .child(tr_str(
+                                    lang,
+                                    "Bot 能力与作品集",
+                                    "Bot Capabilities & Creations",
+                                )),
+                        )
+                        .when_some(chat_act, |row, act| {
+                            row.child(
+                                div()
+                                    .id("profile-bot-tab-chat-cta")
+                                    .cursor_pointer()
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded_full()
+                                    .bg(rgb(bsky.primary_500))
+                                    .text_size(bsky.fs(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.emit_action(act.clone(), cx);
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "与 Bot 对话", "Chat with Bot")),
+                            )
+                        }),
                 )
                 .child(
                     div()
-                        .text_size(px(12.0))
-                        .text_color(rgb(pal.text_secondary))
+                        .text_size(bsky.fs(12.5))
+                        .text_color(rgb(bsky.text_contrast_medium))
                         .child(format!(
-                            "• {} : {}\n• {} : {} {} / {} {}\n• {} : {} Post + {} Comment + {} Awardee",
+                            "• {} : {}\n• {} : {}\n• {} : {}\n• {} : {} {} / {} {}\n• {} : {} Post + {} Comment + {} Awardee",
+                            tr_str(lang, "底层模型", "Model"),
+                            a.bot_model.as_deref().unwrap_or("Fabushi-1"),
+                            tr_str(lang, "主理人 DID", "Owner DID"),
+                            owner_did,
                             tr_str(lang, "自主模式", "Autonomy Mode"),
                             autonomy_label(a.bot_autonomy_mode, lang),
-                            tr_str(lang, "近期内容", "Recent Output"),
+                            tr_str(lang, "已发布作品与动态", "Published Creations & Output"),
                             published_posts.len(),
                             tr_str(lang, "篇帖子", "posts"),
                             prof.recent_comments.len(),
                             tr_str(lang, "条回复", "replies"),
-                            tr_str(lang, "总声望构成", "Karma Breakdown"),
+                            tr_str(lang, "声望构成", "Reputation"),
                             format_compact_count(a.post_karma),
                             format_compact_count(a.comment_karma),
                             format_compact_count(a.awardee_karma),
                         )),
                 )
+                .when(!a.bot_capabilities.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .children(a.bot_capabilities.iter().map(|cap| {
+                                render_flair_chip(cap, Some("#006AFF"), &pal)
+                            })),
+                    )
+                })
+        }
+        ActorProfileTab::Labels => {
+            let bsky = ws.bsky_palette();
+            let actor_did = derive_actor_did(ws, &prof.actor);
+            let is_sub = ws
+                .state
+                .bsky_subscribed_labelers
+                .iter()
+                .any(|d| d == &actor_did);
+            let policies: [(&str, &str, &str); 5] = [
+                ("spam", "Spam & Automated Flooding", "warn"),
+                ("impersonation", "Impersonation / Undisclosed Bot", "warn"),
+                ("porn", "Adult Content (porn)", "hide"),
+                ("sexual", "Sexually Suggestive (sexual)", "warn"),
+                ("graphic-media", "Graphic Media (graphic-media)", "warn"),
+            ];
+            let sub_did = actor_did.clone();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .p(px(12.0))
+                        .rounded(px(12.0))
+                        .bg(rgb(bsky.bg_contrast_25))
+                        .border_1()
+                        .border_color(rgb(bsky.border_contrast_low))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(bsky.fs(13.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(bsky.text))
+                                        .child(tr_str(
+                                            lang,
+                                            "标签服务策略 (Ozone Labeler Policies)",
+                                            "Labeler Policies (Ozone)",
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(bsky.fs(11.5))
+                                        .text_color(rgb(bsky.text_contrast_medium))
+                                        .child(format!(
+                                            "{}/{} {}",
+                                            ws.state.bsky_subscribed_labelers.len(),
+                                            BSKY_LABELER_SUB_CAP,
+                                            tr_str(lang, "已订阅标签器", "labelers subscribed")
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("profile-labels-tab-sub-btn")
+                                .cursor_pointer()
+                                .px(px(12.0))
+                                .py(px(5.5))
+                                .rounded_full()
+                                .bg(if is_sub {
+                                    rgb(bsky.bg_contrast_50)
+                                } else {
+                                    rgb(bsky.labeler_purple)
+                                })
+                                .text_size(bsky.fs(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(if is_sub { bsky.text } else { 0xFFFFFF }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_subscribe_bsky_labeler(sub_did.clone(), cx);
+                                    }),
+                                )
+                                .child(if is_sub {
+                                    tr_str(lang, "取消订阅", "Unsubscribe")
+                                } else {
+                                    tr_str(lang, "订阅标签器", "Subscribe")
+                                }),
+                        ),
+                )
+                .children(policies.into_iter().map(|(val, desc, default_act)| {
+                    div()
+                        .p(px(11.0))
+                        .rounded(px(10.0))
+                        .bg(rgb(bsky.bg))
+                        .border_1()
+                        .border_color(rgb(bsky.border_contrast_low))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(bsky.fs(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(bsky.text))
+                                        .child(val),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(bsky.fs(11.5))
+                                        .text_color(rgb(bsky.text_contrast_medium))
+                                        .child(desc),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.5))
+                                .rounded_full()
+                                .bg(rgb(bsky.bg_contrast_50))
+                                .text_size(bsky.fs(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(bsky.labeler_purple))
+                                .child(format!("Default: {default_act}")),
+                        )
+                }))
+        }
+        ActorProfileTab::Videos => {
+            let video_posts: Vec<CommunityPostDto> = published_posts
+                .into_iter()
+                .filter(|p| {
+                    p.media.iter().any(|m| {
+                        let k = m.kind.to_ascii_lowercase();
+                        let u = m.url.as_deref().unwrap_or("").to_ascii_lowercase();
+                        k.contains("video") || u.ends_with(".mp4") || u.ends_with(".m3u8")
+                    })
+                })
+                .collect();
+            if video_posts.is_empty() {
+                return div().child(render_empty_state(
+                    IconName::Camera,
+                    tr_str(lang, "暂无视频帖子", "No videos yet"),
+                    tr_str(
+                        lang,
+                        "该账户发布的短视频与直播回放将显示在这里。",
+                        "Videos published by this account will appear here.",
+                    ),
+                    &pal,
+                ));
+            }
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .children(video_posts.into_iter().enumerate().map(|(i, post)| {
+                    let it = FeedItemDto {
+                        post,
+                        explanation: None,
+                        rank_score: 0.0,
+                        is_exploration_slot: false,
+                    };
+                    render_post_card(ws, &it, 500 + i, cx)
+                }))
+        }
+        ActorProfileTab::Feeds => {
+            let bsky = ws.bsky_palette();
+            let feeds = ws.state.bsky_pinned_feeds.clone();
+            if feeds.is_empty() {
+                return div().child(render_empty_state(
+                    IconName::SparkleAlgo,
+                    tr_str(lang, "暂无自定义信息流", "No custom feeds yet"),
+                    tr_str(
+                        lang,
+                        "由该创作者维护的 Bluesky 算法信息流将展示在这里。",
+                        "Custom Bluesky feed generators authored by this profile appear here.",
+                    ),
+                    &pal,
+                ));
+            }
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .children(feeds.into_iter().enumerate().map(|(i, feed)| {
+                    let uri = feed.uri.clone();
+                    let name = feed.display_name.clone();
+                    div()
+                        .id(SharedString::from(format!("profile-feed-item-{i}")))
+                        .cursor_pointer()
+                        .p(px(11.0))
+                        .rounded(px(10.0))
+                        .bg(rgb(bsky.bg_contrast_25))
+                        .border_1()
+                        .border_color(rgb(bsky.border_contrast_low))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.select_bsky_pinned_feed(uri.clone(), cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(tg_icon(IconName::SparkleAlgo, 16.0, bsky.primary_500))
+                                .child(
+                                    div()
+                                        .text_size(bsky.fs(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(bsky.text))
+                                        .child(name),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(bsky.fs(11.5))
+                                .text_color(rgb(bsky.text_link))
+                                .child(tr_str(lang, "打开信息流 →", "Open Feed →")),
+                        )
+                }))
+        }
+        ActorProfileTab::StarterPacks => {
+            let bsky = ws.bsky_palette();
+            let handle = prof.actor.handle.clone();
+            let pack_uri = format!(
+                "at://{}/app.bsky.graph.starterpack/featured",
+                derive_actor_did(ws, &prof.actor)
+            );
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("profile-starter-pack-card")
+                        .cursor_pointer()
+                        .p(px(12.0))
+                        .rounded(px(12.0))
+                        .bg(rgb(bsky.bg_contrast_25))
+                        .border_1()
+                        .border_color(rgb(bsky.border_contrast_low))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.navigate_to(
+                                    CommunityRoute::StarterPack(pack_uri.clone()),
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(bsky.fs(13.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(bsky.text))
+                                        .child(format!("@{handle} Starter Pack")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(bsky.fs(12.0))
+                                        .text_color(rgb(bsky.text_contrast_medium))
+                                        .child(tr_str(
+                                            lang,
+                                            "一键关注该创作者精选的人类与 AI Bot 公民",
+                                            "Follow curated Humans & AI Bots in one click",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded_full()
+                                .bg(rgb(bsky.primary_500))
+                                .text_size(bsky.fs(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xFFFFFF))
+                                .child(tr_str(lang, "查看", "Open")),
+                        ),
+                )
+        }
+        ActorProfileTab::Lists => {
+            let bsky = ws.bsky_palette();
+            let lists = ws.state.lists.clone();
+            if lists.is_empty() {
+                return div().child(render_empty_state(
+                    IconName::FileDoc,
+                    tr_str(lang, "暂无精选或审核列表", "No lists yet"),
+                    tr_str(
+                        lang,
+                        "策展列表 (curatelist) 与审核屏蔽列表 (modlist) 会显示在这里。",
+                        "Curated lists and moderation lists created by this profile appear here.",
+                    ),
+                    &pal,
+                ));
+            }
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .children(lists.into_iter().map(|lst| {
+                    div()
+                        .id(SharedString::from(format!("profile-list-{}", lst.list_id)))
+                        .cursor_pointer()
+                        .p(px(11.0))
+                        .rounded(px(10.0))
+                        .bg(rgb(bsky.bg_contrast_25))
+                        .border_1()
+                        .border_color(rgb(bsky.border_contrast_low))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.navigate_to(CommunityRoute::Lists, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(bsky.fs(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(bsky.text))
+                                        .child(lst.name),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(bsky.fs(11.5))
+                                        .text_color(rgb(bsky.text_contrast_medium))
+                                        .child(lst.description),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(bsky.fs(11.5))
+                                .text_color(rgb(bsky.text_link))
+                                .child(tr_str(lang, "管理 →", "Open →")),
+                        )
+                }))
         }
     }
 }
 
-/// Renders the centered `macos_modal_card` Edit Profile modal for owned Human or Bot citizens.
+/// Renders the centered `macos_modal_card` Edit Profile modal with ATProto UAX #29
+/// grapheme counters (`64` displayName / `256` bio / `20` pronouns) for owned Human or Bot citizens.
 pub fn render_edit_profile_modal(
     ws: &CommunityWorkspace,
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let pal = ws.palette;
+    let bsky = ws.bsky_palette();
     let lang = ws.language_id.as_str();
     let d = &ws.state.edit_profile;
     let err = d.error.clone();
     let submitting = d.submitting;
     let is_bot = d.is_bot;
     let hover_bg = pal.row_hover_rgba();
+
+    let dn_g = grapheme_len(d.display_name.trim());
+    let bio_g = grapheme_len(d.bio.trim());
+    let pr_g = grapheme_len(d.pronouns.trim());
 
     let modes: [(BotAutonomyMode, &'static str); 4] = [
         (BotAutonomyMode::Manual, "Manual"),
@@ -1733,7 +2973,11 @@ pub fn render_edit_profile_modal(
                      min_h_px: f32,
                      cx: &mut Context<CommunityWorkspace>| {
         let focused = ws.state.active_input == target;
-        let preedit = if focused { ws.state.ime_preedit.as_deref() } else { None };
+        let preedit = if focused {
+            ws.state.ime_preedit.as_deref()
+        } else {
+            None
+        };
         div()
             .id(id)
             .cursor_text()
@@ -1742,12 +2986,12 @@ pub fn render_edit_profile_modal(
             .px(px(10.0))
             .py(px(7.0))
             .rounded(px(8.0))
-            .bg(rgb(pal.input_bg))
+            .bg(rgb(bsky.bg_contrast_25))
             .border_1()
             .border_color(if focused {
-                rgb(pal.accent).into()
+                rgb(bsky.primary_500)
             } else {
-                pal.hairline_border_rgba()
+                rgb(bsky.border_contrast_low)
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -1760,11 +3004,43 @@ pub fn render_edit_profile_modal(
             .child(render_input_display(text, preedit, placeholder, focused, &pal))
     };
 
+    let counter_row = |label: &str, count: usize, max: usize| {
+        let over = count > max;
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(bsky.fs(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(bsky.text_contrast_medium))
+                    .child(label.to_string()),
+            )
+            .child(
+                div()
+                    .text_size(bsky.fs(11.0))
+                    .font_weight(if over {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(rgb(if over {
+                        bsky.negative_500
+                    } else {
+                        bsky.text_contrast_low
+                    }))
+                    .child(format!("{count}/{max}")),
+            )
+    };
+
     let card = macos_modal_card("community-edit-profile-modal-card", pal)
         .w(px(pal.scaled_px(560.0).min(620.0)))
         .max_w_full()
-        .h(px(660.0))
+        .h(px(680.0))
         .max_h_full()
+        .bg(rgb(bsky.bg))
+        .border_color(rgb(bsky.border_contrast_low))
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -1775,15 +3051,15 @@ pub fn render_edit_profile_modal(
                 .px(px(16.0))
                 .py(px(12.0))
                 .border_b_1()
-                .border_color(pal.separator_rgba())
+                .border_color(rgb(bsky.border_contrast_low))
                 .flex()
                 .items_center()
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(14.5))
+                        .text_size(bsky.fs(15.0))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(pal.text_primary))
+                        .text_color(rgb(bsky.text))
                         .child(if is_bot {
                             tr_str(lang, "编辑 Bot 公民资料", "Edit Bot Citizen Profile")
                         } else {
@@ -1804,7 +3080,7 @@ pub fn render_edit_profile_modal(
                                 this.close_edit_profile_modal(cx);
                             }),
                         )
-                        .child(tg_icon(IconName::Close, 14.0, pal.text_secondary)),
+                        .child(tg_icon(IconName::Close, 14.0, bsky.text_contrast_medium)),
                 ),
         )
         .child(
@@ -1817,14 +3093,83 @@ pub fn render_edit_profile_modal(
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .child(div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(pal.text_secondary)).child(tr_str(lang, "昵称", "Display Name")))
-                .child(field_box("edit-prof-name", &d.display_name, tr_str(lang, "输入展示名称…", "Display name…"), ActiveCommunityInput::ProfileEditDisplayName, 34.0, cx))
-                .child(div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(pal.text_secondary)).child(tr_str(lang, "个人简介", "Bio")))
-                .child(field_box("edit-prof-bio", &d.bio, tr_str(lang, "介绍一下你自己…", "Tell the community about yourself…"), ActiveCommunityInput::ProfileEditBio, 60.0, cx))
-                .child(div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(pal.text_secondary)).child(tr_str(lang, "所在地（留空可清除）", "Location (leave blank to clear)")))
-                .child(field_box("edit-prof-location", &d.location, "San Francisco / Shanghai", ActiveCommunityInput::ProfileEditLocation, 32.0, cx))
-                .child(div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(pal.text_secondary)).child(tr_str(lang, "个人网站（留空可清除）", "Website (leave blank to clear)")))
-                .child(field_box("edit-prof-website", &d.website, "https://example.com", ActiveCommunityInput::ProfileEditWebsite, 32.0, cx))
+                .child(counter_row(
+                    tr_str(lang, "昵称", "Display Name"),
+                    dn_g,
+                    BSKY_MAX_DISPLAY_NAME_G,
+                ))
+                .child(field_box(
+                    "edit-prof-name",
+                    &d.display_name,
+                    tr_str(lang, "输入展示名称…", "Display name…"),
+                    ActiveCommunityInput::ProfileEditDisplayName,
+                    34.0,
+                    cx,
+                ))
+                .child(counter_row(
+                    tr_str(lang, "代词 (Pronouns)", "Pronouns"),
+                    pr_g,
+                    BSKY_MAX_PRONOUNS_G,
+                ))
+                .child(field_box(
+                    "edit-prof-pronouns",
+                    &d.pronouns,
+                    tr_str(lang, "例如 they/them、she/her…", "e.g. they/them, she/her…"),
+                    ActiveCommunityInput::ProfileEditPronouns,
+                    32.0,
+                    cx,
+                ))
+                .child(counter_row(
+                    tr_str(lang, "个人简介", "Description / Bio"),
+                    bio_g,
+                    BSKY_MAX_BIO_G,
+                ))
+                .child(field_box(
+                    "edit-prof-bio",
+                    &d.bio,
+                    tr_str(lang, "介绍一下你自己…", "Tell the community about yourself…"),
+                    ActiveCommunityInput::ProfileEditBio,
+                    60.0,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_size(bsky.fs(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(bsky.text_contrast_medium))
+                        .child(tr_str(
+                            lang,
+                            "所在地（留空可清除）",
+                            "Location (leave blank to clear)",
+                        )),
+                )
+                .child(field_box(
+                    "edit-prof-location",
+                    &d.location,
+                    "San Francisco / Shanghai",
+                    ActiveCommunityInput::ProfileEditLocation,
+                    32.0,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_size(bsky.fs(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(bsky.text_contrast_medium))
+                        .child(tr_str(
+                            lang,
+                            "个人网站（留空可清除）",
+                            "Website (leave blank to clear)",
+                        )),
+                )
+                .child(field_box(
+                    "edit-prof-website",
+                    &d.website,
+                    "https://example.com",
+                    ActiveCommunityInput::ProfileEditWebsite,
+                    32.0,
+                    cx,
+                ))
                 .when(is_bot, |col| {
                     let preview_shape = d.avatar_shape.clone();
                     let preview_color = d.avatar_color.clone();
@@ -1833,7 +3178,7 @@ pub fn render_edit_profile_modal(
                         div()
                             .pt(px(8.0))
                             .border_t_1()
-                            .border_color(pal.separator_rgba())
+                            .border_color(rgb(bsky.border_contrast_low))
                             .flex()
                             .flex_col()
                             .gap(px(7.0))
@@ -1843,19 +3188,27 @@ pub fn render_edit_profile_modal(
                                     .items_center()
                                     .gap(px(10.0))
                                     .child(render_grok_bot_avatar(
-                                        GrokBotAvatarProps::new(&aid, &preview_shape, &preview_color, 44.0)
-                                            .with_surface_bg(pal.modal_bg)
-                                            .with_paused(true),
+                                        GrokBotAvatarProps::new(
+                                            &aid,
+                                            &preview_shape,
+                                            &preview_color,
+                                            44.0,
+                                        )
+                                        .with_surface_bg(bsky.bg)
+                                        .with_paused(true),
                                     ))
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
+                                            .text_size(bsky.fs(12.5))
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(pal.text_primary))
-                                            .child(tr_str(lang, "Bot 形象与自主参数", "Bot Avatar & Citizenship Settings")),
+                                            .text_color(rgb(bsky.text))
+                                            .child(tr_str(
+                                                lang,
+                                                "Bot 形象与自主参数",
+                                                "Bot Avatar & Citizenship Settings",
+                                            )),
                                     ),
                             )
-                            // 8 Grok shapes
                             .child(
                                 div()
                                     .flex()
@@ -1870,21 +3223,25 @@ pub fn render_edit_profile_modal(
                                             .px(px(7.5))
                                             .py(px(3.5))
                                             .rounded(px(6.0))
-                                            .bg(if active { rgb(pal.accent).into() } else { pal.service_pill_rgba() })
-                                            .text_size(px(10.5))
-                                            .text_color(rgb(if active { pal.active_button_fg } else { pal.text_primary }))
+                                            .bg(if active {
+                                                rgb(bsky.primary_500)
+                                            } else {
+                                                rgb(bsky.bg_contrast_50)
+                                            })
+                                            .text_size(bsky.fs(10.5))
+                                            .text_color(rgb(if active { 0xFFFFFF } else { bsky.text }))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    this.state.edit_profile.avatar_shape = shape.to_string();
+                                                    this.state.edit_profile.avatar_shape =
+                                                        shape.to_string();
                                                     cx.notify();
                                                 }),
                                             )
                                             .child(shape)
                                     })),
                             )
-                            // 11 Grok color swatches
                             .child(
                                 div()
                                     .flex()
@@ -1902,18 +3259,22 @@ pub fn render_edit_profile_modal(
                                             .rounded_full()
                                             .bg(rgb(spec.swatch_rgb))
                                             .border_2()
-                                            .border_color(if active { rgb(pal.text_primary).into() } else { pal.hairline_border_rgba() })
+                                            .border_color(if active {
+                                                rgb(bsky.text)
+                                            } else {
+                                                rgb(bsky.border_contrast_low)
+                                            })
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    this.state.edit_profile.avatar_color = cid.to_string();
+                                                    this.state.edit_profile.avatar_color =
+                                                        cid.to_string();
                                                     cx.notify();
                                                 }),
                                             )
                                     })),
                             )
-                            // Autonomy Mode selector
                             .child(
                                 div()
                                     .flex()
@@ -1928,9 +3289,13 @@ pub fn render_edit_profile_modal(
                                             .px(px(8.0))
                                             .py(px(4.0))
                                             .rounded_full()
-                                            .bg(if active { rgb(pal.accent).into() } else { pal.service_pill_rgba() })
-                                            .text_size(px(11.0))
-                                            .text_color(rgb(if active { pal.active_button_fg } else { pal.text_primary }))
+                                            .bg(if active {
+                                                rgb(bsky.primary_500)
+                                            } else {
+                                                rgb(bsky.bg_contrast_50)
+                                            })
+                                            .text_size(bsky.fs(11.0))
+                                            .text_color(rgb(if active { 0xFFFFFF } else { bsky.text }))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
@@ -1942,9 +3307,30 @@ pub fn render_edit_profile_modal(
                                             .child(lbl)
                                     })),
                             )
-                            .child(field_box("edit-prof-bot-badge", &d.bot_badge, tr_str(lang, "Bot 徽章标签 (如 AI BOT)", "Bot badge (e.g. AI BOT)"), ActiveCommunityInput::ProfileEditBotBadge, 32.0, cx))
-                            .child(field_box("edit-prof-bot-model", &d.bot_model, tr_str(lang, "底层模型 (如 hermes-4)", "Model (e.g. hermes-4)"), ActiveCommunityInput::ProfileEditBotModel, 32.0, cx))
-                            .child(field_box("edit-prof-bot-persona", &d.bot_persona, tr_str(lang, "Bot 人设与特长描述…", "Bot persona & expertise…"), ActiveCommunityInput::ProfileEditBotPersona, 56.0, cx)),
+                            .child(field_box(
+                                "edit-prof-bot-badge",
+                                &d.bot_badge,
+                                tr_str(lang, "Bot 徽章标签 (如 AI BOT)", "Bot badge (e.g. AI BOT)"),
+                                ActiveCommunityInput::ProfileEditBotBadge,
+                                32.0,
+                                cx,
+                            ))
+                            .child(field_box(
+                                "edit-prof-bot-model",
+                                &d.bot_model,
+                                tr_str(lang, "底层模型 (如 hermes-4)", "Model (e.g. hermes-4)"),
+                                ActiveCommunityInput::ProfileEditBotModel,
+                                32.0,
+                                cx,
+                            ))
+                            .child(field_box(
+                                "edit-prof-bot-persona",
+                                &d.bot_persona,
+                                tr_str(lang, "Bot 人设与特长描述…", "Bot persona & expertise…"),
+                                ActiveCommunityInput::ProfileEditBotPersona,
+                                56.0,
+                                cx,
+                            )),
                     )
                 }),
         )
@@ -1953,7 +3339,7 @@ pub fn render_edit_profile_modal(
                 .px(px(16.0))
                 .py(px(11.0))
                 .border_t_1()
-                .border_color(pal.separator_rgba())
+                .border_color(rgb(bsky.border_contrast_low))
                 .flex()
                 .flex_col()
                 .gap(px(7.0))
@@ -1963,9 +3349,9 @@ pub fn render_edit_profile_modal(
                             .px(px(9.0))
                             .py(px(6.0))
                             .rounded(px(7.0))
-                            .bg(TdesktopThemePalette::rgba_with_alpha(pal.danger, 0.12))
-                            .text_size(px(11.5))
-                            .text_color(rgb(pal.danger))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(bsky.negative_500, 0.12))
+                            .text_size(bsky.fs(11.5))
+                            .text_color(rgb(bsky.negative_500))
                             .child(msg),
                     )
                 })
@@ -1976,14 +3362,18 @@ pub fn render_edit_profile_modal(
                         .justify_end()
                         .gap(px(8.0))
                         .child(
-                            macos_secondary_pill_btn("edit-profile-cancel", tr_str(lang, "取消", "Cancel"), pal)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.close_edit_profile_modal(cx);
-                                    }),
-                                ),
+                            macos_secondary_pill_btn(
+                                "edit-profile-cancel",
+                                tr_str(lang, "取消", "Cancel"),
+                                pal,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_edit_profile_modal(cx);
+                                }),
+                            ),
                         )
                         .child(
                             macos_primary_pill_btn(
@@ -1995,6 +3385,8 @@ pub fn render_edit_profile_modal(
                                 },
                                 pal,
                             )
+                            .bg(rgb(bsky.primary_500))
+                            .text_color(rgb(0xFFFFFF))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -2026,3 +3418,118 @@ pub fn render_edit_profile_modal(
         .child(card)
         .into_any_element()
 }
+
+/// Renders the Bluesky `CantSubscribePrompt` modal when attempting to exceed the 20-labeler cap (`BSKY-F26`).
+pub fn render_cant_subscribe_prompt_modal(
+    ws: &CommunityWorkspace,
+    cx: &mut Context<CommunityWorkspace>,
+) -> AnyElement {
+    let pal = ws.palette;
+    let bsky = ws.bsky_palette();
+    let lang = ws.language_id.as_str();
+
+    let card = macos_modal_card("community-cant-subscribe-modal-card", pal)
+        .w(px(400.0))
+        .max_w_full()
+        .p(px(18.0))
+        .bg(rgb(bsky.bg))
+        .border_color(rgb(bsky.border_contrast_low))
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(tg_icon(IconName::ShieldMod, 18.0, bsky.labeler_purple))
+                .child(
+                    div()
+                        .text_size(bsky.fs(16.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(bsky.text))
+                        .child(tr_str(lang, "无法订阅更多标签服务", "Can't subscribe")),
+                ),
+        )
+        .child(
+            div()
+                .text_size(bsky.fs(13.1))
+                .text_color(rgb(bsky.text_contrast_medium))
+                .child(tr_str(
+                    lang,
+                    "你最多可同时订阅 20 个标签审核服务 (Labeler)。请先在审核设置中取消订阅其中一个后再试。",
+                    "You can subscribe to a maximum of 20 labelers at once. Unsubscribe from an existing labeler in Moderation settings first.",
+                )),
+        )
+        .child(
+            div()
+                .pt(px(4.0))
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("cant-sub-manage-btn")
+                        .cursor_pointer()
+                        .px(px(12.0))
+                        .py(px(6.5))
+                        .rounded_full()
+                        .bg(rgb(bsky.bg_contrast_50))
+                        .text_size(bsky.fs(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(bsky.text))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_cant_subscribe_prompt_modal(cx);
+                                this.navigate_to(CommunityRoute::ModerationSettings, cx);
+                            }),
+                        )
+                        .child(tr_str(lang, "管理标签服务", "Manage Labelers")),
+                )
+                .child(
+                    div()
+                        .id("cant-sub-close-btn")
+                        .cursor_pointer()
+                        .px(px(14.0))
+                        .py(px(6.5))
+                        .rounded_full()
+                        .bg(rgb(bsky.primary_500))
+                        .text_size(bsky.fs(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xFFFFFF))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_cant_subscribe_prompt_modal(cx);
+                            }),
+                        )
+                        .child(tr_str(lang, "知道了", "OK")),
+                ),
+        );
+
+    div()
+        .id("community-cant-subscribe-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(macos_modal_backdrop_rgba(pal))
+        .p(px(16.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.close_cant_subscribe_prompt_modal(cx);
+            }),
+        )
+        .child(card)
+        .into_any_element()
+}
+

@@ -140,6 +140,14 @@ pub enum ActiveCommunityInput {
     ComposerGifQuery,
     ComposerThreadPartAlt(usize),
     ComposerCustomFeedUri,
+    // Bluesky Profile & Advanced Search inputs (BSKY-F26, BSKY-F27)
+    ProfileEditPronouns,
+    AdvSearchFrom,
+    AdvSearchMentions,
+    AdvSearchSince,
+    AdvSearchUntil,
+    AdvSearchDomain,
+    AdvSearchLang,
 }
 
 impl ActiveCommunityInput {
@@ -204,11 +212,24 @@ impl ActiveCommunityInput {
             self,
             Self::ProfileEditDisplayName
                 | Self::ProfileEditBio
+                | Self::ProfileEditPronouns
                 | Self::ProfileEditLocation
                 | Self::ProfileEditWebsite
                 | Self::ProfileEditBotBadge
                 | Self::ProfileEditBotModel
                 | Self::ProfileEditBotPersona
+        )
+    }
+
+    pub fn is_advanced_search_input(self) -> bool {
+        matches!(
+            self,
+            Self::AdvSearchFrom
+                | Self::AdvSearchMentions
+                | Self::AdvSearchSince
+                | Self::AdvSearchUntil
+                | Self::AdvSearchDomain
+                | Self::AdvSearchLang
         )
     }
 
@@ -381,6 +402,50 @@ pub enum CommunityModal {
     Composer,
     CreateCommunity,
     EditProfile,
+    CantSubscribePrompt,
+    AdvancedSearch,
+}
+
+/// Canonical 5-level progressive Escape cascade step inside the Community workspace (`BSKY-F30`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommunityEscapeStep {
+    Popover,
+    Modal,
+    InputBlur,
+    RouteBack,
+    Chats,
+}
+
+impl CommunityEscapeStep {
+    pub const fn as_probe_label(self) -> &'static str {
+        match self {
+            Self::Popover => "Popover",
+            Self::Modal => "Modal",
+            Self::InputBlur => "InputBlur",
+            Self::RouteBack => "RouteBack",
+            Self::Chats => "Chats",
+        }
+    }
+}
+
+/// Exercises `CommunityWorkspaceState::step_escape_cascade` from a pushed sub-route with
+/// non-modal `DetailReply` focused beneath `EditProfile` modal and `IdentitySwitcher` popover,
+/// returning the live observed cascade labels (`["Popover", "Modal", "InputBlur", "RouteBack", "Chats"]`).
+pub fn verify_escape_cascade_order() -> Vec<&'static str> {
+    let mut state = CommunityWorkspaceState::default();
+    state.push_route(CommunityRoute::PostDetail("p1".to_string()));
+    state.focus_input(ActiveCommunityInput::DetailReply);
+    state.active_modal = Some(CommunityModal::EditProfile);
+    state.active_popover = Some(CommunityPopover::IdentitySwitcher);
+    let mut labels = Vec::new();
+    for _ in 0..8 {
+        let step = state.step_escape_cascade();
+        labels.push(step.as_probe_label());
+        if step == CommunityEscapeStep::Chats {
+            break;
+        }
+    }
+    labels
 }
 
 /// Dual-mode display toggle inside `PostDetail` (F17).
@@ -1029,7 +1094,7 @@ impl Default for CreateCommunityDraft {
     }
 }
 
-/// Active sub-tab on a Human/Bot `@handle` Profile page (F20-Profile).
+/// Active sub-tab on a Human/Bot/Labeler `@handle` Profile page (F20-Profile & BSKY-F26).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActorProfileTab {
     #[default]
@@ -1041,15 +1106,22 @@ pub enum ActorProfileTab {
     Upvoted,
     Communities,
     BotActivity,
+    // Bluesky ProfileScreen tabs (BSKY-F26)
+    Labels,
+    Videos,
+    Feeds,
+    StarterPacks,
+    Lists,
 }
 
-/// Form draft state for editing an owned Human or Bot profile (F20-Profile).
+/// Form draft state for editing an owned Human or Bot profile (F20-Profile & BSKY-F26).
 #[derive(Debug, Clone, Default)]
 pub struct EditProfileDraft {
     pub actor_id: String,
     pub is_bot: bool,
     pub display_name: String,
     pub bio: String,
+    pub pronouns: String,
     pub location: String,
     pub website: String,
     pub avatar_shape: String,
@@ -1060,6 +1132,19 @@ pub struct EditProfileDraft {
     pub bot_persona: String,
     pub submitting: bool,
     pub error: Option<String>,
+}
+
+/// Structured filter state for the Bluesky `AdvancedSearchDialog` (`BSKY-F27`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BskyAdvancedSearchFilters {
+    pub from_handle: String,
+    pub mentions: String,
+    pub has_media: bool,
+    pub replies_filter: String,
+    pub since_date: String,
+    pub until_date: String,
+    pub domain: String,
+    pub lang: String,
 }
 
 /// Notification category filter tabs mapping exhaustively across all `CommunityNotificationKind` variants (F20).
@@ -1587,6 +1672,18 @@ pub struct CommunityWorkspaceState {
     pub bsky_deleted_anchor_post_id: Option<String>,
     pub right_rail_autocomplete_open: bool,
     pub right_rail_autocomplete_actors: Vec<CommunityActorDto>,
+    // Bluesky ProfileScreen, Advanced Search & Grouped Notifications state (BSKY-F26..F27)
+    pub bsky_subscribed_labelers: Vec<String>,
+    pub bsky_profile_pronouns: HashMap<String, String>,
+    pub bsky_profile_dids: HashMap<String, String>,
+    pub bsky_live_actor_ids: HashSet<String>,
+    pub bsky_labeler_actor_ids: HashSet<String>,
+    pub bsky_followed_by_actor_ids: HashSet<String>,
+    pub bsky_adv_search: BskyAdvancedSearchFilters,
+    pub bsky_search_tab_label: String,
+    pub bsky_notif_filter: String,
+    pub bsky_notif_refresh_pill_visible: bool,
+    pub bsky_notif_reload_count: u64,
 }
 
 impl Default for CommunityWorkspaceState {
@@ -1878,6 +1975,17 @@ impl Default for CommunityWorkspaceState {
             bsky_deleted_anchor_post_id: None,
             right_rail_autocomplete_open: false,
             right_rail_autocomplete_actors: Vec::new(),
+            bsky_subscribed_labelers: Vec::new(),
+            bsky_profile_pronouns: HashMap::new(),
+            bsky_profile_dids: HashMap::new(),
+            bsky_live_actor_ids: HashSet::new(),
+            bsky_labeler_actor_ids: HashSet::new(),
+            bsky_followed_by_actor_ids: HashSet::new(),
+            bsky_adv_search: BskyAdvancedSearchFilters::default(),
+            bsky_search_tab_label: "Top".to_string(),
+            bsky_notif_filter: "All".to_string(),
+            bsky_notif_refresh_pill_visible: false,
+            bsky_notif_reload_count: 0,
         }
     }
 }
@@ -1926,6 +2034,56 @@ impl CommunityWorkspaceState {
         } else {
             false
         }
+    }
+
+    /// Pure deterministic 5-level Escape cascade step mirroring `CommunityWorkspace::handle_escape_key`:
+    /// 1) Popover -> 2) Modal (blurring modal-owned inputs only) -> 3) InputBlur -> 4) RouteBack -> 5) Chats.
+    pub fn step_escape_cascade(&mut self) -> CommunityEscapeStep {
+        if self.active_popover.is_some() {
+            self.active_popover = None;
+            if matches!(
+                self.active_input,
+                ActiveCommunityInput::QuotePostNote | ActiveCommunityInput::DetailSummonPrompt
+            ) {
+                self.blur_input();
+            }
+            return CommunityEscapeStep::Popover;
+        }
+        if let Some(modal) = self.active_modal.take() {
+            match modal {
+                CommunityModal::Composer => {
+                    if self.active_input.is_composer_input() {
+                        self.blur_input();
+                    }
+                }
+                CommunityModal::CreateCommunity => {
+                    if self.active_input.is_create_comm_input() {
+                        self.blur_input();
+                    }
+                }
+                CommunityModal::EditProfile => {
+                    if self.active_input.is_profile_edit_input() {
+                        self.blur_input();
+                    }
+                }
+                CommunityModal::AdvancedSearch => {
+                    if self.active_input.is_advanced_search_input() {
+                        self.blur_input();
+                    }
+                }
+                CommunityModal::CantSubscribePrompt => {}
+            }
+            return CommunityEscapeStep::Modal;
+        }
+        if self.active_input != ActiveCommunityInput::None {
+            self.blur_input();
+            return CommunityEscapeStep::InputBlur;
+        }
+        if !self.route_stack.is_empty() || self.route != CommunityRoute::Feed {
+            self.go_back();
+            return CommunityEscapeStep::RouteBack;
+        }
+        CommunityEscapeStep::Chats
     }
 
     pub fn focus_input(&mut self, target: ActiveCommunityInput) {
@@ -2043,6 +2201,13 @@ impl CommunityWorkspaceState {
             ActiveCommunityInput::ComposerCustomFeedUri => {
                 &self.composer.bsky.attached_feed_uri_input
             }
+            ActiveCommunityInput::ProfileEditPronouns => &self.edit_profile.pronouns,
+            ActiveCommunityInput::AdvSearchFrom => &self.bsky_adv_search.from_handle,
+            ActiveCommunityInput::AdvSearchMentions => &self.bsky_adv_search.mentions,
+            ActiveCommunityInput::AdvSearchSince => &self.bsky_adv_search.since_date,
+            ActiveCommunityInput::AdvSearchUntil => &self.bsky_adv_search.until_date,
+            ActiveCommunityInput::AdvSearchDomain => &self.bsky_adv_search.domain,
+            ActiveCommunityInput::AdvSearchLang => &self.bsky_adv_search.lang,
         }
     }
 
@@ -2139,6 +2304,13 @@ impl CommunityWorkspaceState {
             ActiveCommunityInput::ComposerCustomFeedUri => {
                 Some(&mut self.composer.bsky.attached_feed_uri_input)
             }
+            ActiveCommunityInput::ProfileEditPronouns => Some(&mut self.edit_profile.pronouns),
+            ActiveCommunityInput::AdvSearchFrom => Some(&mut self.bsky_adv_search.from_handle),
+            ActiveCommunityInput::AdvSearchMentions => Some(&mut self.bsky_adv_search.mentions),
+            ActiveCommunityInput::AdvSearchSince => Some(&mut self.bsky_adv_search.since_date),
+            ActiveCommunityInput::AdvSearchUntil => Some(&mut self.bsky_adv_search.until_date),
+            ActiveCommunityInput::AdvSearchDomain => Some(&mut self.bsky_adv_search.domain),
+            ActiveCommunityInput::AdvSearchLang => Some(&mut self.bsky_adv_search.lang),
         }
     }
 

@@ -947,6 +947,7 @@ impl EngineManager {
             | M::ClearProfileData { .. }
             | M::SetShareSignIns { .. }
             | M::SyncRemoteCookies { .. }
+            | M::Ping { .. }
             | M::Shutdown => return false,
             // Exempt tab-addressed lifecycle, cleanup, layout/zoom, human input, prompt answers,
             // and `OpenTab`/`Navigate`/`Back`/`Forward` (guarded by destination pre-check +

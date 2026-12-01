@@ -17,6 +17,12 @@ use gpui_telegram_proto::community_contracts::{
 
 use crate::views::composer::formatting_bar::TextStyleKind;
 
+use super::bookmarks_lists_view::{
+    default_bsky_feeds_directory, default_bsky_starter_packs, BskyCustomFeedRegistrationDraft,
+    BskyFeedDirectoryEntry, BskyListPurpose, BskySavedFeedsEditorState, BskyStarterPackViewModel,
+    BskyStarterPackWizardState,
+};
+
 /// Active route inside the Community workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum CommunityRoute {
@@ -148,6 +154,13 @@ pub enum ActiveCommunityInput {
     AdvSearchUntil,
     AdvSearchDomain,
     AdvSearchLang,
+    // Bluesky Custom Feed Registration & Starter Pack Wizard inputs (BSKY-F28)
+    CustomFeedServiceDid,
+    CustomFeedRkey,
+    CustomFeedDisplayName,
+    CustomFeedDesc,
+    StarterPackName,
+    StarterPackDesc,
 }
 
 impl ActiveCommunityInput {
@@ -173,6 +186,8 @@ impl ActiveCommunityInput {
                 | Self::BotStudioEditBio
                 | Self::BotStudioEditPersona
                 | Self::BotStudioTestPostBody
+                | Self::CustomFeedDesc
+                | Self::StarterPackDesc
         )
     }
 
@@ -231,6 +246,20 @@ impl ActiveCommunityInput {
                 | Self::AdvSearchDomain
                 | Self::AdvSearchLang
         )
+    }
+
+    pub fn is_custom_feed_register_input(self) -> bool {
+        matches!(
+            self,
+            Self::CustomFeedServiceDid
+                | Self::CustomFeedRkey
+                | Self::CustomFeedDisplayName
+                | Self::CustomFeedDesc
+        )
+    }
+
+    pub fn is_starter_pack_wizard_input(self) -> bool {
+        matches!(self, Self::StarterPackName | Self::StarterPackDesc)
     }
 
     pub fn is_list_editor_input(self) -> bool {
@@ -404,6 +433,8 @@ pub enum CommunityModal {
     EditProfile,
     CantSubscribePrompt,
     AdvancedSearch,
+    CustomFeedRegister,
+    StarterPackWizard,
 }
 
 /// Canonical 5-level progressive Escape cascade step inside the Community workspace (`BSKY-F30`).
@@ -1203,12 +1234,15 @@ impl NotificationCategoryTab {
     }
 }
 
-/// Top-level section switcher inside `BookmarksLists` (F20).
+/// Top-level section switcher inside `BookmarksLists` (F20 & BSKY-F28).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BookmarksListsSection {
     #[default]
     Bookmarks,
     Lists,
+    FeedsDirectory,
+    SavedFeeds,
+    StarterPacks,
 }
 
 /// Create/Edit draft state for X Lists & Reddit Custom Feeds (F20).
@@ -1684,6 +1718,21 @@ pub struct CommunityWorkspaceState {
     pub bsky_notif_filter: String,
     pub bsky_notif_refresh_pill_visible: bool,
     pub bsky_notif_reload_count: u64,
+    // Bluesky Feeds Directory, SavedFeeds, Lists, Starter Packs & Bookmarks state (BSKY-F28)
+    pub bsky_feeds_directory: Vec<BskyFeedDirectoryEntry>,
+    pub bsky_custom_feed_draft: BskyCustomFeedRegistrationDraft,
+    pub bsky_custom_feed_error: Option<String>,
+    pub bsky_custom_feed_submitting: bool,
+    pub bsky_saved_feeds_editor: BskySavedFeedsEditorState,
+    pub bsky_list_purposes_by_id: HashMap<String, BskyListPurpose>,
+    pub bsky_list_editor_purpose: BskyListPurpose,
+    pub bsky_muted_modlist_ids: HashSet<String>,
+    pub bsky_blocked_modlist_ids: HashSet<String>,
+    pub bsky_starter_packs: Vec<BskyStarterPackViewModel>,
+    pub bsky_starter_pack_wizard: BskyStarterPackWizardState,
+    pub bsky_starter_pack_wizard_error: Option<String>,
+    pub bsky_starter_pack_active_tab: String,
+    pub bsky_bookmark_tombstones: Vec<(String, String, i64)>,
 }
 
 impl Default for CommunityWorkspaceState {
@@ -1986,6 +2035,20 @@ impl Default for CommunityWorkspaceState {
             bsky_notif_filter: "All".to_string(),
             bsky_notif_refresh_pill_visible: false,
             bsky_notif_reload_count: 0,
+            bsky_feeds_directory: default_bsky_feeds_directory(),
+            bsky_custom_feed_draft: BskyCustomFeedRegistrationDraft::default(),
+            bsky_custom_feed_error: None,
+            bsky_custom_feed_submitting: false,
+            bsky_saved_feeds_editor: BskySavedFeedsEditorState::default_seeded(),
+            bsky_list_purposes_by_id: HashMap::new(),
+            bsky_list_editor_purpose: BskyListPurpose::CurateList,
+            bsky_muted_modlist_ids: HashSet::new(),
+            bsky_blocked_modlist_ids: HashSet::new(),
+            bsky_starter_packs: default_bsky_starter_packs(),
+            bsky_starter_pack_wizard: BskyStarterPackWizardState::default(),
+            bsky_starter_pack_wizard_error: None,
+            bsky_starter_pack_active_tab: "People".to_string(),
+            bsky_bookmark_tombstones: Vec::new(),
         }
     }
 }
@@ -2068,6 +2131,16 @@ impl CommunityWorkspaceState {
                 }
                 CommunityModal::AdvancedSearch => {
                     if self.active_input.is_advanced_search_input() {
+                        self.blur_input();
+                    }
+                }
+                CommunityModal::CustomFeedRegister => {
+                    if self.active_input.is_custom_feed_register_input() {
+                        self.blur_input();
+                    }
+                }
+                CommunityModal::StarterPackWizard => {
+                    if self.active_input.is_starter_pack_wizard_input() {
                         self.blur_input();
                     }
                 }
@@ -2208,6 +2281,14 @@ impl CommunityWorkspaceState {
             ActiveCommunityInput::AdvSearchUntil => &self.bsky_adv_search.until_date,
             ActiveCommunityInput::AdvSearchDomain => &self.bsky_adv_search.domain,
             ActiveCommunityInput::AdvSearchLang => &self.bsky_adv_search.lang,
+            ActiveCommunityInput::CustomFeedServiceDid => &self.bsky_custom_feed_draft.service_did,
+            ActiveCommunityInput::CustomFeedRkey => &self.bsky_custom_feed_draft.rkey,
+            ActiveCommunityInput::CustomFeedDisplayName => {
+                &self.bsky_custom_feed_draft.display_name
+            }
+            ActiveCommunityInput::CustomFeedDesc => &self.bsky_custom_feed_draft.description,
+            ActiveCommunityInput::StarterPackName => &self.bsky_starter_pack_wizard.name,
+            ActiveCommunityInput::StarterPackDesc => &self.bsky_starter_pack_wizard.description,
         }
     }
 
@@ -2311,6 +2392,22 @@ impl CommunityWorkspaceState {
             ActiveCommunityInput::AdvSearchUntil => Some(&mut self.bsky_adv_search.until_date),
             ActiveCommunityInput::AdvSearchDomain => Some(&mut self.bsky_adv_search.domain),
             ActiveCommunityInput::AdvSearchLang => Some(&mut self.bsky_adv_search.lang),
+            ActiveCommunityInput::CustomFeedServiceDid => {
+                Some(&mut self.bsky_custom_feed_draft.service_did)
+            }
+            ActiveCommunityInput::CustomFeedRkey => Some(&mut self.bsky_custom_feed_draft.rkey),
+            ActiveCommunityInput::CustomFeedDisplayName => {
+                Some(&mut self.bsky_custom_feed_draft.display_name)
+            }
+            ActiveCommunityInput::CustomFeedDesc => {
+                Some(&mut self.bsky_custom_feed_draft.description)
+            }
+            ActiveCommunityInput::StarterPackName => {
+                Some(&mut self.bsky_starter_pack_wizard.name)
+            }
+            ActiveCommunityInput::StarterPackDesc => {
+                Some(&mut self.bsky_starter_pack_wizard.description)
+            }
         }
     }
 
@@ -2535,14 +2632,21 @@ impl CommunityWorkspaceState {
                         .flat_map(|d| d.pinned_posts.iter()),
                 )
                 .find(|p| p.post_id == post_id),
-            CommunityRoute::BookmarksLists => match self.bookmarks_section {
+            CommunityRoute::BookmarksLists
+            | CommunityRoute::Bookmarks
+            | CommunityRoute::Lists
+            | CommunityRoute::FeedsDirectory
+            | CommunityRoute::SavedFeeds => match self.bookmarks_section {
                 BookmarksListsSection::Bookmarks => self
                     .saved_items
                     .iter()
                     .map(|i| &i.post)
                     .chain(self.list_feed_items.iter().map(|i| &i.post))
                     .find(|p| p.post_id == post_id),
-                BookmarksListsSection::Lists => self
+                BookmarksListsSection::Lists
+                | BookmarksListsSection::FeedsDirectory
+                | BookmarksListsSection::SavedFeeds
+                | BookmarksListsSection::StarterPacks => self
                     .list_feed_items
                     .iter()
                     .map(|i| &i.post)
@@ -2588,13 +2692,20 @@ impl CommunityWorkspaceState {
                 .community_posts
                 .iter()
                 .find(|i| i.post.post_id == post_id),
-            CommunityRoute::BookmarksLists => match self.bookmarks_section {
+            CommunityRoute::BookmarksLists
+            | CommunityRoute::Bookmarks
+            | CommunityRoute::Lists
+            | CommunityRoute::FeedsDirectory
+            | CommunityRoute::SavedFeeds => match self.bookmarks_section {
                 BookmarksListsSection::Bookmarks => self
                     .saved_items
                     .iter()
                     .chain(self.list_feed_items.iter())
                     .find(|i| i.post.post_id == post_id),
-                BookmarksListsSection::Lists => self
+                BookmarksListsSection::Lists
+                | BookmarksListsSection::FeedsDirectory
+                | BookmarksListsSection::SavedFeeds
+                | BookmarksListsSection::StarterPacks => self
                     .list_feed_items
                     .iter()
                     .chain(self.saved_items.iter())

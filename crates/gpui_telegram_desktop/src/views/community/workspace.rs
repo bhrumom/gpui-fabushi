@@ -29,9 +29,15 @@ use crate::views::stage::entities_render::RichTextAction;
 use super::actor_profile_view::{
     render_actor_profile_view, render_cant_subscribe_prompt_modal, render_edit_profile_modal,
 };
-use super::bookmarks_lists_view::render_bookmarks_lists_view;
+use super::bookmarks_lists_view::{
+    render_bookmarks_lists_view, render_custom_feed_register_modal,
+    render_starter_pack_wizard_modal,
+};
 use super::bot_studio_view::render_bot_studio_view;
-use super::community_page_view::{render_community_page_view, render_create_community_modal};
+use super::community_page_view::{
+    render_bsky_custom_feed_view, render_bsky_starter_pack_view, render_community_page_view,
+    render_create_community_modal,
+};
 use super::composer_modal::{compute_composer_autocomplete, render_composer_modal};
 use super::explore_search_view::{
     build_search_request, filter_search_result_by_operators, render_advanced_search_modal,
@@ -815,7 +821,9 @@ impl CommunityWorkspace {
                     | ActiveCommunityInput::BotStudioBio
                     | ActiveCommunityInput::BotStudioEditBio
                     | ActiveCommunityInput::BotStudioEditPersona
-                    | ActiveCommunityInput::BotStudioTestPostBody => {
+                    | ActiveCommunityInput::BotStudioTestPostBody
+                    | ActiveCommunityInput::CustomFeedDesc
+                    | ActiveCommunityInput::StarterPackDesc => {
                         if let Some(buf) = self.state.active_input_text_mut() {
                             buf.push('\n');
                         }
@@ -897,6 +905,14 @@ impl CommunityWorkspace {
                     | ActiveCommunityInput::AdvSearchLang => {
                         self.apply_advanced_search_modal(cx);
                     }
+                    ActiveCommunityInput::CustomFeedServiceDid
+                    | ActiveCommunityInput::CustomFeedRkey
+                    | ActiveCommunityInput::CustomFeedDisplayName => {
+                        self.submit_custom_feed_registration(cx);
+                    }
+                    ActiveCommunityInput::StarterPackName => {
+                        self.advance_starter_pack_wizard_step(cx);
+                    }
                     ActiveCommunityInput::None => return false,
                 }
                 true
@@ -935,6 +951,20 @@ impl CommunityWorkspace {
                     ActiveCommunityInput::AdvSearchUntil => ActiveCommunityInput::AdvSearchDomain,
                     ActiveCommunityInput::AdvSearchDomain => ActiveCommunityInput::AdvSearchLang,
                     ActiveCommunityInput::AdvSearchLang => ActiveCommunityInput::AdvSearchFrom,
+                    ActiveCommunityInput::CustomFeedServiceDid => {
+                        ActiveCommunityInput::CustomFeedRkey
+                    }
+                    ActiveCommunityInput::CustomFeedRkey => {
+                        ActiveCommunityInput::CustomFeedDisplayName
+                    }
+                    ActiveCommunityInput::CustomFeedDisplayName => {
+                        ActiveCommunityInput::CustomFeedDesc
+                    }
+                    ActiveCommunityInput::CustomFeedDesc => {
+                        ActiveCommunityInput::CustomFeedServiceDid
+                    }
+                    ActiveCommunityInput::StarterPackName => ActiveCommunityInput::StarterPackDesc,
+                    ActiveCommunityInput::StarterPackDesc => ActiveCommunityInput::StarterPackName,
                     ActiveCommunityInput::ListEditorName => ActiveCommunityInput::ListEditorDesc,
                     ActiveCommunityInput::ListEditorDesc => ActiveCommunityInput::ListEditorName,
                     ActiveCommunityInput::AutoModRuleName => {
@@ -1020,6 +1050,16 @@ impl CommunityWorkspace {
                 }
                 CommunityModal::AdvancedSearch => {
                     if self.state.active_input.is_advanced_search_input() {
+                        self.state.blur_input();
+                    }
+                }
+                CommunityModal::CustomFeedRegister => {
+                    if self.state.active_input.is_custom_feed_register_input() {
+                        self.state.blur_input();
+                    }
+                }
+                CommunityModal::StarterPackWizard => {
+                    if self.state.active_input.is_starter_pack_wizard_input() {
                         self.state.blur_input();
                     }
                 }
@@ -1112,13 +1152,22 @@ impl CommunityWorkspace {
             CommunityRoute::BotStudio | CommunityRoute::AtprotoSettings => {
                 self.ensure_bot_studio_selected_hydrated(cx);
             }
-            CommunityRoute::FeedsDirectory | CommunityRoute::SavedFeeds => {
+            CommunityRoute::FeedsDirectory => {
+                self.state.bookmarks_section = BookmarksListsSection::FeedsDirectory;
+                self.load_bsky_feeds_directory(cx);
+            }
+            CommunityRoute::SavedFeeds => {
+                self.state.bookmarks_section = BookmarksListsSection::SavedFeeds;
+                self.load_bsky_feeds_directory(cx);
+            }
+            CommunityRoute::Lists => {
                 self.state.bookmarks_section = BookmarksListsSection::Lists;
                 self.load_saved_posts(cx);
             }
-            CommunityRoute::Lists | CommunityRoute::StarterPack(_) => {
-                self.state.bookmarks_section = BookmarksListsSection::Lists;
-                self.load_saved_posts(cx);
+            CommunityRoute::StarterPack(_) => {
+                if self.state.feed_items.is_empty() {
+                    self.load_feed(cx);
+                }
             }
             CommunityRoute::Bookmarks => {
                 self.state.bookmarks_section = BookmarksListsSection::Bookmarks;
@@ -4920,7 +4969,11 @@ impl CommunityWorkspace {
 impl CommunityWorkspace {
     fn render_route_content(&self, cx: &mut Context<Self>) -> AnyElement {
         match &self.state.route {
-            CommunityRoute::Feed | CommunityRoute::CustomFeed { .. } => render_feed_view(self, cx),
+            CommunityRoute::Feed => render_feed_view(self, cx),
+            CommunityRoute::CustomFeed { uri, display_name } => {
+                render_bsky_custom_feed_view(self, uri, display_name, cx)
+            }
+            CommunityRoute::StarterPack(uri) => render_bsky_starter_pack_view(self, uri, cx),
             CommunityRoute::PostDetail(_) => render_post_detail_view(self, cx),
             CommunityRoute::CommunityPage(slug) => render_community_page_view(self, slug, cx),
             CommunityRoute::ActorProfile(handle) => render_actor_profile_view(self, handle, cx),
@@ -4932,7 +4985,6 @@ impl CommunityWorkspace {
             | CommunityRoute::FeedsDirectory
             | CommunityRoute::SavedFeeds
             | CommunityRoute::Lists
-            | CommunityRoute::StarterPack(_)
             | CommunityRoute::Bookmarks => render_bookmarks_lists_view(self, cx),
             CommunityRoute::ModQueue(_)
             | CommunityRoute::ModerationSettings
@@ -4954,6 +5006,8 @@ impl CommunityWorkspace {
             CommunityModal::EditProfile => render_edit_profile_modal(self, cx),
             CommunityModal::CantSubscribePrompt => render_cant_subscribe_prompt_modal(self, cx),
             CommunityModal::AdvancedSearch => render_advanced_search_modal(self, cx),
+            CommunityModal::CustomFeedRegister => render_custom_feed_register_modal(self, cx),
+            CommunityModal::StarterPackWizard => render_starter_pack_wizard_modal(self, cx),
         }
     }
 

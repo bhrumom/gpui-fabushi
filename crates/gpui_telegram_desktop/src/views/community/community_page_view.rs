@@ -21,6 +21,9 @@ use crate::views::app_shell::modal_container::{
 };
 use crate::views::stage::entities_render::render_rich_message_body;
 
+use super::bookmarks_lists_view::{
+    default_bsky_feeds_directory, BskySavedFeedRow, BskyStarterPackViewModel,
+};
 use super::post_card::render_post_card;
 use super::shared_widgets::{
     format_compact_count, format_relative_time, linkify_community_slugs, render_actor_avatar,
@@ -28,7 +31,7 @@ use super::shared_widgets::{
     render_loading_skeleton,
 };
 use super::state::{
-    ActiveCommunityInput, CommunityModal, CommunityPageTab, CommunityRoute,
+    ActiveCommunityInput, BookmarksListsSection, CommunityModal, CommunityPageTab, CommunityRoute,
     CommunityWorkspaceAction, CreateCommunityDraft,
 };
 use super::workspace::{run_on_community_tokio, CommunityWorkspace};
@@ -777,13 +780,15 @@ impl CommunityWorkspace {
     }
 }
 
-/// Renders the full F19 `c/<slug>` Community Page (`Posts | Rules | Wiki | Mods`).
+/// Renders the full F19 `c/<slug>` Community Page (`Posts | Rules | Wiki | Mods`)
+/// aligned with Bluesky's `600px` ALF stream and ATProto feed/list/starter-pack bridge (`BSKY-F28`).
 pub fn render_community_page_view(
     ws: &CommunityWorkspace,
     slug: &str,
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let pal = ws.palette;
+    let bsky = ws.bsky_palette();
     let lang = ws.language_id.as_str();
     let detail = ws.state.community_detail.clone();
     let active_tab = ws.state.community_tab;
@@ -794,7 +799,7 @@ pub fn render_community_page_view(
         .h_full()
         .flex()
         .flex_col()
-        .bg(rgb(pal.stage_bg))
+        .bg(rgb(bsky.bg))
         .child(ws.render_secondary_header(
             format!("c/{slug}"),
             detail.as_ref().map(|d| d.community.name.clone()),
@@ -806,11 +811,11 @@ pub fn render_community_page_view(
                 .flex_1()
                 .min_h(px(0.0))
                 .overflow_y_scroll()
-                .p(px(14.0))
+                .p(px(12.0))
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(760.0))
+                        .max_w(px(600.0))
                         .mx_auto()
                         .flex()
                         .flex_col()
@@ -1199,6 +1204,143 @@ fn render_community_banner_card(
                                 "You are acting as a Bot, and this community has allow_bots = false. Switch to your Human identity to post here.",
                             )),
                     )
+                })
+                // ATProto Feed / List / Starter Pack Bridge Chip Strip (BSKY-F28)
+                .child({
+                    let bsky = ws.bsky_palette();
+                    let at_feed_uri = format!(
+                        "at://did:web:connect.ombhrum.com/app.bsky.feed.generator/{}",
+                        c.slug
+                    );
+                    let pin_uri = at_feed_uri.clone();
+                    let pin_name = c.name.clone();
+                    let pin_id = c.slug.clone();
+                    let is_pinned = ws
+                        .state
+                        .bsky_saved_feeds_editor
+                        .rows
+                        .iter()
+                        .any(|r| r.uri == at_feed_uri && r.pinned);
+                    div()
+                        .pt(px(6.0))
+                        .border_t_1()
+                        .border_color(rgb(bsky.border_contrast_low))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(bsky.fs(11.0))
+                                .text_color(rgb(bsky.text_contrast_medium))
+                                .child(at_feed_uri),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id("comm-atproto-pin-home-btn")
+                                        .cursor_pointer()
+                                        .px(px(9.0))
+                                        .py(px(3.5))
+                                        .rounded_full()
+                                        .bg(rgb(if is_pinned {
+                                            bsky.bg_contrast_50
+                                        } else {
+                                            bsky.primary_50
+                                        }))
+                                        .text_size(bsky.fs(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(if is_pinned {
+                                            bsky.text_contrast_high
+                                        } else {
+                                            bsky.primary_500
+                                        }))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if !this
+                                                    .state
+                                                    .bsky_saved_feeds_editor
+                                                    .rows
+                                                    .iter()
+                                                    .any(|r| r.uri == pin_uri)
+                                                {
+                                                    this.state.bsky_saved_feeds_editor.rows.push(
+                                                        BskySavedFeedRow {
+                                                            id: pin_id.clone(),
+                                                            uri: pin_uri.clone(),
+                                                            display_name: pin_name.clone(),
+                                                            pinned: true,
+                                                            is_valid: true,
+                                                        },
+                                                    );
+                                                }
+                                                this.toggle_directory_feed_pinned(
+                                                    pin_uri.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(if is_pinned {
+                                            tr_str(lang, "已置顶至主页", "Pinned to Home")
+                                        } else {
+                                            tr_str(lang, "+ 置顶至主页", "+ Pin to Home")
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("comm-atproto-feeds-dir-link")
+                                        .cursor_pointer()
+                                        .px(px(9.0))
+                                        .py(px(3.5))
+                                        .rounded_full()
+                                        .bg(rgb(bsky.bg_contrast_25))
+                                        .text_size(bsky.fs(11.0))
+                                        .text_color(rgb(bsky.text_contrast_high))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.navigate_to(
+                                                    CommunityRoute::FeedsDirectory,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "信息流目录", "Feeds")),
+                                )
+                                .child(
+                                    div()
+                                        .id("comm-atproto-starter-packs-link")
+                                        .cursor_pointer()
+                                        .px(px(9.0))
+                                        .py(px(3.5))
+                                        .rounded_full()
+                                        .bg(rgb(bsky.bg_contrast_25))
+                                        .text_size(bsky.fs(11.0))
+                                        .text_color(rgb(bsky.text_contrast_high))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.state.bookmarks_section =
+                                                    BookmarksListsSection::StarterPacks;
+                                                this.navigate_to(
+                                                    CommunityRoute::BookmarksLists,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "新手包", "Starter Packs")),
+                                ),
+                        )
                 }),
         )
 }
@@ -1208,7 +1350,7 @@ fn render_community_subtabs(
     det: &gpui_telegram_proto::community_contracts::CommunityDetailResponse,
     cx: &mut Context<CommunityWorkspace>,
 ) -> Div {
-    let pal = ws.palette;
+    let bsky = ws.bsky_palette();
     let lang = ws.language_id.as_str();
     let active = ws.state.community_tab;
     let tabs: [(CommunityPageTab, String); 4] = [
@@ -1222,21 +1364,20 @@ fn render_community_subtabs(
         .flex()
         .items_center()
         .gap(px(6.0))
-        .pb(px(4.0))
         .border_b_1()
-        .border_color(pal.separator_rgba())
+        .border_color(rgb(bsky.border_contrast_low))
         .children(tabs.into_iter().map(|(t, lbl)| {
             let sel = active == t;
             div()
                 .id(SharedString::from(format!("comm-tab-{t:?}")))
                 .cursor_pointer()
                 .px(px(12.0))
-                .py(px(6.0))
-                .rounded_full()
-                .bg(if sel { rgb(pal.accent).into() } else { pal.service_pill_rgba() })
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(if sel { pal.active_button_fg } else { pal.text_primary }))
+                .py(px(8.0))
+                .border_b_2()
+                .border_color(if sel { rgb(bsky.primary_500) } else { rgb(bsky.bg) })
+                .text_size(bsky.fs(12.5))
+                .font_weight(if sel { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                .text_color(rgb(if sel { bsky.text } else { bsky.text_contrast_medium }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -2689,3 +2830,637 @@ pub fn render_create_community_modal(
         .child(card)
         .into_any_element()
 }
+
+/// Renders a Bluesky Custom Feed Generator detail screen (`CommunityRoute::CustomFeed`) (`BSKY-F28`).
+pub fn render_bsky_custom_feed_view(
+    ws: &CommunityWorkspace,
+    uri: &str,
+    display_name: &str,
+    cx: &mut Context<CommunityWorkspace>,
+) -> AnyElement {
+    let pal = ws.palette;
+    let bsky = ws.bsky_palette();
+    let lang = ws.language_id.as_str();
+    let entry = ws
+        .state
+        .bsky_feeds_directory
+        .iter()
+        .find(|e| e.uri == uri)
+        .cloned()
+        .or_else(|| {
+            default_bsky_feeds_directory()
+                .into_iter()
+                .find(|e| e.uri == uri)
+        });
+    let resolved_name = entry
+        .as_ref()
+        .map(|e| e.display_name.clone())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| {
+            if display_name.trim().is_empty() {
+                uri.rsplit('/').next().unwrap_or("Custom Feed").to_string()
+            } else {
+                display_name.to_string()
+            }
+        });
+    let creator_handle = entry
+        .as_ref()
+        .map(|e| e.creator_handle.clone())
+        .unwrap_or_else(|| "bsky.app".to_string());
+    let description = entry
+        .as_ref()
+        .map(|e| e.description.clone())
+        .unwrap_or_default();
+    let like_count = entry.as_ref().map(|e| e.like_count).unwrap_or(0);
+    let is_ai_bot = entry.as_ref().is_some_and(|e| e.is_ai_bot_feed);
+    let is_pinned = ws
+        .state
+        .bsky_saved_feeds_editor
+        .rows
+        .iter()
+        .any(|r| r.uri == uri && r.pinned);
+    let pin_uri = uri.to_string();
+
+    div()
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .flex()
+        .flex_col()
+        .bg(rgb(bsky.bg))
+        .child(ws.render_secondary_header(
+            resolved_name.clone(),
+            Some(format!("by @{creator_handle}")),
+            cx,
+        ))
+        .child(
+            div()
+                .id("bsky-custom-feed-scroll")
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .p(px(12.0))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(600.0))
+                        .mx_auto()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .p(px(14.0))
+                                .rounded(px(12.0))
+                                .bg(rgb(bsky.bg_contrast_25))
+                                .border_1()
+                                .border_color(rgb(bsky.border_contrast_low))
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(10.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(44.0))
+                                                        .h(px(44.0))
+                                                        .rounded(px(10.0))
+                                                        .bg(rgb(if is_ai_bot {
+                                                            bsky.labeler_purple
+                                                        } else {
+                                                            bsky.primary_500
+                                                        }))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(tg_icon(
+                                                            if is_ai_bot {
+                                                                IconName::BotRobot
+                                                            } else {
+                                                                IconName::CommunityGlobe
+                                                            },
+                                                            20.0,
+                                                            0xFFFFFF,
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(2.0))
+                                                        .child(
+                                                            div()
+                                                                .text_size(bsky.fs(16.0))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(rgb(bsky.text))
+                                                                .child(resolved_name),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(bsky.fs(12.0))
+                                                                .text_color(rgb(
+                                                                    bsky.text_contrast_medium,
+                                                                ))
+                                                                .child(format!(
+                                                                    "by @{creator_handle} · {} {}",
+                                                                    format_compact_count(like_count),
+                                                                    tr_str(lang, "赞", "likes")
+                                                                )),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .id("custom-feed-pin-btn")
+                                                        .cursor_pointer()
+                                                        .px(px(12.0))
+                                                        .py(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(rgb(if is_pinned {
+                                                            bsky.bg_contrast_50
+                                                        } else {
+                                                            bsky.primary_500
+                                                        }))
+                                                        .text_size(bsky.fs(11.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(if is_pinned {
+                                                            bsky.text_contrast_high
+                                                        } else {
+                                                            0xFFFFFF
+                                                        }))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.toggle_directory_feed_pinned(
+                                                                    pin_uri.clone(),
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        )
+                                                        .child(if is_pinned {
+                                                            tr_str(lang, "已置顶", "Pinned")
+                                                        } else {
+                                                            tr_str(lang, "+ 置顶主页", "+ Pin to Home")
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("custom-feed-manage-btn")
+                                                        .cursor_pointer()
+                                                        .px(px(10.0))
+                                                        .py(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(rgb(bsky.bg))
+                                                        .border_1()
+                                                        .border_color(rgb(bsky.border_contrast_low))
+                                                        .text_size(bsky.fs(11.5))
+                                                        .text_color(rgb(bsky.text_contrast_high))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.navigate_to(
+                                                                    CommunityRoute::SavedFeeds,
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        )
+                                                        .child(tr_str(lang, "管理", "Saved Feeds")),
+                                                ),
+                                        ),
+                                )
+                                .when(!description.trim().is_empty(), |card| {
+                                    card.child(
+                                        div()
+                                            .text_size(bsky.fs(13.0))
+                                            .text_color(rgb(bsky.text_contrast_high))
+                                            .child(description),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(bsky.fs(11.0))
+                                        .text_color(rgb(bsky.text_contrast_low))
+                                        .child(uri.to_string()),
+                                ),
+                        )
+                        .when(ws.state.feed_loading && ws.state.feed_items.is_empty(), |col| {
+                            col.child(render_loading_skeleton(3, &pal))
+                        })
+                        .when(!ws.state.feed_loading && ws.state.feed_items.is_empty(), |col| {
+                            col.child(render_empty_state(
+                                IconName::CommunityGlobe,
+                                tr_str(lang, "该自定义信息流暂无帖子", "No posts in this feed yet"),
+                                tr_str(
+                                    lang,
+                                    "发布帖子或等待算法信息流生成器推送新条目。",
+                                    "Posts matching this ATProto feed generator will stream here.",
+                                ),
+                                &pal,
+                            ))
+                        })
+                        .children(
+                            ws.state
+                                .feed_items
+                                .iter()
+                                .enumerate()
+                                .map(|(i, item)| render_post_card(ws, item, 2000 + i, cx)),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Renders a Bluesky Starter Pack detail screen (`CommunityRoute::StarterPack`) with
+/// `"Follow All"` CTA and `People` / `Feeds` / `Posts` tabs (`BSKY-F28`).
+pub fn render_bsky_starter_pack_view(
+    ws: &CommunityWorkspace,
+    uri: &str,
+    cx: &mut Context<CommunityWorkspace>,
+) -> AnyElement {
+    let pal = ws.palette;
+    let bsky = ws.bsky_palette();
+    let lang = ws.language_id.as_str();
+    let pack = ws
+        .state
+        .bsky_starter_packs
+        .iter()
+        .find(|p| p.uri == uri)
+        .cloned()
+        .unwrap_or_else(|| BskyStarterPackViewModel {
+            uri: uri.to_string(),
+            name: uri.rsplit('/').next().unwrap_or("Starter Pack").to_string(),
+            description: "Curated ATProto accounts and custom feeds.".to_string(),
+            creator_handle: "bsky.app".to_string(),
+            member_dids: vec!["did:web:bots.ombhrum.com".to_string()],
+            feed_uris: Vec::new(),
+            followed_all: false,
+        });
+    let active_tab = ws.state.bsky_starter_pack_active_tab.as_str();
+    let follow_uri = pack.uri.clone();
+    let share_uri = pack.uri.clone();
+    let followed_all = pack.followed_all;
+
+    div()
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .flex()
+        .flex_col()
+        .bg(rgb(bsky.bg))
+        .child(ws.render_secondary_header(
+            pack.name.clone(),
+            Some(format!("Starter Pack by @{}", pack.creator_handle)),
+            cx,
+        ))
+        .child(
+            div()
+                .id("bsky-starter-pack-scroll")
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .p(px(12.0))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(600.0))
+                        .mx_auto()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        // Starter Pack Hero Header
+                        .child(
+                            div()
+                                .p(px(16.0))
+                                .rounded(px(12.0))
+                                .bg(rgb(bsky.primary_50))
+                                .border_1()
+                                .border_color(rgb(bsky.border_contrast_low))
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(bsky.fs(18.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(bsky.text))
+                                                        .child(pack.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(bsky.fs(12.0))
+                                                        .text_color(rgb(bsky.text_contrast_medium))
+                                                        .child(format!(
+                                                            "Starter pack by @{} · {} people · {} feeds",
+                                                            pack.creator_handle,
+                                                            pack.member_dids.len(),
+                                                            pack.feed_uris.len()
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .id("sp-detail-follow-all-btn")
+                                                        .cursor_pointer()
+                                                        .px(px(14.0))
+                                                        .py(px(7.0))
+                                                        .rounded_full()
+                                                        .bg(rgb(if followed_all {
+                                                            bsky.bg_contrast_50
+                                                        } else {
+                                                            bsky.primary_500
+                                                        }))
+                                                        .text_size(bsky.fs(12.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(if followed_all {
+                                                            bsky.text_contrast_high
+                                                        } else {
+                                                            0xFFFFFF
+                                                        }))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.follow_all_starter_pack_members(
+                                                                    follow_uri.clone(),
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        )
+                                                        .child(if followed_all {
+                                                            tr_str(lang, "✓ 已全部关注", "✓ Following All")
+                                                        } else {
+                                                            tr_str(lang, "一键关注全部", "Follow All")
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("sp-detail-share-btn")
+                                                        .cursor_pointer()
+                                                        .px(px(10.0))
+                                                        .py(px(7.0))
+                                                        .rounded_full()
+                                                        .bg(rgb(bsky.bg))
+                                                        .border_1()
+                                                        .border_color(rgb(bsky.border_contrast_low))
+                                                        .text_size(bsky.fs(11.5))
+                                                        .text_color(rgb(bsky.text_contrast_high))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        share_uri.clone(),
+                                                                    ),
+                                                                );
+                                                                this.emit_action(
+                                                                    CommunityWorkspaceAction::ShowToast {
+                                                                        text: format!(
+                                                                            "Copied Starter Pack URI: {share_uri}"
+                                                                        ),
+                                                                        is_error: false,
+                                                                    },
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        )
+                                                        .child(tr_str(lang, "分享", "Share")),
+                                                ),
+                                        ),
+                                )
+                                .when(!pack.description.trim().is_empty(), |card| {
+                                    card.child(
+                                        div()
+                                            .text_size(bsky.fs(13.0))
+                                            .text_color(rgb(bsky.text_contrast_high))
+                                            .child(pack.description.clone()),
+                                    )
+                                }),
+                        )
+                        // Starter Pack Sub-Tabs: People / Feeds / Posts
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .border_b_1()
+                                .border_color(rgb(bsky.border_contrast_low))
+                                .children([("People", "成员"), ("Feeds", "信息流"), ("Posts", "帖子")].into_iter().map(
+                                    |(key, zh)| {
+                                        let sel = active_tab == key;
+                                        div()
+                                            .id(SharedString::from(format!("sp-tab-{key}")))
+                                            .cursor_pointer()
+                                            .px(px(12.0))
+                                            .py(px(8.0))
+                                            .border_b_2()
+                                            .border_color(if sel {
+                                                rgb(bsky.primary_500)
+                                            } else {
+                                                rgb(bsky.bg)
+                                            })
+                                            .text_size(bsky.fs(13.0))
+                                            .font_weight(if sel {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(rgb(if sel {
+                                                bsky.text
+                                            } else {
+                                                bsky.text_contrast_medium
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.state.bsky_starter_pack_active_tab =
+                                                        key.to_string();
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(tr_str(lang, zh, key))
+                                    },
+                                )),
+                        )
+                        // People Tab
+                        .when(active_tab == "People", |col| {
+                            col.children(pack.member_dids.iter().enumerate().map(|(i, did)| {
+                                let did_str = did.clone();
+                                div()
+                                    .id(SharedString::from(format!("sp-member-{i}")))
+                                    .p(px(10.0))
+                                    .rounded(px(10.0))
+                                    .bg(rgb(bsky.bg))
+                                    .border_1()
+                                    .border_color(rgb(bsky.border_contrast_low))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(bsky.fs(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(bsky.text))
+                                                    .child(did_str.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(bsky.fs(11.0))
+                                                    .text_color(rgb(bsky.text_contrast_medium))
+                                                    .child(if did_str.contains("bot") {
+                                                        "ATProto AI Bot Citizen"
+                                                    } else {
+                                                        "ATProto Account"
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(9.0))
+                                            .py(px(3.5))
+                                            .rounded_full()
+                                            .bg(rgb(if followed_all {
+                                                bsky.primary_50
+                                            } else {
+                                                bsky.bg_contrast_25
+                                            }))
+                                            .text_size(bsky.fs(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(if followed_all {
+                                                bsky.primary_500
+                                            } else {
+                                                bsky.text_contrast_medium
+                                            }))
+                                            .child(if followed_all { "Following" } else { "Member" }),
+                                    )
+                            }))
+                        })
+                        // Feeds Tab
+                        .when(active_tab == "Feeds", |col| {
+                            col.children(pack.feed_uris.iter().enumerate().map(|(i, f_uri)| {
+                                let f_open = f_uri.clone();
+                                let f_name = f_uri
+                                    .rsplit('/')
+                                    .next()
+                                    .unwrap_or("Custom Feed")
+                                    .to_string();
+                                let f_name_open = f_name.clone();
+                                div()
+                                    .id(SharedString::from(format!("sp-feed-{i}")))
+                                    .cursor_pointer()
+                                    .p(px(11.0))
+                                    .rounded(px(10.0))
+                                    .bg(rgb(bsky.bg))
+                                    .border_1()
+                                    .border_color(rgb(bsky.border_contrast_low))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.navigate_to(
+                                                CommunityRoute::CustomFeed {
+                                                    uri: f_open.clone(),
+                                                    display_name: f_name_open.clone(),
+                                                },
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(bsky.fs(13.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(bsky.text))
+                                                    .child(f_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(bsky.fs(11.0))
+                                                    .text_color(rgb(bsky.text_contrast_low))
+                                                    .child(f_uri.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(bsky.fs(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(bsky.primary_500))
+                                            .child(tr_str(lang, "打开 →", "Open →")),
+                                    )
+                            }))
+                        })
+                        // Posts Tab
+                        .when(active_tab == "Posts", |col| {
+                            col.when(ws.state.feed_items.is_empty(), |inner| {
+                                inner.child(render_empty_state(
+                                    IconName::CommunityGlobe,
+                                    tr_str(lang, "暂无新手包动态", "No starter pack posts yet"),
+                                    tr_str(
+                                        lang,
+                                        "点击上方“一键关注全部”以在主页接收该新手包成员的动态。",
+                                        "Follow All members above to see their posts in your Following timeline.",
+                                    ),
+                                    &pal,
+                                ))
+                            })
+                            .children(
+                                ws.state
+                                    .feed_items
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, item)| render_post_card(ws, item, 3000 + i, cx)),
+                            )
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+

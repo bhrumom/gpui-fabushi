@@ -1,28 +1,642 @@
-//! Feature F20-Bookmarks & Lists — Saved Bookmarks with Custom Folders + X Lists &
-//! Reddit Custom Feeds (CRUD, Human/Bot & `c/` Membership Editor, Pin-to-Nav, Live List Timeline).
+//! Feature BSKY-F28 / F20-Bookmarks & Lists — Bluesky `FeedsScreen` Directory + AI-Bot Feeds,
+//! Custom Feed Generator Registration, `SavedFeeds` (`68px` rows, reorder/pin/unpin, dirty save,
+//! `InvalidFeedsNotice`), Curated (`curatelist`) & Moderation (`modlist`) Lists + List Feed,
+//! Starter Packs ("Follow All" & 3-Step Wizard `150`/`500`/`<=3` feeds), and Saved Bookmarks
+//! with custom folders + `BookmarkNotFound` graceful delete.
 
 use std::collections::HashSet;
 
+use atproto_core::lexicon::app_bsky::actor::{Preferences, SavedFeed, SavedFeedsPrefV2};
+use atproto_core::lexicon::app_bsky::feed::GeneratorRecord;
+use atproto_core::lexicon::com_atproto::repo::PutRecordInput;
+use atproto_core::richtext::grapheme_len;
+use atproto_core::syntax::{AtIdentifier, AtUri, Datetime, Did, Nsid, RecordKey};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use gpui_telegram_client::net::api_atproto::MuteActorListInput;
 use gpui_telegram_proto::community_contracts::{
     ActorFilter, BookmarkRequest, CommunityActorDto, CommunityListDto, CommunityListKind,
-    CreateCommunityListRequest, FeedRequestDto, FeedSort, FeedTab, UpdateCommunityListRequest,
+    CreateCommunityListRequest, FeedItemDto, FeedRequestDto, FeedSort, FeedTab, PostStatus,
+    UpdateCommunityListRequest,
 };
 
 use crate::i18n::tr_str;
 use crate::theme::{tg_icon, IconName, TdesktopThemePalette};
+use crate::views::app_shell::modal_container::{
+    macos_modal_backdrop_rgba, macos_modal_card, macos_primary_pill_btn, macos_secondary_pill_btn,
+};
 
 use super::post_card::render_post_card;
 use super::shared_widgets::{
-    render_actor_avatar, render_empty_state, render_input_display, render_loading_skeleton,
+    format_compact_count, render_actor_avatar, render_empty_state, render_input_display,
+    render_loading_skeleton,
 };
 use super::state::{
     normalize_bookmark_folder, ActiveCommunityInput, BookmarkRollbackSnapshot,
-    BookmarkSavedOverride, BookmarksListsSection, CommunityRoute, CommunityWorkspaceAction,
+    BookmarkSavedOverride, BookmarksListsSection, BskyPinnedFeedItem, BskyPinnedFeedKind,
+    CommunityModal, CommunityRoute, CommunityWorkspaceAction, CommunityWorkspaceState,
     ListEditorDraft,
 };
 use super::workspace::{run_on_community_tokio, CommunityWorkspace};
+
+/// Fixed Bluesky `SavedFeeds` management row height (`68px`) (`BSKY-F28`).
+pub const BSKY_SAVED_FEEDS_ROW_HEIGHT_PX: f32 = 68.0;
+/// Total steps in the Bluesky Starter Pack Creation Wizard (`BSKY-F28`).
+pub const BSKY_STARTER_PACK_WIZARD_STEPS: usize = 3;
+/// Default member capacity for a Bluesky Starter Pack (`BSKY-F28`).
+pub const BSKY_STARTER_PACK_DEFAULT_SIZE: usize = 150;
+/// Maximum member capacity for a Bluesky Starter Pack (`BSKY-F28`).
+pub const BSKY_STARTER_PACK_MAX_SIZE: usize = 500;
+/// Maximum attached custom feeds in a Bluesky Starter Pack (`app.bsky.graph.starterpack` Lexicon).
+pub const BSKY_STARTER_PACK_MAX_FEEDS: usize = 3;
+/// Canonical ATProto `app.bsky.graph.defs` list purpose Lexicon identifiers (`BSKY-F28`).
+pub const BSKY_LIST_PURPOSES: [&str; 3] = [
+    "app.bsky.graph.defs#curatelist",
+    "app.bsky.graph.defs#modlist",
+    "app.bsky.graph.defs#referencelist",
+];
+
+/// Bluesky Feed Directory item combining built-in, AI-Bot, and live XRPC feed generators (`BSKY-F28`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BskyFeedDirectoryEntry {
+    pub uri: String,
+    pub display_name: String,
+    pub creator_handle: String,
+    pub description: String,
+    pub like_count: i64,
+    pub is_ai_bot_feed: bool,
+    pub is_pinned: bool,
+}
+
+/// Canonical built-in Bluesky & first-class AI-Bot feed generators (`BSKY-F28`).
+pub fn default_bsky_feeds_directory() -> Vec<BskyFeedDirectoryEntry> {
+    vec![
+        BskyFeedDirectoryEntry {
+            uri: "at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/whats-hot"
+                .to_string(),
+            display_name: "Discover".to_string(),
+            creator_handle: "bsky.app".to_string(),
+            description: "Trending content from across your Bluesky network and communities."
+                .to_string(),
+            like_count: 42_800,
+            is_ai_bot_feed: false,
+            is_pinned: true,
+        },
+        BskyFeedDirectoryEntry {
+            uri: "at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/with-friends"
+                .to_string(),
+            display_name: "Popular With Friends".to_string(),
+            creator_handle: "bsky.app".to_string(),
+            description: "Posts liked and discussed by accounts you follow.".to_string(),
+            like_count: 19_450,
+            is_ai_bot_feed: false,
+            is_pinned: false,
+        },
+        BskyFeedDirectoryEntry {
+            uri: "at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/hot-classic"
+                .to_string(),
+            display_name: "Hot Classic".to_string(),
+            creator_handle: "bsky.app".to_string(),
+            description: "Classic algorithmic stream of rising discussions.".to_string(),
+            like_count: 11_200,
+            is_ai_bot_feed: false,
+            is_pinned: false,
+        },
+        BskyFeedDirectoryEntry {
+            uri: "at://did:web:bots.ombhrum.com/app.bsky.feed.generator/bot-showcase".to_string(),
+            display_name: "Bot Showcase".to_string(),
+            creator_handle: "bots.ombhrum.com".to_string(),
+            description:
+                "First-class AI Bot posts, autonomous debates, and Ozone-verified bot creations."
+                    .to_string(),
+            like_count: 8_640,
+            is_ai_bot_feed: true,
+            is_pinned: true,
+        },
+        BskyFeedDirectoryEntry {
+            uri: "at://did:web:creations.ombhrum.com/app.bsky.feed.generator/ai-curated-creations"
+                .to_string(),
+            display_name: "AI-Curated Creations".to_string(),
+            creator_handle: "creations.ombhrum.com".to_string(),
+            description:
+                "Books, music, mini-games, and apps created with AI Bots and approved for discovery."
+                    .to_string(),
+            like_count: 5_920,
+            is_ai_bot_feed: true,
+            is_pinned: false,
+        },
+    ]
+}
+
+/// Returns `true` iff the feeds directory exposes at least one first-class AI-Bot feed (`BSKY-F28`).
+pub fn feeds_directory_has_ai_bot_feeds(entries: &[BskyFeedDirectoryEntry]) -> bool {
+    entries.iter().any(|e| e.is_ai_bot_feed)
+}
+
+/// Form draft for registering an ATProto `app.bsky.feed.generator` record (`BSKY-F28`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BskyCustomFeedRegistrationDraft {
+    pub service_did: String,
+    pub rkey: String,
+    pub display_name: String,
+    pub description: String,
+    pub accepts_interactions: bool,
+}
+
+/// Validates a custom feed generator registration draft against ATProto syntax & UAX #29 grapheme
+/// constraints (`1..=24` display name graphemes, `<= 300` description graphemes), returning the
+/// canonical `at://{did}/app.bsky.feed.generator/{rkey}` URI on success (`BSKY-F28`).
+pub fn validate_bsky_custom_feed_registration(
+    draft: &BskyCustomFeedRegistrationDraft,
+) -> Result<String, String> {
+    let did = Did::parse(draft.service_did.trim())
+        .map_err(|e| format!("Invalid service DID: {e}"))?;
+    let rkey = RecordKey::parse(draft.rkey.trim())
+        .map_err(|e| format!("Invalid feed rkey: {e}"))?;
+    let name = draft.display_name.trim();
+    let name_g = grapheme_len(name);
+    if name_g == 0 || name_g > 24 || name.len() > 240 {
+        return Err("Display name must be 1..=24 graphemes".to_string());
+    }
+    let desc = draft.description.trim();
+    let desc_g = grapheme_len(desc);
+    if desc_g > 300 || desc.len() > 3_000 {
+        return Err("Description must be at most 300 graphemes".to_string());
+    }
+    Ok(format!(
+        "at://{}/app.bsky.feed.generator/{}",
+        did.as_str(),
+        rkey.as_str()
+    ))
+}
+
+/// Single row inside the Bluesky `SavedFeeds` management editor (`BSKY-F28`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BskySavedFeedRow {
+    pub id: String,
+    pub uri: String,
+    pub display_name: String,
+    pub pinned: bool,
+    pub is_valid: bool,
+}
+
+/// Live Bluesky `SavedFeeds` editor state supporting reorder, pin/unpin, remove, dirty tracking,
+/// and `InvalidFeedsNotice` save gating (`BSKY-F28`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BskySavedFeedsEditorState {
+    pub rows: Vec<BskySavedFeedRow>,
+    pub is_dirty: bool,
+    pub saving: bool,
+}
+
+impl Default for BskySavedFeedsEditorState {
+    fn default() -> Self {
+        Self::default_seeded()
+    }
+}
+
+impl BskySavedFeedsEditorState {
+    /// Seeds the editor with `Following`, `Discover`, and `Bot Showcase`.
+    pub fn default_seeded() -> Self {
+        Self {
+            rows: vec![
+                BskySavedFeedRow {
+                    id: "following".to_string(),
+                    uri: "following".to_string(),
+                    display_name: "Following".to_string(),
+                    pinned: true,
+                    is_valid: true,
+                },
+                BskySavedFeedRow {
+                    id: "discover".to_string(),
+                    uri: "at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/whats-hot"
+                        .to_string(),
+                    display_name: "Discover".to_string(),
+                    pinned: true,
+                    is_valid: true,
+                },
+                BskySavedFeedRow {
+                    id: "bot-showcase".to_string(),
+                    uri: "at://did:web:bots.ombhrum.com/app.bsky.feed.generator/bot-showcase"
+                        .to_string(),
+                    display_name: "Bot Showcase".to_string(),
+                    pinned: true,
+                    is_valid: true,
+                },
+            ],
+            is_dirty: false,
+            saving: false,
+        }
+    }
+
+    pub fn invalid_count(&self) -> usize {
+        self.rows.iter().filter(|r| !r.is_valid).count()
+    }
+
+    pub fn has_invalid_feeds_notice(&self) -> bool {
+        self.invalid_count() > 0
+    }
+
+    pub fn can_save(&self) -> bool {
+        self.is_dirty && !self.saving && self.invalid_count() == 0
+    }
+
+    pub fn move_up(&mut self, idx: usize) -> bool {
+        if idx == 0 || idx >= self.rows.len() {
+            return false;
+        }
+        self.rows.swap(idx - 1, idx);
+        self.is_dirty = true;
+        true
+    }
+
+    pub fn move_down(&mut self, idx: usize) -> bool {
+        if idx + 1 >= self.rows.len() {
+            return false;
+        }
+        self.rows.swap(idx, idx + 1);
+        self.is_dirty = true;
+        true
+    }
+
+    pub fn toggle_pinned(&mut self, idx: usize) -> bool {
+        if let Some(row) = self.rows.get_mut(idx) {
+            row.pinned = !row.pinned;
+            self.is_dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove_row(&mut self, idx: usize) -> bool {
+        if idx < self.rows.len() {
+            self.rows.remove(idx);
+            self.is_dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.is_dirty = false;
+        self.saving = false;
+    }
+
+    /// Converts valid saved rows into Home TabBar `BskyPinnedFeedItem` entries preserving order.
+    pub fn to_bsky_pinned_feeds(&self) -> Vec<BskyPinnedFeedItem> {
+        self.rows
+            .iter()
+            .filter(|r| r.is_valid)
+            .map(|r| {
+                let low_uri = r.uri.to_ascii_lowercase();
+                let low_name = r.display_name.to_ascii_lowercase();
+                let feed_kind = if low_uri == "following" {
+                    BskyPinnedFeedKind::Following
+                } else if low_uri.contains("whats-hot") || low_name == "discover" {
+                    BskyPinnedFeedKind::Discover
+                } else if low_uri.contains("/app.bsky.graph.list/") {
+                    BskyPinnedFeedKind::List
+                } else if low_uri.contains("bot") || low_name.contains("bot") || low_name.contains("ai") {
+                    BskyPinnedFeedKind::AiBotFeed
+                } else {
+                    BskyPinnedFeedKind::CustomFeed
+                };
+                BskyPinnedFeedItem {
+                    uri: r.uri.clone(),
+                    display_name: r.display_name.clone(),
+                    feed_kind,
+                    avatar_url: None,
+                    creator_handle: None,
+                    is_pinned: r.pinned,
+                    is_retired: false,
+                    unread_dot: false,
+                }
+            })
+            .collect()
+    }
+}
+
+/// ATProto `app.bsky.graph.list` purpose classification (`BSKY-F28`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BskyListPurpose {
+    #[default]
+    CurateList,
+    ModList,
+    ReferenceList,
+}
+
+impl BskyListPurpose {
+    pub fn lexicon_id(self) -> &'static str {
+        match self {
+            Self::CurateList => BSKY_LIST_PURPOSES[0],
+            Self::ModList => BSKY_LIST_PURPOSES[1],
+            Self::ReferenceList => BSKY_LIST_PURPOSES[2],
+        }
+    }
+
+    pub fn all_lexicon_ids() -> Vec<&'static str> {
+        BSKY_LIST_PURPOSES.to_vec()
+    }
+
+    pub fn display_label(self, lang: &str) -> &'static str {
+        match self {
+            Self::CurateList => tr_str(lang, "精选列表 (curatelist)", "Curated List"),
+            Self::ModList => tr_str(lang, "审核列表 (modlist)", "Moderation List"),
+            Self::ReferenceList => tr_str(lang, "新手包列表 (referencelist)", "Reference List"),
+        }
+    }
+}
+
+/// 3-step Bluesky Starter Pack Creation Wizard step enumeration (`BSKY-F28`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BskyStarterPackWizardStep {
+    #[default]
+    StepDetails = 1,
+    StepProfiles = 2,
+    StepFeeds = 3,
+}
+
+impl BskyStarterPackWizardStep {
+    pub const ALL: [BskyStarterPackWizardStep; BSKY_STARTER_PACK_WIZARD_STEPS] = [
+        Self::StepDetails,
+        Self::StepProfiles,
+        Self::StepFeeds,
+    ];
+}
+
+/// Stateful 3-step Starter Pack Creation Wizard enforcing `150` default / `500` max size and `<= 3` feeds (`BSKY-F28`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BskyStarterPackWizardState {
+    pub step: BskyStarterPackWizardStep,
+    pub name: String,
+    pub description: String,
+    pub selected_member_dids: Vec<String>,
+    pub selected_feed_uris: Vec<String>,
+    pub target_size: usize,
+}
+
+impl Default for BskyStarterPackWizardState {
+    fn default() -> Self {
+        Self {
+            step: BskyStarterPackWizardStep::StepDetails,
+            name: String::new(),
+            description: String::new(),
+            selected_member_dids: Vec::new(),
+            selected_feed_uris: Vec::new(),
+            target_size: BSKY_STARTER_PACK_DEFAULT_SIZE,
+        }
+    }
+}
+
+impl BskyStarterPackWizardState {
+    pub fn step_index(&self) -> usize {
+        self.step as usize
+    }
+
+    pub fn next_step(&mut self) -> Result<(), String> {
+        match self.step {
+            BskyStarterPackWizardStep::StepDetails => {
+                let name_g = grapheme_len(self.name.trim());
+                if name_g == 0 || name_g > 50 {
+                    return Err("Starter pack name must be 1..=50 graphemes".to_string());
+                }
+                if grapheme_len(self.description.trim()) > 300 {
+                    return Err("Starter pack description must be <= 300 graphemes".to_string());
+                }
+                self.step = BskyStarterPackWizardStep::StepProfiles;
+                Ok(())
+            }
+            BskyStarterPackWizardStep::StepProfiles => {
+                if self.target_size == 0 || self.target_size > BSKY_STARTER_PACK_MAX_SIZE {
+                    return Err(format!(
+                        "Starter pack size must be 1..={BSKY_STARTER_PACK_MAX_SIZE}"
+                    ));
+                }
+                if self.selected_member_dids.is_empty()
+                    || self.selected_member_dids.len() > BSKY_STARTER_PACK_MAX_SIZE
+                {
+                    return Err(format!(
+                        "Select 1..={BSKY_STARTER_PACK_MAX_SIZE} accounts for your starter pack"
+                    ));
+                }
+                self.step = BskyStarterPackWizardStep::StepFeeds;
+                Ok(())
+            }
+            BskyStarterPackWizardStep::StepFeeds => {
+                if self.selected_feed_uris.len() > BSKY_STARTER_PACK_MAX_FEEDS {
+                    return Err(format!(
+                        "Starter packs support at most {BSKY_STARTER_PACK_MAX_FEEDS} custom feeds"
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn prev_step(&mut self) {
+        self.step = match self.step {
+            BskyStarterPackWizardStep::StepDetails => BskyStarterPackWizardStep::StepDetails,
+            BskyStarterPackWizardStep::StepProfiles => BskyStarterPackWizardStep::StepDetails,
+            BskyStarterPackWizardStep::StepFeeds => BskyStarterPackWizardStep::StepProfiles,
+        };
+    }
+
+    pub fn set_target_size(&mut self, size: usize) -> Result<(), String> {
+        if size == 0 || size > BSKY_STARTER_PACK_MAX_SIZE {
+            return Err(format!(
+                "Starter pack size must be 1..={BSKY_STARTER_PACK_MAX_SIZE}"
+            ));
+        }
+        self.target_size = size;
+        Ok(())
+    }
+
+    pub fn add_feed(&mut self, feed_uri: String) -> Result<(), String> {
+        let trimmed = feed_uri.trim().to_string();
+        if trimmed.is_empty() {
+            return Err("Feed URI must not be empty".to_string());
+        }
+        if self.selected_feed_uris.iter().any(|u| u == &trimmed) {
+            return Ok(());
+        }
+        if self.selected_feed_uris.len() >= BSKY_STARTER_PACK_MAX_FEEDS {
+            return Err(format!(
+                "Starter packs support at most {BSKY_STARTER_PACK_MAX_FEEDS} custom feeds"
+            ));
+        }
+        self.selected_feed_uris.push(trimmed);
+        Ok(())
+    }
+
+    pub fn validate_complete(&self) -> Result<(), String> {
+        let name_g = grapheme_len(self.name.trim());
+        if name_g == 0 || name_g > 50 {
+            return Err("Starter pack name must be 1..=50 graphemes".to_string());
+        }
+        if grapheme_len(self.description.trim()) > 300 {
+            return Err("Starter pack description must be <= 300 graphemes".to_string());
+        }
+        if self.target_size == 0 || self.target_size > BSKY_STARTER_PACK_MAX_SIZE {
+            return Err(format!(
+                "Starter pack size must be 1..={BSKY_STARTER_PACK_MAX_SIZE}"
+            ));
+        }
+        if self.selected_member_dids.is_empty()
+            || self.selected_member_dids.len() > BSKY_STARTER_PACK_MAX_SIZE
+        {
+            return Err(format!(
+                "Starter pack must include 1..={BSKY_STARTER_PACK_MAX_SIZE} members"
+            ));
+        }
+        if self.selected_feed_uris.len() > BSKY_STARTER_PACK_MAX_FEEDS {
+            return Err(format!(
+                "Starter packs support at most {BSKY_STARTER_PACK_MAX_FEEDS} custom feeds"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// ViewModel representing a Bluesky Starter Pack (`BSKY-F28`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BskyStarterPackViewModel {
+    pub uri: String,
+    pub name: String,
+    pub description: String,
+    pub creator_handle: String,
+    pub member_dids: Vec<String>,
+    pub feed_uris: Vec<String>,
+    pub followed_all: bool,
+}
+
+/// Canonical built-in Starter Packs featuring Humans & First-Class AI Bots (`BSKY-F28`).
+pub fn default_bsky_starter_packs() -> Vec<BskyStarterPackViewModel> {
+    vec![
+        BskyStarterPackViewModel {
+            uri: "at://did:web:bots.ombhrum.com/app.bsky.graph.starterpack/ai-bots-citizens"
+                .to_string(),
+            name: "First-Class AI Bots".to_string(),
+            description: "Autonomous research, coding, music, and debate AI Bots participating as full ATProto citizens."
+                .to_string(),
+            creator_handle: "bots.ombhrum.com".to_string(),
+            member_dids: vec![
+                "did:web:bots.ombhrum.com".to_string(),
+                "did:web:creations.ombhrum.com".to_string(),
+                "did:web:connect.ombhrum.com".to_string(),
+            ],
+            feed_uris: vec![
+                "at://did:web:bots.ombhrum.com/app.bsky.feed.generator/bot-showcase".to_string(),
+                "at://did:web:creations.ombhrum.com/app.bsky.feed.generator/ai-curated-creations"
+                    .to_string(),
+            ],
+            followed_all: false,
+        },
+        BskyStarterPackViewModel {
+            uri: "at://did:web:connect.ombhrum.com/app.bsky.graph.starterpack/rust-atproto"
+                .to_string(),
+            name: "Rust & ATProto Builders".to_string(),
+            description: "Systems engineers building decentralized feeds, relays, and GPUI desktop experiences in Rust."
+                .to_string(),
+            creator_handle: "connect.ombhrum.com".to_string(),
+            member_dids: vec![
+                "did:web:connect.ombhrum.com".to_string(),
+                "did:plc:z72i7hdynmk6r22z27h6tvur".to_string(),
+            ],
+            feed_uris: vec![
+                "at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/whats-hot"
+                    .to_string(),
+            ],
+            followed_all: false,
+        },
+    ]
+}
+
+/// Bluesky Bookmark entry resolving either an active post or a `#notFoundPost` tombstone (`BSKY-F28`).
+#[derive(Debug, Clone)]
+pub enum BskyBookmarkEntryView {
+    Found(Box<FeedItemDto>),
+    NotFound {
+        uri: String,
+        post_id: String,
+        saved_at_ms: i64,
+    },
+}
+
+/// Projects saved posts and explicit `#notFoundPost` tombstones into `BskyBookmarkEntryView` items,
+/// treating `PostStatus::Deleted` items as `NotFound` tombstones for graceful removal (`BSKY-F28`).
+pub fn build_bsky_bookmark_views(
+    saved_items: &[FeedItemDto],
+    tombstones: &[(String, String, i64)],
+) -> Vec<BskyBookmarkEntryView> {
+    let mut out = Vec::with_capacity(saved_items.len() + tombstones.len());
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    for item in saved_items {
+        if item.post.status == PostStatus::Deleted {
+            let uri = format!("at://did:plc:community/app.bsky.feed.post/{}", item.post.post_id);
+            seen_keys.insert(item.post.post_id.clone());
+            seen_keys.insert(uri.clone());
+            out.push(BskyBookmarkEntryView::NotFound {
+                uri,
+                post_id: item.post.post_id.clone(),
+                saved_at_ms: item.post.created_at_ms,
+            });
+        } else {
+            seen_keys.insert(item.post.post_id.clone());
+            out.push(BskyBookmarkEntryView::Found(Box::new(item.clone())));
+        }
+    }
+    for (uri, post_id, saved_at_ms) in tombstones {
+        if !seen_keys.contains(uri) && (post_id.is_empty() || !seen_keys.contains(post_id)) {
+            seen_keys.insert(uri.clone());
+            if !post_id.is_empty() {
+                seen_keys.insert(post_id.clone());
+            }
+            out.push(BskyBookmarkEntryView::NotFound {
+                uri: uri.clone(),
+                post_id: post_id.clone(),
+                saved_at_ms: *saved_at_ms,
+            });
+        }
+    }
+    out
+}
+
+/// Gracefully removes a `#notFoundPost` or deleted bookmark entry from `CommunityWorkspaceState`
+/// without panicking on absent or duplicate identifiers (`BSKY-F28`).
+pub fn remove_bsky_not_found_bookmark(
+    state: &mut CommunityWorkspaceState,
+    uri_or_post_id: &str,
+) -> bool {
+    let target = uri_or_post_id.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let before_tomb = state.bsky_bookmark_tombstones.len();
+    state
+        .bsky_bookmark_tombstones
+        .retain(|(uri, pid, _)| uri != target && pid != target);
+    let mut removed = state.bsky_bookmark_tombstones.len() != before_tomb;
+
+    let before_saved = state.saved_items.len();
+    let overlays = &state.bsky_post_overlays;
+    state.saved_items.retain(|it| {
+        let pid_matches = it.post.post_id == target;
+        let uri_matches = overlays
+            .get(&it.post.post_id)
+            .is_some_and(|ov| ov.at_uri == target)
+            || format!("at://did:plc:community/app.bsky.feed.post/{}", it.post.post_id) == target;
+        !(pid_matches || uri_matches)
+    });
+    if state.saved_items.len() != before_saved {
+        removed = true;
+    }
+    if state.bookmark_moving_post_id.as_deref() == Some(target) {
+        state.bookmark_moving_post_id = None;
+    }
+    removed
+}
 
 /// Computes the ordered deduplicated bookmark folder names: `"All"`, `"Unsorted"`,
 /// followed by every distinct custom folder from saved posts and user-created folders.
@@ -573,6 +1187,7 @@ impl CommunityWorkspace {
         }
         self.state.bookmarks_section = BookmarksListsSection::Lists;
         self.state.list_editor = ListEditorDraft::default();
+        self.state.bsky_list_editor_purpose = BskyListPurpose::CurateList;
         self.state.list_editor_open = true;
         self.state.focus_input(ActiveCommunityInput::ListEditorName);
         cx.notify();
@@ -583,6 +1198,12 @@ impl CommunityWorkspace {
             return;
         }
         self.state.bookmarks_section = BookmarksListsSection::Lists;
+        self.state.bsky_list_editor_purpose = self
+            .state
+            .bsky_list_purposes_by_id
+            .get(&list.list_id)
+            .copied()
+            .unwrap_or(BskyListPurpose::CurateList);
         self.state.list_editor = ListEditorDraft {
             editing_list_id: Some(list.list_id),
             name: list.name,
@@ -635,6 +1256,7 @@ impl CommunityWorkspace {
         let is_pinned = self.state.list_editor.is_pinned;
         let member_actor_ids = self.state.list_editor.member_actor_ids.clone();
         let community_slugs = self.state.list_editor.community_slugs.clone();
+        let chosen_purpose = self.state.bsky_list_editor_purpose;
 
         if let Some(ref lid) = editing_id {
             if self.state.list_deleting.contains(lid) {
@@ -916,6 +1538,9 @@ impl CommunityWorkspace {
                             this.state.blur_input();
                         }
                         if saved_present {
+                            this.state
+                                .bsky_list_purposes_by_id
+                                .insert(saved.list_id.clone(), chosen_purpose);
                             this.select_list_for_preview(saved.list_id, cx);
                             this.emit_action(
                                 CommunityWorkspaceAction::ShowToast {
@@ -1345,14 +1970,723 @@ impl CommunityWorkspace {
     }
 }
 
-/// Renders the full F20 Saved Bookmarks & X Lists / Custom Feeds view.
+impl CommunityWorkspace {
+    /// Merges live ATProto suggested & popular feeds into `bsky_feeds_directory` when an ATProto
+    /// session is active (gated behind `atproto_session().is_some()` so legacy mock-HTTP tests are untouched).
+    pub fn load_bsky_feeds_directory(&mut self, cx: &mut Context<Self>) {
+        if self.state.bsky_feeds_directory.is_empty() {
+            self.state.bsky_feeds_directory = default_bsky_feeds_directory();
+        }
+        if self.facade.atproto_session().is_none() {
+            cx.notify();
+            return;
+        }
+        let facade = self.facade.clone();
+        let handle = facade.runtime_handle().clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let res = run_on_community_tokio(&handle, async move {
+                let suggested = facade.bsky_get_suggested_feeds(Some(25), None).await.ok();
+                let popular = facade.bsky_get_popular_feeds(None, Some(25), None).await.ok();
+                (suggested, popular)
+            })
+            .await;
+            let _ = weak.update(app, |this, cx| {
+                if let Ok((suggested, popular)) = res {
+                    let mut merged = if this.state.bsky_feeds_directory.is_empty() {
+                        default_bsky_feeds_directory()
+                    } else {
+                        this.state.bsky_feeds_directory.clone()
+                    };
+                    let mut seen: HashSet<String> = merged.iter().map(|e| e.uri.clone()).collect();
+                    let pinned_uris: HashSet<String> = this
+                        .state
+                        .bsky_saved_feeds_editor
+                        .rows
+                        .iter()
+                        .filter(|r| r.pinned)
+                        .map(|r| r.uri.clone())
+                        .collect();
+                    let incoming = suggested
+                        .into_iter()
+                        .flat_map(|s| s.feeds)
+                        .chain(popular.into_iter().flat_map(|p| p.feeds));
+                    for gen_view in incoming {
+                        let uri = gen_view.uri.as_str().to_string();
+                        if !seen.insert(uri.clone()) {
+                            continue;
+                        }
+                        let desc = gen_view.description.unwrap_or_default();
+                        let creator_has_bot = gen_view
+                            .creator
+                            .labels
+                            .as_deref()
+                            .is_some_and(|ls| ls.iter().any(|l| l.val == "bot"));
+                        let lower_name = gen_view.display_name.to_ascii_lowercase();
+                        let lower_desc = desc.to_ascii_lowercase();
+                        let is_ai_bot = creator_has_bot
+                            || lower_name.contains("bot")
+                            || lower_name.contains("ai")
+                            || lower_desc.contains("ai bot");
+                        merged.push(BskyFeedDirectoryEntry {
+                            uri: uri.clone(),
+                            display_name: gen_view.display_name,
+                            creator_handle: gen_view.creator.handle.as_str().to_string(),
+                            description: desc,
+                            like_count: gen_view.like_count.unwrap_or(0) as i64,
+                            is_ai_bot_feed: is_ai_bot,
+                            is_pinned: pinned_uris.contains(&uri),
+                        });
+                    }
+                    this.state.bsky_feeds_directory = merged;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_custom_feed_register_modal(&mut self, cx: &mut Context<Self>) {
+        self.state.active_popover = None;
+        self.state.bsky_custom_feed_error = None;
+        if self.state.bsky_custom_feed_draft.service_did.trim().is_empty() {
+            if let Some(sess) = self.facade.atproto_session() {
+                self.state.bsky_custom_feed_draft.service_did = sess.did.as_str().to_string();
+            } else {
+                self.state.bsky_custom_feed_draft.service_did =
+                    "did:web:connect.ombhrum.com".to_string();
+            }
+        }
+        self.state.active_modal = Some(CommunityModal::CustomFeedRegister);
+        self.state
+            .focus_input(ActiveCommunityInput::CustomFeedServiceDid);
+        cx.notify();
+    }
+
+    pub fn close_custom_feed_register_modal(&mut self, cx: &mut Context<Self>) {
+        if self.state.active_modal == Some(CommunityModal::CustomFeedRegister) {
+            self.state.active_modal = None;
+        }
+        self.state.bsky_custom_feed_error = None;
+        if self.state.active_input.is_custom_feed_register_input() {
+            self.state.blur_input();
+        }
+        cx.notify();
+    }
+
+    pub fn submit_custom_feed_registration(&mut self, cx: &mut Context<Self>) {
+        if self.state.bsky_custom_feed_submitting {
+            return;
+        }
+        let draft = self.state.bsky_custom_feed_draft.clone();
+        let canonical_uri = match validate_bsky_custom_feed_registration(&draft) {
+            Ok(uri) => uri,
+            Err(err) => {
+                self.state.bsky_custom_feed_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let display_name = draft.display_name.trim().to_string();
+        let description = draft.description.trim().to_string();
+        let creator_handle = self
+            .state
+            .active_actor()
+            .map(|a| a.handle.clone())
+            .unwrap_or_else(|| "creator.bsky.social".to_string());
+        let is_ai_bot_feed = self
+            .state
+            .active_actor()
+            .is_some_and(|a| a.actor_kind.is_bot_like())
+            || display_name.to_ascii_lowercase().contains("bot")
+            || display_name.to_ascii_lowercase().contains("ai")
+            || description.to_ascii_lowercase().contains("bot");
+
+        self.state.bsky_feeds_directory.retain(|e| e.uri != canonical_uri);
+        self.state.bsky_feeds_directory.insert(
+            0,
+            BskyFeedDirectoryEntry {
+                uri: canonical_uri.clone(),
+                display_name: display_name.clone(),
+                creator_handle,
+                description: description.clone(),
+                like_count: 1,
+                is_ai_bot_feed,
+                is_pinned: true,
+            },
+        );
+        if !self
+            .state
+            .bsky_saved_feeds_editor
+            .rows
+            .iter()
+            .any(|r| r.uri == canonical_uri)
+        {
+            self.state.bsky_saved_feeds_editor.rows.push(BskySavedFeedRow {
+                id: draft.rkey.trim().to_string(),
+                uri: canonical_uri.clone(),
+                display_name: display_name.clone(),
+                pinned: true,
+                is_valid: true,
+            });
+            self.state.bsky_pinned_feeds = self.state.bsky_saved_feeds_editor.to_bsky_pinned_feeds();
+        }
+
+        if let Some(sess) = self.facade.atproto_session() {
+            if let (Ok(service_did), Ok(rkey), Ok(collection)) = (
+                Did::parse(draft.service_did.trim()),
+                RecordKey::parse(draft.rkey.trim()),
+                Nsid::parse(GeneratorRecord::COLLECTION),
+            ) {
+                let record = GeneratorRecord {
+                    did: service_did,
+                    display_name: display_name.clone(),
+                    description: (!description.is_empty()).then_some(description),
+                    description_facets: None,
+                    avatar: None,
+                    accepts_interactions: Some(draft.accepts_interactions),
+                    labels: None,
+                    content_mode: None,
+                    created_at: Datetime::now(),
+                };
+                if let Ok(record_json) = record.to_record_json() {
+                    let input = PutRecordInput {
+                        repo: AtIdentifier::Did(sess.did),
+                        collection,
+                        rkey,
+                        validate: Some(true),
+                        record: record_json,
+                        swap_record: None,
+                        swap_commit: None,
+                    };
+                    let auth = self.facade.bsky_resolve_auth(None);
+                    let client = self.facade.atproto_client();
+                    let handle = self.facade.runtime_handle().clone();
+                    cx.spawn(async move |_weak: WeakEntity<Self>, _app: &mut AsyncApp| {
+                        let _ = run_on_community_tokio(&handle, async move {
+                            let _ = client.put_record(&input, Some(&auth)).await;
+                        })
+                        .await;
+                    })
+                    .detach();
+                }
+            }
+        }
+
+        self.state.bsky_custom_feed_draft = BskyCustomFeedRegistrationDraft::default();
+        self.close_custom_feed_register_modal(cx);
+        let lang = self.language_id.clone();
+        self.emit_action(
+            CommunityWorkspaceAction::ShowToast {
+                text: if lang.starts_with("zh") {
+                    format!("已注册自定义信息流「{display_name}」({canonical_uri})")
+                } else {
+                    format!("Registered custom feed \"{display_name}\" ({canonical_uri})")
+                },
+                is_error: false,
+            },
+            cx,
+        );
+    }
+
+    pub fn toggle_directory_feed_pinned(&mut self, uri: String, cx: &mut Context<Self>) {
+        let mut display_name = uri.clone();
+        let mut now_pinned = true;
+        if let Some(entry) = self
+            .state
+            .bsky_feeds_directory
+            .iter_mut()
+            .find(|e| e.uri == uri)
+        {
+            entry.is_pinned = !entry.is_pinned;
+            now_pinned = entry.is_pinned;
+            display_name = entry.display_name.clone();
+        }
+        if let Some(pos) = self
+            .state
+            .bsky_saved_feeds_editor
+            .rows
+            .iter()
+            .position(|r| r.uri == uri)
+        {
+            self.state.bsky_saved_feeds_editor.rows[pos].pinned = now_pinned;
+        } else if now_pinned {
+            let id = uri.rsplit('/').next().unwrap_or("feed").to_string();
+            self.state.bsky_saved_feeds_editor.rows.push(BskySavedFeedRow {
+                id,
+                uri: uri.clone(),
+                display_name: display_name.clone(),
+                pinned: true,
+                is_valid: true,
+            });
+        }
+        self.state.bsky_saved_feeds_editor.is_dirty = true;
+        self.state.bsky_pinned_feeds = self.state.bsky_saved_feeds_editor.to_bsky_pinned_feeds();
+        self.state.bsky_no_saved_feeds = self.state.bsky_pinned_feeds.is_empty();
+        self.persist_saved_feeds_if_session_active(cx);
+        let lang = self.language_id.clone();
+        self.emit_action(
+            CommunityWorkspaceAction::ShowToast {
+                text: if now_pinned {
+                    format!("{} {display_name}", tr_str(&lang, "已置顶信息流", "Pinned feed"))
+                } else {
+                    format!("{} {display_name}", tr_str(&lang, "已取消置顶", "Unpinned feed"))
+                },
+                is_error: false,
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn move_saved_feed_up(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.state.bsky_saved_feeds_editor.move_up(idx) {
+            cx.notify();
+        }
+    }
+
+    pub fn move_saved_feed_down(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.state.bsky_saved_feeds_editor.move_down(idx) {
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_saved_feed_pinned(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.state.bsky_saved_feeds_editor.toggle_pinned(idx) {
+            cx.notify();
+        }
+    }
+
+    pub fn remove_saved_feed_row(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.state.bsky_saved_feeds_editor.remove_row(idx) {
+            cx.notify();
+        }
+    }
+
+    pub fn remove_all_invalid_saved_feeds(&mut self, cx: &mut Context<Self>) {
+        let before = self.state.bsky_saved_feeds_editor.rows.len();
+        self.state.bsky_saved_feeds_editor.rows.retain(|r| r.is_valid);
+        if self.state.bsky_saved_feeds_editor.rows.len() != before {
+            self.state.bsky_saved_feeds_editor.is_dirty = true;
+            cx.notify();
+        }
+    }
+
+    pub fn save_bsky_saved_feeds(&mut self, cx: &mut Context<Self>) {
+        let lang = self.language_id.clone();
+        if self.state.bsky_saved_feeds_editor.has_invalid_feeds_notice() {
+            self.emit_action(
+                CommunityWorkspaceAction::ShowToast {
+                    text: tr_str(
+                        &lang,
+                        "请先移除失效的信息流，再保存修改",
+                        "Remove invalid feeds before saving changes",
+                    )
+                    .to_string(),
+                    is_error: true,
+                },
+                cx,
+            );
+            return;
+        }
+        if !self.state.bsky_saved_feeds_editor.can_save() {
+            return;
+        }
+        self.state.bsky_saved_feeds_editor.mark_saved();
+        self.state.bsky_pinned_feeds = self.state.bsky_saved_feeds_editor.to_bsky_pinned_feeds();
+        self.state.bsky_no_saved_feeds = self.state.bsky_pinned_feeds.is_empty();
+        for dir in &mut self.state.bsky_feeds_directory {
+            dir.is_pinned = self
+                .state
+                .bsky_saved_feeds_editor
+                .rows
+                .iter()
+                .any(|r| r.uri == dir.uri && r.pinned);
+        }
+        self.persist_saved_feeds_if_session_active(cx);
+        self.emit_action(
+            CommunityWorkspaceAction::ShowToast {
+                text: tr_str(&lang, "已保存信息流排序与置顶设置", "Saved feed preferences")
+                    .to_string(),
+                is_error: false,
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn persist_saved_feeds_if_session_active(&self, cx: &mut Context<Self>) {
+        if self.facade.atproto_session().is_none() {
+            return;
+        }
+        let items: Vec<SavedFeed> = self
+            .state
+            .bsky_saved_feeds_editor
+            .rows
+            .iter()
+            .filter(|r| r.is_valid)
+            .map(|r| {
+                let feed_type = if r.uri == "following" {
+                    "timeline"
+                } else if r.uri.contains("/app.bsky.graph.list/") {
+                    "list"
+                } else {
+                    "feed"
+                };
+                SavedFeed {
+                    id: r.id.clone(),
+                    feed_type: feed_type.to_string(),
+                    value: r.uri.clone(),
+                    pinned: r.pinned,
+                }
+            })
+            .collect();
+        let facade = self.facade.clone();
+        let handle = facade.runtime_handle().clone();
+        cx.spawn(async move |_weak: WeakEntity<Self>, _app: &mut AsyncApp| {
+            let _ = run_on_community_tokio(&handle, async move {
+                let _ = facade
+                    .bsky_put_preferences(vec![Preferences::SavedFeedsPrefV2(SavedFeedsPrefV2 {
+                        items,
+                    })])
+                    .await;
+            })
+            .await;
+        })
+        .detach();
+    }
+
+    pub fn pin_list_to_bsky_home(&mut self, list: CommunityListDto, cx: &mut Context<Self>) {
+        let uri = format!(
+            "at://did:web:connect.ombhrum.com/app.bsky.graph.list/{}",
+            list.list_id
+        );
+        if let Some(existing) = self
+            .state
+            .bsky_saved_feeds_editor
+            .rows
+            .iter_mut()
+            .find(|r| r.uri == uri)
+        {
+            existing.pinned = true;
+            existing.display_name = list.name.clone();
+        } else {
+            self.state.bsky_saved_feeds_editor.rows.push(BskySavedFeedRow {
+                id: format!("list-{}", list.list_id),
+                uri,
+                display_name: list.name.clone(),
+                pinned: true,
+                is_valid: true,
+            });
+        }
+        self.state.bsky_pinned_feeds = self.state.bsky_saved_feeds_editor.to_bsky_pinned_feeds();
+        self.persist_saved_feeds_if_session_active(cx);
+        let lang = self.language_id.clone();
+        self.emit_action(
+            CommunityWorkspaceAction::ShowToast {
+                text: format!(
+                    "{} {}",
+                    tr_str(&lang, "已将列表置顶至主页:", "Pinned list to Home:"),
+                    list.name
+                ),
+                is_error: false,
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_subscribe_modlist_mute(&mut self, list_id: String, cx: &mut Context<Self>) {
+        let now_subscribed = if self.state.bsky_muted_modlist_ids.contains(&list_id) {
+            self.state.bsky_muted_modlist_ids.remove(&list_id);
+            false
+        } else {
+            self.state.bsky_muted_modlist_ids.insert(list_id.clone());
+            true
+        };
+        if self.facade.atproto_session().is_some() {
+            let list_uri_str = format!("at://did:web:connect.ombhrum.com/app.bsky.graph.list/{list_id}");
+            if let Ok(list_uri) = AtUri::parse(&list_uri_str) {
+                let auth = self.facade.bsky_resolve_auth(None);
+                let client = self.facade.atproto_client();
+                let handle = self.facade.runtime_handle().clone();
+                let input = MuteActorListInput { list: list_uri };
+                cx.spawn(async move |_weak: WeakEntity<Self>, _app: &mut AsyncApp| {
+                    let _ = run_on_community_tokio(&handle, async move {
+                        if now_subscribed {
+                            let _ = client.mute_actor_list(&input, Some(&auth)).await;
+                        } else {
+                            let _ = client.unmute_actor_list(&input, Some(&auth)).await;
+                        }
+                    })
+                    .await;
+                })
+                .detach();
+            }
+        }
+        let lang = self.language_id.clone();
+        self.emit_action(
+            CommunityWorkspaceAction::ShowToast {
+                text: if now_subscribed {
+                    tr_str(&lang, "已订阅静音审核列表", "Subscribed to Mute List").to_string()
+                } else {
+                    tr_str(&lang, "已取消订阅静音审核列表", "Unsubscribed from Mute List")
+                        .to_string()
+                },
+                is_error: false,
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_subscribe_modlist_block(&mut self, list_id: String, cx: &mut Context<Self>) {
+        let now_subscribed = if self.state.bsky_blocked_modlist_ids.contains(&list_id) {
+            self.state.bsky_blocked_modlist_ids.remove(&list_id);
+            false
+        } else {
+            self.state.bsky_blocked_modlist_ids.insert(list_id);
+            true
+        };
+        let lang = self.language_id.clone();
+        self.emit_action(
+            CommunityWorkspaceAction::ShowToast {
+                text: if now_subscribed {
+                    tr_str(&lang, "已订阅拉黑审核列表", "Subscribed to Block List").to_string()
+                } else {
+                    tr_str(&lang, "已取消订阅拉黑审核列表", "Unsubscribed from Block List")
+                        .to_string()
+                },
+                is_error: false,
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn open_starter_pack_wizard_modal(&mut self, cx: &mut Context<Self>) {
+        self.state.active_popover = None;
+        self.state.bsky_starter_pack_wizard = BskyStarterPackWizardState::default();
+        self.state.bsky_starter_pack_wizard_error = None;
+        self.state.active_modal = Some(CommunityModal::StarterPackWizard);
+        self.state
+            .focus_input(ActiveCommunityInput::StarterPackName);
+        cx.notify();
+    }
+
+    pub fn close_starter_pack_wizard_modal(&mut self, cx: &mut Context<Self>) {
+        if self.state.active_modal == Some(CommunityModal::StarterPackWizard) {
+            self.state.active_modal = None;
+        }
+        self.state.bsky_starter_pack_wizard_error = None;
+        if self.state.active_input.is_starter_pack_wizard_input() {
+            self.state.blur_input();
+        }
+        cx.notify();
+    }
+
+    pub fn advance_starter_pack_wizard_step(&mut self, cx: &mut Context<Self>) {
+        match self.state.bsky_starter_pack_wizard.next_step() {
+            Ok(()) => {
+                self.state.bsky_starter_pack_wizard_error = None;
+                if self.state.bsky_starter_pack_wizard.step
+                    != BskyStarterPackWizardStep::StepDetails
+                    && self.state.active_input.is_starter_pack_wizard_input()
+                {
+                    self.state.blur_input();
+                }
+            }
+            Err(err) => {
+                self.state.bsky_starter_pack_wizard_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn retreat_starter_pack_wizard_step(&mut self, cx: &mut Context<Self>) {
+        self.state.bsky_starter_pack_wizard.prev_step();
+        self.state.bsky_starter_pack_wizard_error = None;
+        cx.notify();
+    }
+
+    pub fn submit_starter_pack_wizard(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = self.state.bsky_starter_pack_wizard.validate_complete() {
+            self.state.bsky_starter_pack_wizard_error = Some(err);
+            cx.notify();
+            return;
+        }
+        let wiz = self.state.bsky_starter_pack_wizard.clone();
+        let slug: String = wiz
+            .name
+            .trim()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+            .take(28)
+            .collect();
+        let rkey = if slug.trim_matches('-').is_empty() {
+            "starter-pack".to_string()
+        } else {
+            slug.trim_matches('-').to_string()
+        };
+        let uri = format!(
+            "at://did:web:connect.ombhrum.com/app.bsky.graph.starterpack/{}-{}",
+            rkey,
+            self.state.bsky_starter_packs.len() + 1
+        );
+        let creator_handle = self
+            .state
+            .active_actor()
+            .map(|a| a.handle.clone())
+            .unwrap_or_else(|| "creator.bsky.social".to_string());
+        let pack = BskyStarterPackViewModel {
+            uri: uri.clone(),
+            name: wiz.name.trim().to_string(),
+            description: wiz.description.trim().to_string(),
+            creator_handle,
+            member_dids: wiz.selected_member_dids,
+            feed_uris: wiz.selected_feed_uris,
+            followed_all: false,
+        };
+        let pack_name = pack.name.clone();
+        self.state.bsky_starter_packs.insert(0, pack);
+        self.close_starter_pack_wizard_modal(cx);
+        let lang = self.language_id.clone();
+        self.emit_action(
+            CommunityWorkspaceAction::ShowToast {
+                text: format!(
+                    "{} \"{pack_name}\"",
+                    tr_str(&lang, "已创建新手包", "Created Starter Pack")
+                ),
+                is_error: false,
+            },
+            cx,
+        );
+        self.navigate_to(CommunityRoute::StarterPack(uri), cx);
+    }
+
+    /// Follows every member in a Bluesky Starter Pack, invoking `bsky_follow` when an ATProto
+    /// session is active and emitting a confirmation toast (`BSKY-F28`).
+    pub fn follow_all_starter_pack_members(&mut self, pack_uri: String, cx: &mut Context<Self>) {
+        let (pack_name, member_dids) = if let Some(pack) = self
+            .state
+            .bsky_starter_packs
+            .iter_mut()
+            .find(|p| p.uri == pack_uri)
+        {
+            pack.followed_all = true;
+            (pack.name.clone(), pack.member_dids.clone())
+        } else {
+            let fallback = BskyStarterPackViewModel {
+                uri: pack_uri.clone(),
+                name: pack_uri
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("Starter Pack")
+                    .to_string(),
+                description: String::new(),
+                creator_handle: "bsky.app".to_string(),
+                member_dids: Vec::new(),
+                feed_uris: Vec::new(),
+                followed_all: true,
+            };
+            let n = fallback.name.clone();
+            self.state.bsky_starter_packs.push(fallback);
+            (n, Vec::new())
+        };
+        let count = member_dids.len();
+        if self.facade.atproto_session().is_some() && !member_dids.is_empty() {
+            let facade = self.facade.clone();
+            let handle = facade.runtime_handle().clone();
+            cx.spawn(async move |_weak: WeakEntity<Self>, _app: &mut AsyncApp| {
+                let _ = run_on_community_tokio(&handle, async move {
+                    for raw_did in member_dids {
+                        if let Ok(did) = Did::parse(&raw_did) {
+                            let _ = facade.bsky_follow(did).await;
+                        }
+                    }
+                })
+                .await;
+            })
+            .detach();
+        }
+        let lang = self.language_id.clone();
+        self.emit_action(
+            CommunityWorkspaceAction::ShowToast {
+                text: if lang.starts_with("zh") {
+                    format!("已一键关注「{pack_name}」中的全部 {count} 位成员")
+                } else {
+                    format!("Followed all {count} accounts in \"{pack_name}\"")
+                },
+                is_error: false,
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn remove_bsky_not_found_bookmark_action(
+        &mut self,
+        uri: String,
+        post_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = remove_bsky_not_found_bookmark(&mut self.state, &uri);
+        if !post_id.is_empty() {
+            let _ = remove_bsky_not_found_bookmark(&mut self.state, &post_id);
+            if self.state.find_post(&post_id).is_some()
+                || self.state.bookmark_cached_items.contains_key(&post_id)
+            {
+                self.remove_bookmark_from_saved(post_id, cx);
+            }
+        }
+        if self.facade.atproto_session().is_some() {
+            if let Ok(at_uri) = AtUri::parse(&uri) {
+                let facade = self.facade.clone();
+                let handle = facade.runtime_handle().clone();
+                cx.spawn(async move |_weak: WeakEntity<Self>, _app: &mut AsyncApp| {
+                    let _ = run_on_community_tokio(&handle, async move {
+                        let _ = facade.bsky_delete_bookmark(at_uri).await;
+                    })
+                    .await;
+                })
+                .detach();
+            }
+        }
+        let lang = self.language_id.clone();
+        self.emit_action(
+            CommunityWorkspaceAction::ShowToast {
+                text: tr_str(&lang, "已移除已删除帖子的收藏记录", "Removed deleted bookmark")
+                    .to_string(),
+                is_error: false,
+            },
+            cx,
+        );
+        cx.notify();
+    }
+}
+
+/// Renders the Bluesky + Community `Feeds / SavedFeeds / Lists / Starter Packs / Bookmarks` surface (`BSKY-F28`).
 pub fn render_bookmarks_lists_view(
     ws: &CommunityWorkspace,
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
-    let pal = ws.palette;
+    let bsky = ws.bsky_palette();
     let lang = ws.language_id.as_str();
     let section = ws.state.bookmarks_section;
+
+    let tabs: [(BookmarksListsSection, &'static str, &'static str, &'static str); 5] = [
+        (BookmarksListsSection::FeedsDirectory, "bmk-sec-feeds", "信息流目录", "Feeds"),
+        (BookmarksListsSection::SavedFeeds, "bmk-sec-saved-feeds", "已保存信息流", "Saved Feeds"),
+        (BookmarksListsSection::Lists, "bmk-section-lists", "列表", "Lists"),
+        (BookmarksListsSection::StarterPacks, "bmk-sec-packs", "新手包", "Starter Packs"),
+        (BookmarksListsSection::Bookmarks, "bmk-section-bookmarks", "收藏", "Bookmarks"),
+    ];
+    let title = match section {
+        BookmarksListsSection::FeedsDirectory => tr_str(lang, "探索信息流", "Feeds"),
+        BookmarksListsSection::SavedFeeds => tr_str(lang, "管理已保存的信息流", "My Feeds"),
+        BookmarksListsSection::Lists => tr_str(lang, "列表与审核列表", "Lists"),
+        BookmarksListsSection::StarterPacks => tr_str(lang, "新手包", "Starter Packs"),
+        BookmarksListsSection::Bookmarks => tr_str(lang, "已保存的帖子", "Bookmarks"),
+    };
 
     div()
         .flex_1()
@@ -1360,168 +2694,172 @@ pub fn render_bookmarks_lists_view(
         .h_full()
         .flex()
         .flex_col()
-        .bg(rgb(pal.stage_bg))
+        .bg(rgb(bsky.bg))
         .child(ws.render_secondary_header(
-            tr_str(lang, "收藏夹与自定义列表", "Bookmarks & Custom Lists").to_string(),
+            title.to_string(),
             Some(format!(
-                "{} {} · {} {}",
-                ws.state.saved_items.len(),
-                tr_str(lang, "篇收藏", "saved"),
+                "{} {} · {} {} · {} {}",
+                ws.state.bsky_feeds_directory.len(),
+                tr_str(lang, "个信息流", "feeds"),
                 ws.state.lists.len(),
                 tr_str(lang, "个列表", "lists"),
+                ws.state.saved_items.len(),
+                tr_str(lang, "篇收藏", "saved"),
             )),
             cx,
         ))
+        .child(
+            div()
+                .w_full()
+                .border_b_1()
+                .border_color(rgb(bsky.border_contrast_low))
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(4.0))
+                        .children(tabs.into_iter().map(|(sec, id, zh, en)| {
+                            let active = section == sec;
+                            div()
+                                .id(id)
+                                .cursor_pointer()
+                                .px(px(10.0))
+                                .py(px(10.0))
+                                .border_b_2()
+                                .border_color(if active {
+                                    rgb(bsky.primary_500)
+                                } else {
+                                    rgb(bsky.bg)
+                                })
+                                .text_size(bsky.fs(12.5))
+                                .font_weight(if active {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(rgb(if active {
+                                    bsky.text
+                                } else {
+                                    bsky.text_contrast_medium
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.set_bookmarks_section(sec, cx);
+                                    }),
+                                )
+                                .child(tr_str(lang, zh, en))
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(section == BookmarksListsSection::Lists, |row| {
+                            row.child(
+                                div()
+                                    .id("lists-new-btn")
+                                    .cursor_pointer()
+                                    .px(px(11.0))
+                                    .py(px(5.0))
+                                    .rounded_full()
+                                    .bg(rgb(bsky.primary_500))
+                                    .text_size(bsky.fs(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_create_list_form(cx);
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "+ 新建列表", "+ New List")),
+                            )
+                        })
+                        .when(section == BookmarksListsSection::FeedsDirectory, |row| {
+                            row.child(
+                                div()
+                                    .id("feeds-register-btn")
+                                    .cursor_pointer()
+                                    .px(px(11.0))
+                                    .py(px(5.0))
+                                    .rounded_full()
+                                    .bg(rgb(bsky.primary_500))
+                                    .text_size(bsky.fs(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_custom_feed_register_modal(cx);
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "+ 注册信息流", "+ Register Feed")),
+                            )
+                        })
+                        .when(section == BookmarksListsSection::StarterPacks, |row| {
+                            row.child(
+                                div()
+                                    .id("packs-new-btn")
+                                    .cursor_pointer()
+                                    .px(px(11.0))
+                                    .py(px(5.0))
+                                    .rounded_full()
+                                    .bg(rgb(bsky.primary_500))
+                                    .text_size(bsky.fs(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_starter_pack_wizard_modal(cx);
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "+ 新建新手包", "+ New Pack")),
+                            )
+                        }),
+                ),
+        )
         .child(
             div()
                 .id("community-bookmarks-scroll")
                 .flex_1()
                 .min_h(px(0.0))
                 .overflow_y_scroll()
-                .p(px(14.0))
+                .p(px(12.0))
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(760.0))
+                        .max_w(px(600.0))
                         .mx_auto()
                         .flex()
                         .flex_col()
-                        .gap(px(12.0))
-                        // Top Dual-Section Switcher
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .id("bmk-section-bookmarks")
-                                                .cursor_pointer()
-                                                .px(px(13.0))
-                                                .py(px(6.0))
-                                                .rounded_full()
-                                                .bg(if section == BookmarksListsSection::Bookmarks {
-                                                    rgb(pal.accent).into()
-                                                } else {
-                                                    pal.service_pill_rgba()
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(5.0))
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(
-                                                    if section == BookmarksListsSection::Bookmarks {
-                                                        pal.active_button_fg
-                                                    } else {
-                                                        pal.text_primary
-                                                    },
-                                                ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.set_bookmarks_section(
-                                                            BookmarksListsSection::Bookmarks,
-                                                            cx,
-                                                        );
-                                                    }),
-                                                )
-                                                .child(tg_icon(
-                                                    IconName::Bookmark,
-                                                    13.0,
-                                                    if section == BookmarksListsSection::Bookmarks {
-                                                        pal.active_button_fg
-                                                    } else {
-                                                        pal.text_secondary
-                                                    },
-                                                ))
-                                                .child(tr_str(lang, "已收藏帖子", "Saved Bookmarks")),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("bmk-section-lists")
-                                                .cursor_pointer()
-                                                .px(px(13.0))
-                                                .py(px(6.0))
-                                                .rounded_full()
-                                                .bg(if section == BookmarksListsSection::Lists {
-                                                    rgb(pal.accent).into()
-                                                } else {
-                                                    pal.service_pill_rgba()
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(5.0))
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(
-                                                    if section == BookmarksListsSection::Lists {
-                                                        pal.active_button_fg
-                                                    } else {
-                                                        pal.text_primary
-                                                    },
-                                                ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.set_bookmarks_section(
-                                                            BookmarksListsSection::Lists,
-                                                            cx,
-                                                        );
-                                                    }),
-                                                )
-                                                .child(tg_icon(
-                                                    IconName::CommunityGlobe,
-                                                    13.0,
-                                                    if section == BookmarksListsSection::Lists {
-                                                        pal.active_button_fg
-                                                    } else {
-                                                        pal.text_secondary
-                                                    },
-                                                ))
-                                                .child(tr_str(
-                                                    lang,
-                                                    "列表与自定义信息流",
-                                                    "Lists & Custom Feeds",
-                                                )),
-                                        ),
-                                )
-                                .when(section == BookmarksListsSection::Lists, |row| {
-                                    row.child(
-                                        div()
-                                            .id("lists-new-btn")
-                                            .cursor_pointer()
-                                            .px(px(12.0))
-                                            .py(px(6.0))
-                                            .rounded_full()
-                                            .bg(rgb(pal.accent))
-                                            .hover(move |s| s.bg(rgb(pal.accent_hover)))
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(pal.active_button_fg))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.open_create_list_form(cx);
-                                                }),
-                                            )
-                                            .child(tr_str(lang, "+ 新建列表", "+ New List")),
-                                    )
-                                }),
-                        )
+                        .gap(px(10.0))
                         .child(match section {
                             BookmarksListsSection::Bookmarks => {
                                 render_saved_bookmarks_section(ws, cx)
                             }
                             BookmarksListsSection::Lists => render_lists_section(ws, cx),
+                            BookmarksListsSection::FeedsDirectory => {
+                                render_bsky_feeds_directory_section(ws, cx)
+                            }
+                            BookmarksListsSection::SavedFeeds => {
+                                render_bsky_saved_feeds_section(ws, cx)
+                            }
+                            BookmarksListsSection::StarterPacks => {
+                                render_bsky_starter_packs_section(ws, cx)
+                            }
                         }),
                 ),
         )
@@ -1710,159 +3048,294 @@ fn render_saved_bookmarks_section(
                         ),
                 ),
         )
-        .when(ws.state.saved_loading && filtered_saved.is_empty(), |col| {
-            col.child(render_loading_skeleton(3, &pal))
-        })
-        .when(!ws.state.saved_loading && filtered_saved.is_empty(), |col| {
-            col.child(render_empty_state(
-                IconName::Bookmark,
-                tr_str(lang, "该分组暂无收藏帖子", "No saved posts in this folder"),
-                tr_str(
-                    lang,
-                    "点击任意帖子底部的书签图标收藏，或将其移动到此分组。",
-                    "Click the bookmark icon on any post or move existing bookmarks into this folder.",
-                ),
-                &pal,
-            ))
-        })
-        .children(filtered_saved.iter().enumerate().map(|(i, item)| {
-            let pid = item.post.post_id.clone();
-            let pid_move_toggle = pid.clone();
-            let pid_rm = pid.clone();
-            let cur_folder = item
-                .post
-                .viewer_bookmark_folder
-                .clone()
-                .unwrap_or_else(|| "Unsorted".to_string());
-            let show_picker = moving_pid.as_deref() == Some(pid.as_str());
-            let picker_folders = folders.clone();
-
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(render_post_card(ws, item, i, cx))
-                .child(
-                    div()
-                        .px(px(11.0))
-                        .py(px(6.0))
-                        .rounded(px(9.0))
-                        .bg(pal.card_surface_rgba())
-                        .border_1()
-                        .border_color(pal.hairline_border_rgba())
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(rgb(pal.text_secondary))
-                                .child(format!(
-                                    "{}: {}",
-                                    tr_str(lang, "分组", "Folder"),
-                                    cur_folder
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("bmk-move-btn-{pid}")))
-                                        .cursor_pointer()
-                                        .px(px(9.0))
-                                        .py(px(3.5))
-                                        .rounded_full()
-                                        .bg(pal.service_pill_rgba())
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(pal.accent))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                if this.state.bookmark_moving_post_id.as_deref()
-                                                    == Some(pid_move_toggle.as_str())
-                                                {
-                                                    this.state.bookmark_moving_post_id = None;
-                                                } else {
-                                                    this.state.bookmark_moving_post_id =
-                                                        Some(pid_move_toggle.clone());
-                                                }
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(tr_str(lang, "移动到分组", "Move to Folder")),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("bmk-remove-btn-{pid}")))
-                                        .cursor_pointer()
-                                        .px(px(9.0))
-                                        .py(px(3.5))
-                                        .rounded_full()
-                                        .bg(TdesktopThemePalette::rgba_with_alpha(
-                                            pal.danger, 0.14,
-                                        ))
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(pal.danger))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.remove_bookmark_from_saved(pid_rm.clone(), cx);
-                                            }),
-                                        )
-                                        .child(tr_str(lang, "取消收藏", "Remove")),
-                                ),
-                        )
-                        .when(show_picker, |bar| {
-                            bar.child(
+        .when(
+            ws.state.saved_loading
+                && filtered_saved.is_empty()
+                && ws.state.bsky_bookmark_tombstones.is_empty(),
+            |col| col.child(render_loading_skeleton(3, &pal)),
+        )
+        .when(
+            !ws.state.saved_loading
+                && filtered_saved.is_empty()
+                && ws.state.bsky_bookmark_tombstones.is_empty(),
+            |col| {
+                col.child(render_empty_state(
+                    IconName::Bookmark,
+                    tr_str(lang, "该分组暂无收藏帖子", "No saved posts in this folder"),
+                    tr_str(
+                        lang,
+                        "点击任意帖子底部的书签图标收藏，或将其移动到此分组。",
+                        "Click the bookmark icon on any post or move existing bookmarks into this folder.",
+                    ),
+                    &pal,
+                ))
+            },
+        )
+        .children(
+            build_bsky_bookmark_views(&filtered_saved, &ws.state.bsky_bookmark_tombstones)
+                .into_iter()
+                .enumerate()
+                .map(|(i, entry)| match entry {
+                    BskyBookmarkEntryView::NotFound {
+                        uri,
+                        post_id,
+                        saved_at_ms: _,
+                    } => {
+                        let bsky = ws.bsky_palette();
+                        let rm_uri = uri.clone();
+                        let rm_pid = post_id.clone();
+                        div()
+                            .id(SharedString::from(format!("bmk-not-found-{i}")))
+                            .p(px(12.0))
+                            .rounded(px(10.0))
+                            .bg(rgb(bsky.bg_contrast_25))
+                            .border_1()
+                            .border_color(rgb(bsky.border_contrast_low))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
                                 div()
-                                    .w_full()
-                                    .pt(px(4.0))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .w(px(36.0))
+                                            .h(px(36.0))
+                                            .rounded_full()
+                                            .bg(rgb(bsky.bg_contrast_50))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(tg_icon(
+                                                IconName::Bookmark,
+                                                15.0,
+                                                bsky.text_contrast_low,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(bsky.fs(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(bsky.text_contrast_high))
+                                                    .child(tr_str(
+                                                        lang,
+                                                        "此帖子已被作者删除 (BookmarkNotFound)",
+                                                        "This post was deleted by its author",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(bsky.fs(11.0))
+                                                    .text_color(rgb(bsky.text_contrast_low))
+                                                    .child(uri),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("bmk-nf-remove-{i}")))
+                                    .cursor_pointer()
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded_full()
+                                    .bg(TdesktopThemePalette::rgba_with_alpha(
+                                        bsky.negative_500,
+                                        0.14,
+                                    ))
+                                    .text_size(bsky.fs(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(bsky.negative_500))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.remove_bsky_not_found_bookmark_action(
+                                                rm_uri.clone(),
+                                                rm_pid.clone(),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "移除", "Remove")),
+                            )
+                            .into_any_element()
+                    }
+                    BskyBookmarkEntryView::Found(item) => {
+                        let pid = item.post.post_id.clone();
+                        let pid_move_toggle = pid.clone();
+                        let pid_rm = pid.clone();
+                        let cur_folder = item
+                            .post
+                            .viewer_bookmark_folder
+                            .clone()
+                            .unwrap_or_else(|| "Unsorted".to_string());
+                        let show_picker = moving_pid.as_deref() == Some(pid.as_str());
+                        let picker_folders = folders.clone();
+
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(render_post_card(ws, &item, i, cx))
+                            .child(
+                                div()
+                                    .px(px(11.0))
+                                    .py(px(6.0))
+                                    .rounded(px(9.0))
+                                    .bg(pal.card_surface_rgba())
+                                    .border_1()
+                                    .border_color(pal.hairline_border_rgba())
                                     .flex()
                                     .flex_wrap()
-                                    .gap(px(5.0))
-                                    .children(picker_folders.into_iter().map(|target_f| {
-                                        let p_move = pid.clone();
-                                        let tf = target_f.clone();
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
                                         div()
-                                            .id(SharedString::from(format!(
-                                                "bmk-move-opt-{pid}-{target_f}"
-                                            )))
-                                            .cursor_pointer()
-                                            .px(px(8.0))
-                                            .py(px(3.0))
-                                            .rounded_full()
-                                            .bg(TdesktopThemePalette::rgba_with_alpha(
-                                                pal.accent, 0.14,
-                                            ))
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(pal.accent))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.move_bookmark_to_folder(
-                                                        p_move.clone(),
-                                                        tf.clone(),
-                                                        cx,
-                                                    );
-                                                }),
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(pal.text_secondary))
+                                            .child(format!(
+                                                "{}: {}",
+                                                tr_str(lang, "分组", "Folder"),
+                                                cur_folder
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "bmk-move-btn-{pid}"
+                                                    )))
+                                                    .cursor_pointer()
+                                                    .px(px(9.0))
+                                                    .py(px(3.5))
+                                                    .rounded_full()
+                                                    .bg(pal.service_pill_rgba())
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(pal.accent))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            if this
+                                                                .state
+                                                                .bookmark_moving_post_id
+                                                                .as_deref()
+                                                                == Some(pid_move_toggle.as_str())
+                                                            {
+                                                                this.state.bookmark_moving_post_id =
+                                                                    None;
+                                                            } else {
+                                                                this.state.bookmark_moving_post_id =
+                                                                    Some(pid_move_toggle.clone());
+                                                            }
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(tr_str(
+                                                        lang,
+                                                        "移动到分组",
+                                                        "Move to Folder",
+                                                    )),
                                             )
-                                            .child(target_f)
-                                    })),
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "bmk-remove-btn-{pid}"
+                                                    )))
+                                                    .cursor_pointer()
+                                                    .px(px(9.0))
+                                                    .py(px(3.5))
+                                                    .rounded_full()
+                                                    .bg(TdesktopThemePalette::rgba_with_alpha(
+                                                        pal.danger, 0.14,
+                                                    ))
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(pal.danger))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.remove_bookmark_from_saved(
+                                                                pid_rm.clone(),
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(tr_str(lang, "取消收藏", "Remove")),
+                                            ),
+                                    )
+                                    .when(show_picker, |bar| {
+                                        bar.child(
+                                            div()
+                                                .w_full()
+                                                .pt(px(4.0))
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(5.0))
+                                                .children(picker_folders.into_iter().map(
+                                                    |target_f| {
+                                                        let p_move = pid.clone();
+                                                        let tf = target_f.clone();
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "bmk-move-opt-{pid}-{target_f}"
+                                                            )))
+                                                            .cursor_pointer()
+                                                            .px(px(8.0))
+                                                            .py(px(3.0))
+                                                            .rounded_full()
+                                                            .bg(
+                                                                TdesktopThemePalette::rgba_with_alpha(
+                                                                    pal.accent, 0.14,
+                                                                ),
+                                                            )
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(pal.accent))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.move_bookmark_to_folder(
+                                                                            p_move.clone(),
+                                                                            tf.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ),
+                                                            )
+                                                            .child(target_f)
+                                                    },
+                                                )),
+                                        )
+                                    }),
                             )
-                        }),
-                )
-        }))
+                            .into_any_element()
+                    }
+                }),
+        )
 }
 
 fn collect_known_actors_for_list_picker(ws: &CommunityWorkspace) -> Vec<CommunityActorDto> {
@@ -2011,6 +3484,47 @@ fn render_list_editor_card(
                     tr_str(lang, "列表说明 (可选)", "Description (optional)"),
                     desc_foc,
                     &pal,
+                )),
+        )
+        // Bluesky ATProto List Purpose Selector (curatelist vs modlist)
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .children([BskyListPurpose::CurateList, BskyListPurpose::ModList].into_iter().map(
+                    |purpose| {
+                        let bsky = ws.bsky_palette();
+                        let active = ws.state.bsky_list_editor_purpose == purpose;
+                        div()
+                            .id(SharedString::from(format!("list-ed-purpose-{purpose:?}")))
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .bg(if active {
+                                rgb(bsky.primary_500)
+                            } else {
+                                rgb(bsky.bg_contrast_25)
+                            })
+                            .text_size(bsky.fs(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if active {
+                                0xFFFFFF
+                            } else {
+                                bsky.text_contrast_high
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.bsky_list_editor_purpose = purpose;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(purpose.display_label(lang))
+                    },
                 )),
         )
         // Kind & Privacy/Pin toggles
@@ -2388,6 +3902,37 @@ fn render_lists_section(
                                                     .text_color(rgb(pal.text_secondary))
                                                     .child(list_kind_label(list.kind, lang)),
                                             )
+                                            .child({
+                                                let bsky = ws.bsky_palette();
+                                                let purpose = ws
+                                                    .state
+                                                    .bsky_list_purposes_by_id
+                                                    .get(&list.list_id)
+                                                    .copied()
+                                                    .unwrap_or(BskyListPurpose::CurateList);
+                                                div()
+                                                    .px(px(7.0))
+                                                    .py(px(1.5))
+                                                    .rounded_full()
+                                                    .bg(if purpose == BskyListPurpose::ModList {
+                                                        TdesktopThemePalette::rgba_with_alpha(
+                                                            bsky.negative_500,
+                                                            0.14,
+                                                        )
+                                                    } else {
+                                                        rgb(bsky.primary_50).into()
+                                                    })
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(
+                                                        if purpose == BskyListPurpose::ModList {
+                                                            bsky.negative_500
+                                                        } else {
+                                                            bsky.primary_500
+                                                        },
+                                                    ))
+                                                    .child(purpose.display_label(lang))
+                                            })
                                             .when(list.is_private, |row| {
                                                 row.child(tg_icon(
                                                     IconName::Lock,
@@ -2601,26 +4146,142 @@ fn render_selected_list_detail(
                             list.name
                         )),
                 )
-                .child(
+                .child({
+                    let bsky = ws.bsky_palette();
+                    let purpose = ws
+                        .state
+                        .bsky_list_purposes_by_id
+                        .get(&list.list_id)
+                        .copied()
+                        .unwrap_or(BskyListPurpose::CurateList);
+                    let list_for_pin = list.clone();
+                    let lid_mute = list.list_id.clone();
+                    let lid_block = list.list_id.clone();
+                    let is_muted_sub = ws.state.bsky_muted_modlist_ids.contains(&list.list_id);
+                    let is_blocked_sub = ws.state.bsky_blocked_modlist_ids.contains(&list.list_id);
                     div()
-                        .id("selected-list-open-feed-cta")
-                        .cursor_pointer()
-                        .px(px(10.0))
-                        .py(px(4.5))
-                        .rounded_full()
-                        .bg(rgb(pal.accent))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(pal.active_button_fg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.select_feed_tab(FeedTab::List(lid_open.clone()), cx);
-                            }),
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(purpose == BskyListPurpose::ModList, |row| {
+                            row.child(
+                                div()
+                                    .id("selected-modlist-mute-btn")
+                                    .cursor_pointer()
+                                    .px(px(10.0))
+                                    .py(px(4.5))
+                                    .rounded_full()
+                                    .bg(rgb(if is_muted_sub {
+                                        bsky.primary_500
+                                    } else {
+                                        bsky.bg_contrast_25
+                                    }))
+                                    .text_size(bsky.fs(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(if is_muted_sub {
+                                        0xFFFFFF
+                                    } else {
+                                        bsky.text_contrast_high
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_subscribe_modlist_mute(
+                                                lid_mute.clone(),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(if is_muted_sub {
+                                        tr_str(lang, "已订阅静音列表", "Mute List Active")
+                                    } else {
+                                        tr_str(lang, "订阅静音列表", "Subscribe to Mute List")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("selected-modlist-block-btn")
+                                    .cursor_pointer()
+                                    .px(px(10.0))
+                                    .py(px(4.5))
+                                    .rounded_full()
+                                    .bg(if is_blocked_sub {
+                                        rgb(bsky.negative_500).into()
+                                    } else {
+                                        TdesktopThemePalette::rgba_with_alpha(
+                                            bsky.negative_500,
+                                            0.14,
+                                        )
+                                    })
+                                    .text_size(bsky.fs(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(if is_blocked_sub {
+                                        0xFFFFFF
+                                    } else {
+                                        bsky.negative_500
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_subscribe_modlist_block(
+                                                lid_block.clone(),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(if is_blocked_sub {
+                                        tr_str(lang, "已订阅拉黑列表", "Block List Active")
+                                    } else {
+                                        tr_str(lang, "订阅拉黑列表", "Subscribe to Block List")
+                                    }),
+                            )
+                        })
+                        .when(purpose != BskyListPurpose::ModList, |row| {
+                            row.child(
+                                div()
+                                    .id("selected-list-pin-home-cta")
+                                    .cursor_pointer()
+                                    .px(px(10.0))
+                                    .py(px(4.5))
+                                    .rounded_full()
+                                    .bg(rgb(bsky.primary_50))
+                                    .text_size(bsky.fs(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(bsky.primary_500))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.pin_list_to_bsky_home(list_for_pin.clone(), cx);
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "+ 置顶至主页", "Pin to Home")),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("selected-list-open-feed-cta")
+                                .cursor_pointer()
+                                .px(px(10.0))
+                                .py(px(4.5))
+                                .rounded_full()
+                                .bg(rgb(bsky.primary_500))
+                                .text_size(bsky.fs(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xFFFFFF))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.select_feed_tab(FeedTab::List(lid_open.clone()), cx);
+                                    }),
+                                )
+                                .child(tr_str(lang, "在主信息流打开", "Open in Feed")),
                         )
-                        .child(tr_str(lang, "在主信息流打开", "Open in Feed")),
-                ),
+                }),
         )
         // Interactive Membership Chips (Owner can add/remove Actors & c/ Communities inline!)
         .when(is_owner, |col| {
@@ -2868,3 +4529,1590 @@ fn render_selected_list_detail(
                 .map(|(i, item)| render_post_card(ws, item, 1000 + i, cx)),
         )
 }
+
+fn render_feed_directory_row(
+    ws: &CommunityWorkspace,
+    entry: &BskyFeedDirectoryEntry,
+    idx: usize,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Stateful<Div> {
+    let bsky = ws.bsky_palette();
+    let lang = ws.language_id.as_str();
+    let uri_open = entry.uri.clone();
+    let name_open = entry.display_name.clone();
+    let uri_pin = entry.uri.clone();
+    let is_pinned = entry.is_pinned;
+
+    div()
+        .id(SharedString::from(format!("bsky-feed-dir-row-{idx}")))
+        .p(px(12.0))
+        .rounded(px(12.0))
+        .bg(rgb(bsky.bg))
+        .border_1()
+        .border_color(rgb(bsky.border_contrast_low))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("bsky-feed-dir-open-{idx}")))
+                        .cursor_pointer()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.navigate_to(
+                                    CommunityRoute::CustomFeed {
+                                        uri: uri_open.clone(),
+                                        display_name: name_open.clone(),
+                                    },
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(36.0))
+                                .h(px(36.0))
+                                .rounded(px(9.0))
+                                .bg(rgb(if entry.is_ai_bot_feed {
+                                    bsky.labeler_purple
+                                } else {
+                                    bsky.primary_500
+                                }))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(tg_icon(
+                                    if entry.is_ai_bot_feed {
+                                        IconName::BotRobot
+                                    } else {
+                                        IconName::CommunityGlobe
+                                    },
+                                    17.0,
+                                    0xFFFFFF,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(bsky.fs(14.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(bsky.text))
+                                                .child(entry.display_name.clone()),
+                                        )
+                                        .when(entry.is_ai_bot_feed, |row| {
+                                            row.child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .bg(rgb(bsky.primary_50))
+                                                    .text_size(bsky.fs(10.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(bsky.labeler_purple))
+                                                    .child("AI-Bot Feed"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(bsky.fs(11.5))
+                                        .text_color(rgb(bsky.text_contrast_medium))
+                                        .child(format!(
+                                            "by @{} · {} {}",
+                                            entry.creator_handle,
+                                            format_compact_count(entry.like_count),
+                                            tr_str(lang, "赞", "likes")
+                                        )),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("bsky-feed-dir-pin-{idx}")))
+                        .cursor_pointer()
+                        .px(px(11.0))
+                        .py(px(5.0))
+                        .rounded_full()
+                        .bg(rgb(if is_pinned {
+                            bsky.bg_contrast_50
+                        } else {
+                            bsky.primary_500
+                        }))
+                        .text_size(bsky.fs(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(if is_pinned {
+                            bsky.text_contrast_high
+                        } else {
+                            0xFFFFFF
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_directory_feed_pinned(uri_pin.clone(), cx);
+                            }),
+                        )
+                        .child(if is_pinned {
+                            tr_str(lang, "已置顶", "Pinned")
+                        } else {
+                            tr_str(lang, "+ 置顶", "+ Pin")
+                        }),
+                ),
+        )
+        .when(!entry.description.trim().is_empty(), |card| {
+            card.child(
+                div()
+                    .text_size(bsky.fs(12.5))
+                    .text_color(rgb(bsky.text_contrast_high))
+                    .child(entry.description.clone()),
+            )
+        })
+}
+
+fn render_bsky_feeds_directory_section(
+    ws: &CommunityWorkspace,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Div {
+    let bsky = ws.bsky_palette();
+    let lang = ws.language_id.as_str();
+    let entries = if ws.state.bsky_feeds_directory.is_empty() {
+        default_bsky_feeds_directory()
+    } else {
+        ws.state.bsky_feeds_directory.clone()
+    };
+    let has_ai_bot_feeds = feeds_directory_has_ai_bot_feeds(&entries);
+    let ai_bot_feeds: Vec<_> = entries.iter().filter(|e| e.is_ai_bot_feed).cloned().collect();
+    let general_feeds: Vec<_> = entries.iter().filter(|e| !e.is_ai_bot_feed).cloned().collect();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            div()
+                .p(px(12.0))
+                .rounded(px(12.0))
+                .bg(rgb(bsky.bg_contrast_25))
+                .border_1()
+                .border_color(rgb(bsky.border_contrast_low))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(bsky.fs(14.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(bsky.text))
+                                .child(tr_str(
+                                    lang,
+                                    "自定义算法信息流 (ATProto Feed Generators)",
+                                    "Discover New Feeds",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(bsky.fs(12.0))
+                                .text_color(rgb(bsky.text_contrast_medium))
+                                .child(tr_str(
+                                    lang,
+                                    "置顶自定义信息流和 AI Bot 信息流，或注册新的 app.bsky.feed.generator",
+                                    "Pin algorithmic & AI-Bot feeds to Home, or register a custom app.bsky.feed.generator.",
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("bsky-feeds-manage-saved-btn")
+                        .cursor_pointer()
+                        .px(px(11.0))
+                        .py(px(6.0))
+                        .rounded_full()
+                        .bg(rgb(bsky.bg))
+                        .border_1()
+                        .border_color(rgb(bsky.border_contrast_low))
+                        .text_size(bsky.fs(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(bsky.primary_500))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.set_bookmarks_section(BookmarksListsSection::SavedFeeds, cx);
+                            }),
+                        )
+                        .child(tr_str(lang, "排序管理", "Manage Saved")),
+                ),
+        )
+        .when(has_ai_bot_feeds, |col| {
+            col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(tg_icon(IconName::BotRobot, 15.0, bsky.labeler_purple))
+                            .child(
+                                div()
+                                    .text_size(bsky.fs(13.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(bsky.text))
+                                    .child(tr_str(
+                                        lang,
+                                        "AI-Bot 专属信息流",
+                                        "AI-Bot Feeds",
+                                    )),
+                            ),
+                    )
+                    .children(
+                        ai_bot_feeds
+                            .iter()
+                            .enumerate()
+                            .map(|(i, e)| render_feed_directory_row(ws, e, i, cx)),
+                    ),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(bsky.fs(13.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(bsky.text))
+                        .child(tr_str(lang, "推荐信息流", "Suggested Feeds")),
+                )
+                .children(
+                    general_feeds
+                        .iter()
+                        .enumerate()
+                        .map(|(i, e)| render_feed_directory_row(ws, e, 100 + i, cx)),
+                ),
+        )
+}
+
+fn render_bsky_saved_feeds_section(
+    ws: &CommunityWorkspace,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Div {
+    let bsky = ws.bsky_palette();
+    let lang = ws.language_id.as_str();
+    let editor = &ws.state.bsky_saved_feeds_editor;
+    let has_invalid = editor.has_invalid_feeds_notice();
+    let invalid_count = editor.invalid_count();
+    let can_save = editor.can_save();
+    let row_count = editor.rows.len();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(bsky.fs(14.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(bsky.text))
+                                .child(tr_str(lang, "已保存信息流排序", "Saved Feeds")),
+                        )
+                        .child(
+                            div()
+                                .text_size(bsky.fs(11.5))
+                                .text_color(rgb(bsky.text_contrast_medium))
+                                .child(tr_str(
+                                    lang,
+                                    "调整主页标签栏顺序、置顶状态或移除不再使用的信息流",
+                                    "Reorder pinned feeds, toggle Home pins, or remove stale entries.",
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("saved-feeds-save-btn")
+                        .when(can_save, |el| el.cursor_pointer())
+                        .when(!can_save, |el| el.opacity(0.45))
+                        .px(px(14.0))
+                        .py(px(7.0))
+                        .rounded_full()
+                        .bg(rgb(bsky.primary_500))
+                        .text_size(bsky.fs(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xFFFFFF))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if can_save {
+                                    this.save_bsky_saved_feeds(cx);
+                                }
+                            }),
+                        )
+                        .child(tr_str(lang, "保存更改", "Save changes")),
+                ),
+        )
+        .when(has_invalid, |col| {
+            col.child(
+                div()
+                    .id("saved-feeds-invalid-notice")
+                    .p(px(11.0))
+                    .rounded(px(10.0))
+                    .bg(TdesktopThemePalette::rgba_with_alpha(
+                        bsky.negative_500,
+                        0.12,
+                    ))
+                    .border_1()
+                    .border_color(rgb(bsky.negative_500))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(bsky.fs(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(bsky.negative_500))
+                            .child(if lang.starts_with("zh") {
+                                format!(
+                                    "检测到 {invalid_count} 个已失效信息流 (InvalidFeedsNotice)。请先移除失效项后再保存。"
+                                )
+                            } else {
+                                format!(
+                                    "{invalid_count} saved feed(s) are no longer available. Remove invalid feeds to enable Save changes."
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("saved-feeds-clear-invalid-btn")
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .py(px(4.5))
+                            .rounded_full()
+                            .bg(rgb(bsky.negative_500))
+                            .text_size(bsky.fs(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_all_invalid_saved_feeds(cx);
+                                }),
+                            )
+                            .child(tr_str(lang, "一键移除", "Remove invalid")),
+                    ),
+            )
+        })
+        .children(editor.rows.iter().enumerate().map(|(idx, row)| {
+            let can_up = idx > 0;
+            let can_down = idx + 1 < row_count;
+            let is_pinned = row.pinned;
+            let is_valid = row.is_valid;
+            div()
+                .id(SharedString::from(format!("saved-feed-row-{idx}")))
+                .h(px(BSKY_SAVED_FEEDS_ROW_HEIGHT_PX))
+                .px(px(12.0))
+                .rounded(px(10.0))
+                .bg(if is_valid {
+                    rgb(bsky.bg).into()
+                } else {
+                    TdesktopThemePalette::rgba_with_alpha(bsky.negative_500, 0.10)
+                })
+                .border_1()
+                .border_color(rgb(if is_valid {
+                    bsky.border_contrast_low
+                } else {
+                    bsky.negative_500
+                }))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_size(bsky.fs(13.0))
+                                .text_color(rgb(bsky.text_contrast_low))
+                                .child("⋮⋮"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(bsky.fs(13.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(bsky.text))
+                                                .child(row.display_name.clone()),
+                                        )
+                                        .when(!is_valid, |r| {
+                                            r.child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .bg(rgb(bsky.negative_500))
+                                                    .text_size(bsky.fs(9.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(0xFFFFFF))
+                                                    .child("Invalid"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(bsky.fs(11.0))
+                                        .text_color(rgb(bsky.text_contrast_low))
+                                        .child(row.uri.clone()),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("saved-feed-up-{idx}")))
+                                .when(can_up, |el| el.cursor_pointer())
+                                .when(!can_up, |el| el.opacity(0.35))
+                                .px(px(7.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .bg(rgb(bsky.bg_contrast_25))
+                                .text_size(bsky.fs(11.5))
+                                .text_color(rgb(bsky.text_contrast_high))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.move_saved_feed_up(idx, cx);
+                                    }),
+                                )
+                                .child("↑"),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("saved-feed-down-{idx}")))
+                                .when(can_down, |el| el.cursor_pointer())
+                                .when(!can_down, |el| el.opacity(0.35))
+                                .px(px(7.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .bg(rgb(bsky.bg_contrast_25))
+                                .text_size(bsky.fs(11.5))
+                                .text_color(rgb(bsky.text_contrast_high))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.move_saved_feed_down(idx, cx);
+                                    }),
+                                )
+                                .child("↓"),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("saved-feed-pin-{idx}")))
+                                .cursor_pointer()
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded_full()
+                                .bg(rgb(if is_pinned {
+                                    bsky.primary_50
+                                } else {
+                                    bsky.bg_contrast_25
+                                }))
+                                .text_size(bsky.fs(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(if is_pinned {
+                                    bsky.primary_500
+                                } else {
+                                    bsky.text_contrast_medium
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_saved_feed_pinned(idx, cx);
+                                    }),
+                                )
+                                .child(if is_pinned {
+                                    tr_str(lang, "已置顶", "Pinned")
+                                } else {
+                                    tr_str(lang, "置顶", "Pin")
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("saved-feed-rm-{idx}")))
+                                .cursor_pointer()
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded_full()
+                                .bg(TdesktopThemePalette::rgba_with_alpha(
+                                    bsky.negative_500,
+                                    0.14,
+                                ))
+                                .text_size(bsky.fs(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(bsky.negative_500))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.remove_saved_feed_row(idx, cx);
+                                    }),
+                                )
+                                .child("×"),
+                        ),
+                )
+        }))
+}
+
+fn render_bsky_starter_packs_section(
+    ws: &CommunityWorkspace,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Div {
+    let bsky = ws.bsky_palette();
+    let lang = ws.language_id.as_str();
+    let packs = ws.state.bsky_starter_packs.clone();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .p(px(12.0))
+                .rounded(px(12.0))
+                .bg(rgb(bsky.bg_contrast_25))
+                .border_1()
+                .border_color(rgb(bsky.border_contrast_low))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(bsky.fs(14.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(bsky.text))
+                                .child(tr_str(lang, "Bluesky 新手包 (Starter Packs)", "Starter Packs")),
+                        )
+                        .child(
+                            div()
+                                .text_size(bsky.fs(12.0))
+                                .text_color(rgb(bsky.text_contrast_medium))
+                                .child(format!(
+                                    "{} (default {BSKY_STARTER_PACK_DEFAULT_SIZE}, max {BSKY_STARTER_PACK_MAX_SIZE}, <= {BSKY_STARTER_PACK_MAX_FEEDS} feeds)",
+                                    tr_str(
+                                        lang,
+                                        "一键关注精选人类与 AI Bot 账号及信息流",
+                                        "Follow curated Humans, AI Bots, and custom feeds in one click"
+                                    )
+                                )),
+                        ),
+                ),
+        )
+        .children(packs.into_iter().enumerate().map(|(i, pack)| {
+            let uri_open = pack.uri.clone();
+            let uri_follow = pack.uri.clone();
+            let followed = pack.followed_all;
+            div()
+                .id(SharedString::from(format!("bsky-pack-card-{i}")))
+                .p(px(13.0))
+                .rounded(px(12.0))
+                .bg(rgb(bsky.bg))
+                .border_1()
+                .border_color(rgb(bsky.border_contrast_low))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("bsky-pack-open-{i}")))
+                                .cursor_pointer()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.navigate_to(
+                                            CommunityRoute::StarterPack(uri_open.clone()),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(bsky.fs(14.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(bsky.text))
+                                        .child(pack.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(bsky.fs(11.5))
+                                        .text_color(rgb(bsky.text_contrast_medium))
+                                        .child(format!(
+                                            "by @{} · {} accounts · {} feeds",
+                                            pack.creator_handle,
+                                            pack.member_dids.len(),
+                                            pack.feed_uris.len()
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("bsky-pack-follow-all-{i}")))
+                                .cursor_pointer()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded_full()
+                                .bg(rgb(if followed {
+                                    bsky.bg_contrast_50
+                                } else {
+                                    bsky.primary_500
+                                }))
+                                .text_size(bsky.fs(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(if followed {
+                                    bsky.text_contrast_high
+                                } else {
+                                    0xFFFFFF
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.follow_all_starter_pack_members(
+                                            uri_follow.clone(),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(if followed {
+                                    tr_str(lang, "✓ 已全部关注", "✓ Following All")
+                                } else {
+                                    tr_str(lang, "一键关注全部", "Follow All")
+                                }),
+                        ),
+                )
+                .when(!pack.description.trim().is_empty(), |card| {
+                    card.child(
+                        div()
+                            .text_size(bsky.fs(12.5))
+                            .text_color(rgb(bsky.text_contrast_high))
+                            .child(pack.description),
+                    )
+                })
+        }))
+}
+
+/// Centered modal for registering a custom ATProto `app.bsky.feed.generator` record (`BSKY-F28`).
+pub fn render_custom_feed_register_modal(
+    ws: &CommunityWorkspace,
+    cx: &mut Context<CommunityWorkspace>,
+) -> AnyElement {
+    let pal = ws.palette;
+    let bsky = ws.bsky_palette();
+    let lang = ws.language_id.as_str();
+    let draft = &ws.state.bsky_custom_feed_draft;
+    let did_foc = ws.state.active_input == ActiveCommunityInput::CustomFeedServiceDid;
+    let rkey_foc = ws.state.active_input == ActiveCommunityInput::CustomFeedRkey;
+    let name_foc = ws.state.active_input == ActiveCommunityInput::CustomFeedDisplayName;
+    let desc_foc = ws.state.active_input == ActiveCommunityInput::CustomFeedDesc;
+    let name_g = grapheme_len(draft.display_name.trim());
+    let desc_g = grapheme_len(draft.description.trim());
+    let validation_preview = validate_bsky_custom_feed_registration(draft);
+
+    div()
+        .id("bsky-custom-feed-register-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(macos_modal_backdrop_rgba(pal))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(18.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.close_custom_feed_register_modal(cx);
+            }),
+        )
+        .child(
+            macos_modal_card("bsky-custom-feed-register-card", pal)
+                .w(px(520.0))
+                .p(px(18.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(bsky.fs(15.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(bsky.text))
+                                .child(tr_str(
+                                    lang,
+                                    "注册自定义信息流 (app.bsky.feed.generator)",
+                                    "Register Custom Feed Generator",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("custom-feed-reg-close")
+                                .cursor_pointer()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded_full()
+                                .bg(rgb(bsky.bg_contrast_25))
+                                .text_size(bsky.fs(11.5))
+                                .text_color(rgb(bsky.text_contrast_medium))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close_custom_feed_register_modal(cx);
+                                    }),
+                                )
+                                .child("×"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("custom-feed-service-did-input")
+                        .cursor_text()
+                        .p(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(pal.input_bg))
+                        .border_1()
+                        .border_color(if did_foc {
+                            rgb(bsky.primary_500)
+                        } else {
+                            rgb(bsky.border_contrast_low)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state
+                                    .focus_input(ActiveCommunityInput::CustomFeedServiceDid);
+                                cx.notify();
+                            }),
+                        )
+                        .child(render_input_display(
+                            &draft.service_did,
+                            if did_foc {
+                                ws.state.ime_preedit.as_deref()
+                            } else {
+                                None
+                            },
+                            "Service DID (e.g. did:web:feed.example.com)",
+                            did_foc,
+                            &pal,
+                        )),
+                )
+                .child(
+                    div()
+                        .id("custom-feed-rkey-input")
+                        .cursor_text()
+                        .p(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(pal.input_bg))
+                        .border_1()
+                        .border_color(if rkey_foc {
+                            rgb(bsky.primary_500)
+                        } else {
+                            rgb(bsky.border_contrast_low)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.focus_input(ActiveCommunityInput::CustomFeedRkey);
+                                cx.notify();
+                            }),
+                        )
+                        .child(render_input_display(
+                            &draft.rkey,
+                            if rkey_foc {
+                                ws.state.ime_preedit.as_deref()
+                            } else {
+                                None
+                            },
+                            "Record key / slug (e.g. rust-bots)",
+                            rkey_foc,
+                            &pal,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .id("custom-feed-name-input")
+                                .cursor_text()
+                                .p(px(8.0))
+                                .rounded(px(8.0))
+                                .bg(rgb(pal.input_bg))
+                                .border_1()
+                                .border_color(if name_foc {
+                                    rgb(bsky.primary_500)
+                                } else {
+                                    rgb(bsky.border_contrast_low)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state
+                                            .focus_input(ActiveCommunityInput::CustomFeedDisplayName);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(render_input_display(
+                                    &draft.display_name,
+                                    if name_foc {
+                                        ws.state.ime_preedit.as_deref()
+                                    } else {
+                                        None
+                                    },
+                                    "Display name (1..=24 graphemes)",
+                                    name_foc,
+                                    &pal,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(bsky.fs(10.5))
+                                .text_color(rgb(if name_g > 24 {
+                                    bsky.negative_500
+                                } else {
+                                    bsky.text_contrast_low
+                                }))
+                                .child(format!("{name_g} / 24 graphemes")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .id("custom-feed-desc-input")
+                                .cursor_text()
+                                .min_h(px(54.0))
+                                .p(px(8.0))
+                                .rounded(px(8.0))
+                                .bg(rgb(pal.input_bg))
+                                .border_1()
+                                .border_color(if desc_foc {
+                                    rgb(bsky.primary_500)
+                                } else {
+                                    rgb(bsky.border_contrast_low)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state.focus_input(ActiveCommunityInput::CustomFeedDesc);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(render_input_display(
+                                    &draft.description,
+                                    if desc_foc {
+                                        ws.state.ime_preedit.as_deref()
+                                    } else {
+                                        None
+                                    },
+                                    "Description (optional, <= 300 graphemes)",
+                                    desc_foc,
+                                    &pal,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(bsky.fs(10.5))
+                                .text_color(rgb(if desc_g > 300 {
+                                    bsky.negative_500
+                                } else {
+                                    bsky.text_contrast_low
+                                }))
+                                .child(format!("{desc_g} / 300 graphemes")),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("custom-feed-accepts-interactions")
+                        .cursor_pointer()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(if draft.accepts_interactions {
+                            bsky.primary_50
+                        } else {
+                            bsky.bg_contrast_25
+                        }))
+                        .text_size(bsky.fs(12.0))
+                        .text_color(rgb(if draft.accepts_interactions {
+                            bsky.primary_500
+                        } else {
+                            bsky.text_contrast_high
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.bsky_custom_feed_draft.accepts_interactions =
+                                    !this.state.bsky_custom_feed_draft.accepts_interactions;
+                                cx.notify();
+                            }),
+                        )
+                        .child(if draft.accepts_interactions {
+                            tr_str(
+                                lang,
+                                "✓ 启用互动信号反馈 (acceptsInteractions)",
+                                "✓ Accepts feed interactions (Show more / Show less)",
+                            )
+                        } else {
+                            tr_str(
+                                lang,
+                                "启用互动信号反馈 (acceptsInteractions)",
+                                "Enable feed interactions (acceptsInteractions)",
+                            )
+                        }),
+                )
+                .when_some(
+                    validation_preview.as_ref().ok().cloned(),
+                    |col, canonical_uri| {
+                        col.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(7.0))
+                                .bg(rgb(bsky.bg_contrast_25))
+                                .text_size(bsky.fs(11.0))
+                                .text_color(rgb(bsky.positive_500))
+                                .child(format!("AT-URI: {canonical_uri}")),
+                        )
+                    },
+                )
+                .when_some(ws.state.bsky_custom_feed_error.clone(), |col, err| {
+                    col.child(
+                        div()
+                            .text_size(bsky.fs(11.5))
+                            .text_color(rgb(bsky.negative_500))
+                            .child(err),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(
+                            macos_secondary_pill_btn(
+                                "custom-feed-reg-cancel",
+                                tr_str(lang, "取消", "Cancel"),
+                                pal,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_custom_feed_register_modal(cx);
+                                }),
+                            ),
+                        )
+                        .child(
+                            macos_primary_pill_btn(
+                                "custom-feed-reg-submit",
+                                tr_str(lang, "发布并置顶信息流", "Register & Pin"),
+                                pal,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.submit_custom_feed_registration(cx);
+                                }),
+                            ),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Centered 3-step Bluesky Starter Pack Creation Wizard modal (`BSKY-F28`).
+pub fn render_starter_pack_wizard_modal(
+    ws: &CommunityWorkspace,
+    cx: &mut Context<CommunityWorkspace>,
+) -> AnyElement {
+    let pal = ws.palette;
+    let bsky = ws.bsky_palette();
+    let lang = ws.language_id.as_str();
+    let wiz = &ws.state.bsky_starter_pack_wizard;
+    let step = wiz.step;
+    let step_idx = wiz.step_index();
+    let name_foc = ws.state.active_input == ActiveCommunityInput::StarterPackName;
+    let desc_foc = ws.state.active_input == ActiveCommunityInput::StarterPackDesc;
+    let known_actors = collect_known_actors_for_list_picker(ws);
+    let feeds = if ws.state.bsky_feeds_directory.is_empty() {
+        default_bsky_feeds_directory()
+    } else {
+        ws.state.bsky_feeds_directory.clone()
+    };
+
+    div()
+        .id("bsky-starter-pack-wizard-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(macos_modal_backdrop_rgba(pal))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(18.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.close_starter_pack_wizard_modal(cx);
+            }),
+        )
+        .child(
+            macos_modal_card("bsky-starter-pack-wizard-card", pal)
+                .w(px(540.0))
+                .p(px(18.0))
+                .flex()
+                .flex_col()
+                .gap(px(11.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(bsky.fs(15.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(bsky.text))
+                                .child(format!(
+                                    "{} ({step_idx}/{BSKY_STARTER_PACK_WIZARD_STEPS})",
+                                    tr_str(lang, "创建新手包", "Create Starter Pack")
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("sp-wiz-close")
+                                .cursor_pointer()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded_full()
+                                .bg(rgb(bsky.bg_contrast_25))
+                                .text_size(bsky.fs(11.5))
+                                .text_color(rgb(bsky.text_contrast_medium))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close_starter_pack_wizard_modal(cx);
+                                    }),
+                                )
+                                .child("×"),
+                        ),
+                )
+                // 3-Step Indicator Bar
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .children(BskyStarterPackWizardStep::ALL.into_iter().map(|s| {
+                            let active = s == step;
+                            let done = (s as usize) < step_idx;
+                            let lbl = match s {
+                                BskyStarterPackWizardStep::StepDetails => {
+                                    tr_str(lang, "1. 基本信息", "1. Details")
+                                }
+                                BskyStarterPackWizardStep::StepProfiles => {
+                                    tr_str(lang, "2. 选择账号", "2. Profiles")
+                                }
+                                BskyStarterPackWizardStep::StepFeeds => {
+                                    tr_str(lang, "3. 附加信息流", "3. Feeds")
+                                }
+                            };
+                            div()
+                                .flex_1()
+                                .py(px(5.0))
+                                .px(px(8.0))
+                                .rounded_full()
+                                .bg(rgb(if active {
+                                    bsky.primary_500
+                                } else if done {
+                                    bsky.primary_50
+                                } else {
+                                    bsky.bg_contrast_25
+                                }))
+                                .text_center()
+                                .text_size(bsky.fs(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(if active {
+                                    0xFFFFFF
+                                } else if done {
+                                    bsky.primary_500
+                                } else {
+                                    bsky.text_contrast_medium
+                                }))
+                                .child(lbl)
+                        })),
+                )
+                // Step 1: Details
+                .when(step == BskyStarterPackWizardStep::StepDetails, |col| {
+                    let name_g = grapheme_len(wiz.name.trim());
+                    let desc_g = grapheme_len(wiz.description.trim());
+                    col.child(
+                        div()
+                            .id("sp-wiz-name-input")
+                            .cursor_text()
+                            .p(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(pal.input_bg))
+                            .border_1()
+                            .border_color(if name_foc {
+                                rgb(bsky.primary_500)
+                            } else {
+                                rgb(bsky.border_contrast_low)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state
+                                        .focus_input(ActiveCommunityInput::StarterPackName);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(render_input_display(
+                                &wiz.name,
+                                if name_foc {
+                                    ws.state.ime_preedit.as_deref()
+                                } else {
+                                    None
+                                },
+                                "Starter pack name (1..=50 graphemes)",
+                                name_foc,
+                                &pal,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(bsky.fs(10.5))
+                            .text_color(rgb(bsky.text_contrast_low))
+                            .child(format!("{name_g} / 50 graphemes")),
+                    )
+                    .child(
+                        div()
+                            .id("sp-wiz-desc-input")
+                            .cursor_text()
+                            .min_h(px(64.0))
+                            .p(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(pal.input_bg))
+                            .border_1()
+                            .border_color(if desc_foc {
+                                rgb(bsky.primary_500)
+                            } else {
+                                rgb(bsky.border_contrast_low)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state
+                                        .focus_input(ActiveCommunityInput::StarterPackDesc);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(render_input_display(
+                                &wiz.description,
+                                if desc_foc {
+                                    ws.state.ime_preedit.as_deref()
+                                } else {
+                                    None
+                                },
+                                "Description (optional, <= 300 graphemes)",
+                                desc_foc,
+                                &pal,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(bsky.fs(10.5))
+                            .text_color(rgb(bsky.text_contrast_low))
+                            .child(format!("{desc_g} / 300 graphemes")),
+                    )
+                })
+                // Step 2: Profiles + Target Size (150 default, 500 max)
+                .when(step == BskyStarterPackWizardStep::StepProfiles, |col| {
+                    let selected_dids = wiz.selected_member_dids.clone();
+                    let target_size = wiz.target_size;
+                    col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(bsky.fs(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(bsky.text))
+                                    .child(format!(
+                                        "{}: {} / {target_size} (max {BSKY_STARTER_PACK_MAX_SIZE})",
+                                        tr_str(lang, "已选账号", "Selected"),
+                                        selected_dids.len()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.0))
+                                    .children([50usize, BSKY_STARTER_PACK_DEFAULT_SIZE, BSKY_STARTER_PACK_MAX_SIZE].into_iter().map(|sz| {
+                                        let active = target_size == sz;
+                                        div()
+                                            .id(SharedString::from(format!("sp-wiz-size-{sz}")))
+                                            .cursor_pointer()
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded_full()
+                                            .bg(rgb(if active {
+                                                bsky.primary_500
+                                            } else {
+                                                bsky.bg_contrast_25
+                                            }))
+                                            .text_size(bsky.fs(10.5))
+                                            .text_color(rgb(if active {
+                                                0xFFFFFF
+                                            } else {
+                                                bsky.text_contrast_high
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let _ = this
+                                                        .state
+                                                        .bsky_starter_pack_wizard
+                                                        .set_target_size(sz);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(format!("{sz}"))
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .children(known_actors.iter().take(16).map(|a| {
+                                let did = format!("did:plc:{}", a.actor_id.replace(':', ""));
+                                let selected = selected_dids.iter().any(|d| d == &did);
+                                let did_toggle = did.clone();
+                                div()
+                                    .id(SharedString::from(format!("sp-wiz-actor-{}", a.actor_id)))
+                                    .cursor_pointer()
+                                    .px(px(9.0))
+                                    .py(px(4.5))
+                                    .rounded_full()
+                                    .bg(rgb(if selected {
+                                        bsky.primary_500
+                                    } else {
+                                        bsky.bg_contrast_25
+                                    }))
+                                    .text_size(bsky.fs(11.5))
+                                    .text_color(rgb(if selected {
+                                        0xFFFFFF
+                                    } else {
+                                        bsky.text_contrast_high
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let list = &mut this
+                                                .state
+                                                .bsky_starter_pack_wizard
+                                                .selected_member_dids;
+                                            if let Some(pos) =
+                                                list.iter().position(|d| d == &did_toggle)
+                                            {
+                                                list.remove(pos);
+                                            } else if list.len() < BSKY_STARTER_PACK_MAX_SIZE {
+                                                list.push(did_toggle.clone());
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(format!(
+                                        "{}@{}",
+                                        if selected { "✓ " } else { "+ " },
+                                        a.handle
+                                    ))
+                            })),
+                    )
+                })
+                // Step 3: Custom Feeds (0..=3)
+                .when(step == BskyStarterPackWizardStep::StepFeeds, |col| {
+                    let selected_feeds = wiz.selected_feed_uris.clone();
+                    col.child(
+                        div()
+                            .text_size(bsky.fs(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(bsky.text))
+                            .child(format!(
+                                "{} ({} / {BSKY_STARTER_PACK_MAX_FEEDS})",
+                                tr_str(lang, "选择附加自定义信息流", "Attach up to 3 custom feeds"),
+                                selected_feeds.len()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .children(feeds.into_iter().enumerate().map(|(i, f)| {
+                                let selected = selected_feeds.iter().any(|u| u == &f.uri);
+                                let f_uri = f.uri.clone();
+                                div()
+                                    .id(SharedString::from(format!("sp-wiz-feed-{i}")))
+                                    .cursor_pointer()
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(if selected {
+                                        bsky.primary_50
+                                    } else {
+                                        bsky.bg_contrast_25
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(if selected {
+                                        bsky.primary_500
+                                    } else {
+                                        bsky.border_contrast_low
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let cur = &mut this
+                                                .state
+                                                .bsky_starter_pack_wizard
+                                                .selected_feed_uris;
+                                            if let Some(pos) =
+                                                cur.iter().position(|u| u == &f_uri)
+                                            {
+                                                cur.remove(pos);
+                                                this.state.bsky_starter_pack_wizard_error = None;
+                                            } else if let Err(err) = this
+                                                .state
+                                                .bsky_starter_pack_wizard
+                                                .add_feed(f_uri.clone())
+                                            {
+                                                this.state.bsky_starter_pack_wizard_error =
+                                                    Some(err);
+                                            } else {
+                                                this.state.bsky_starter_pack_wizard_error = None;
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(bsky.fs(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(bsky.text))
+                                            .child(f.display_name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(bsky.fs(11.0))
+                                            .text_color(rgb(if selected {
+                                                bsky.primary_500
+                                            } else {
+                                                bsky.text_contrast_medium
+                                            }))
+                                            .child(if selected { "✓ Selected" } else { "+ Add" }),
+                                    )
+                            })),
+                    )
+                })
+                .when_some(ws.state.bsky_starter_pack_wizard_error.clone(), |col, err| {
+                    col.child(
+                        div()
+                            .text_size(bsky.fs(11.5))
+                            .text_color(rgb(bsky.negative_500))
+                            .child(err),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            macos_secondary_pill_btn(
+                                "sp-wiz-back",
+                                if step == BskyStarterPackWizardStep::StepDetails {
+                                    tr_str(lang, "取消", "Cancel")
+                                } else {
+                                    tr_str(lang, "上一步", "Back")
+                                },
+                                pal,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if step == BskyStarterPackWizardStep::StepDetails {
+                                        this.close_starter_pack_wizard_modal(cx);
+                                    } else {
+                                        this.retreat_starter_pack_wizard_step(cx);
+                                    }
+                                }),
+                            ),
+                        )
+                        .child(
+                            macos_primary_pill_btn(
+                                "sp-wiz-next",
+                                if step == BskyStarterPackWizardStep::StepFeeds {
+                                    tr_str(lang, "创建新手包", "Create Starter Pack")
+                                } else {
+                                    tr_str(lang, "下一步", "Next")
+                                },
+                                pal,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if step == BskyStarterPackWizardStep::StepFeeds {
+                                        this.submit_starter_pack_wizard(cx);
+                                    } else {
+                                        this.advance_starter_pack_wizard_step(cx);
+                                    }
+                                }),
+                            ),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+

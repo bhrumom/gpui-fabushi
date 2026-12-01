@@ -1,0 +1,32 @@
+[package]
+name = "bsky_feedgen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure-Rust Bluesky Custom Algorithmic Feed Generator Service (BSKY-F14)"
+
+[dependencies]
+atproto_core = { workspace = true }
+atproto_pds = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+bytes = "1"
+chrono = { workspace = true }
+hmac = { workspace = true }
+parking_lot = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = "2.6"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+url = "2"
+uuid = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+tempfile = "3"

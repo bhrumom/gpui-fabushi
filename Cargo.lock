@@ -1119,6 +1119,96 @@ dependencies = [
 ]
 
 [[package]]
+name = "bsky_appview"
+version = "2.1.19"
+dependencies = [
+ "async-trait",
+ "atproto_core",
+ "atproto_pds",
+ "atproto_relay",
+ "axum",
+ "base64 0.22.1",
+ "bsky_feedgen",
+ "bsky_ozone",
+ "bytes",
+ "chrono",
+ "hmac",
+ "image",
+ "parking_lot",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tantivy",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower-http",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "bsky_feedgen"
+version = "2.1.19"
+dependencies = [
+ "atproto_core",
+ "atproto_pds",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "hmac",
+ "parking_lot",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower-http",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "bsky_ozone"
+version = "2.1.19"
+dependencies = [
+ "atproto_core",
+ "atproto_pds",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "futures",
+ "hmac",
+ "parking_lot",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.24.0",
+ "tower-http",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "bstr"
 version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

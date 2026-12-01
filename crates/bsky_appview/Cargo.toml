@@ -1,0 +1,38 @@
+[package]
+name = "bsky_appview"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure-Rust Bluesky AppView indexer, Tantivy search, media proxy, hydration & safety engine (BSKY-F11..BSKY-F13)"
+
+[dependencies]
+async-trait = { workspace = true }
+atproto_core = { workspace = true }
+atproto_pds = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+bsky_feedgen = { workspace = true }
+bsky_ozone = { workspace = true }
+bytes = "1"
+chrono = { workspace = true }
+hmac = { workspace = true }
+image = { workspace = true }
+parking_lot = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = "2.6"
+tantivy = { workspace = true }
+tempfile = "3"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+url = "2"
+uuid = { workspace = true }
+
+[dev-dependencies]
+atproto_relay = { workspace = true }

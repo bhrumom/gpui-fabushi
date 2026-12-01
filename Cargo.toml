@@ -5,6 +5,9 @@ members = [
     "crates/atproto_core",
     "crates/atproto_pds",
     "crates/atproto_relay",
+    "crates/bsky_appview",
+    "crates/bsky_feedgen",
+    "crates/bsky_ozone",
     "crates/gpui_telegram_core",
     "crates/gpui_telegram_proto",
     "crates/gpui_telegram_community",
@@ -66,6 +69,9 @@ rust-version = "1.85"
 atproto_core = { path = "crates/atproto_core" }
 atproto_pds = { path = "crates/atproto_pds" }
 atproto_relay = { path = "crates/atproto_relay" }
+bsky_appview = { path = "crates/bsky_appview" }
+bsky_feedgen = { path = "crates/bsky_feedgen" }
+bsky_ozone = { path = "crates/bsky_ozone" }
 gpui_telegram_core = { path = "crates/gpui_telegram_core" }
 gpui_telegram_proto = { path = "crates/gpui_telegram_proto" }
 gpui_telegram_community = { path = "crates/gpui_telegram_community" }

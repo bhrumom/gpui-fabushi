@@ -325,7 +325,43 @@ impl TelegramClient {
         limit: Option<usize>,
     ) -> std::result::Result<Vec<HistoricalMessage>, HttpClientError> {
         self.ensure_pinned_session(expected_epoch, token)?;
-        self.get_chat_messages_inner(token, expected_epoch, chat_id, limit)
+        self.get_chat_messages_in_topic_inner(token, expected_epoch, chat_id, limit, None)
+            .await
+    }
+
+    pub fn get_chat_messages_in_topic(
+        &self,
+        chat_id: u64,
+        limit: Option<usize>,
+        topic_id: Option<i64>,
+    ) -> impl std::future::Future<
+        Output = std::result::Result<Vec<HistoricalMessage>, HttpClientError>,
+    > + Send
+           + '_ {
+        let pinned = self.snapshot_pinned_session();
+        async move {
+            let (expected_epoch, token) = pinned?;
+            self.get_chat_messages_in_topic_for_session(
+                &token,
+                expected_epoch,
+                chat_id,
+                limit,
+                topic_id,
+            )
+            .await
+        }
+    }
+
+    pub async fn get_chat_messages_in_topic_for_session(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        chat_id: u64,
+        limit: Option<usize>,
+        topic_id: Option<i64>,
+    ) -> std::result::Result<Vec<HistoricalMessage>, HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.get_chat_messages_in_topic_inner(token, expected_epoch, chat_id, limit, topic_id)
             .await
     }
 
@@ -336,7 +372,22 @@ impl TelegramClient {
         chat_id: u64,
         limit: Option<usize>,
     ) -> std::result::Result<Vec<HistoricalMessage>, HttpClientError> {
-        let mut msgs = self.http_client.get_chat_messages(token, chat_id, limit).await?;
+        self.get_chat_messages_in_topic_inner(token, expected_epoch, chat_id, limit, None)
+            .await
+    }
+
+    async fn get_chat_messages_in_topic_inner(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        chat_id: u64,
+        limit: Option<usize>,
+        topic_id: Option<i64>,
+    ) -> std::result::Result<Vec<HistoricalMessage>, HttpClientError> {
+        let mut msgs = self
+            .http_client
+            .get_chat_messages_in_topic(token, chat_id, limit, topic_id)
+            .await?;
         if self.ensure_pinned_session(expected_epoch, token).is_err() {
             return Ok(msgs);
         }

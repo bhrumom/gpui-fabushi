@@ -444,50 +444,146 @@ impl AppShell {
             if !fence.preflight_ui(&weak_shell, app).await {
                 return;
             }
-            let res = fence
-                .client
-                .http_client
-                .search_global(&fence.token, &query, &category)
-                .await;
+            let cat_opt = (!category.trim().is_empty() && !category.eq_ignore_ascii_case("All"))
+                .then(|| category.clone());
+            let trimmed_q = query.trim();
+            let hashtag_opt = trimmed_q
+                .strip_prefix('#')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let search_req = gpui_telegram_client::net::m2_dtos::UnifiedSearchQuery {
+                q: if hashtag_opt.is_some() {
+                    String::new()
+                } else {
+                    query.clone()
+                },
+                category: cat_opt,
+                hashtag: hashtag_opt,
+                include_public: true,
+                limit: Some(40),
+                ..Default::default()
+            };
+            let res = fence.client.search_unified_extended(&search_req).await;
             let _ = weak_shell.update(app, |shell, cx| {
                 if !fence.is_valid(shell)
                     || shell.sidebar.read(cx).search_request_seq != search_seq
                 {
                     return;
                 }
-                if let Ok(hits) = res {
-                    let mapped: Vec<CategorizedSearchResult> = hits
-                        .into_iter()
-                        .map(|hit| {
-                            let title = if hit.title.is_empty() {
-                                format!("Chat #{}", hit.chat_id)
+                if let Ok(resp) = res {
+                    let mut mapped: Vec<CategorizedSearchResult> = Vec::new();
+                    for hit in resp.results {
+                        let title = if hit.title.is_empty() {
+                            format!("Chat #{}", hit.chat_id)
+                        } else {
+                            hit.title
+                        };
+                        let initials = title.chars().take(2).collect::<String>().to_uppercase();
+                        let cat = if hit.category.is_empty() {
+                            category.clone()
+                        } else {
+                            hit.category
+                        };
+                        mapped.push(CategorizedSearchResult {
+                            chat_id: hit.chat_id,
+                            message_id: hit.message_id,
+                            category: cat,
+                            title,
+                            subtitle: hit.snippet,
+                            timestamp: "刚刚".to_string(),
+                            avatar_initials: if initials.is_empty() {
+                                "TG".to_string()
                             } else {
-                                hit.title
-                            };
-                            let initials =
-                                title.chars().take(2).collect::<String>().to_uppercase();
-                            let cat = if hit.category.is_empty() {
-                                category.clone()
+                                initials
+                            },
+                            avatar_color: hit.avatar_color.filter(|&c| c != 0).unwrap_or(0x2AABEE),
+                            is_bot: hit.is_bot,
+                        });
+                    }
+                    for hit in resp.hits {
+                        let cid = u64::try_from(hit.chat_id).unwrap_or(0);
+                        let mid = u64::try_from(hit.message_id).unwrap_or(0);
+                        if cid == 0
+                            || mapped
+                                .iter()
+                                .any(|m| m.chat_id == cid && m.message_id == mid)
+                        {
+                            continue;
+                        }
+                        let title = shell
+                            .sidebar
+                            .read(cx)
+                            .dialogs
+                            .iter()
+                            .find(|d| d.id == cid)
+                            .map(|d| d.peer_name.clone())
+                            .unwrap_or_else(|| format!("Chat #{cid}"));
+                        let initials = derive_initials(&title);
+                        let snippet = if !hit.text.trim().is_empty() {
+                            hit.text
+                        } else {
+                            hit.snippet_html
+                        };
+                        mapped.push(CategorizedSearchResult {
+                            chat_id: cid,
+                            message_id: mid,
+                            category: category.clone(),
+                            title,
+                            subtitle: snippet,
+                            timestamp: "刚刚".to_string(),
+                            avatar_initials: if initials.is_empty() {
+                                "TG".to_string()
                             } else {
-                                hit.category
-                            };
-                            CategorizedSearchResult {
-                                chat_id: hit.chat_id,
-                                message_id: hit.message_id,
-                                category: cat,
-                                title,
-                                subtitle: hit.snippet,
-                                timestamp: "刚刚".to_string(),
-                                avatar_initials: if initials.is_empty() {
-                                    "TG".to_string()
-                                } else {
-                                    initials
-                                },
-                                avatar_color: hit.avatar_color.filter(|&c| c != 0).unwrap_or(0x2AABEE),
-                                is_bot: hit.is_bot,
-                            }
-                        })
-                        .collect();
+                                initials
+                            },
+                            avatar_color: crate::views::app_shell::shell_actions::peer_avatar_color(cid),
+                            is_bot: false,
+                        });
+                    }
+                    for peer in resp.public_peers {
+                        let pid = u64::try_from(peer.peer_id).unwrap_or(0);
+                        let title = if !peer.title.trim().is_empty() {
+                            peer.title.clone()
+                        } else if let Some(ref u) = peer.username {
+                            format!("@{u}")
+                        } else {
+                            format!("Peer #{pid}")
+                        };
+                        let subtitle = match (peer.username.as_deref(), peer.about.as_deref()) {
+                            (Some(u), Some(a)) if !a.trim().is_empty() => format!("@{u} · {a}"),
+                            (Some(u), _) => format!("@{u}"),
+                            (None, Some(a)) => a.to_string(),
+                            (None, None) => peer.kind.clone(),
+                        };
+                        let initials = derive_initials(&title);
+                        let cat = if peer.is_bot {
+                            "Bots".to_string()
+                        } else if peer.kind.eq_ignore_ascii_case("channel") {
+                            "Channels".to_string()
+                        } else {
+                            "Chats".to_string()
+                        };
+                        mapped.push(CategorizedSearchResult {
+                            chat_id: if peer.kind.eq_ignore_ascii_case("user") {
+                                0
+                            } else {
+                                pid
+                            },
+                            message_id: 0,
+                            category: cat,
+                            title,
+                            subtitle,
+                            timestamp: String::new(),
+                            avatar_initials: if initials.is_empty() {
+                                "TG".to_string()
+                            } else {
+                                initials
+                            },
+                            avatar_color: crate::views::app_shell::shell_actions::peer_avatar_color(pid),
+                            is_bot: peer.is_bot,
+                        });
+                    }
                     shell.sidebar.update(cx, |sb, sb_cx| {
                         sb.remote_search_results = mapped;
                         sb_cx.notify();
@@ -656,6 +752,14 @@ impl AppShell {
                                                 }
                                             } else {
                                                 sb.archived_ids.retain(|&x| x != cid);
+                                            }
+                                            if rc.is_forum {
+                                                sb.forum_chat_ids.insert(cid);
+                                                sb.forum_topics.entry(cid).or_insert_with(|| {
+                                                    crate::views::sidebar::ui::dialogs_topics_view::DialogsTopicsViewUi::new(cid)
+                                                });
+                                            } else {
+                                                sb.forum_chat_ids.remove(&cid);
                                             }
                                         }
                                     }
@@ -930,6 +1034,16 @@ impl AppShell {
             }
         });
 
+        let active_topic_id = self.active_topic_id_for_chat(chat_id);
+        let fetch_limit = if self
+            .session_sync
+            .pending_jump_message
+            .is_some_and(|(jc, _)| jc == chat_id)
+        {
+            Some(200)
+        } else {
+            Some(50)
+        };
         let fence = SessionRequestFence {
             auth_generation: self.session_sync.auth_generation,
             request_generation: self.session_sync.history_request_generation,
@@ -942,22 +1056,26 @@ impl AppShell {
                 return;
             }
             let (res, rich_res) = futures::join!(
-                call_fence.client.get_chat_messages_for_session(
+                call_fence.client.get_chat_messages_in_topic_for_session(
                     &call_fence.token,
                     call_fence.client_epoch,
                     chat_id,
-                    Some(50),
+                    fetch_limit,
+                    active_topic_id,
                 ),
                 call_fence.client.hermes_messages_history_rich_with_token(
                     &call_fence.token,
                     call_fence.client_epoch,
                     chat_id as i64,
-                    Some(50),
+                    fetch_limit,
                 ),
             );
             let rich_msgs = rich_res.ok();
             let _ = weak_shell.update(app, |shell, cx| {
                 if !call_fence.is_valid(shell) {
+                    return;
+                }
+                if shell.active_topic_id_for_chat(chat_id) != active_topic_id {
                     return;
                 }
                 if shell.session_sync.history_request_generation == fence.request_generation {
@@ -1091,6 +1209,22 @@ impl AppShell {
                             })
                         });
                         if ok && shell.stage.read(cx).active_chat_id == Some(chat_id) {
+                            if let Some(tid) = active_topic_id {
+                                let topic_snapshot = shell.stage.read(cx).messages.clone();
+                                shell
+                                    .session_sync
+                                    .topic_histories
+                                    .insert((chat_id, tid), topic_snapshot);
+                            }
+                            if let Some((jump_cid, jump_mid)) = shell.session_sync.pending_jump_message {
+                                if jump_cid == chat_id {
+                                    shell.session_sync.pending_jump_message = None;
+                                    shell.stage.update(cx, |st, st_cx| {
+                                        st.jump_to_message(jump_mid);
+                                        st_cx.notify();
+                                    });
+                                }
+                            }
                             let (_, media, files, links, voices) =
                                 map_stage_media_to_gallery(&shell.stage.read(cx).messages);
                             shell.inspector.update(cx, |insp, insp_cx| {
@@ -1098,6 +1232,7 @@ impl AppShell {
                                 insp_cx.notify();
                             });
                             shell.prefetch_uncached_photo_media_in_stage(cx);
+                            shell.hydrate_webpage_previews_for_stage(chat_id, cx);
                         }
                     }
                     Err(err) => {

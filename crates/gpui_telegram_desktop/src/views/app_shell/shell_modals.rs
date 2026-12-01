@@ -500,7 +500,7 @@ impl AppShell {
                         is_quiz,
                         correct_option_id: if is_quiz { Some(0) } else { None },
                         solution: None,
-                        topic_id: None,
+                        topic_id: self.active_topic_id_for_chat(chat_id),
                         client_nonce: Some(client.next_client_nonce()),
                     };
                     cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -713,8 +713,10 @@ impl AppShell {
             ModalActionOutcome::CreateChannelSubmitted { title, username_slug, .. } => {
                 if let Some(fence) = self.capture_client_fence() {
                     let req = CreateChatRequest {
-                        title, chat_type: Some(serde_json::json!(2)),
-                        username: Some(username_slug).filter(|s| !s.is_empty()), ..Default::default()
+                        title,
+                        chat_type: Some(serde_json::json!(3)),
+                        username: Some(username_slug).filter(|s| !s.is_empty()),
+                        ..Default::default()
                     };
                     cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                         if !fence.preflight_ui(&weak, app).await {
@@ -761,7 +763,25 @@ impl AppShell {
                 }
             }
             ModalActionOutcome::OpenContactChat { name, .. } => {
-                if let Some(id) = self.sidebar.read(cx).dialogs.iter().find(|d| d.peer_name == name).map(|d| d.id) {
+                let contact_match = self.session_sync.contacts_list.iter().find(|c| {
+                    let full = format!("{} {}", c.first_name, c.last_name.as_deref().unwrap_or(""))
+                        .trim()
+                        .to_string();
+                    full == name || c.first_name == name
+                }).cloned();
+                let target_cid = contact_match
+                    .as_ref()
+                    .and_then(|c| c.chat_id.and_then(|id| u64::try_from(id).ok()))
+                    .filter(|&id| id > 0)
+                    .or_else(|| {
+                        self.sidebar
+                            .read(cx)
+                            .dialogs
+                            .iter()
+                            .find(|d| d.peer_name == name)
+                            .map(|d| d.id)
+                    });
+                if let Some(id) = target_cid {
                     self.sidebar.update(cx, |sb, sb_cx| {
                         let was_compose = sb.is_plus_menu_open
                             || !sb.compose_recipient_query.is_empty()
@@ -772,6 +792,30 @@ impl AppShell {
                         }
                     });
                     self.sync_selected_chat_inspector_and_stage(id, cx);
+                } else if let Some(contact) = contact_match {
+                    let req = CreateChatRequest {
+                        title: name.clone(),
+                        chat_type: Some(serde_json::json!(if contact.is_bot { 4 } else { 0 })),
+                        peer_user_id: Some(contact.user_id),
+                        ..Default::default()
+                    };
+                    let is_bot = contact.is_bot;
+                    self.spawn_authed_shell_fut(
+                        cx,
+                        move |f| async move {
+                            f.client
+                                .create_chat_with_token(&f.token, f.client_epoch, &req)
+                                .await
+                        },
+                        move |s, res, cx| {
+                            if let Ok(created) = res {
+                                if let Ok(cid) = u64::try_from(created.chat_id) {
+                                    s.open_or_select_chat(cid, Some(name), is_bot, cx);
+                                }
+                                s.refresh_chats(cx);
+                            }
+                        },
+                    );
                 }
             }
             ModalActionOutcome::StartCallWithPeer { peer_name, is_video } => {
@@ -783,25 +827,62 @@ impl AppShell {
             ModalActionOutcome::SelectLanguage { language_code } => {
                 self.update_preferences(cx, |p| p.localization.language_code = language_code);
             }
-            ModalActionOutcome::SavePeerEdit { title, bio, .. } => {
+            ModalActionOutcome::SavePeerEdit { title, username, bio } => {
+                let pending_avatar = self
+                    .modal_container
+                    .update(cx, |m, _| m.dialog.pending_peer_avatar_path.take());
                 if let (Some(cid), Some(fence)) = (active_chat, self.capture_client_fence()) {
+                    let uname_opt = (!username.trim().is_empty()).then(|| username.clone());
                     cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                         if !fence.preflight_ui(&weak, app).await {
                             return;
                         }
+                        let mut uploaded_photo_pair: Option<(String, std::path::PathBuf)> = None;
+                        if let Some(ref p_str) = pending_avatar {
+                            let path_buf = std::path::PathBuf::from(p_str);
+                            if let Ok(bytes) = std::fs::read(&path_buf) {
+                                let ext = path_buf
+                                    .extension()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("png")
+                                    .to_ascii_lowercase();
+                                let mime = match ext.as_str() {
+                                    "jpg" | "jpeg" => "image/jpeg",
+                                    "webp" => "image/webp",
+                                    _ => "image/png",
+                                };
+                                let fname = path_buf
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("chat_avatar.png");
+                                if let Ok(up) = fence
+                                    .client
+                                    .upload_media_with_token(&fence.token, fence.client_epoch, fname, mime, bytes)
+                                    .await
+                                {
+                                    uploaded_photo_pair = Some((up.file_id, path_buf));
+                                }
+                            }
+                        }
+                        let _ = uname_opt;
+                        let req = gpui_telegram_client::net::m2_dtos::UpdateChatSettingsExtendedRequest {
+                            title: Some(title.clone()),
+                            about: Some(bio.clone()),
+                            photo_file_id: uploaded_photo_pair.as_ref().map(|(fid, _)| fid.clone()),
+                            ..Default::default()
+                        };
                         let _ = fence
                             .client
-                            .update_chat_info_with_token(
-                                &fence.token,
-                                fence.client_epoch,
-                                cid as i64,
-                                Some(&title),
-                                Some(&bio),
-                            )
+                            .update_chat_settings_extended(cid as i64, &req)
                             .await;
                         let _ = weak.update(app, |s, cx| {
                             if fence.is_valid(s) {
+                                if let Some((fid, path_buf)) = uploaded_photo_pair {
+                                    crate::views::stage::rich_meta::register_local_media_path(&fid, path_buf);
+                                    s.ensure_chat_avatar_cached(cid, fid, cx);
+                                }
                                 s.refresh_chats(cx);
+                                s.sync_selected_chat_inspector_and_stage(cid, cx);
                             }
                         });
                     }).detach();
@@ -850,32 +931,52 @@ impl AppShell {
             }
             ModalActionOutcome::RunChatExport { format_json } => {
                 if let (Some(cid), Some(fence)) = (active_chat, self.capture_client_fence()) {
-                    let fmt = if format_json { Some("json") } else { Some("html") }.map(str::to_string);
+                    let chat_title = self.stage.read(cx).chat_title.clone();
                     cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                         if !fence.preflight_ui(&weak, app).await {
                             return;
                         }
-                        if let Ok(path) = fence
+                        let res = fence
                             .client
                             .export_chat_history_with_token(
                                 &fence.token,
                                 fence.client_epoch,
                                 cid as i64,
-                                fmt.as_deref(),
+                                Some("json"),
                             )
-                            .await
-                        {
-                            let _ = weak.update(app, |s, cx| {
-                                if !fence.is_valid(s) {
-                                    return;
-                                }
-                                if is_active_chat_visible_for_toast(s, cid, cx) {
+                            .await;
+                        let write_res = res.and_then(|raw_json| {
+                            write_chat_export_to_downloads(cid, &chat_title, format_json, &raw_json)
+                                .map_err(|io_err| gpui_telegram_client::HttpClientError::Api {
+                                    status: 500,
+                                    message: io_err.to_string(),
+                                })
+                        });
+                        let _ = weak.update(app, |s, cx| {
+                            if !fence.is_valid(s) {
+                                return;
+                            }
+                            match write_res {
+                                Ok(saved_path) => {
+                                    let path_str = saved_path.display().to_string();
+                                    s.modal_container.update(cx, |m, mcx| {
+                                        m.dialog.export_status_path = Some(path_str.clone());
+                                        mcx.notify();
+                                    });
                                     let pfx = tr_str(s.active_lang_id(), "已导出聊天记录", "Exported");
-                                    s.show_chat_toast(cid, format!("{pfx}: {path}"), 3000, cx);
+                                    if is_active_chat_visible_for_toast(s, cid, cx) {
+                                        s.show_chat_toast(cid, format!("{pfx}: {path_str}"), 3200, cx);
+                                    } else {
+                                        s.show_non_chat_toast(format!("{pfx}: {path_str}"), 3200, cx);
+                                    }
                                 }
-                                cx.notify();
-                            });
-                        }
+                                Err(err) => {
+                                    let pfx = tr_str(s.active_lang_id(), "导出聊天记录失败", "Chat export failed");
+                                    s.show_chat_toast(cid, format!("{pfx}: {err}"), 3000, cx);
+                                }
+                            }
+                            cx.notify();
+                        });
                     }).detach();
                 }
             }
@@ -1680,18 +1781,68 @@ impl AppShell {
                 invoice_title,
                 stars_amount,
             } => {
-                let lang = self.active_lang_id();
-                self.show_toast(
-                    format!(
-                        "{}: {} ({} ★)",
-                        tr_str(lang, "已确认支付", "Payment confirmed"),
-                        invoice_title,
-                        stars_amount
-                    ),
-                    2400,
-                    cx,
-                );
-                self.refresh_wallet(cx);
+                if let (Some(pid), Some(fence)) = (
+                    self.current_peer_user_id(cx).filter(|&id| id > 0),
+                    self.capture_client_fence(),
+                ) {
+                    let req = StarGiftRequest {
+                        to_user_id: pid,
+                        chat_id: active_chat.map(|v| v as i64),
+                        amount_stars: stars_amount as i64,
+                        gift_id: None,
+                        message: Some(invoice_title.clone()),
+                    };
+                    let title_for_toast = invoice_title.clone();
+                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                        if !fence.preflight_ui(&weak, app).await {
+                            return;
+                        }
+                        let res = fence
+                            .client
+                            .wallet_gift_stars_with_token(&fence.token, fence.client_epoch, &req)
+                            .await;
+                        let _ = weak.update(app, |s, cx| {
+                            if !fence.is_valid(s) {
+                                return;
+                            }
+                            let lang = s.active_lang_id();
+                            match res {
+                                Ok(_) => {
+                                    s.show_toast(
+                                        format!(
+                                            "{}: {} ({} ★)",
+                                            tr_str(lang, "已确认支付", "Payment confirmed"),
+                                            title_for_toast,
+                                            stars_amount
+                                        ),
+                                        2400,
+                                        cx,
+                                    );
+                                    s.refresh_wallet(cx);
+                                }
+                                Err(err) => {
+                                    s.show_toast(
+                                        format!(
+                                            "{}: {}",
+                                            tr_str(lang, "支付失败", "Payment failed"),
+                                            err
+                                        ),
+                                        2800,
+                                        cx,
+                                    );
+                                }
+                            }
+                        });
+                    })
+                    .detach();
+                } else {
+                    let lang = self.active_lang_id();
+                    self.show_toast(
+                        tr_str(lang, "未找到支付接收方", "Unable to resolve payment recipient"),
+                        2400,
+                        cx,
+                    );
+                }
             }
             ModalActionOutcome::SendStoryReply { peer_name, text } => {
                 let trimmed = text.trim();
@@ -1733,7 +1884,7 @@ impl AppShell {
                         open_answers: false,
                         allow_adding_options: false,
                         hide_results_until_close,
-                        topic_id: None,
+                        topic_id: self.active_topic_id_for_chat(chat_id),
                         client_nonce: Some(client.next_client_nonce()),
                     };
                     cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -1864,12 +2015,18 @@ impl AppShell {
                 target_lang_label: _,
                 target_lang_code,
             } => {
+                let iso_code =
+                    crate::views::boxes::modal_render_media_bg::map_translation_lang_to_iso(
+                        &target_lang_code,
+                    )
+                    .to_string();
+                let msg_ctx = self.modal_container.read(cx).dialog.translate_message_ctx;
                 if let Some(fence) = self.capture_client_fence() {
                     let req = gpui_telegram_client::net::TranslateMessageRequest {
                         text: Some(original_text),
-                        chat_id: active_chat.map(|c| c as i64),
-                        message_id: None,
-                        target_lang: target_lang_code,
+                        chat_id: msg_ctx.map(|(c, _)| c).or_else(|| active_chat.map(|c| c as i64)),
+                        message_id: msg_ctx.map(|(_, m)| m),
+                        target_lang: iso_code,
                         source_lang: None,
                     };
                     cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -1894,23 +2051,47 @@ impl AppShell {
                                 return;
                             }
                             let lang_id = s.active_lang_id().to_string();
-                            s.modal_container.update(cx, |m, mcx| {
-                                match res {
-                                    Ok(resp) => {
-                                        m.dialog.translated_text = Some(resp.translated_text);
+                            match res {
+                                Ok(resp) => {
+                                    let t_copy = resp.translated_text.clone();
+                                    let prov = (!resp.provider.trim().is_empty())
+                                        .then(|| resp.provider.clone());
+                                    let resp_lang = resp.target_lang.clone();
+                                    s.modal_container.update(cx, |m, mcx| {
+                                        m.dialog.translate_loading = false;
+                                        m.dialog.translate_error = None;
+                                        m.dialog.translate_provider = prov;
+                                        m.dialog.translated_text = Some(t_copy);
                                         m.dialog.validation_error = None;
-                                    }
-                                    Err(err) => {
-                                        m.dialog.translated_text = None;
-                                        m.dialog.validation_error = Some(format!(
-                                            "{}: {}",
-                                            tr_str(&lang_id, "翻译失败", "Translation unavailable"),
-                                            err
-                                        ));
+                                        mcx.notify();
+                                    });
+                                    if let Some((_, mid_i64)) = msg_ctx {
+                                        if let Ok(mid) = u64::try_from(mid_i64) {
+                                            s.stage.update(cx, |st, scx| {
+                                                let meta = st.message_meta.entry(mid).or_default();
+                                                meta.translated_text = Some(resp.translated_text);
+                                                meta.translated_lang = Some(resp_lang);
+                                                meta.show_translation = true;
+                                                scx.notify();
+                                            });
+                                        }
                                     }
                                 }
-                                mcx.notify();
-                            });
+                                Err(err) => {
+                                    let err_msg = format!(
+                                        "{}: {}",
+                                        tr_str(&lang_id, "翻译服务暂不可用", "Translation unavailable"),
+                                        err
+                                    );
+                                    s.modal_container.update(cx, |m, mcx| {
+                                        m.dialog.translate_loading = false;
+                                        m.dialog.translated_text = None;
+                                        m.dialog.translate_error = Some(err_msg.clone());
+                                        m.dialog.validation_error = Some(err_msg);
+                                        mcx.notify();
+                                    });
+                                }
+                            }
                             cx.notify();
                         });
                     })
@@ -2456,7 +2637,698 @@ impl AppShell {
                     .detach();
                 }
             }
+            ModalActionOutcome::SaveMemberAdminRights {
+                chat_id,
+                user_id,
+                role,
+                admin_rights,
+                admin_title,
+                is_anonymous,
+            } => {
+                let req = gpui_telegram_client::net::m2_dtos::UpdateChatMemberRightsRequest {
+                    role,
+                    admin_rights,
+                    admin_title: Some(admin_title),
+                    is_anonymous: Some(is_anonymous),
+                };
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |f| async move {
+                        f.client
+                            .update_chat_member_rights(chat_id as i64, user_id, &req)
+                            .await
+                    },
+                    move |s, res, cx| match res {
+                        Ok(_) => {
+                            s.show_chat_toast(
+                                chat_id,
+                                tr_str(s.active_lang_id(), "管理员权限已更新", "Admin rights updated"),
+                                2200,
+                                cx,
+                            );
+                            s.sync_selected_chat_inspector_and_stage(chat_id, cx);
+                        }
+                        Err(e) => s.show_chat_toast(chat_id, format!("Update rights failed: {e}"), 2800, cx),
+                    },
+                );
+            }
+            ModalActionOutcome::SaveMemberRestriction {
+                chat_id,
+                user_id,
+                banned_rights,
+                until_date_ms,
+            } => {
+                let req = gpui_telegram_client::net::m2_dtos::RestrictChatMemberRequest {
+                    role: None,
+                    banned_rights,
+                    until_date_ms,
+                };
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |f| async move {
+                        f.client
+                            .restrict_chat_member(chat_id as i64, user_id, &req)
+                            .await
+                    },
+                    move |s, res, cx| match res {
+                        Ok(_) => {
+                            s.show_chat_toast(
+                                chat_id,
+                                tr_str(s.active_lang_id(), "成员限制已应用", "Member restriction updated"),
+                                2200,
+                                cx,
+                            );
+                            s.sync_selected_chat_inspector_and_stage(chat_id, cx);
+                        }
+                        Err(e) => s.show_chat_toast(chat_id, format!("Restrict failed: {e}"), 2800, cx),
+                    },
+                );
+            }
+            ModalActionOutcome::KickChatMember { chat_id, user_id } => {
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |f| async move { f.client.remove_chat_member(chat_id as i64, user_id).await },
+                    move |s, res, cx| match res {
+                        Ok(_) => {
+                            s.show_chat_toast(
+                                chat_id,
+                                tr_str(s.active_lang_id(), "已移出成员", "Member removed"),
+                                2200,
+                                cx,
+                            );
+                            s.sync_selected_chat_inspector_and_stage(chat_id, cx);
+                        }
+                        Err(e) => s.show_chat_toast(chat_id, format!("Remove member failed: {e}"), 2800, cx),
+                    },
+                );
+            }
+            ModalActionOutcome::SaveChatPermissionsAndSettings {
+                chat_id,
+                default_banned_rights,
+                slowmode_seconds,
+                no_forwards,
+                is_forum,
+            } => {
+                let req = gpui_telegram_client::net::m2_dtos::UpdateChatSettingsExtendedRequest {
+                    default_banned_rights: Some(default_banned_rights),
+                    slowmode_seconds: Some(slowmode_seconds),
+                    no_forwards: Some(no_forwards),
+                    is_forum,
+                    ..Default::default()
+                };
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |f| async move {
+                        f.client
+                            .update_chat_settings_extended(chat_id as i64, &req)
+                            .await
+                    },
+                    move |s, res, cx| match res {
+                        Ok(_) => {
+                            s.stage.update(cx, |st, scx| {
+                                st.set_chat_no_forwards(chat_id, no_forwards);
+                                if let Some(forum_flag) = is_forum {
+                                    if st.active_chat_id == Some(chat_id) {
+                                        st.is_forum_chat = forum_flag;
+                                    }
+                                }
+                                scx.notify();
+                            });
+                            if let Some(forum_flag) = is_forum {
+                                s.sidebar.update(cx, |sb, sbcx| {
+                                    if forum_flag {
+                                        sb.forum_chat_ids.insert(chat_id);
+                                        sb.forum_topics.entry(chat_id).or_insert_with(|| {
+                                            crate::views::sidebar::ui::dialogs_topics_view::DialogsTopicsViewUi::new(chat_id)
+                                        });
+                                    } else {
+                                        sb.forum_chat_ids.remove(&chat_id);
+                                        sb.forum_topics.remove(&chat_id);
+                                    }
+                                    sbcx.notify();
+                                });
+                            }
+                            s.show_chat_toast(
+                                chat_id,
+                                tr_str(s.active_lang_id(), "群组权限与设置已保存", "Permissions saved"),
+                                2200,
+                                cx,
+                            );
+                            s.sync_selected_chat_inspector_and_stage(chat_id, cx);
+                        }
+                        Err(e) => s.show_chat_toast(chat_id, format!("Save permissions failed: {e}"), 2800, cx),
+                    },
+                );
+            }
+            ModalActionOutcome::CreateInviteLinkSubmitted {
+                chat_id,
+                title,
+                usage_limit,
+                expire_date_ms,
+                request_needed,
+            } => {
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |f| async move {
+                        let _ = f
+                            .client
+                            .create_invite(
+                                chat_id as i64,
+                                title.as_deref(),
+                                usage_limit,
+                                expire_date_ms,
+                                request_needed,
+                            )
+                            .await?;
+                        f.client
+                            .list_invites_with_token(&f.token, f.client_epoch, chat_id as i64)
+                            .await
+                    },
+                    move |s, res, cx| match res {
+                        Ok(invites) => {
+                            let active_cnt = invites.iter().filter(|i| !i.is_revoked).count();
+                            s.inspector.update(cx, |insp, icx| {
+                                insp.active_invites_count = active_cnt;
+                                if let Some(first) = invites.iter().find(|i| !i.is_revoked) {
+                                    insp.members.invite_link = first.link.clone();
+                                }
+                                icx.notify();
+                            });
+                            s.modal_container.update(cx, |m, mcx| {
+                                if matches!(m.dialog.kind, Some(ModalDialogKind::ManageInviteLinks { chat_id: c, .. }) if c == chat_id) {
+                                    m.dialog.kind = Some(ModalDialogKind::ManageInviteLinks { chat_id, invites });
+                                    mcx.notify();
+                                }
+                            });
+                            s.show_chat_toast(
+                                chat_id,
+                                tr_str(s.active_lang_id(), "已创建邀请链接", "Invite link created"),
+                                2000,
+                                cx,
+                            );
+                        }
+                        Err(e) => s.show_chat_toast(chat_id, format!("Create invite failed: {e}"), 2600, cx),
+                    },
+                );
+            }
+            ModalActionOutcome::RevokeInviteById { chat_id, invite_id } => {
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |f| async move {
+                        let _ = f.client.revoke_invite(chat_id as i64, &invite_id).await?;
+                        f.client
+                            .list_invites_with_token(&f.token, f.client_epoch, chat_id as i64)
+                            .await
+                    },
+                    move |s, res, cx| {
+                        if let Ok(invites) = res {
+                            let active_cnt = invites.iter().filter(|i| !i.is_revoked).count();
+                            s.inspector.update(cx, |insp, icx| {
+                                insp.active_invites_count = active_cnt;
+                                icx.notify();
+                            });
+                            s.modal_container.update(cx, |m, mcx| {
+                                if matches!(m.dialog.kind, Some(ModalDialogKind::ManageInviteLinks { chat_id: c, .. }) if c == chat_id) {
+                                    m.dialog.kind = Some(ModalDialogKind::ManageInviteLinks { chat_id, invites });
+                                    mcx.notify();
+                                }
+                            });
+                        }
+                    },
+                );
+            }
+            ModalActionOutcome::JoinInviteSubmitted { code_or_link } => {
+                let code = extract_invite_code_from_input(&code_or_link);
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |f| async move { f.client.join_invite_outcome(&code).await },
+                    |s, res, cx| match res {
+                        Ok(gpui_telegram_client::net::m2_dtos::JoinInviteOutcomeDto::Joined(joined)) => {
+                            s.show_non_chat_toast(
+                                tr_str(s.active_lang_id(), "已成功加入群组/频道", "Joined via invite link"),
+                                2200,
+                                cx,
+                            );
+                            s.refresh_chats(cx);
+                            if joined.chat_id > 0 {
+                                let title_opt = (!joined.title.trim().is_empty()).then_some(joined.title);
+                                s.open_or_select_chat(joined.chat_id as u64, title_opt, false, cx);
+                            }
+                        }
+                        Ok(gpui_telegram_client::net::m2_dtos::JoinInviteOutcomeDto::PendingApproval {
+                            chat_id: _,
+                            ..
+                        }) => {
+                            let msg = tr_str(
+                                s.active_lang_id(),
+                                "入群申请已提交，等待管理员审批",
+                                "Join request sent — waiting for admin approval",
+                            );
+                            s.show_non_chat_toast(msg, 3200, cx);
+                        }
+                        Err(e) => {
+                            s.show_non_chat_toast(format!("Join invite failed: {e}"), 2800, cx);
+                        }
+                    },
+                );
+            }
+            ModalActionOutcome::DecideJoinRequest {
+                chat_id,
+                user_id,
+                approve,
+            } => {
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |f| async move {
+                        if approve {
+                            let _ = f.client.approve_join_request(chat_id as i64, user_id).await?;
+                        } else {
+                            let _ = f.client.decline_join_request(chat_id as i64, user_id).await?;
+                        }
+                        f.client.list_join_requests(chat_id as i64, Some("pending")).await
+                    },
+                    move |s, res, cx| {
+                        if let Ok(requests) = res {
+                            let cnt = requests.len();
+                            s.inspector.update(cx, |insp, icx| {
+                                insp.pending_join_requests_count = cnt;
+                                icx.notify();
+                            });
+                            s.modal_container.update(cx, |m, mcx| {
+                                if matches!(m.dialog.kind, Some(ModalDialogKind::ManageJoinRequests { chat_id: c, .. }) if c == chat_id) {
+                                    m.dialog.kind = Some(ModalDialogKind::ManageJoinRequests { chat_id, requests });
+                                    mcx.notify();
+                                }
+                            });
+                            if approve {
+                                s.sync_selected_chat_inspector_and_stage(chat_id, cx);
+                            }
+                        }
+                    },
+                );
+            }
+            ModalActionOutcome::ApproveAllJoinRequests { chat_id, user_ids } => {
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |f| async move {
+                        for uid in user_ids {
+                            let _ = f.client.approve_join_request(chat_id as i64, uid).await;
+                        }
+                        f.client.list_join_requests(chat_id as i64, Some("pending")).await
+                    },
+                    move |s, res, cx| {
+                        if let Ok(requests) = res {
+                            let cnt = requests.len();
+                            s.inspector.update(cx, |insp, icx| {
+                                insp.pending_join_requests_count = cnt;
+                                icx.notify();
+                            });
+                            s.modal_container.update(cx, |m, mcx| {
+                                if matches!(m.dialog.kind, Some(ModalDialogKind::ManageJoinRequests { chat_id: c, .. }) if c == chat_id) {
+                                    m.dialog.kind = Some(ModalDialogKind::ManageJoinRequests { chat_id, requests });
+                                    mcx.notify();
+                                }
+                            });
+                            s.sync_selected_chat_inspector_and_stage(chat_id, cx);
+                        }
+                    },
+                );
+            }
+            ModalActionOutcome::ReloadAdminLog {
+                chat_id,
+                filter,
+                query,
+                before_id,
+            } => {
+                let append = before_id.is_some();
+                let filter_c = filter.clone();
+                let query_c = query.clone();
+                let req = gpui_telegram_client::net::m2_dtos::AdminLogQuery {
+                    q: (!query.trim().is_empty()).then_some(query),
+                    action: (!filter.trim().is_empty()).then_some(filter),
+                    before_id,
+                    limit: Some(40),
+                    ..Default::default()
+                };
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |f| async move { f.client.get_chat_admin_log(chat_id as i64, &req).await },
+                    move |s, res, cx| {
+                        if let Ok(page) = res {
+                            s.modal_container.update(cx, |m, mcx| {
+                                if let Some(ModalDialogKind::AdminLogViewer {
+                                    chat_id: c,
+                                    ref mut entries,
+                                    ref mut has_more,
+                                    ref mut active_filter,
+                                    ref mut search_query,
+                                }) = m.dialog.kind
+                                {
+                                    if c == chat_id {
+                                        if append {
+                                            entries.extend(page.entries);
+                                        } else {
+                                            *entries = page.entries;
+                                        }
+                                        *has_more = page.has_more;
+                                        *active_filter = filter_c;
+                                        *search_query = query_c;
+                                        mcx.notify();
+                                    }
+                                }
+                            });
+                        }
+                    },
+                );
+            }
+            ModalActionOutcome::SaveDiscussionLink {
+                channel_id,
+                linked_chat_id,
+            } => {
+                let req = if linked_chat_id <= 0 {
+                    crate::views::boxes::modal_render_admin::build_unlink_discussion_request()
+                } else {
+                    gpui_telegram_client::net::m2_dtos::UpdateChatSettingsExtendedRequest {
+                        linked_chat_id: Some(linked_chat_id),
+                        ..Default::default()
+                    }
+                };
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |f| async move {
+                        f.client
+                            .update_chat_settings_extended(channel_id as i64, &req)
+                            .await
+                    },
+                    move |s, res, cx| match res {
+                        Ok(_) => {
+                            let msg = if linked_chat_id <= 0 {
+                                tr_str(s.active_lang_id(), "已解除讨论组关联", "Discussion group unlinked")
+                            } else {
+                                tr_str(s.active_lang_id(), "已关联讨论组", "Discussion group linked")
+                            };
+                            s.show_chat_toast(channel_id, msg, 2200, cx);
+                            s.sync_selected_chat_inspector_and_stage(channel_id, cx);
+                        }
+                        Err(e) => s.show_chat_toast(channel_id, format!("Discussion link failed: {e}"), 2800, cx),
+                    },
+                );
+            }
+            ModalActionOutcome::TransferOwnershipSubmitted {
+                chat_id,
+                new_owner_user_id,
+                mut password,
+            } => {
+                let req = gpui_telegram_client::net::m2_dtos::TransferChatOwnershipRequest {
+                    new_owner_user_id,
+                    password: Some(password.clone()),
+                };
+                zeroize::Zeroize::zeroize(&mut password);
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |f| async move {
+                        f.client
+                            .transfer_chat_ownership(chat_id as i64, &req)
+                            .await
+                    },
+                    move |s, res, cx| match res {
+                        Ok(_) => {
+                            s.show_chat_toast(
+                                chat_id,
+                                tr_str(s.active_lang_id(), "所有权转让成功", "Ownership transferred"),
+                                2400,
+                                cx,
+                            );
+                            s.sync_selected_chat_inspector_and_stage(chat_id, cx);
+                        }
+                        Err(e) => s.show_chat_toast(chat_id, format!("Transfer failed: {e}"), 3000, cx),
+                    },
+                );
+            }
+            ModalActionOutcome::SaveForumTopicSubmitted {
+                chat_id,
+                topic_id,
+                title,
+                icon_color,
+                is_pinned,
+                is_closed,
+            } => {
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |f| async move {
+                        if let Some(tid) = topic_id {
+                            let _ = f
+                                .client
+                                .update_forum_topic(
+                                    chat_id as i64,
+                                    tid,
+                                    Some(&title),
+                                    Some(is_pinned),
+                                    Some(is_closed),
+                                )
+                                .await?;
+                            Ok::<_, gpui_telegram_client::HttpClientError>(tid)
+                        } else {
+                            let created = f
+                                .client
+                                .create_forum_topic(chat_id as i64, &title, icon_color, None)
+                                .await?;
+                            Ok(created.topic_id)
+                        }
+                    },
+                    move |s, res, cx| match res {
+                        Ok(saved_tid) => {
+                            s.refresh_forum_topics(chat_id, cx);
+                            if saved_tid > 0 {
+                                s.apply_active_topic_state(chat_id, Some(saved_tid), cx);
+                            }
+                            s.show_chat_toast(
+                                chat_id,
+                                tr_str(s.active_lang_id(), "话题已保存", "Forum topic saved"),
+                                2000,
+                                cx,
+                            );
+                        }
+                        Err(e) => s.show_chat_toast(chat_id, format!("Forum topic failed: {e}"), 2800, cx),
+                    },
+                );
+            }
+            ModalActionOutcome::DeleteForumTopicSubmitted { chat_id, topic_id } => {
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |f| async move { f.client.delete_forum_topic(chat_id as i64, topic_id).await },
+                    move |s, res, cx| match res {
+                        Ok(_) => {
+                            if s.active_topic_id_for_chat(chat_id) == Some(topic_id) {
+                                s.apply_active_topic_state(chat_id, None, cx);
+                            }
+                            s.refresh_forum_topics(chat_id, cx);
+                            s.show_chat_toast(
+                                chat_id,
+                                tr_str(s.active_lang_id(), "话题已删除", "Forum topic deleted"),
+                                2000,
+                                cx,
+                            );
+                        }
+                        Err(e) => s.show_chat_toast(chat_id, format!("Delete topic failed: {e}"), 2600, cx),
+                    },
+                );
+            }
+            ModalActionOutcome::EditContactSubmitted {
+                user_id: _,
+                first_name,
+                last_name,
+                username,
+                phone,
+            } => {
+                let req = AddContactHttpRequest {
+                    first_name,
+                    last_name: (!last_name.trim().is_empty()).then_some(last_name),
+                    username,
+                    phone: (!phone.trim().is_empty()).then_some(phone),
+                    is_bot: false,
+                    bot_system_prompt: None,
+                };
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |f| async move {
+                        f.client
+                            .add_contact_with_token(&f.token, f.client_epoch, req)
+                            .await
+                    },
+                    |s, res, cx| match res {
+                        Ok(_) => {
+                            s.refresh_contacts(cx);
+                            s.refresh_chats(cx);
+                            s.show_non_chat_toast(
+                                tr_str(s.active_lang_id(), "联系人已更新", "Contact updated"),
+                                2000,
+                                cx,
+                            );
+                        }
+                        Err(e) => s.show_non_chat_toast(format!("Update contact failed: {e}"), 2600, cx),
+                    },
+                );
+            }
+            ModalActionOutcome::DeleteContact { user_id } => {
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |f| async move { f.client.delete_contact(user_id).await },
+                    |s, res, cx| match res {
+                        Ok(_) => {
+                            s.refresh_contacts(cx);
+                            s.show_non_chat_toast(
+                                tr_str(s.active_lang_id(), "联系人已删除", "Contact removed"),
+                                2000,
+                                cx,
+                            );
+                        }
+                        Err(e) => s.show_non_chat_toast(format!("Delete contact failed: {e}"), 2600, cx),
+                    },
+                );
+            }
+            ModalActionOutcome::PickPeerAvatar => {
+                let prompt_title =
+                    tr_str(self.active_lang_id(), "选择群组/频道头像照片", "Choose Photo");
+                let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some(gpui::SharedString::from(prompt_title)),
+                });
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if let Ok(Ok(Some(paths))) = rx.await {
+                        if let Some(path) = paths.into_iter().next() {
+                            let p_str = path.display().to_string();
+                            let _ = weak.update(app, |s, cx| {
+                                s.modal_container.update(cx, |m, mcx| {
+                                    m.dialog.pending_peer_avatar_path = Some(p_str);
+                                    mcx.notify();
+                                });
+                                cx.notify();
+                            });
+                        }
+                    }
+                })
+                .detach();
+            }
         }
         cx.notify();
     }
+}
+
+/// Extracts a raw invite code from a full self-hosted URL (`/join/<code>`, `/joinchat/<code>`, `/+<code>`, `?invite=<code>`) or bare code.
+pub fn extract_invite_code_from_input(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((_, query)) = trimmed.split_once('?') {
+        for part in query.split('&') {
+            if let Some(("invite", val)) = part.split_once('=') {
+                if !val.trim().is_empty() {
+                    return val.trim().to_string();
+                }
+            }
+        }
+    }
+    let clean = trimmed.split('?').next().unwrap_or(trimmed).trim_end_matches('/');
+    if let Some((_, tail)) = clean.rsplit_once('/') {
+        let stripped = tail.trim_start_matches('+');
+        if !stripped.is_empty() {
+            return stripped.to_string();
+        }
+    }
+    clean.trim_start_matches('+').to_string()
+}
+
+fn html_escape_export(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Renders an escaped standalone HTML chat export document from raw server export JSON.
+pub fn render_chat_export_html(chat_title: &str, raw_json: &str) -> String {
+    let safe_title = html_escape_export(chat_title);
+    let mut rows = String::new();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) {
+        let msgs = val
+            .get("messages")
+            .and_then(|v| v.as_array())
+            .or_else(|| val.as_array());
+        if let Some(arr) = msgs {
+            for m in arr {
+                let sender = m
+                    .get("sender_name")
+                    .or_else(|| m.get("from"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Member");
+                let text = m
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let mid = m
+                    .get("message_id")
+                    .or_else(|| m.get("id"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                rows.push_str(&format!(
+                    "<article class=\"msg\"><header><strong>{}</strong> <span>#{}</span></header><p>{}</p></article>\n",
+                    html_escape_export(sender),
+                    mid,
+                    html_escape_export(text),
+                ));
+            }
+        }
+    }
+    if rows.is_empty() {
+        rows.push_str(&format!("<pre>{}</pre>\n", html_escape_export(raw_json)));
+    }
+    format!(
+        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"/><title>{safe_title} — Chat Export</title>\
+<style>body{{font-family:system-ui,sans-serif;max-width:760px;margin:2rem auto;padding:0 1rem;background:#11141a;color:#e6ebf2}}\
+.msg{{background:#1b212c;border-radius:10px;padding:.75rem 1rem;margin:.6rem 0}}\
+header{{font-size:.85rem;color:#7fb8ff;margin-bottom:.25rem}}p{{margin:0;white-space:pre-wrap}}</style></head>\
+<body><h1>{safe_title}</h1>\n{rows}</body></html>\n"
+    )
+}
+
+/// Writes exported chat JSON or standalone HTML to the user's Downloads directory using a collision-safe filename.
+pub fn write_chat_export_to_downloads(
+    chat_id: u64,
+    chat_title: &str,
+    format_json: bool,
+    raw_json: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    let dir = crate::views::drawer::downloads_manager::resolve_default_downloads_dir(
+        &std::env::temp_dir(),
+    );
+    std::fs::create_dir_all(&dir)?;
+    let slug: String = chat_title
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(36)
+        .collect();
+    let slug = slug.trim_matches('_');
+    let ext = if format_json { "json" } else { "html" };
+    let fname = if slug.is_empty() {
+        format!("chat_{chat_id}_export.{ext}")
+    } else {
+        format!("chat_{chat_id}_{slug}.{ext}")
+    };
+    let dest = crate::views::drawer::downloads_manager::allocate_unique_download_path(&dir, &fname);
+    let body = if format_json {
+        raw_json.to_string()
+    } else {
+        render_chat_export_html(chat_title, raw_json)
+    };
+    std::fs::write(&dest, body.as_bytes())?;
+    Ok(dest)
 }

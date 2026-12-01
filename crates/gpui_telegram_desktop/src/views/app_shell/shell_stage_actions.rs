@@ -708,12 +708,13 @@ impl AppShell {
             .insert(chat_id, text.clone());
         self.session_sync.draft_debounce_gen =
             self.session_sync.draft_debounce_gen.wrapping_add(1);
+        let active_topic_id = self.active_topic_id_for_chat(chat_id);
         let draft_dto = DraftDto {
             chat_id: chat_id as i64,
             text: text.clone(),
             entities: Vec::new(),
             reply_to_msg_id: None,
-            topic_id: None,
+            topic_id: active_topic_id,
             date_ms: chrono::Utc::now().timestamp_millis(),
         };
         self.client.local_store.set_draft(
@@ -761,7 +762,7 @@ impl AppShell {
                                 text: cur_text,
                                 entities: Vec::new(),
                                 reply_to_msg_id: None,
-                                topic_id: None,
+                                topic_id: active_topic_id,
                                 date_ms: chrono::Utc::now().timestamp_millis(),
                             });
                             shell
@@ -809,12 +810,13 @@ impl AppShell {
             .insert(chat_id, text.clone());
         self.sidebar
             .update(cx, |sb, _| sb.set_draft(chat_id, text.clone()));
+        let active_topic_id = self.active_topic_id_for_chat(chat_id);
         let draft_dto = DraftDto {
             chat_id: chat_id as i64,
             text: text.clone(),
             entities: Vec::new(),
             reply_to_msg_id: None,
-            topic_id: None,
+            topic_id: active_topic_id,
             date_ms: chrono::Utc::now().timestamp_millis(),
         };
         self.client.local_store.set_draft(
@@ -886,7 +888,7 @@ impl AppShell {
                             text: cur_text,
                             entities: Vec::new(),
                             reply_to_msg_id: None,
-                            topic_id: None,
+                            topic_id: active_topic_id,
                             date_ms: chrono::Utc::now().timestamp_millis(),
                         });
                         shell
@@ -1634,6 +1636,7 @@ impl AppShell {
         let active_bot_id_for_approvals = self.active_chat_bot_id(cx);
         let lang = self.active_lang_id().to_string();
         let contacts = self.session_sync.contacts_list.clone();
+        let active_topic_id = self.active_topic_id_for_chat(chat_id);
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             if !call_fence.preflight_ui(&weak, app).await {
                 return;
@@ -1655,7 +1658,7 @@ impl AppShell {
                 call_fence.client.get_chat_members_with_token(&call_fence.token, call_fence.client_epoch, cid_i64),
                 call_fence.client.list_invites_with_token(&call_fence.token, call_fence.client_epoch, cid_i64),
                 call_fence.client.list_pinned_messages_with_token(&call_fence.token, call_fence.client_epoch, cid_i64),
-                call_fence.client.get_draft_with_token(&call_fence.token, call_fence.client_epoch, cid_i64),
+                call_fence.client.get_draft_in_topic_with_token(&call_fence.token, call_fence.client_epoch, cid_i64, active_topic_id),
                 call_fence.client.get_channel_statistics_with_token(&call_fence.token, call_fence.client_epoch, cid_i64),
                 call_fence.client.http_client.get_send_as_peers(&call_fence.token, cid_i64),
                 call_fence.client.http_client.list_scheduled_messages(&call_fence.token, cid_i64),
@@ -1743,13 +1746,51 @@ impl AppShell {
                             call_fence.client_epoch,
                             cid_i64,
                             max_msg_id,
-                            None,
+                            active_topic_id,
                         )
                         .await;
                 }
             };
-            let (bot_profile, pending_approvals, _) =
-                futures::join!(bot_profile_fut, approvals_fut, mark_read_fut);
+            let is_grp_or_chan = details.as_ref().is_some_and(|d| d.chat_type != 0)
+                || rich_chat
+                    .as_ref()
+                    .is_some_and(|rc| rc.is_group || rc.is_channel || matches!(rc.chat_type, 1 | 2 | 3));
+            let is_forum_hint = details.as_ref().is_some_and(|d| d.is_forum)
+                || rich_chat.as_ref().is_some_and(|rc| rc.is_forum);
+            let boosts_fut = async {
+                if is_grp_or_chan {
+                    call_fence.client.get_chat_boosts(cid_i64).await.ok()
+                } else {
+                    None
+                }
+            };
+            let join_reqs_fut = async {
+                if is_grp_or_chan {
+                    call_fence
+                        .client
+                        .list_join_requests(cid_i64, Some("pending"))
+                        .await
+                        .ok()
+                } else {
+                    None
+                }
+            };
+            let forum_topics_fut = async {
+                if is_forum_hint {
+                    call_fence.client.list_forum_topics(cid_i64).await.ok()
+                } else {
+                    None
+                }
+            };
+            let (bot_profile, pending_approvals, _, boost_status, join_requests_opt, forum_topics_opt) =
+                futures::join!(
+                    bot_profile_fut,
+                    approvals_fut,
+                    mark_read_fut,
+                    boosts_fut,
+                    join_reqs_fut,
+                    forum_topics_fut
+                );
 
             let _ = weak.update(app, |shell, cx| {
                 if !call_fence.is_valid(shell) {
@@ -1818,9 +1859,112 @@ impl AppShell {
                     });
                 }
                 if let Some(ref det) = details {
+                    shell
+                        .session_sync
+                        .chat_details_by_id
+                        .insert(chat_id, det.clone());
+                    let viewer_uid = shell.session_sync.user_id.unwrap_or(0);
+                    let is_channel_chat = det.chat_type == 3;
+                    let can_post = if is_channel_chat {
+                        let is_owner = det.creator_id > 0 && det.creator_id == viewer_uid;
+                        let is_admin_poster = members.as_ref().is_some_and(|mems| {
+                            mems.iter().any(|m| {
+                                m.user_id == viewer_uid
+                                    && (m.role.eq_ignore_ascii_case("owner")
+                                        || m.role.eq_ignore_ascii_case("admin")
+                                        || (m.admin_rights
+                                            & crate::views::boxes::modal_render_admin::ADMIN_RIGHTS_POST_MESSAGES)
+                                            != 0)
+                            })
+                        });
+                        is_owner || is_admin_poster
+                    } else {
+                        true
+                    };
+                    let linked_disc = det
+                        .linked_chat_id
+                        .and_then(|id| u64::try_from(id).ok())
+                        .filter(|&id| id > 0);
+                    if det.is_forum {
+                        shell.sidebar.update(cx, |sb, _| {
+                            sb.forum_chat_ids.insert(chat_id);
+                            sb.forum_topics.entry(chat_id).or_insert_with(|| {
+                                crate::views::sidebar::ui::dialogs_topics_view::DialogsTopicsViewUi::new(chat_id)
+                            });
+                        });
+                    }
+                    let sender_cands: Vec<(u64, String)> = members
+                        .as_ref()
+                        .map(|mems| {
+                            mems.iter()
+                                .map(|m| {
+                                    let lbl = contacts
+                                        .iter()
+                                        .find(|c| c.user_id == m.user_id)
+                                        .map(|c| {
+                                            format!(
+                                                "{} {}",
+                                                c.first_name,
+                                                c.last_name.as_deref().unwrap_or("")
+                                            )
+                                            .trim()
+                                            .to_string()
+                                        })
+                                        .filter(|s| !s.is_empty())
+                                        .or_else(|| m.username.clone().filter(|s| !s.trim().is_empty()))
+                                        .unwrap_or_else(|| format!("User #{}", m.user_id));
+                                    (m.user_id, lbl)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     shell.stage.update(cx, |st, st_cx| {
                         st.set_chat_no_forwards(chat_id, det.no_forwards);
+                        if st.active_chat_id == Some(chat_id) {
+                            st.is_forum_chat = det.is_forum;
+                            st.is_channel_chat = is_channel_chat;
+                            st.linked_discussion_chat_id = linked_disc;
+                            st.can_post_in_channel = can_post;
+                            if !sender_cands.is_empty() {
+                                st.search_sender_candidates = sender_cands;
+                            }
+                        }
                         st_cx.notify();
+                    });
+                    if let Some(photo_fid) = det
+                        .photo_file_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        shell.ensure_chat_avatar_cached(chat_id, photo_fid.to_string(), cx);
+                    }
+                }
+                if let Some(ref topics) = forum_topics_opt {
+                    shell
+                        .session_sync
+                        .forum_topics_by_chat
+                        .insert(chat_id, topics.clone());
+                    let mut ui =
+                        crate::views::sidebar::ui::dialogs_topics_view::DialogsTopicsViewUi::new(
+                            chat_id,
+                        );
+                    ui.topics = topics
+                        .iter()
+                        .map(|t| crate::views::sidebar::ui::dialogs_topics_view::ForumTopicEntry {
+                            topic_id: u64::try_from(t.topic_id).unwrap_or(0),
+                            title: t.title.clone(),
+                            icon_emoji: String::new(),
+                            unread_count: t.unread_count,
+                            is_closed: t.is_closed,
+                            is_hidden: t.is_hidden,
+                            is_pinned: t.is_pinned,
+                            icon_color: t.icon_color,
+                        })
+                        .collect();
+                    shell.sidebar.update(cx, |sb, sb_cx| {
+                        sb.set_forum_topics(ui);
+                        sb_cx.notify();
                     });
                 }
                 shell.stage.update(cx, |st, st_cx| {
@@ -2037,6 +2181,36 @@ impl AppShell {
                             let (lvl, cur, tgt, bars) = map_channel_stats_to_chart(st);
                             insp.sync_channel_statistics(lvl, cur, tgt, bars);
                         }
+                        if let Some(ref det) = details {
+                            let linked_title = det
+                                .linked_chat_id
+                                .and_then(|lid| u64::try_from(lid).ok())
+                                .and_then(|lid| {
+                                    shell
+                                        .session_sync
+                                        .rich_chats_by_id
+                                        .get(&lid)
+                                        .map(|rc| rc.title.clone())
+                                });
+                            insp.sync_admin_chat_details(
+                                det,
+                                shell.session_sync.user_id.unwrap_or(0),
+                                linked_title,
+                            );
+                        }
+                        if let Some(ref invs) = invites {
+                            insp.active_invites_count =
+                                invs.iter().filter(|i| !i.is_revoked).count();
+                        }
+                        if let Some(ref reqs) = join_requests_opt {
+                            insp.pending_join_requests_count = reqs.len();
+                        }
+                        if let Some(ref bs) = boost_status {
+                            insp.channel_boost_level = bs.level;
+                            insp.channel_boosts_current = bs.boost_count;
+                            insp.channel_boosts_target = bs.next_level_boosts.max(1);
+                            insp.my_boosts_count = bs.my_boosts;
+                        }
                     });
                     shell.push_e2ee_state_to_inspector_and_stage(chat_id, cx);
                 }
@@ -2106,7 +2280,7 @@ impl AppShell {
                         text: cur_text,
                         entities: Vec::new(),
                         reply_to_msg_id: None,
-                        topic_id: None,
+                        topic_id: active_topic_id,
                         date_ms: chrono::Utc::now().timestamp_millis(),
                     });
                     shell
@@ -2562,9 +2736,24 @@ impl AppShell {
                 self.occlude_browser_for_overlay(cx);
                 self.prepare_for_media_or_call_overlay_open(cx);
                 let pal = self.theme_state.palette;
-                let overlay = cx.new(|_| { let mut iv = IvViewer::new(url, title); iv.apply_theme(pal, lang); iv });
+                let url_req = url.clone();
+                let overlay = cx.new(|_| {
+                    let mut iv = IvViewer::new_loading(url, title);
+                    iv.apply_theme(pal, lang);
+                    iv
+                });
+                let overlay_for_fetch = overlay.clone();
                 cx.observe(&overlay, |shell: &mut AppShell, ov: gpui::Entity<IvViewer>, cx: &mut Context<AppShell>| {
-                    let (close, share) = ov.update(cx, |v, _| (v.should_close, v.pending_share_url.take()));
+                    let (close, share, open_ext) = ov.update(cx, |v, _| {
+                        (
+                            v.should_close,
+                            v.pending_share_url.take(),
+                            v.pending_open_external_url.take(),
+                        )
+                    });
+                    if let Some(ext_url) = open_ext {
+                        let _ = crate::views::app_shell::provider_reauth::open_external_url_in_system_browser(&ext_url);
+                    }
                     if let Some(u) = share {
                         if !shell.try_handle_or_swallow_apple_deep_link(&u, false, cx) {
                             shell.append_non_composer_outgoing_text(u, cx);
@@ -2579,6 +2768,31 @@ impl AppShell {
                 .detach();
                 self.overlays.iv_viewer_overlay = Some(overlay);
                 self.reconcile_chat_scoped_toasts(cx);
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |f| async move { f.client.fetch_instant_view(&url_req).await },
+                    move |s, res, cx| {
+                        if s.overlays.iv_viewer_overlay.as_ref() != Some(&overlay_for_fetch) {
+                            return;
+                        }
+                        let lang_id = s.active_lang_id().to_string();
+                        overlay_for_fetch.update(cx, |iv, iv_cx| {
+                            match res {
+                                Ok(dto) => iv.apply_fetched_page(dto),
+                                Err(err) => {
+                                    let msg = format!(
+                                        "{}: {}",
+                                        tr_str(&lang_id, "无法加载即时预览", "Instant View unavailable"),
+                                        err
+                                    );
+                                    iv.set_load_error(msg);
+                                }
+                            }
+                            iv_cx.notify();
+                        });
+                        cx.notify();
+                    },
+                );
             }
         }
         if let Some(reply) = reply_req {
@@ -2648,15 +2862,23 @@ impl AppShell {
                 self.modal_container.update(cx, |m, mcx| {
                     m.dialog.target_lang = target_lang_label.to_string();
                     m.dialog.translated_text = None;
+                    m.dialog.translate_loading = true;
+                    m.dialog.translate_error = None;
+                    m.dialog.translate_provider = None;
+                    m.dialog.translate_message_ctx = active_chat.map(|c| (c as i64, mid as i64));
                     m.dialog.validation_error = None;
                     mcx.notify();
                 });
+                let iso_code =
+                    crate::views::boxes::modal_render_media_bg::map_translation_lang_to_iso(
+                        target_lang_code,
+                    );
                 if let Some(fence) = self.capture_client_fence() {
                     let req = gpui_telegram_client::net::TranslateMessageRequest {
                         text: Some(original_text),
                         chat_id: active_chat.map(|c| c as i64),
                         message_id: Some(mid as i64),
-                        target_lang: target_lang_code.to_string(),
+                        target_lang: iso_code.to_string(),
                         source_lang: None,
                     };
                     cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -2684,7 +2906,13 @@ impl AppShell {
                             match res {
                                 Ok(resp) => {
                                     let t_copy = resp.translated_text.clone();
+                                    let prov = (!resp.provider.trim().is_empty())
+                                        .then(|| resp.provider.clone());
+                                    let resp_lang = resp.target_lang.clone();
                                     s.modal_container.update(cx, |m, mcx| {
+                                        m.dialog.translate_loading = false;
+                                        m.dialog.translate_error = None;
+                                        m.dialog.translate_provider = prov;
                                         m.dialog.translated_text = Some(t_copy);
                                         m.dialog.validation_error = None;
                                         mcx.notify();
@@ -2692,6 +2920,7 @@ impl AppShell {
                                     s.stage.update(cx, |st, scx| {
                                         let meta = st.message_meta.entry(mid).or_default();
                                         meta.translated_text = Some(resp.translated_text);
+                                        meta.translated_lang = Some(resp_lang);
                                         meta.show_translation = true;
                                         scx.notify();
                                     });
@@ -2703,7 +2932,9 @@ impl AppShell {
                                         err
                                     );
                                     s.modal_container.update(cx, |m, mcx| {
+                                        m.dialog.translate_loading = false;
                                         m.dialog.translated_text = None;
+                                        m.dialog.translate_error = Some(err_msg.clone());
                                         m.dialog.validation_error = Some(err_msg);
                                         mcx.notify();
                                     });
@@ -2727,6 +2958,9 @@ impl AppShell {
             via_bot_click,
             scheduled_action,
             saved_tag_action,
+            hashtag_click,
+            mention_click,
+            in_chat_search_req,
         ) = self.stage.update(cx, |st, _| {
             (
                 st.pending_poll_vote_multi.take(),
@@ -2739,8 +2973,111 @@ impl AppShell {
                 st.pending_via_bot_click.take(),
                 st.pending_scheduled_action.take(),
                 st.pending_saved_tag_action.take(),
+                st.pending_hashtag_search.take(),
+                st.pending_mention_click.take(),
+                st.pending_in_chat_search.take(),
             )
         });
+        if let Some(tag) = hashtag_click {
+            let normalized = if tag.trim().starts_with('#') {
+                tag.trim().to_string()
+            } else {
+                format!("#{}", tag.trim())
+            };
+            self.sidebar.update(cx, |sb, sbcx| {
+                sb.search_query = normalized.clone();
+                sb.search_focused = true;
+                sb.search_request_seq = sb.search_request_seq.wrapping_add(1).max(1);
+                sbcx.notify();
+            });
+            let seq = self.sidebar.read(cx).search_request_seq;
+            self.dispatch_categorized_search(normalized, "All".to_string(), seq, cx);
+        }
+        if let Some(mention) = mention_click {
+            let uname = mention.trim().trim_start_matches('@');
+            if !uname.is_empty() {
+                self.handle_deep_link(&format!("tg://resolve?domain={uname}"), cx);
+            }
+        }
+        if let Some(req) = in_chat_search_req {
+            let seq = req.seq;
+            let target_cid = req.chat_id;
+            let hashtag_opt = req
+                .query
+                .trim()
+                .strip_prefix('#')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let query = gpui_telegram_client::net::m2_dtos::UnifiedSearchQuery {
+                q: if hashtag_opt.is_some() {
+                    String::new()
+                } else {
+                    req.query.clone()
+                },
+                chat_id: Some(target_cid as i64),
+                sender_id: req.sender_id,
+                from_date: req.from_date,
+                to_date: req.to_date,
+                media_type: req.media_type.clone(),
+                hashtag: hashtag_opt,
+                include_public: false,
+                limit: Some(50),
+                ..Default::default()
+            };
+            self.spawn_authed_shell_fut(
+                cx,
+                move |f| async move { f.client.search_unified_extended(&query).await },
+                move |s, res, cx| {
+                    if let Ok(resp) = res {
+                        s.stage.update(cx, |st, st_cx| {
+                            if st.active_chat_id != Some(target_cid) || st.search_remote_seq != seq {
+                                return;
+                            }
+                            let mut ids: Vec<u64> = Vec::new();
+                            let mut remote_hits: Vec<(u64, String)> = Vec::new();
+                            for h in resp.hits {
+                                if let Ok(mid) = u64::try_from(h.message_id) {
+                                    if mid > 0 && !ids.contains(&mid) {
+                                        ids.push(mid);
+                                        let snip = if !h.text.trim().is_empty() {
+                                            h.text
+                                        } else {
+                                            h.snippet_html
+                                        };
+                                        remote_hits.push((mid, snip));
+                                    }
+                                }
+                            }
+                            for r in resp.results {
+                                if r.message_id > 0 && !ids.contains(&r.message_id) {
+                                    ids.push(r.message_id);
+                                    remote_hits.push((r.message_id, r.snippet));
+                                }
+                            }
+                            if !ids.is_empty() {
+                                st.search_match_ids = ids;
+                                st.search_match_cursor = 0;
+                                st.search_remote_hits = remote_hits;
+                                if let Some(&first_mid) = st.search_match_ids.first() {
+                                    st.jump_to_message(first_mid);
+                                }
+                            } else {
+                                st.search_remote_hits.clear();
+                                if req.sender_id.is_some()
+                                    || req.from_date.is_some()
+                                    || req.media_type.is_some()
+                                {
+                                    st.search_match_ids.clear();
+                                    st.search_match_cursor = 0;
+                                }
+                            }
+                            st_cx.notify();
+                        });
+                    }
+                },
+            );
+        }
         if let Some((mid, opt)) = poll_vote {
             let poll_id = self
                 .stage
@@ -3809,6 +4146,63 @@ impl AppShell {
                         .detach();
                     }
                 }
+                StageAction::ClearActiveTopic => {
+                    if let Some(cid) = active_chat {
+                        self.apply_active_topic_state(cid, None, cx);
+                    }
+                }
+                StageAction::OpenEditActiveTopic => {
+                    if let Some(cid) = active_chat {
+                        if let Some(tid) = self.active_topic_id_for_chat(cid) {
+                            let existing = self
+                                .session_sync
+                                .forum_topics_by_chat
+                                .get(&cid)
+                                .and_then(|v| v.iter().find(|t| t.topic_id == tid))
+                                .cloned();
+                            let (title, color, pinned, closed) = existing
+                                .map(|t| (t.title, t.icon_color as i32, t.is_pinned, t.is_closed))
+                                .unwrap_or_else(|| {
+                                    let st = self.stage.read(cx);
+                                    (
+                                        st.active_topic_title.clone().unwrap_or_default(),
+                                        st.active_topic_icon_color.unwrap_or(0x6FB9F0) as i32,
+                                        false,
+                                        st.active_topic_closed,
+                                    )
+                                });
+                            self.open_modal_dialog(
+                                tr_str(lang, "编辑论坛话题", "Edit Forum Topic"),
+                                ModalDialogKind::ManageForumTopic {
+                                    chat_id: cid,
+                                    topic_id: Some(tid),
+                                    initial_title: title,
+                                    icon_color: color,
+                                    is_pinned: pinned,
+                                    is_closed: closed,
+                                },
+                                420.0,
+                                420.0,
+                                cx,
+                            );
+                        }
+                    }
+                }
+                StageAction::OpenPostComments {
+                    channel_chat_id,
+                    post_message_id,
+                } => {
+                    self.open_comments_thread(channel_chat_id, post_message_id, cx);
+                }
+                StageAction::ClosePostComments => {
+                    self.stage.update(cx, |st, scx| {
+                        st.active_comments_thread = None;
+                        scx.notify();
+                    });
+                }
+                StageAction::OpenLinkedDiscussionGroup(disc_id) => {
+                    self.open_or_select_chat(disc_id, None, false, cx);
+                }
             }
         }
         if let Some(act) = bot_act {
@@ -4693,4 +5087,577 @@ impl AppShell {
         }
         cx.notify();
     }
+}
+
+impl AppShell {
+    /// Returns the active forum `topic_id` (`> 0`) for `chat_id`, if any.
+    pub(crate) fn active_topic_id_for_chat(&self, chat_id: u64) -> Option<i64> {
+        self.session_sync
+            .active_topic_by_chat
+            .get(&chat_id)
+            .copied()
+            .filter(|&tid| tid > 0)
+    }
+
+    /// Handles sidebar forum subtree actions (`SelectTopic`, `ExpandForum`, `OpenCreateTopic`, `OpenEditTopic`, `OpenJoinInviteLink`).
+    pub(crate) fn handle_sidebar_forum_action(
+        &mut self,
+        action: crate::views::chat_sidebar::SidebarForumAction,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.active_lang_id();
+        match action {
+            crate::views::chat_sidebar::SidebarForumAction::ExpandForum { chat_id } => {
+                self.refresh_forum_topics(chat_id, cx);
+            }
+            crate::views::chat_sidebar::SidebarForumAction::SelectTopic { chat_id, topic_id } => {
+                let tid_opt = topic_id.and_then(|t| i64::try_from(t).ok()).filter(|&t| t > 0);
+                self.apply_active_topic_state(chat_id, tid_opt, cx);
+            }
+            crate::views::chat_sidebar::SidebarForumAction::OpenCreateTopic { chat_id } => {
+                self.open_modal_dialog(
+                    tr_str(lang, "新建论坛话题", "New Forum Topic"),
+                    ModalDialogKind::ManageForumTopic {
+                        chat_id,
+                        topic_id: None,
+                        initial_title: String::new(),
+                        icon_color: 0x6FB9F0,
+                        is_pinned: false,
+                        is_closed: false,
+                    },
+                    420.0,
+                    360.0,
+                    cx,
+                );
+            }
+            crate::views::chat_sidebar::SidebarForumAction::OpenEditTopic { chat_id, topic_id } => {
+                let tid = topic_id as i64;
+                let existing = self
+                    .session_sync
+                    .forum_topics_by_chat
+                    .get(&chat_id)
+                    .and_then(|v| v.iter().find(|t| t.topic_id == tid))
+                    .cloned();
+                let (title, color, pinned, closed) = existing
+                    .map(|t| (t.title, t.icon_color as i32, t.is_pinned, t.is_closed))
+                    .unwrap_or_else(|| (format!("Topic #{tid}"), 0x6FB9F0, false, false));
+                self.open_modal_dialog(
+                    tr_str(lang, "编辑论坛话题", "Edit Forum Topic"),
+                    ModalDialogKind::ManageForumTopic {
+                        chat_id,
+                        topic_id: Some(tid),
+                        initial_title: title,
+                        icon_color: color,
+                        is_pinned: pinned,
+                        is_closed: closed,
+                    },
+                    420.0,
+                    420.0,
+                    cx,
+                );
+            }
+            crate::views::chat_sidebar::SidebarForumAction::OpenJoinInviteLink => {
+                self.open_modal_dialog(
+                    tr_str(lang, "通过邀请链接加入", "Join via Invite Link"),
+                    ModalDialogKind::JoinByInviteLink,
+                    420.0,
+                    240.0,
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Fetches `GET /api/v1/chats/{id}/topics` and hydrates both shell cache and `ChatSidebar`.
+    pub(crate) fn refresh_forum_topics(&mut self, chat_id: u64, cx: &mut Context<Self>) {
+        self.spawn_authed_shell_fut(
+            cx,
+            move |f| async move { f.client.list_forum_topics(chat_id as i64).await },
+            move |s, res, cx| {
+                if let Ok(topics) = res {
+                    s.session_sync
+                        .forum_topics_by_chat
+                        .insert(chat_id, topics.clone());
+                    let mut ui =
+                        crate::views::sidebar::ui::dialogs_topics_view::DialogsTopicsViewUi::new(
+                            chat_id,
+                        );
+                    ui.topics = topics
+                        .iter()
+                        .map(|t| crate::views::sidebar::ui::dialogs_topics_view::ForumTopicEntry {
+                            topic_id: u64::try_from(t.topic_id).unwrap_or(0),
+                            title: t.title.clone(),
+                            icon_emoji: String::new(),
+                            unread_count: t.unread_count,
+                            is_closed: t.is_closed,
+                            is_hidden: t.is_hidden,
+                            is_pinned: t.is_pinned,
+                            icon_color: t.icon_color,
+                        })
+                        .collect();
+                    s.sidebar.update(cx, |sb, sbcx| {
+                        sb.set_forum_topics(ui);
+                        sbcx.notify();
+                    });
+                    if let Some(active_tid) = s.active_topic_id_for_chat(chat_id) {
+                        if let Some(found) = topics.iter().find(|t| t.topic_id == active_tid) {
+                            s.stage.update(cx, |st, scx| {
+                                if st.active_chat_id == Some(chat_id) {
+                                    st.active_topic_title = Some(found.title.clone());
+                                    st.active_topic_closed = found.is_closed;
+                                    st.active_topic_icon_color = Some(found.icon_color);
+                                    scx.notify();
+                                }
+                            });
+                        }
+                    }
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    /// Switches the active forum topic for `chat_id` (including same-chat switches), reloads topic-scoped
+    /// history & draft, and updates the stage Topic Header Bar.
+    pub(crate) fn apply_active_topic_state(
+        &mut self,
+        chat_id: u64,
+        topic_id: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prev_cid) = self.stage.read(cx).active_chat_id {
+            self.flush_pending_draft_for_chat(prev_cid, cx);
+        }
+        match topic_id.filter(|&t| t > 0) {
+            Some(tid) => {
+                self.session_sync.active_topic_by_chat.insert(chat_id, tid);
+            }
+            None => {
+                self.session_sync.active_topic_by_chat.remove(&chat_id);
+            }
+        }
+        let topic_meta = topic_id.and_then(|tid| {
+            self.session_sync
+                .forum_topics_by_chat
+                .get(&chat_id)
+                .and_then(|v| v.iter().find(|t| t.topic_id == tid))
+                .cloned()
+        });
+        self.sidebar.update(cx, |sb, sbcx| {
+            sb.selected_topic_id = topic_id
+                .and_then(|t| u64::try_from(t).ok())
+                .map(|t| (chat_id, t));
+            if sb.active_chat_id != Some(chat_id) {
+                sb.select_dialog(chat_id);
+            }
+            sbcx.notify();
+        });
+        let cached_topic_msgs = topic_id
+            .and_then(|tid| self.session_sync.topic_histories.get(&(chat_id, tid)).cloned());
+        self.stage.update(cx, |st, scx| {
+            st.is_forum_chat = true;
+            st.active_topic_id = topic_id;
+            st.active_topic_title = topic_meta.as_ref().map(|t| t.title.clone());
+            st.active_topic_closed = topic_meta.as_ref().is_some_and(|t| t.is_closed);
+            st.active_topic_icon_color = topic_meta.as_ref().map(|t| t.icon_color);
+            if st.active_chat_id == Some(chat_id) {
+                if let Some(msgs) = cached_topic_msgs {
+                    st.messages = msgs;
+                    st.row_height_cache.mark_dirty();
+                } else if topic_id.is_some() {
+                    st.messages.clear();
+                    st.is_loading_history = true;
+                } else if let Some(main_hist) = st.chat_histories.get(&chat_id).cloned() {
+                    st.messages = main_hist;
+                    st.row_height_cache.mark_dirty();
+                }
+            }
+            scx.notify();
+        });
+        self.composer.update(cx, |c, ccx| {
+            let key = (chat_id, topic_id.unwrap_or(0));
+            let draft_txt = self
+                .session_sync
+                .last_draft_by_chat_topic
+                .get(&key)
+                .cloned()
+                .unwrap_or_default();
+            c.set_text(draft_txt);
+            ccx.notify();
+        });
+        if self.stage.read(cx).active_chat_id != Some(chat_id) {
+            self.sync_selected_chat_inspector_and_stage(chat_id, cx);
+        }
+        self.load_historical_messages(chat_id, cx);
+    }
+}
+
+impl AppShell {
+    /// Opens a linked channel post's live comments thread (`GET /api/v1/chats/{channel_id}/posts/{post_id}/comments`).
+    pub(crate) fn open_comments_thread(
+        &mut self,
+        channel_chat_id: u64,
+        post_message_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let (channel_title, post_preview, disc_hint) = {
+            let st = self.stage.read(cx);
+            let preview = st
+                .messages
+                .iter()
+                .find(|m| m.id == post_message_id)
+                .map(|m| match &m.content {
+                    MessageContent::Text { text, .. } => text.chars().take(160).collect(),
+                    MessageContent::Media { caption, .. } => {
+                        caption.clone().unwrap_or_else(|| "[Media]".into())
+                    }
+                    _ => format!("Post #{post_message_id}"),
+                })
+                .unwrap_or_else(|| format!("Post #{post_message_id}"));
+            let disc = st
+                .message_meta
+                .get(&post_message_id)
+                .and_then(|m| m.discussion_chat_id)
+                .or(st.linked_discussion_chat_id)
+                .unwrap_or(0);
+            (st.chat_title.clone(), preview, disc)
+        };
+        self.stage.update(cx, |st, scx| {
+            st.active_comments_thread = Some(crate::views::conversation_stage::ActiveCommentsThread {
+                channel_chat_id,
+                channel_title: channel_title.clone(),
+                post_message_id,
+                post_preview: post_preview.clone(),
+                discussion_chat_id: disc_hint,
+                discussion_message_id: 0,
+                comments: Vec::new(),
+                is_loading: true,
+            });
+            scx.notify();
+        });
+        let viewer_uid = self.session_sync.user_id.unwrap_or(0);
+        self.spawn_authed_shell_fut(
+            cx,
+            move |f| async move {
+                f.client
+                    .get_channel_post_comments(channel_chat_id as i64, post_message_id as i64, Some(100))
+                    .await
+            },
+            move |s, res, cx| match res {
+                Ok(thread_dto) => {
+                    let disc_cid = thread_dto
+                        .discussion_chat_id
+                        .and_then(|id| u64::try_from(id).ok())
+                        .filter(|&id| id > 0)
+                        .unwrap_or(disc_hint);
+                    let disc_mid = thread_dto
+                        .discussion_message_id
+                        .and_then(|id| u64::try_from(id).ok())
+                        .unwrap_or(0);
+                    let comments_models: Vec<crate::views::stage::cards::MessageItemModel> = thread_dto
+                        .comments
+                        .iter()
+                        .map(|hm| {
+                            let is_out = hm.sender_id == viewer_uid && viewer_uid > 0;
+                            let sender = s
+                                .session_sync
+                                .contacts_list
+                                .iter()
+                                .find(|c| c.user_id == hm.sender_id)
+                                .map(|c| {
+                                    format!(
+                                        "{} {}",
+                                        c.first_name,
+                                        c.last_name.as_deref().unwrap_or("")
+                                    )
+                                    .trim()
+                                    .to_string()
+                                })
+                                .filter(|n| !n.is_empty())
+                                .unwrap_or_else(|| format!("User #{}", hm.sender_id));
+                            let ts = hm
+                                .date
+                                .map(|d| {
+                                    let secs = if d > 10_000_000_000 { d / 1000 } else { d };
+                                    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
+                                        .map(|dt| {
+                                            dt.with_timezone(&chrono::Local)
+                                                .format("%H:%M")
+                                                .to_string()
+                                        })
+                                        .unwrap_or_default()
+                                })
+                                .unwrap_or_default();
+                            crate::views::stage::cards::MessageItemModel {
+                                id: hm.message_id,
+                                sender_id: hm.sender_id,
+                                sender_name: sender.clone(),
+                                avatar_initials: derive_initials(&sender),
+                                avatar_color: peer_avatar_color(hm.sender_id),
+                                direction: if is_out {
+                                    crate::views::stage::cards::MessageDirection::Outgoing
+                                } else {
+                                    crate::views::stage::cards::MessageDirection::Incoming
+                                },
+                                content: MessageContent::Text {
+                                    text: hm.text.clone(),
+                                    is_edited: hm.edit_date_ms.is_some(),
+                                },
+                                timestamp: ts,
+                                delivery_status: crate::views::stage::cards::DeliveryStatus::Sent,
+                                reactions: Vec::new(),
+                                reply_to: None,
+                                bot_keyboard: None,
+                                is_pinned: false,
+                            }
+                        })
+                        .collect();
+                    let count_u32 = (thread_dto.total as u32).max(comments_models.len() as u32);
+                    s.stage.update(cx, |st, scx| {
+                        let meta = st.message_meta.entry(post_message_id).or_default();
+                        meta.discussion_chat_id = (disc_cid > 0).then_some(disc_cid);
+                        meta.comments_count = Some(count_u32);
+                        if let Some(ref mut active) = st.active_comments_thread {
+                            if active.channel_chat_id == channel_chat_id
+                                && active.post_message_id == post_message_id
+                            {
+                                active.discussion_chat_id = disc_cid;
+                                active.discussion_message_id = disc_mid;
+                                active.comments = comments_models;
+                                active.is_loading = false;
+                            }
+                        }
+                        scx.notify();
+                    });
+                }
+                Err(err) => {
+                    s.stage.update(cx, |st, scx| {
+                        if let Some(ref mut active) = st.active_comments_thread {
+                            if active.channel_chat_id == channel_chat_id
+                                && active.post_message_id == post_message_id
+                            {
+                                active.is_loading = false;
+                            }
+                        }
+                        scx.notify();
+                    });
+                    s.show_chat_toast(
+                        channel_chat_id,
+                        format!(
+                            "{}: {}",
+                            tr_str(s.active_lang_id(), "加载评论失败", "Failed to load comments"),
+                            err
+                        ),
+                        2600,
+                        cx,
+                    );
+                }
+            },
+        );
+    }
+
+    /// Opens `chat_id` and scrolls + highlights `msg_id`, deferring the jump until history loads if needed.
+    pub(crate) fn jump_to_chat_message(
+        &mut self,
+        chat_id: u64,
+        msg_id: u64,
+        title: Option<String>,
+        is_bot: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let already_in_stage = self.stage.read(cx).active_chat_id == Some(chat_id)
+            && self.stage.read(cx).messages.iter().any(|m| m.id == msg_id);
+        if already_in_stage {
+            self.session_sync.pending_jump_message = None;
+            self.stage.update(cx, |st, scx| {
+                st.jump_to_message(msg_id);
+                scx.notify();
+            });
+            return;
+        }
+        self.session_sync.pending_jump_message = Some((chat_id, msg_id));
+        if self.stage.read(cx).active_chat_id != Some(chat_id) {
+            self.open_or_select_chat(chat_id, title, is_bot, cx);
+        } else {
+            self.load_historical_messages(chat_id, cx);
+        }
+    }
+
+    /// Lazily hydrates `MessageRichMeta.webpage` previews via `GET /api/v1/webpages/preview?url=...`
+    /// for recent visible text messages containing `http(s)://` URLs.
+    pub(crate) fn hydrate_webpage_previews_for_stage(&mut self, chat_id: u64, cx: &mut Context<Self>) {
+        let candidates: Vec<(u64, String)> = {
+            let st = self.stage.read(cx);
+            if st.active_chat_id != Some(chat_id) {
+                return;
+            }
+            st.messages
+                .iter()
+                .rev()
+                .take(16)
+                .filter_map(|m| {
+                    if st.message_meta.get(&m.id).and_then(|meta| meta.webpage.as_ref()).is_some() {
+                        return None;
+                    }
+                    let txt = match &m.content {
+                        MessageContent::Text { text, .. } => text.as_str(),
+                        MessageContent::Media { caption: Some(c), .. } => c.as_str(),
+                        _ => return None,
+                    };
+                    let url = extract_first_http_url(txt)?;
+                    Some((m.id, url))
+                })
+                .take(4)
+                .collect()
+        };
+
+        for (mid, url) in candidates {
+            if !self.session_sync.webpage_preview_attempted.insert(url.clone()) {
+                continue;
+            }
+            let url_req = url.clone();
+            self.spawn_authed_shell_fut(
+                cx,
+                move |f| async move { f.client.fetch_webpage_preview(&url_req).await },
+                move |s, res, cx| {
+                    if let Ok(dto) = res {
+                        let title = dto
+                            .title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| dto.url.clone());
+                        let wp = crate::views::stage::rich_meta::WebPageMeta {
+                            url: if dto.url.trim().is_empty() {
+                                url.clone()
+                            } else {
+                                dto.url
+                            },
+                            site_name: dto.site_name,
+                            title,
+                            description: dto.description.unwrap_or_default(),
+                            thumb_url: dto.image_url,
+                            has_instant_view: dto.has_instant_view,
+                        };
+                        s.stage.update(cx, |st, scx| {
+                            if st.active_chat_id == Some(chat_id) {
+                                st.message_meta.entry(mid).or_default().webpage = Some(wp);
+                                st.row_height_cache.mark_dirty();
+                                scx.notify();
+                            }
+                        });
+                    }
+                },
+            );
+        }
+    }
+
+    /// Arms a per-chat slowmode cooldown deadline and notifies the user with remaining wait seconds.
+    pub(crate) fn arm_slowmode_timer(&mut self, chat_id: u64, seconds: u32, cx: &mut Context<Self>) {
+        if seconds == 0 {
+            return;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(u64::from(seconds));
+        self.session_sync.slowmode_until_by_chat.insert(chat_id, deadline);
+        let msg = if self.active_lang_id().starts_with("zh") {
+            format!("慢速模式生效中，请等待 {seconds} 秒后再发送")
+        } else {
+            format!("Slow mode active — please wait {seconds}s before sending")
+        };
+        self.show_chat_toast(chat_id, msg, 2600, cx);
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            app.background_executor()
+                .timer(std::time::Duration::from_secs(u64::from(seconds)))
+                .await;
+            let _ = weak.update(app, |s, cx| {
+                if s.session_sync
+                    .slowmode_until_by_chat
+                    .get(&chat_id)
+                    .is_some_and(|&d| d <= std::time::Instant::now())
+                {
+                    s.session_sync.slowmode_until_by_chat.remove(&chat_id);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Downloads an uncached group/channel/user avatar `file_id` into local CAS cache and updates `ContextInspector`.
+    pub(crate) fn ensure_chat_avatar_cached(
+        &mut self,
+        chat_id: u64,
+        file_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cached) = crate::views::stage::rich_meta::lookup_local_media_path(&file_id) {
+            let p = cached.display().to_string();
+            if self.stage.read(cx).active_chat_id == Some(chat_id) {
+                self.inspector.update(cx, |insp, icx| {
+                    insp.profile.avatar_path = Some(p.clone());
+                    icx.notify();
+                });
+                self.stage.update(cx, |st, scx| {
+                    st.set_chat_avatar_url(Some(p));
+                    scx.notify();
+                });
+            }
+            return;
+        }
+        self.spawn_authed_shell_fut(
+            cx,
+            move |f| {
+                let fid_req = file_id.clone();
+                async move {
+                    let bytes = f
+                        .client
+                        .get_media_bytes_with_token(&f.token, f.client_epoch, &fid_req)
+                        .await?;
+                    Ok::<_, gpui_telegram_client::HttpClientError>((fid_req, bytes))
+                }
+            },
+            move |s, res, cx| {
+                if let Ok((fid, bytes)) = res {
+                    let cache_dir = std::env::temp_dir().join("fabushi_media_cache");
+                    let _ = std::fs::create_dir_all(&cache_dir);
+                    let safe: String = fid
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                        .collect();
+                    let dest = cache_dir.join(format!("chat_avatar_{safe}.img"));
+                    if std::fs::write(&dest, &bytes).is_ok() {
+                        crate::views::stage::rich_meta::register_local_media_path(&fid, dest.clone());
+                        let path_s = dest.display().to_string();
+                        if s.stage.read(cx).active_chat_id == Some(chat_id) {
+                            s.inspector.update(cx, |insp, icx| {
+                                insp.profile.avatar_path = Some(path_s.clone());
+                                icx.notify();
+                            });
+                            s.stage.update(cx, |st, scx| {
+                                st.set_chat_avatar_url(Some(path_s));
+                                scx.notify();
+                            });
+                        }
+                    }
+                }
+            },
+        );
+    }
+}
+
+fn extract_first_http_url(text: &str) -> Option<String> {
+    for raw in text.split_whitespace() {
+        let cleaned = raw
+            .trim_start_matches(|c: char| matches!(c, '(' | '[' | '<' | '"' | '\''))
+            .trim_end_matches(|c: char| {
+                matches!(c, ')' | ']' | '>' | '"' | '\'' | '.' | ',' | ';' | '!' | '?')
+            });
+        if (cleaned.starts_with("https://") || cleaned.starts_with("http://"))
+            && cleaned.len() > 10
+        {
+            return Some(cleaned.to_string());
+        }
+    }
+    None
 }

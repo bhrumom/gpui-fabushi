@@ -520,6 +520,76 @@ pub enum StageAction {
     ToggleProfilePopover(bool),
     CompactActiveContext,
     StartFreshBotChat,
+    // M4 Forum Topics & Linked Channel Discussion Comments (TD-F18, TD-F19)
+    ClearActiveTopic,
+    OpenEditActiveTopic,
+    OpenPostComments {
+        channel_chat_id: u64,
+        post_message_id: u64,
+    },
+    ClosePostComments,
+    OpenLinkedDiscussionGroup(u64),
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveCommentsThread {
+    pub channel_chat_id: u64,
+    pub channel_title: String,
+    pub post_message_id: u64,
+    pub post_preview: String,
+    pub discussion_chat_id: u64,
+    pub discussion_message_id: u64,
+    pub comments: Vec<MessageItemModel>,
+    pub is_loading: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InChatDateFilter {
+    #[default]
+    Any,
+    Today,
+    Last7Days,
+    Last30Days,
+}
+
+impl InChatDateFilter {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Any => Self::Today,
+            Self::Today => Self::Last7Days,
+            Self::Last7Days => Self::Last30Days,
+            Self::Last30Days => Self::Any,
+        }
+    }
+
+    pub fn label(self, is_zh: bool) -> &'static str {
+        match self {
+            Self::Any => "",
+            Self::Today => if is_zh { "今天" } else { "Today" },
+            Self::Last7Days => if is_zh { "近7天" } else { "7d" },
+            Self::Last30Days => if is_zh { "近30天" } else { "30d" },
+        }
+    }
+
+    pub fn from_timestamp_ms(self, now_ms: i64) -> Option<i64> {
+        match self {
+            Self::Any => None,
+            Self::Today => Some(now_ms.saturating_sub(86_400_000)),
+            Self::Last7Days => Some(now_ms.saturating_sub(7 * 86_400_000)),
+            Self::Last30Days => Some(now_ms.saturating_sub(30 * 86_400_000)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InChatSearchRequest {
+    pub seq: u64,
+    pub chat_id: u64,
+    pub query: String,
+    pub sender_id: Option<u64>,
+    pub from_date: Option<i64>,
+    pub to_date: Option<i64>,
+    pub media_type: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -859,6 +929,25 @@ pub struct ConversationStage {
     pub pending_todo_append_prompt: Option<u64>,
     pub pending_reaction_voters: Option<(u64, Option<String>)>,
     pub pending_via_bot_click: Option<(Option<i64>, String)>,
+    // M4 Part 2: Forum topics, channel comments, broadcast bar, hashtags/mentions & filtered search
+    pub is_forum_chat: bool,
+    pub active_topic_id: Option<i64>,
+    pub active_topic_title: Option<String>,
+    pub active_topic_closed: bool,
+    pub active_topic_icon_color: Option<u32>,
+    pub is_channel_chat: bool,
+    pub linked_discussion_chat_id: Option<u64>,
+    pub can_post_in_channel: bool,
+    pub active_comments_thread: Option<ActiveCommentsThread>,
+    pub pending_hashtag_search: Option<String>,
+    pub pending_mention_click: Option<String>,
+    pub search_filter_sender_id: Option<u64>,
+    pub search_sender_candidates: Vec<(u64, String)>,
+    pub search_filter_date_preset: InChatDateFilter,
+    pub search_filter_media_type: Option<String>,
+    pub search_remote_seq: u64,
+    pub pending_in_chat_search: Option<InChatSearchRequest>,
+    pub search_remote_hits: Vec<(u64, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1087,6 +1176,24 @@ impl ConversationStage {
             pending_todo_append_prompt: None,
             pending_reaction_voters: None,
             pending_via_bot_click: None,
+            is_forum_chat: false,
+            active_topic_id: None,
+            active_topic_title: None,
+            active_topic_closed: false,
+            active_topic_icon_color: None,
+            is_channel_chat: false,
+            linked_discussion_chat_id: None,
+            can_post_in_channel: true,
+            active_comments_thread: None,
+            pending_hashtag_search: None,
+            pending_mention_click: None,
+            search_filter_sender_id: None,
+            search_sender_candidates: Vec::new(),
+            search_filter_date_preset: InChatDateFilter::Any,
+            search_filter_media_type: None,
+            search_remote_seq: 0,
+            pending_in_chat_search: None,
+            search_remote_hits: Vec::new(),
         };
         stage.row_height_cache.rebuild_prefix_sums(&stage.messages);
         stage
@@ -2752,6 +2859,12 @@ impl ConversationStage {
         self.search_query.clear();
         self.search_match_ids.clear();
         self.search_match_cursor = 0;
+        self.search_filter_sender_id = None;
+        self.search_filter_date_preset = InChatDateFilter::Any;
+        self.search_filter_media_type = None;
+        self.pending_in_chat_search = None;
+        self.search_remote_hits.clear();
+        self.active_comments_thread = None;
         self.no_forwards = self.chat_no_forwards.get(&chat_id).copied().unwrap_or(false);
         self.scheduled_queue_open = false;
         self.scheduled_messages.clear();
@@ -3804,6 +3917,35 @@ impl Render for ConversationStage {
                         cx,
                         |this, action, cx| this.handle_topbar_action(action, cx),
                     ));
+                    let is_zh = self.lang_id.starts_with("zh");
+                    let sender_lbl = self
+                        .search_filter_sender_id
+                        .and_then(|sid| {
+                            self.search_sender_candidates
+                                .iter()
+                                .find(|(id, _)| *id == sid)
+                                .map(|(_, name)| name.clone())
+                                .or_else(|| Some(format!("#{sid}")))
+                        })
+                        .unwrap_or_default();
+                    let date_lbl = self.search_filter_date_preset.label(is_zh);
+                    let media_lbl = self.search_filter_media_type.as_deref().unwrap_or("");
+                    let has_filters = self.search_filter_sender_id.is_some()
+                        || self.search_filter_date_preset != InChatDateFilter::Any
+                        || self.search_filter_media_type.is_some();
+                    top_chrome_children.push(
+                        crate::views::stage::stage_bars::render_stage_search_filter_strip(
+                            &sender_lbl,
+                            date_lbl,
+                            media_lbl,
+                            has_filters,
+                            self.active_side_panel_width_px,
+                            &self.palette,
+                            &self.lang_id,
+                            cx,
+                            |this, action, cx| this.handle_topbar_action(action, cx),
+                        ),
+                    );
                 }
             }
             if let Some((snippet, sender, thumb, count, active_idx)) = pinned_info {
@@ -4486,6 +4628,22 @@ impl Render for ConversationStage {
             .when(is_apple && self.search_open, |el| {
                 let _search_bar_snap = self.chat_search_bar_layout();
                 let _backdrop_hex = self.resolved_backdrop_hex();
+                let is_zh = self.lang_id.starts_with("zh");
+                let sender_lbl = self
+                    .search_filter_sender_id
+                    .and_then(|sid| {
+                        self.search_sender_candidates
+                            .iter()
+                            .find(|(id, _)| *id == sid)
+                            .map(|(_, name)| name.clone())
+                            .or_else(|| Some(format!("#{sid}")))
+                    })
+                    .unwrap_or_default();
+                let date_lbl = self.search_filter_date_preset.label(is_zh);
+                let media_lbl = self.search_filter_media_type.as_deref().unwrap_or("");
+                let has_filters = self.search_filter_sender_id.is_some()
+                    || self.search_filter_date_preset != InChatDateFilter::Any
+                    || self.search_filter_media_type.is_some();
                 el.child(render_stage_search_bar(
                     &self.search_query,
                     self.search_match_cursor,
@@ -4496,6 +4654,19 @@ impl Render for ConversationStage {
                     cx,
                     |this, action, cx| this.handle_topbar_action(action, cx),
                 ))
+                .child(
+                    crate::views::stage::stage_bars::render_stage_search_filter_strip(
+                        &sender_lbl,
+                        date_lbl,
+                        media_lbl,
+                        has_filters,
+                        self.active_side_panel_width_px,
+                        &self.palette,
+                        &self.lang_id,
+                        cx,
+                        |this, action, cx| this.handle_topbar_action(action, cx),
+                    ),
+                )
             })
             .when(is_apple, |el| {
                 el.when_some(self.render_scroll_rail_minimap(cx), |d, rail| d.child(rail))
@@ -4771,7 +4942,366 @@ impl Render for ConversationStage {
             root = root.child(drawer);
         }
 
-        root = root.child(transcript);
+        if let (Some(_tid), None) = (self.active_topic_id, self.active_comments_thread.as_ref()) {
+            let is_zh = self.lang_id.starts_with("zh");
+            let topic_title = self
+                .active_topic_title
+                .clone()
+                .unwrap_or_else(|| if is_zh { "话题".into() } else { "Topic".into() });
+            let dot_hex = self
+                .active_topic_icon_color
+                .filter(|&c| c != 0)
+                .map(|c| c & 0x00FF_FFFF)
+                .unwrap_or(self.palette.accent);
+            root = root.child(
+                div()
+                    .id("stage-forum-topic-bar")
+                    .w_full()
+                    .h(px(36.0))
+                    .flex_shrink_0()
+                    .px(px(12.0))
+                    .bg(rgb(self.palette.topbar_bg))
+                    .border_b_1()
+                    .border_color(TdesktopThemePalette::rgba_with_alpha(
+                        self.palette.border_fg,
+                        0.55,
+                    ))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .w(px(8.0))
+                                    .h(px(8.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(rgb(dot_hex)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(self.palette.text_primary))
+                                    .truncate()
+                                    .child(format!("# {topic_title}")),
+                            )
+                            .when(self.active_topic_closed, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .bg(TdesktopThemePalette::rgba_with_alpha(
+                                            self.palette.danger,
+                                            0.16,
+                                        ))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(self.palette.danger))
+                                        .child(if is_zh { "已关闭" } else { "Closed" }),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id("stage-topic-edit-btn")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(TdesktopThemePalette::rgba_with_alpha(
+                                        self.palette.border_fg,
+                                        0.35,
+                                    ))
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(self.palette.text_primary))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pending_stage_action =
+                                            Some(StageAction::OpenEditActiveTopic);
+                                        cx.notify();
+                                    }))
+                                    .child(if is_zh { "编辑话题" } else { "Edit Topic" }),
+                            )
+                            .child(
+                                div()
+                                    .id("stage-topic-all-btn")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(TdesktopThemePalette::rgba_with_alpha(
+                                        self.palette.accent,
+                                        0.16,
+                                    ))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(self.palette.accent))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pending_stage_action =
+                                            Some(StageAction::ClearActiveTopic);
+                                        cx.notify();
+                                    }))
+                                    .child(if is_zh { "全部话题" } else { "All Topics" }),
+                            ),
+                    ),
+            );
+        }
+
+        if let Some(ref thread) = self.active_comments_thread {
+            let is_zh = self.lang_id.starts_with("zh");
+            let comments_count = thread.comments.len();
+            let header_title = if is_zh {
+                format!("评论 ({comments_count}) · {}", thread.channel_title)
+            } else {
+                format!("Comments ({comments_count}) · {}", thread.channel_title)
+            };
+            let post_preview = thread.post_preview.clone();
+            let is_loading = thread.is_loading;
+            let comment_items: Vec<AnyElement> = thread
+                .comments
+                .iter()
+                .map(|cm| {
+                    let body = match &cm.content {
+                        MessageContent::Text { text, .. } => text.clone(),
+                        MessageContent::Media { caption, .. } => {
+                            caption.clone().unwrap_or_else(|| "[Media]".into())
+                        }
+                        _ => "[Media]".to_string(),
+                    };
+                    div()
+                        .id(SharedString::from(format!("comment-item-{}", cm.id)))
+                        .w_full()
+                        .max_w(px(560.0))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(10.0))
+                        .bg(rgb(self.palette.card_bg))
+                        .border_1()
+                        .border_color(TdesktopThemePalette::rgba_with_alpha(
+                            self.palette.border_fg,
+                            0.45,
+                        ))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(self.palette.accent))
+                                        .child(cm.sender_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(self.palette.text_secondary))
+                                        .child(cm.timestamp.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(rgb(self.palette.text_primary))
+                                .child(body),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            root = root.child(
+                div()
+                    .id("stage-comments-thread-bar")
+                    .w_full()
+                    .h(px(40.0))
+                    .flex_shrink_0()
+                    .px(px(12.0))
+                    .bg(rgb(self.palette.topbar_bg))
+                    .border_b_1()
+                    .border_color(rgb(self.palette.border_fg))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .id("stage-comments-back-btn")
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .bg(TdesktopThemePalette::rgba_with_alpha(
+                                self.palette.accent,
+                                0.14,
+                            ))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(self.palette.accent))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_comments_thread = None;
+                                this.pending_stage_action = Some(StageAction::ClosePostComments);
+                                cx.notify();
+                            }))
+                            .child(if is_zh {
+                                "← 返回频道"
+                            } else {
+                                "← Back to Channel"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(self.palette.text_primary))
+                            .truncate()
+                            .child(header_title),
+                    ),
+            );
+            root = root.child(
+                div()
+                    .id("stage-comments-thread-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_y_scroll()
+                    .px(px(16.0))
+                    .py(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(560.0))
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(10.0))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(
+                                self.palette.accent,
+                                0.08,
+                            ))
+                            .border_l_2()
+                            .border_color(rgb(self.palette.accent))
+                            .text_size(px(12.5))
+                            .text_color(rgb(self.palette.text_primary))
+                            .child(post_preview),
+                    )
+                    .when(is_loading, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(self.palette.text_secondary))
+                                .child(if is_zh {
+                                    "正在加载评论…"
+                                } else {
+                                    "Loading comments…"
+                                }),
+                        )
+                    })
+                    .when(!is_loading && comment_items.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(rgb(self.palette.text_secondary))
+                                .child(if is_zh {
+                                    "暂无评论，在下方输入框发表第一条评论。"
+                                } else {
+                                    "No comments yet. Write a reply below."
+                                }),
+                        )
+                    })
+                    .children(comment_items),
+            );
+        } else {
+            root = root.child(transcript);
+        }
+
+        if self.is_channel_chat
+            && !self.can_post_in_channel
+            && self.active_comments_thread.is_none()
+        {
+            let is_zh = self.lang_id.starts_with("zh");
+            let mute_lbl = if self.is_muted_chat {
+                if is_zh { "取消静音" } else { "Unmute" }
+            } else if is_zh {
+                "静音通知"
+            } else {
+                "Mute"
+            };
+            let disc_opt = self.linked_discussion_chat_id;
+            root = root.child(
+                div()
+                    .id("stage-channel-subscriber-bar")
+                    .w_full()
+                    .h(px(48.0))
+                    .flex_shrink_0()
+                    .px(px(16.0))
+                    .bg(rgb(self.palette.composer_bg))
+                    .border_t_1()
+                    .border_color(rgb(self.palette.border_fg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .id("stage-channel-mute-btn")
+                            .px(px(18.0))
+                            .py(px(7.0))
+                            .rounded(px(8.0))
+                            .cursor_pointer()
+                            .bg(TdesktopThemePalette::rgba_with_alpha(
+                                self.palette.accent,
+                                0.14,
+                            ))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(self.palette.accent))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pending_toggle_mute = true;
+                                cx.notify();
+                            }))
+                            .child(mute_lbl),
+                    )
+                    .when_some(disc_opt, |el, disc_id| {
+                        el.child(
+                            div()
+                                .id("stage-channel-discuss-btn")
+                                .px(px(18.0))
+                                .py(px(7.0))
+                                .rounded(px(8.0))
+                                .cursor_pointer()
+                                .bg(rgb(self.palette.accent))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xFFFFFF))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.pending_stage_action =
+                                        Some(StageAction::OpenLinkedDiscussionGroup(disc_id));
+                                    cx.notify();
+                                }))
+                                .child(if is_zh { "进入讨论组" } else { "Discuss" }),
+                        )
+                    }),
+            );
+        }
 
         if let Some(dock_el) = render_tool_permission_dock_inline(
             &self.permission_dock,

@@ -37,7 +37,7 @@ fn other_input_owns_ime(shell: &AppShell, cx: &gpui::App) -> bool {
 }
 
 impl AppShell {
-    fn spawn_authed_shell_fut<R: 'static, Fut: Future<Output = R> + 'static>(
+    pub(crate) fn spawn_authed_shell_fut<R: 'static, Fut: Future<Output = R> + 'static>(
         &self,
         cx: &mut Context<Self>,
         build_fut: impl FnOnce(ClientCallFence) -> Fut + 'static,
@@ -760,7 +760,7 @@ impl AppShell {
                 pending_contact, pending_group, search_query, search_cat, search_seq,
                 open_menu, open_new_channel, context_action, is_collapsed, collapse_rev,
                 open_botfather, install_open_app, open_app_only, open_bot_profile,
-                launch_dialog_miniapp, open_search_hit,
+                launch_dialog_miniapp, open_search_hit, pending_forum_action,
             ) = sb.update(cx, |s, _| (
                 s.selected_dialog().cloned(), s.selection_revision, s.story_clicked_peer.take(),
                 s.search_focused, s.active_creation_modal.is_some(),
@@ -771,9 +771,13 @@ impl AppShell {
                 std::mem::take(&mut s.pending_open_botfather),
                 s.pending_install_open_miniapp.take(), s.pending_open_miniapp_only.take(),
                 s.pending_open_bot_profile.take(), s.pending_launch_dialog_miniapp.take(),
-                s.pending_open_search_hit.take(),
+                s.pending_open_search_hit.take(), s.take_pending_forum_action(),
             ));
             let mut shell_dirty = false;
+            if let Some(forum_act) = pending_forum_action {
+                shell.handle_sidebar_forum_action(forum_act, cx);
+                shell_dirty = true;
+            }
             if open_botfather {
                 shell.open_botfather_chat(cx);
                 shell_dirty = true;
@@ -1173,6 +1177,8 @@ impl AppShell {
                     );
                 }
             }
+        } else if hit.chat_id > 0 && hit.message_id > 0 {
+            self.jump_to_chat_message(hit.chat_id, hit.message_id, Some(hit.title), hit.is_bot, cx);
         } else if hit.is_bot {
             let candidate_un = hit.subtitle.split_whitespace().find(|w| w.starts_with('@')).map(|w| {
                 w.trim_start_matches('@').trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_')
@@ -1186,6 +1192,14 @@ impl AppShell {
             }
         } else if hit.chat_id > 0 {
             self.open_or_select_chat(hit.chat_id, Some(hit.title), hit.is_bot, cx);
+        } else if let Some(un) = hit
+            .subtitle
+            .split_whitespace()
+            .find(|w| w.starts_with('@'))
+            .map(|w| w.trim_start_matches('@').trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_'))
+            .filter(|s| !s.is_empty())
+        {
+            self.handle_deep_link(&format!("tg://resolve?domain={un}"), cx);
         }
     }
 
@@ -1743,7 +1757,8 @@ impl AppShell {
                 let req = ProtoUpdateProfileRequest {
                     first_name: Some(first_name.clone()), last_name: Some(last_name.clone()),
                     username: username.clone(), phone: Some(phone.clone()), bio: Some(bio.clone()),
-                    avatar_media_id: None, emoji_status: None,
+                    avatar_media_id: self.session_sync.my_avatar_media_id.clone(),
+                    emoji_status: None,
                 };
                 self.spawn_authed_shell_fut(
                     cx,
@@ -1763,6 +1778,170 @@ impl AppShell {
                     }
                     Err(e) => { s.show_non_chat_toast(format!("Save failed: {e}"), 2600, cx); cx.notify(); }
                 });
+            }
+            SettingsRouterEvent::UploadProfileAvatar => {
+                let prompt_title =
+                    tr_str(self.active_lang_id(), "选择个人头像照片", "Choose Profile Photo");
+                let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some(gpui::SharedString::from(prompt_title)),
+                });
+                let info_ent = self.settings_router.update(cx, |r, rcx| r.ensure_information(rcx));
+                let (first_name, last_name, username, phone, bio) = info_ent.read_with(cx, |si, _| {
+                    (
+                        si.first_name.clone(),
+                        si.last_name.clone(),
+                        (!si.username.trim().is_empty()).then(|| si.username.clone()),
+                        si.phone.clone(),
+                        si.bio.clone(),
+                    )
+                });
+                let Some(fence) = self.capture_client_fence() else {
+                    return;
+                };
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    let Ok(Ok(Some(paths))) = rx.await else {
+                        return;
+                    };
+                    let Some(path) = paths.into_iter().next() else {
+                        return;
+                    };
+                    let Ok(bytes) = std::fs::read(&path) else {
+                        let _ = weak.update(app, |s, cx| {
+                            s.show_non_chat_toast(
+                                tr_str(
+                                    s.active_lang_id(),
+                                    "无法读取所选头像文件",
+                                    "Unable to read selected image file",
+                                )
+                                .to_string(),
+                                2600,
+                                cx,
+                            );
+                        });
+                        return;
+                    };
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let ext = path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("png")
+                        .to_ascii_lowercase();
+                    let mime = match ext.as_str() {
+                        "jpg" | "jpeg" => "image/jpeg",
+                        "webp" => "image/webp",
+                        _ => "image/png",
+                    }
+                    .to_string();
+                    let fname = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("avatar.png")
+                        .to_string();
+                    let local_path_str = path.display().to_string();
+                    let local_path_buf = path.clone();
+                    let res = async {
+                        let up = fence
+                            .client
+                            .upload_media_with_token(&fence.token, fence.client_epoch, &fname, &mime, bytes)
+                            .await?;
+                        let file_id = up.file_id;
+                        let req = ProtoUpdateProfileRequest {
+                            first_name: (!first_name.trim().is_empty()).then_some(first_name),
+                            last_name: Some(last_name),
+                            username,
+                            phone: (!phone.trim().is_empty()).then_some(phone),
+                            bio: Some(bio),
+                            avatar_media_id: Some(file_id.clone()),
+                            emoji_status: None,
+                        };
+                        let profile = fence
+                            .client
+                            .update_profile_with_token(&fence.token, fence.client_epoch, &req)
+                            .await?;
+                        Ok::<_, gpui_telegram_client::HttpClientError>((file_id, profile))
+                    }
+                    .await;
+                    let _ = weak.update(app, |s, cx| {
+                        if !fence.is_valid(s) {
+                            return;
+                        }
+                        match res {
+                            Ok((file_id, _)) => {
+                                crate::views::stage::rich_meta::register_local_media_path(
+                                    &file_id,
+                                    local_path_buf,
+                                );
+                                s.session_sync.my_avatar_media_id = Some(file_id.clone());
+                                let info = s.settings_router.update(cx, |r, rcx| r.ensure_information(rcx));
+                                info.update(cx, |si, sicx| {
+                                    si.sync_avatar(Some(file_id), Some(local_path_str));
+                                    si.status_message = Some(
+                                        tr_str(s.active_lang_id(), "头像已更新", "Profile photo updated")
+                                            .to_string(),
+                                    );
+                                    sicx.notify();
+                                });
+                                s.show_non_chat_toast(
+                                    tr_str(s.active_lang_id(), "个人头像已上传", "Profile photo updated")
+                                        .to_string(),
+                                    2200,
+                                    cx,
+                                );
+                                s.refresh_settings_truth(cx);
+                            }
+                            Err(e) => {
+                                s.show_non_chat_toast(format!("Avatar upload failed: {e}"), 2800, cx);
+                            }
+                        }
+                    });
+                })
+                .detach();
+            }
+            SettingsRouterEvent::OpenProfileQrCard => {
+                let info_ent = self.settings_router.update(cx, |r, rcx| r.ensure_information(rcx));
+                let (display_name, username) = info_ent.read_with(cx, |si, _| {
+                    let full = format!("{} {}", si.first_name, si.last_name).trim().to_string();
+                    (
+                        if full.is_empty() {
+                            si.username.clone()
+                        } else {
+                            full
+                        },
+                        si.username.trim().trim_start_matches('@').to_string(),
+                    )
+                });
+                let base_url = self.client.http_client.base_url.trim_end_matches('/');
+                let uid = self.session_sync.user_id.unwrap_or(0);
+                let link_url = if !username.is_empty() {
+                    format!("{base_url}/{username}")
+                } else {
+                    format!("{base_url}/u/{uid}")
+                };
+                let subtitle = if !username.is_empty() {
+                    format!("@{username}")
+                } else {
+                    format!("ID #{uid}")
+                };
+                self.open_modal_dialog(
+                    tr_str(self.active_lang_id(), "二维码名片", "QR Card"),
+                    ModalDialogKind::QrCard {
+                        title: if display_name.is_empty() {
+                            format!("User #{uid}")
+                        } else {
+                            display_name
+                        },
+                        subtitle,
+                        link_url,
+                    },
+                    380.0,
+                    440.0,
+                    cx,
+                );
             }
             SettingsRouterEvent::TwoFactorMutation(pw_opt) => {
                 let pw_opt = pw_opt.clone();

@@ -157,7 +157,7 @@ impl WindowSessionControllerLinkInfo {
         }
     }
 
-    /// Parses deep link URLs like `tg://resolve?domain=username&start=token` or `https://t.me/...`
+    /// Parses deep link URLs like `tg://resolve?domain=username&start=token`, `tg://join?invite=code`, or self-hosted `https://connect.ombhrum.com/...`
     pub fn parse_deep_link(url: &str) -> LinkInfoType {
         let trimmed = url.trim();
 
@@ -261,36 +261,81 @@ impl WindowSessionControllerLinkInfo {
             }
         }
 
-        // 3. https://connect.ombhrum.com/username or legacy https://t.me/username / https://telegram.me/username
-        if let Some(path) = trimmed
-            .strip_prefix("https://connect.ombhrum.com/")
-            .or_else(|| trimmed.strip_prefix("http://connect.ombhrum.com/"))
-            .or_else(|| trimmed.strip_prefix("https://t.me/"))
-            .or_else(|| trimmed.strip_prefix("http://t.me/"))
-            .or_else(|| trimmed.strip_prefix("https://telegram.me/"))
+        // 3. Self-hosted links (e.g. https://connect.ombhrum.com/<username>, custom server /join/<code>,
+        // /joinchat/<code>, /+<code>) and inbound legacy short-host links.
+        if let Some(after_scheme) = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))
         {
-            let clean_path = path.split('?').next().unwrap_or(path);
-            let mut segments = clean_path.split('/').filter(|s| !s.is_empty());
-            if let Some(first) = segments.next() {
-                if first.starts_with('+') || first.starts_with("joinchat") {
-                    let mut info = PeerByLinkInfo::new();
-                    info.chat_link_slug = Some(first.to_string());
-                    return LinkInfoType::Peer(info);
-                } else {
-                    let mut info = PeerByLinkInfo::for_username(first);
-                    if let Some(second) = segments.next() {
-                        if let Ok(mid) = second.parse::<i64>() {
-                            info.message_id = Some(mid);
+            if let Some((host_port, rest)) = after_scheme.split_once('/') {
+                let host = host_port
+                    .split(':')
+                    .next()
+                    .unwrap_or(host_port)
+                    .to_ascii_lowercase();
+                let (clean_path, query_opt) = match rest.split_once('?') {
+                    Some((p, q)) => (p, Some(q)),
+                    None => (rest, None),
+                };
+                let mut segments = clean_path.split('/').filter(|s| !s.is_empty());
+                let is_known_short_host = host == "connect.ombhrum.com"
+                    || host == "t.me"
+                    || host == "telegram.me";
+                if let Some(first) = segments.next() {
+                    if let Some(code) = first.strip_prefix('+').filter(|c| !c.is_empty()) {
+                        let mut info = PeerByLinkInfo::new();
+                        info.chat_link_slug = Some(code.to_string());
+                        info.join_channel = true;
+                        return LinkInfoType::Peer(info);
+                    }
+                    if first.eq_ignore_ascii_case("joinchat") || first.eq_ignore_ascii_case("join") {
+                        if let Some(code) = segments.next().filter(|c| !c.is_empty()) {
+                            let mut info = PeerByLinkInfo::new();
+                            info.chat_link_slug = Some(code.to_string());
+                            info.join_channel = true;
+                            return LinkInfoType::Peer(info);
                         }
                     }
-                    return LinkInfoType::Peer(info);
+                    if is_known_short_host {
+                        if first == "u" {
+                            if let Some(uid_or_uname) = segments.next() {
+                                return LinkInfoType::Peer(PeerByLinkInfo::for_username(uid_or_uname));
+                            }
+                        }
+                        let mut info = PeerByLinkInfo::for_username(first);
+                        if let Some(second) = segments.next() {
+                            if let Ok(mid) = second.parse::<i64>() {
+                                info.message_id = Some(mid);
+                            }
+                        }
+                        if let Some(query) = query_opt {
+                            for part in query.split('&') {
+                                if let Some((k, v)) = part.split_once('=') {
+                                    match k {
+                                        "topic" | "thread" => {
+                                            if let Ok(tid) = v.parse::<i64>() {
+                                                info.replies_info = RepliesByLinkInfo::Thread(tid);
+                                            }
+                                        }
+                                        "comment" => {
+                                            if let Ok(cid) = v.parse::<i64>() {
+                                                info.replies_info = RepliesByLinkInfo::Comment(cid);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        return LinkInfoType::Peer(info);
+                    }
                 }
             }
+            return LinkInfoType::Url(trimmed.to_string());
         }
 
-        // Fallback for regular http(s) URLs
-        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            return LinkInfoType::Url(trimmed.to_string());
+        if let Some(uname) = trimmed.strip_prefix('@').filter(|u| !u.is_empty() && !u.contains(' ')) {
+            return LinkInfoType::Peer(PeerByLinkInfo::for_username(uname));
         }
 
         LinkInfoType::Unknown

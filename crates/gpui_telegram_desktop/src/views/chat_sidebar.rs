@@ -371,9 +371,11 @@ pub struct ChatSidebar {
     pub badge_count_messages: bool,
     pub saved_messages_id: Option<u64>,
     pub media_badges: std::collections::HashMap<u64, DialogMessageMediaBadge>,
+    pub forum_chat_ids: std::collections::HashSet<u64>,
     pub forum_topics: std::collections::HashMap<u64, DialogsTopicsViewUi>,
     pub expanded_forum_id: Option<u64>,
     pub selected_topic_id: Option<(u64, u64)>,
+    pub pending_forum_action: Option<SidebarForumAction>,
     pub context_menu: Option<(u64, Point<Pixels>)>,
     pub pending_context_action: Option<SidebarContextAction>,
     pub open_main_menu_requested: bool,
@@ -505,9 +507,11 @@ impl ChatSidebar {
             badge_count_messages: true,
             saved_messages_id: None,
             media_badges: std::collections::HashMap::new(),
+            forum_chat_ids: std::collections::HashSet::new(),
             forum_topics: std::collections::HashMap::new(),
             expanded_forum_id: None,
             selected_topic_id: None,
+            pending_forum_action: None,
             context_menu: None,
             pending_context_action: None,
             open_main_menu_requested: false,
@@ -931,9 +935,11 @@ impl ChatSidebar {
         self.bot_execution_states.clear();
         self.saved_messages_id = None;
         self.media_badges.clear();
+        self.forum_chat_ids.clear();
         self.forum_topics.clear();
         self.expanded_forum_id = None;
         self.selected_topic_id = None;
+        self.pending_forum_action = None;
         self.context_menu = None;
         self.pending_context_action = None;
         self.open_main_menu_requested = false;
@@ -1204,17 +1210,45 @@ impl ChatSidebar {
         std::mem::take(&mut self.pending_open_new_channel)
     }
 
+    pub fn take_pending_forum_action(&mut self) -> Option<SidebarForumAction> {
+        self.pending_forum_action.take()
+    }
+
     pub fn set_forum_topics(&mut self, topics_ui: DialogsTopicsViewUi) {
+        self.forum_chat_ids.insert(topics_ui.forum_id);
         self.forum_topics.insert(topics_ui.forum_id, topics_ui);
     }
 
     pub fn toggle_forum_topics(&mut self, forum_id: u64) {
         if self.expanded_forum_id == Some(forum_id) {
             self.expanded_forum_id = None;
-        } else if self.forum_topics.contains_key(&forum_id) {
+        } else if self.forum_topics.contains_key(&forum_id) || self.forum_chat_ids.contains(&forum_id) {
+            self.forum_topics
+                .entry(forum_id)
+                .or_insert_with(|| DialogsTopicsViewUi::new(forum_id));
             self.expanded_forum_id = Some(forum_id);
+            self.pending_forum_action = Some(SidebarForumAction::ExpandForum { chat_id: forum_id });
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarForumAction {
+    SelectTopic {
+        chat_id: u64,
+        topic_id: Option<u64>,
+    },
+    ExpandForum {
+        chat_id: u64,
+    },
+    OpenCreateTopic {
+        chat_id: u64,
+    },
+    OpenEditTopic {
+        chat_id: u64,
+        topic_id: u64,
+    },
+    OpenJoinInviteLink,
 }
 
 impl Default for ChatSidebar {

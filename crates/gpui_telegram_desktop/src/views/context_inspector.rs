@@ -20,7 +20,8 @@ use crate::views::drawer::inspector_panels::{
     render_contact_profile_panel_with_secret_chat, render_members_panel_with_picker,
     render_openbot_channel_settings_root, render_openbot_channel_subpage,
     render_openbot_contact_profile_root, render_settings_and_stats_panel,
-    render_shared_media_panel, segmented_active_bg, segmented_pill_shadow,
+    render_settings_and_stats_panel_with_admin, render_shared_media_panel, segmented_active_bg,
+    segmented_pill_shadow,
 };
 use crate::views::drawer::inspector_tabs::*;
 use crate::views::drawer::statistics::info_statistics_inner_widget::ChartDataPoint;
@@ -198,6 +199,20 @@ pub struct ContextInspector {
     pub channel_boost_level: u32,
     pub channel_boosts_current: u32,
     pub channel_boosts_target: u32,
+    // M4 Group/Channel Admin Suite snapshot fields
+    pub chat_type: u8,
+    pub is_forum: bool,
+    pub slowmode_seconds: u32,
+    pub no_forwards: bool,
+    pub default_banned_rights: u32,
+    pub linked_chat_id: Option<i64>,
+    pub linked_chat_title: Option<String>,
+    pub viewer_is_owner: bool,
+    pub viewer_is_admin: bool,
+    pub viewer_admin_rights: u32,
+    pub pending_join_requests_count: usize,
+    pub active_invites_count: usize,
+    pub my_boosts_count: u32,
     pub palette: TdesktopThemePalette,
     pub language_id: String,
     pub computers: Vec<ComputerNodeDto>,
@@ -325,6 +340,19 @@ impl ContextInspector {
             channel_boost_level: 0,
             channel_boosts_current: 0,
             channel_boosts_target: 30,
+            chat_type: 0,
+            is_forum: false,
+            slowmode_seconds: 0,
+            no_forwards: false,
+            default_banned_rights: 0,
+            linked_chat_id: None,
+            linked_chat_title: None,
+            viewer_is_owner: false,
+            viewer_is_admin: false,
+            viewer_admin_rights: 0,
+            pending_join_requests_count: 0,
+            active_invites_count: 0,
+            my_boosts_count: 0,
             palette: TdesktopThemePalette::default(),
             language_id: "en".to_string(),
             computers: Vec::new(),
@@ -526,6 +554,10 @@ impl ContextInspector {
         SharedMediaTabModel {
             active_subtab: SharedMediaSubTab::Media, media_count: 0, media_items: Vec::new(),
             files: Vec::new(), links: Vec::new(), voice_notes: Vec::new(), music_items: Vec::new(),
+            remote_items_by_tab: std::collections::HashMap::new(),
+            next_offset_by_tab: std::collections::HashMap::new(),
+            has_more_by_tab: std::collections::HashMap::new(),
+            loading_tab: None,
         }
     }
     fn empty_settings() -> SettingsTabModel {
@@ -543,6 +575,19 @@ impl ContextInspector {
         self.channel_boost_level = 0;
         self.channel_boosts_current = 0;
         self.channel_boosts_target = 30;
+        self.chat_type = 0;
+        self.is_forum = false;
+        self.slowmode_seconds = 0;
+        self.no_forwards = false;
+        self.default_banned_rights = 0;
+        self.linked_chat_id = None;
+        self.linked_chat_title = None;
+        self.viewer_is_owner = false;
+        self.viewer_is_admin = false;
+        self.viewer_admin_rights = 0;
+        self.pending_join_requests_count = 0;
+        self.active_invites_count = 0;
+        self.my_boosts_count = 0;
         self.is_secret_chat_active = false;
         self.secret_chat = None;
         self.is_encrypted_group_active = false;
@@ -1557,6 +1602,63 @@ impl ContextInspector {
         self.shared_media.media_items = media;
         self.shared_media.files = files; self.shared_media.links = links;
         self.shared_media.voice_notes = voice_notes; self.shared_media.music_items = music_items;
+    }
+
+    pub fn sync_shared_media_page(
+        &mut self,
+        page: gpui_telegram_client::net::m2_dtos::SharedMediaPageDto,
+        append: bool,
+    ) {
+        let key = page.media_type.clone();
+        if self.shared_media.loading_tab.as_deref() == Some(key.as_str()) {
+            self.shared_media.loading_tab = None;
+        }
+        self.shared_media
+            .next_offset_by_tab
+            .insert(key.clone(), page.next_offset_id);
+        self.shared_media
+            .has_more_by_tab
+            .insert(key.clone(), page.has_more);
+        if append {
+            let entry = self.shared_media.remote_items_by_tab.entry(key).or_default();
+            for item in page.items {
+                if !entry.iter().any(|existing| {
+                    existing.message_id == item.message_id && existing.chat_id == item.chat_id
+                }) {
+                    entry.push(item);
+                }
+            }
+        } else {
+            self.shared_media.remote_items_by_tab.insert(key, page.items);
+        }
+    }
+
+    pub fn sync_admin_chat_details(
+        &mut self,
+        details: &gpui_telegram_client::net::http_client::ChatDetails,
+        viewer_user_id: u64,
+        linked_title: Option<String>,
+    ) {
+        self.chat_type = details.chat_type;
+        self.is_forum = details.is_forum;
+        self.slowmode_seconds = details.slowmode_seconds;
+        self.no_forwards = details.no_forwards;
+        self.default_banned_rights = details.default_banned_rights;
+        self.linked_chat_id = details.linked_chat_id.filter(|&id| id > 0);
+        self.linked_chat_title = linked_title;
+        if details.boost_level > 0 || details.boost_count > 0 {
+            self.channel_boost_level = details.boost_level;
+            self.channel_boosts_current = details.boost_count;
+        }
+        let is_owner = details.creator_id > 0 && details.creator_id == viewer_user_id;
+        let viewer_mem = self.members.members.iter().find(|m| m.id == viewer_user_id);
+        let role_lower = viewer_mem
+            .map(|m| m.role.to_ascii_lowercase())
+            .unwrap_or_default();
+        self.viewer_is_owner = is_owner || role_lower == "owner" || role_lower == "creator";
+        self.viewer_admin_rights = viewer_mem.map(|m| m.admin_rights).unwrap_or(0);
+        self.viewer_is_admin =
+            self.viewer_is_owner || role_lower == "admin" || self.viewer_admin_rights != 0;
     }
 
     pub fn sync_members(&mut self, members: Vec<MemberItem>, invite_link: String, is_group_or_channel: bool) {
@@ -2656,16 +2758,7 @@ impl Render for ContextInspector {
                 if self.profile.is_bot {
                     render_bot_settings_tab(self, pal, lang, cx)
                 } else {
-                    render_settings_and_stats_panel(
-                        &self.settings,
-                        self.channel_boost_level,
-                        self.channel_boosts_current,
-                        self.channel_boosts_target,
-                        &self.channel_stats,
-                        pal,
-                        lang,
-                        cx,
-                    )
+                    render_settings_and_stats_panel_with_admin(self, pal, lang, cx)
                 }
             }
         };

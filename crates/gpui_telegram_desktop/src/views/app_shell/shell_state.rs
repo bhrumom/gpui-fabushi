@@ -71,6 +71,15 @@ pub struct ShellSessionSyncState {
     pub history_in_flight_chat: Option<(u64, std::time::Instant)>,
     pub prefetched_history_chats: HashSet<u64>,
     pub has_connected_ws_once: bool,
+    pub active_topic_by_chat: HashMap<u64, i64>,
+    pub forum_topics_by_chat: HashMap<u64, Vec<gpui_telegram_client::net::http_client::ForumTopicItem>>,
+    pub chat_details_by_id: HashMap<u64, gpui_telegram_client::net::http_client::ChatDetails>,
+    pub topic_histories: HashMap<(u64, i64), Vec<MessageItemModel>>,
+    pub last_draft_by_chat_topic: HashMap<(u64, i64), String>,
+    pub slowmode_until_by_chat: HashMap<u64, std::time::Instant>,
+    pub pending_jump_message: Option<(u64, u64)>,
+    pub webpage_preview_attempted: HashSet<String>,
+    pub my_avatar_media_id: Option<String>,
 }
 
 impl Default for ShellSessionSyncState {
@@ -115,6 +124,15 @@ impl ShellSessionSyncState {
             history_in_flight_chat: None,
             prefetched_history_chats: HashSet::new(),
             has_connected_ws_once: false,
+            active_topic_by_chat: HashMap::new(),
+            forum_topics_by_chat: HashMap::new(),
+            chat_details_by_id: HashMap::new(),
+            topic_histories: HashMap::new(),
+            last_draft_by_chat_topic: HashMap::new(),
+            slowmode_until_by_chat: HashMap::new(),
+            pending_jump_message: None,
+            webpage_preview_attempted: HashSet::new(),
+            my_avatar_media_id: None,
         }
     }
 
@@ -170,6 +188,14 @@ impl ShellSessionSyncState {
         self.in_flight_send_draft_gen_by_chat.clear();
         self.last_draft_text_by_chat.clear();
         self.last_saved_draft_by_chat.clear();
+        self.active_topic_by_chat.clear();
+        self.forum_topics_by_chat.clear();
+        self.chat_details_by_id.clear();
+        self.topic_histories.clear();
+        self.last_draft_by_chat_topic.clear();
+        self.slowmode_until_by_chat.clear();
+        self.pending_jump_message = None;
+        self.webpage_preview_attempted.clear();
     }
 
     /// Resets account-bound session identity, cached peer maps, and optimistic tracking on logout.
@@ -188,6 +214,7 @@ impl ShellSessionSyncState {
         self.history_in_flight_chat = None;
         self.prefetched_history_chats.clear();
         self.has_connected_ws_once = false;
+        self.my_avatar_media_id = None;
     }
 
     pub fn draft_op_gen(&self, chat_id: u64) -> u64 {

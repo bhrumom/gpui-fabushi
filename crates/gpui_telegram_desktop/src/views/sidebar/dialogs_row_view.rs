@@ -241,7 +241,7 @@ pub fn compute_openbot_dialog_row_layout(
     };
     let (preview_displayed, preview_truncated) = format_sidebar_row_preview(&raw_preview, safe_w);
     let archived_or_hidden = meta.is_archived;
-    let has_topics = meta.topics.as_ref().is_some_and(|t| !t.topics.is_empty());
+    let has_topics = meta.topics.is_some();
     OpenBotDialogRowLayout {
         height_px: ROW_HEIGHT,
         avatar_px: 46.0,
@@ -1994,7 +1994,7 @@ pub fn render_dialog_row_item_with_width<V: 'static>(
         .gap(px(6.0))
         .child(preview_line)
         .child(right_badges);
-    if meta.topics.as_ref().is_some_and(|t| !t.topics.is_empty()) {
+    if meta.topics.is_some() {
         let chev = if meta.is_topics_expanded {
             IconName::ChevronDown
         } else {

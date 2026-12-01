@@ -60,6 +60,159 @@ pub enum RichBlock {
     List { marker: OrderedMarkerType, items: Vec<String> },
     Table { headers: Vec<String>, rows: Vec<Vec<String>> },
     Divider,
+    Image { url: String, caption: Option<String> },
+    UnorderedList { items: Vec<String> },
+}
+
+/// Maps a server `InstantViewPageDto` covering all 8 server block kinds
+/// (`heading`, `paragraph`, `blockquote`, `code`, `list`, `table`, `image`, `divider`) into `IvRichPage`.
+pub fn iv_page_dto_to_rich_page(
+    dto: &gpui_telegram_client::net::m2_dtos::InstantViewPageDto,
+) -> IvRichPage {
+    let title = if !dto.title.trim().is_empty() {
+        dto.title.trim().to_string()
+    } else {
+        super::iv_data::site_name_from_url(&dto.url)
+    };
+    let author = dto
+        .author
+        .as_deref()
+        .or(dto.site_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
+    let date = dto.published_at.clone().unwrap_or_default();
+
+    let mut blocks: Vec<RichBlock> = Vec::new();
+    if let Some(cover) = dto
+        .cover_image_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        blocks.push(RichBlock::Image {
+            url: cover.to_string(),
+            caption: dto
+                .subtitle
+                .as_deref()
+                .or(dto.description.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+        });
+    }
+
+    for blk in &dto.blocks {
+        match blk.kind.trim().to_ascii_lowercase().as_str() {
+            "heading" => {
+                let text = blk.text.clone().unwrap_or_default();
+                if !text.trim().is_empty() {
+                    blocks.push(RichBlock::Heading {
+                        level: blk.level.unwrap_or(2).clamp(1, 6),
+                        text,
+                        anchor: None,
+                    });
+                }
+            }
+            "paragraph" => {
+                let text = blk.text.clone().unwrap_or_default();
+                if !text.trim().is_empty() {
+                    blocks.push(RichBlock::Paragraph { text });
+                }
+            }
+            "blockquote" => {
+                let text = blk.text.clone().unwrap_or_default();
+                if !text.trim().is_empty() {
+                    blocks.push(RichBlock::Blockquote { text });
+                }
+            }
+            "code" => {
+                let text = blk.text.clone().unwrap_or_default();
+                if !text.is_empty() {
+                    blocks.push(RichBlock::Code {
+                        lang: blk.language.clone(),
+                        text,
+                    });
+                }
+            }
+            "list" => {
+                if !blk.items.is_empty() {
+                    if blk.ordered == Some(true) {
+                        blocks.push(RichBlock::List {
+                            marker: OrderedMarkerType::Numbers,
+                            items: blk.items.clone(),
+                        });
+                    } else {
+                        blocks.push(RichBlock::UnorderedList {
+                            items: blk.items.clone(),
+                        });
+                    }
+                }
+            }
+            "table" => {
+                if !blk.rows.is_empty() {
+                    let headers = blk.rows[0].clone();
+                    let rows = blk.rows[1..].to_vec();
+                    blocks.push(RichBlock::Table { headers, rows });
+                }
+            }
+            "image" => {
+                if let Some(url) = blk.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    blocks.push(RichBlock::Image {
+                        url: url.to_string(),
+                        caption: blk
+                            .caption
+                            .as_deref()
+                            .or(blk.text.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string),
+                    });
+                }
+            }
+            "divider" => {
+                blocks.push(RichBlock::Divider);
+            }
+            _ => {
+                if let Some(text) = blk.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    blocks.push(RichBlock::Paragraph {
+                        text: text.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    if blocks.is_empty() {
+        if let Some(desc) = dto
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            blocks.push(RichBlock::Paragraph {
+                text: desc.to_string(),
+            });
+        } else if let Some(md) = dto
+            .markdown
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            blocks.push(RichBlock::Paragraph {
+                text: md.to_string(),
+            });
+        }
+    }
+
+    IvRichPage {
+        page_id: 1,
+        title,
+        author,
+        date,
+        blocks,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -220,6 +373,42 @@ impl Render for IvRichPage {
                     .text_color(rgb(0x81A1C1))
                     .child(format!("Table: {} cols, {} rows", headers.len(), rows.len())),
                 RichBlock::Divider => div().h(px(1.0)).bg(rgb(0x2C323E)),
+                RichBlock::Image { url, caption } => {
+                    let mut box_el = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .p(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(0x13161C))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(0x88C0D0))
+                                .child(url.clone()),
+                        );
+                    if let Some(cap) = caption {
+                        box_el = box_el.child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(0x7F8796))
+                                .child(cap.clone()),
+                        );
+                    }
+                    box_el
+                }
+                RichBlock::UnorderedList { items } => {
+                    let mut col = div().flex().flex_col().gap(px(4.0));
+                    for item in items {
+                        col = col.child(
+                            div()
+                                .text_size(px(14.0))
+                                .text_color(rgb(0xD1D5DF))
+                                .child(format!("• {}", item)),
+                        );
+                    }
+                    col
+                }
             };
             article = article.child(el);
         }

@@ -71,26 +71,47 @@ impl SettingsRouter {
             |router: &mut SettingsRouter,
              si: Entity<SettingsInformationSections>,
              cx: &mut Context<SettingsRouter>| {
-                let (do_save, do_logout, nav_target, copy_text, first_name, last_name, uname, phone, bio) =
-                    si.update(cx, |s, _| {
-                        let save = std::mem::take(&mut s.pending_save_profile);
-                        let logout = std::mem::take(&mut s.pending_logout);
-                        let nav = s.pending_nav_section.take();
-                        let copy = s.pending_copy_text.take();
-                        (
-                            save,
-                            logout,
-                            nav,
-                            copy,
-                            s.first_name.clone(),
-                            s.last_name.clone(),
-                            s.username.clone(),
-                            s.phone.clone(),
-                            s.bio.clone(),
-                        )
-                    });
+                let (
+                    do_save,
+                    do_logout,
+                    do_upload_avatar,
+                    do_open_qr,
+                    nav_target,
+                    copy_text,
+                    first_name,
+                    last_name,
+                    uname,
+                    phone,
+                    bio,
+                ) = si.update(cx, |s, _| {
+                    let save = std::mem::take(&mut s.pending_save_profile);
+                    let logout = std::mem::take(&mut s.pending_logout);
+                    let upload_avatar = std::mem::take(&mut s.pending_upload_avatar);
+                    let open_qr = std::mem::take(&mut s.pending_open_qr_card);
+                    let nav = s.pending_nav_section.take();
+                    let copy = s.pending_copy_text.take();
+                    (
+                        save,
+                        logout,
+                        upload_avatar,
+                        open_qr,
+                        nav,
+                        copy,
+                        s.first_name.clone(),
+                        s.last_name.clone(),
+                        s.username.clone(),
+                        s.phone.clone(),
+                        s.bio.clone(),
+                    )
+                });
                 if let Some(txt) = copy_text {
                     cx.emit(SettingsRouterEvent::CopyClipboard(txt));
+                }
+                if do_upload_avatar {
+                    cx.emit(SettingsRouterEvent::UploadProfileAvatar);
+                }
+                if do_open_qr {
+                    cx.emit(SettingsRouterEvent::OpenProfileQrCard);
                 }
                 if let Some(target) = nav_target {
                     router.navigate_to(target, false, cx);

@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForumTopicEntry {
     pub topic_id: u64,
     pub title: String,
@@ -13,6 +13,10 @@ pub struct ForumTopicEntry {
     pub unread_count: u32,
     pub is_closed: bool,
     pub is_hidden: bool,
+    #[serde(default)]
+    pub is_pinned: bool,
+    #[serde(default)]
+    pub icon_color: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

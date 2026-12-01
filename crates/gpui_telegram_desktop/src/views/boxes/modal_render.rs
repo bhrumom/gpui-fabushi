@@ -21,6 +21,11 @@ use crate::views::boxes::modal_render_poll_fwd::{
     render_create_todo, render_forward_box, render_poll_voters, render_reaction_voters,
     render_schedule_message, render_send_location, render_share_contact, render_upload_gif,
 };
+use crate::views::boxes::modal_render_admin::{
+    render_admin_log_viewer, render_edit_chat_permissions, render_edit_member_rights,
+    render_join_by_invite_link, render_link_discussion_group, render_manage_forum_topic,
+    render_manage_invite_links, render_manage_join_requests, render_transfer_ownership,
+};
 use crate::views::boxes::modal_render_security::{
     render_connection_proxy, render_edit_privacy, render_passcode_setup,
 };
@@ -152,6 +157,90 @@ pub fn render_dialog_overlay<V: 'static>(
             render_create_sticker_set(dlg, access, on_close, cx)
         }
         ModalDialogKind::UploadGif => render_upload_gif(dlg, access, on_close, cx),
+        ModalDialogKind::EditMemberRights {
+            chat_id,
+            user_id,
+            member_name,
+            current_role,
+            is_channel,
+            can_add_admins,
+            ..
+        } => render_edit_member_rights(
+            dlg,
+            chat_id,
+            user_id,
+            member_name,
+            current_role,
+            is_channel,
+            can_add_admins,
+            access,
+            on_close,
+            cx,
+        ),
+        ModalDialogKind::EditChatPermissions {
+            chat_id,
+            is_channel,
+            ..
+        } => render_edit_chat_permissions(dlg, chat_id, is_channel, access, on_close, cx),
+        ModalDialogKind::ManageInviteLinks { chat_id, invites } => {
+            render_manage_invite_links(dlg, chat_id, invites, access, on_close, cx)
+        }
+        ModalDialogKind::JoinByInviteLink => {
+            render_join_by_invite_link(dlg, access, on_close, cx)
+        }
+        ModalDialogKind::ManageJoinRequests { chat_id, requests } => {
+            render_manage_join_requests(dlg, chat_id, requests, access, on_close, cx)
+        }
+        ModalDialogKind::AdminLogViewer {
+            chat_id,
+            entries,
+            has_more,
+            active_filter,
+            ..
+        } => render_admin_log_viewer(
+            dlg,
+            chat_id,
+            entries,
+            has_more,
+            active_filter,
+            access,
+            on_close,
+            cx,
+        ),
+        ModalDialogKind::LinkDiscussionGroup {
+            channel_id,
+            current_linked_chat_id,
+            candidate_groups,
+        } => render_link_discussion_group(
+            dlg,
+            channel_id,
+            current_linked_chat_id,
+            candidate_groups,
+            access,
+            on_close,
+            cx,
+        ),
+        ModalDialogKind::TransferOwnership {
+            chat_id,
+            candidates,
+        } => render_transfer_ownership(dlg, chat_id, candidates, access, on_close, cx),
+        ModalDialogKind::ManageForumTopic {
+            chat_id,
+            topic_id,
+            ..
+        } => render_manage_forum_topic(dlg, chat_id, topic_id, access, on_close, cx),
+        ModalDialogKind::EditContact {
+            user_id, username, ..
+        } => crate::views::boxes::modal_render_social::render_edit_contact(
+            dlg, user_id, username, access, on_close, cx,
+        ),
+        ModalDialogKind::QrCard {
+            title,
+            subtitle,
+            link_url,
+        } => crate::views::boxes::modal_render_social::render_qr_card(
+            dlg, title, subtitle, link_url, access, on_close, cx,
+        ),
     };
 
     div()

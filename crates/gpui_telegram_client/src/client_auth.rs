@@ -462,6 +462,21 @@ impl TelegramClient {
         }
     }
 
+    pub fn resolve_peer_typed<'a>(
+        &'a self,
+        username: &'a str,
+    ) -> impl std::future::Future<
+        Output = std::result::Result<crate::net::m2_dtos::ResolvedPeerDto, HttpClientError>,
+    > + Send
+           + 'a {
+        let pinned = self.snapshot_pinned_session();
+        async move {
+            let (expected_epoch, token) = pinned?;
+            self.ensure_pinned_session(expected_epoch, &token)?;
+            self.http_client.resolve_peer_typed(&token, username).await
+        }
+    }
+
     pub fn list_contacts(
         &self,
     ) -> impl std::future::Future<Output = std::result::Result<Vec<ContactDto>, HttpClientError>>

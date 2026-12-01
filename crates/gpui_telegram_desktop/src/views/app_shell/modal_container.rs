@@ -91,9 +91,15 @@ impl ModalContainer {
         self.dialog.poll_options = vec![String::new(), String::new()];
         self.dialog.selected_members.clear();
         self.dialog.contacts_list.clear();
+        self.dialog.contacts_meta.clear();
         self.dialog.call_logs.clear();
         self.dialog.proxies.clear();
         self.dialog.translated_text = None;
+        self.dialog.translate_loading = false;
+        self.dialog.translate_error = None;
+        self.dialog.translate_provider = None;
+        self.dialog.translate_message_ctx = None;
+        self.dialog.pending_peer_avatar_path = None;
         self.dialog.stories.clear();
         self.dialog.story_slide_idx = 0;
         self.dialog.forward_targets.clear();

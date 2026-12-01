@@ -55,6 +55,10 @@ pub struct SettingsInformationSections {
     pub is_visible: bool,
     pub palette: TdesktopThemePalette,
     pub language_id: String,
+    pub avatar_media_id: Option<String>,
+    pub avatar_local_path: Option<String>,
+    pub pending_upload_avatar: bool,
+    pub pending_open_qr_card: bool,
 }
 
 impl SettingsInformationSections {
@@ -82,6 +86,10 @@ impl SettingsInformationSections {
             is_visible: true,
             palette: TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x5288C1, 14, 12),
             language_id: "en".into(),
+            avatar_media_id: None,
+            avatar_local_path: None,
+            pending_upload_avatar: false,
+            pending_open_qr_card: false,
         }
     }
 
@@ -131,6 +139,11 @@ impl SettingsInformationSections {
             unread_count: 0,
             is_active: true,
         }];
+    }
+
+    pub fn sync_avatar(&mut self, avatar_media_id: Option<String>, local_path: Option<String>) {
+        self.avatar_media_id = avatar_media_id;
+        self.avatar_local_path = local_path;
     }
 
     pub fn bio_limit(&self) -> usize {
@@ -418,23 +431,48 @@ impl Render for SettingsInformationSections {
                         .flex()
                         .items_center()
                         .gap(px(14.0))
-                        .child(
+                        .child({
+                            let resolved_src = crate::views::stage::rich_meta::resolve_image_source(
+                                self.avatar_media_id.as_deref().unwrap_or(""),
+                                self.avatar_local_path.as_deref(),
+                            );
                             div()
+                                .id("settings-profile-avatar-upload")
+                                .cursor_pointer()
                                 .w(px(46.0))
                                 .h(px(46.0))
                                 .flex_shrink_0()
                                 .rounded_full()
+                                .overflow_hidden()
                                 .bg(ob.bg_control_active())
                                 .border_1()
                                 .border_color(ob.border_strong_hairline())
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(18.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ob.text_primary())
-                                .child(avatar_initial),
-                        )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.pending_upload_avatar = true;
+                                        cx.notify();
+                                    }),
+                                )
+                                .map(|el| {
+                                    if let Some(src) = resolved_src {
+                                        el.child(
+                                            img(src)
+                                                .w(px(46.0))
+                                                .h(px(46.0))
+                                                .object_fit(ObjectFit::Cover),
+                                        )
+                                    } else {
+                                        el.text_size(px(18.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ob.text_primary())
+                                            .child(avatar_initial)
+                                    }
+                                })
+                        })
                         .child(
                             div()
                                 .flex_1()
@@ -459,41 +497,102 @@ impl Render for SettingsInformationSections {
                                 ),
                         ),
                 )
-                .when(has_username, |el| {
-                    el.child(
-                        div()
-                            .id("settings-profile-copy-handle")
-                            .cursor_pointer()
-                            .h(px(30.0))
-                            .px(px(11.0))
-                            .rounded(px(8.0))
-                            .bg(ob.bg_control())
-                            .border_1()
-                            .border_color(ob.border_strong_hairline())
-                            .hover(move |s| s.bg(hover_ctrl))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ob.text_primary())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    let handle = format!("@{}", username_for_copy);
-                                    this.pending_copy_text = Some(handle.clone());
-                                    this.status_message = Some(if this.language_id.starts_with("zh") {
-                                        format!("已复制 {handle}")
-                                    } else {
-                                        format!("Copied {handle}")
-                                    });
-                                    cx.notify();
-                                }),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .id("settings-profile-change-photo-btn")
+                                .cursor_pointer()
+                                .h(px(30.0))
+                                .px(px(10.0))
+                                .rounded(px(8.0))
+                                .bg(ob.bg_control())
+                                .border_1()
+                                .border_color(ob.border_strong_hairline())
+                                .hover(move |s| s.bg(hover_ctrl))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_primary())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.pending_upload_avatar = true;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(tg_icon_rgba(IconName::Camera, 12.5, ob.text_muted()))
+                                .child(tr_str(&lang, "更换头像", "Change Photo")),
+                        )
+                        .child(
+                            div()
+                                .id("settings-profile-open-qr")
+                                .cursor_pointer()
+                                .h(px(30.0))
+                                .px(px(10.0))
+                                .rounded(px(8.0))
+                                .bg(ob.bg_control())
+                                .border_1()
+                                .border_color(ob.border_strong_hairline())
+                                .hover(move |s| s.bg(hover_ctrl))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_primary())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.pending_open_qr_card = true;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(tg_icon_rgba(IconName::Forward, 12.5, ob.text_muted()))
+                                .child(tr_str(&lang, "二维码", "QR Code")),
+                        )
+                        .when(has_username, |el| {
+                            el.child(
+                                div()
+                                    .id("settings-profile-copy-handle")
+                                    .cursor_pointer()
+                                    .h(px(30.0))
+                                    .px(px(11.0))
+                                    .rounded(px(8.0))
+                                    .bg(ob.bg_control())
+                                    .border_1()
+                                    .border_color(ob.border_strong_hairline())
+                                    .hover(move |s| s.bg(hover_ctrl))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ob.text_primary())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let handle = format!("@{}", username_for_copy);
+                                            this.pending_copy_text = Some(handle.clone());
+                                            this.status_message = Some(if this.language_id.starts_with("zh") {
+                                                format!("已复制 {handle}")
+                                            } else {
+                                                format!("Copied {handle}")
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(tg_icon_rgba(IconName::Copy, 12.5, ob.text_muted()))
+                                    .child(tr_str(&lang, "复制用户名", "Copy handle")),
                             )
-                            .child(tg_icon_rgba(IconName::Copy, 12.5, ob.text_muted()))
-                            .child(tr_str(&lang, "复制用户名", "Copy handle")),
-                    )
-                }),
+                        }),
+                ),
         );
 
         let form_card = settings_card(pal)

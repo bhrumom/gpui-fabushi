@@ -7,6 +7,7 @@ use crate::views::boxes::modal_theme::{
 };
 use crate::views::boxes::modal_types::{ActiveTextField, ModalActionOutcome};
 use crate::views::modal_boxes_suite::ActiveModalDialog;
+use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 pub fn render_new_group<V: 'static>(
@@ -203,8 +204,111 @@ pub fn render_edit_peer<V: 'static>(
         tr_str(lang, "编辑群组", "Edit Group")
     };
 
+    let pending_avatar = dlg.pending_peer_avatar_path.clone();
     modal_card(420.0, pal)
         .child(modal_header(IconName::Edit, heading, pal, on_close, cx))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(if let Some(ref p) = pending_avatar {
+                    if let Some(src) = crate::views::stage::rich_meta::resolve_image_source(p, Some(p)) {
+                        div()
+                            .w(px(52.0))
+                            .h(px(52.0))
+                            .rounded_full()
+                            .overflow_hidden()
+                            .flex_shrink_0()
+                            .child(img(src).w(px(52.0)).h(px(52.0)).object_fit(ObjectFit::Cover))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w(px(52.0))
+                            .h(px(52.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(rgb(pal.accent))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(pal.active_button_fg))
+                            .child(
+                                dlg.primary_input
+                                    .chars()
+                                    .next()
+                                    .unwrap_or('G')
+                                    .to_uppercase()
+                                    .to_string(),
+                            )
+                            .into_any_element()
+                    }
+                } else {
+                    div()
+                        .w(px(52.0))
+                        .h(px(52.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(rgb(pal.accent))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(pal.active_button_fg))
+                        .child(
+                            dlg.primary_input
+                                .chars()
+                                .next()
+                                .unwrap_or('G')
+                                .to_uppercase()
+                                .to_string(),
+                        )
+                        .into_any_element()
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .id("edit-peer-pick-avatar-btn")
+                                .cursor_pointer()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(7.0))
+                                .bg(rgb(pal.input_bg))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(pal.accent))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        access(this).pending_outcome =
+                                            Some(ModalActionOutcome::PickPeerAvatar);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(tr_str(lang, "上传头像照片", "Upload Photo")),
+                        )
+                        .when_some(pending_avatar, |el, p| {
+                            let fname = std::path::Path::new(&p)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("photo")
+                                .to_string();
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(pal.success))
+                                    .child(fname),
+                            )
+                        }),
+                ),
+        )
         .child(modal_field(
             tr_str(lang, "名称", "Title"),
             &dlg.primary_input,

@@ -27,6 +27,36 @@ pub enum SharedMediaSubTab {
     Voice,
     Links,
     Music,
+    Photos,
+    Videos,
+    Gifs,
+    RoundVideo,
+    Polls,
+    Pinned,
+    CommonGroups,
+    Stories,
+    SimilarChannels,
+}
+
+impl SharedMediaSubTab {
+    pub fn api_media_type(self) -> &'static str {
+        match self {
+            Self::Media => "media",
+            Self::Photos => "photos",
+            Self::Videos => "videos",
+            Self::Files => "files",
+            Self::Links => "links",
+            Self::Music => "music",
+            Self::Voice => "voice",
+            Self::Gifs => "gifs",
+            Self::RoundVideo => "round_video",
+            Self::Polls => "polls",
+            Self::Pinned => "pinned",
+            Self::CommonGroups => "common_groups",
+            Self::Stories => "stories",
+            Self::SimilarChannels => "similar_channels",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +75,14 @@ pub struct MemberItem {
     pub avatar_shape: Option<String>,
     #[serde(default)]
     pub avatar_color: Option<String>,
+    #[serde(default)]
+    pub admin_title: Option<String>,
+    #[serde(default)]
+    pub admin_rights: u32,
+    #[serde(default)]
+    pub banned_rights: u32,
+    #[serde(default)]
+    pub until_date_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,6 +336,23 @@ pub enum InspectorAction {
     DestroySecretChat(u64),
     SetSecretChatTtl { chat_id: u64, ttl_seconds: u32 },
     ToggleEncryptedGroup(bool),
+    // M4 Additive Group/Channel Admin Suite, Shared Media & QR Card actions
+    OpenEditMemberPermissions { user_id: u64 },
+    OpenChatPermissionsModal,
+    OpenManageInvitesModal,
+    OpenJoinRequestsModal,
+    OpenAdminLogModal,
+    OpenLinkDiscussionModal,
+    OpenTransferOwnershipModal,
+    OpenCreateForumTopicModal,
+    BoostActiveChannel,
+    LoadSharedMediaTab {
+        media_type: String,
+        offset_id: Option<i64>,
+    },
+    OpenCommonGroup(i64),
+    JumpToSharedMessage(u64),
+    OpenPeerQrCard,
 }
 
 /// Live cryptographic Secret Chat state displayed inside `ContextInspector`.
@@ -1029,6 +1084,10 @@ pub struct SharedMediaTabModel {
     pub links: Vec<SharedLinkItem>,
     pub voice_notes: Vec<SharedVoiceItem>,
     pub music_items: Vec<SharedFileItem>,
+    pub remote_items_by_tab: std::collections::HashMap<String, Vec<gpui_telegram_client::net::m2_dtos::SharedMediaItemDto>>,
+    pub next_offset_by_tab: std::collections::HashMap<String, Option<i64>>,
+    pub has_more_by_tab: std::collections::HashMap<String, bool>,
+    pub loading_tab: Option<String>,
 }
 
 pub struct SettingsTabModel {
@@ -1066,9 +1125,16 @@ impl InspectorTabsView {
         };
 
         let avatar = if let Some(ref path) = model.avatar_path {
-            div().w(px(80.0)).h(px(80.0)).rounded_full().overflow_hidden()
-                .child(img(path.clone()).w(px(80.0)).h(px(80.0)).object_fit(ObjectFit::Cover))
-                .into_any_element()
+            if let Some(src) = crate::views::stage::rich_meta::resolve_image_source(path, Some(path)) {
+                div().w(px(80.0)).h(px(80.0)).rounded_full().overflow_hidden()
+                    .child(img(src).w(px(80.0)).h(px(80.0)).object_fit(ObjectFit::Cover))
+                    .into_any_element()
+            } else {
+                div().w(px(80.0)).h(px(80.0)).rounded_full().bg(rgb(avatar_color)).flex().items_center().justify_center()
+                    .text_size(px(26.0)).font_weight(FontWeight::BOLD).text_color(rgb(pal.active_button_fg))
+                    .child(fallback_initials)
+                    .into_any_element()
+            }
         } else {
             div().w(px(80.0)).h(px(80.0)).rounded_full().bg(rgb(avatar_color)).flex().items_center().justify_center()
                 .text_size(px(26.0)).font_weight(FontWeight::BOLD).text_color(rgb(pal.active_button_fg))
@@ -1100,6 +1166,9 @@ impl InspectorTabsView {
                 }, cx))
                 .child(Self::action_pill(IconName::Edit, tr_str(lang, "编辑", "More"), pal, |this| {
                     this.pending_action = Some(InspectorAction::OpenEditPeer);
+                }, cx))
+                .child(Self::action_pill(IconName::Forward, tr_str(lang, "二维码", "QR"), pal, |this| {
+                    this.pending_action = Some(InspectorAction::OpenPeerQrCard);
                 }, cx)))
             .children(rows.into_iter().map(|(label, val)| {
                 let cp = val.clone();

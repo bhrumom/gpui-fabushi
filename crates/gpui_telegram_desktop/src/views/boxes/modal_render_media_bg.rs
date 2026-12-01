@@ -7,7 +7,47 @@ use crate::views::boxes::modal_theme::{
 };
 use crate::views::boxes::modal_types::{ActiveTextField, ModalActionOutcome};
 use crate::views::modal_boxes_suite::ActiveModalDialog;
+use gpui::prelude::FluentBuilder;
 use gpui::*;
+
+pub const TRANSLATION_LANGUAGES: &[(&str, &str)] = &[
+    ("English", "en"),
+    ("简体中文", "zh-CN"),
+    ("Русский", "ru"),
+    ("Español", "es"),
+    ("日本語", "ja"),
+    ("Français", "fr"),
+    ("Deutsch", "de"),
+    ("한국어", "ko"),
+];
+
+/// Maps any UI translation label or locale tag into a server-valid ASCII ISO code (`2..=16` chars).
+pub fn map_translation_lang_to_iso(label_or_code: &str) -> &'static str {
+    let trimmed = label_or_code.trim();
+    for &(label, code) in TRANSLATION_LANGUAGES {
+        if trimmed == label || trimmed.eq_ignore_ascii_case(code) {
+            return code;
+        }
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("zh") || trimmed.contains("中文") {
+        "zh-CN"
+    } else if low.starts_with("ru") {
+        "ru"
+    } else if low.starts_with("es") {
+        "es"
+    } else if low.starts_with("ja") || low.starts_with("jp") {
+        "ja"
+    } else if low.starts_with("fr") {
+        "fr"
+    } else if low.starts_with("de") {
+        "de"
+    } else if low.starts_with("ko") || low.starts_with("kr") {
+        "ko"
+    } else {
+        "en"
+    }
+}
 
 pub fn render_translate_box<V: 'static>(
     dlg: &ActiveModalDialog,
@@ -18,27 +58,37 @@ pub fn render_translate_box<V: 'static>(
 ) -> AnyElement {
     let pal = dlg.palette;
     let lang = &dlg.language_id;
-    let targets = [
-        ("English", "en"),
-        ("简体中文", "zh"),
-        ("Русский", "ru"),
-        ("Español", "es"),
-        ("日本語", "ja"),
-    ];
     let has_translation = dlg
         .translated_text
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
-    let translated_display = dlg
-        .translated_text
-        .clone()
+    let err_opt = dlg
+        .translate_error
+        .as_deref()
+        .or(dlg.validation_error.as_deref())
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| dlg.validation_error.clone())
-        .unwrap_or_else(|| tr_str(lang, "正在翻译…", "Translating...").to_string());
+        .map(ToString::to_string);
+    let provider_pill = dlg
+        .translate_provider
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string);
+    let translated_display = if let Some(ref translated) = dlg.translated_text.as_deref().filter(|s| !s.trim().is_empty()) {
+        (*translated).to_string()
+    } else if let Some(ref err) = err_opt {
+        err.clone()
+    } else if dlg.translate_loading {
+        tr_str(lang, "正在翻译…", "Translating…").to_string()
+    } else {
+        tr_str(lang, "请选择目标语言开始翻译", "Select a target language to translate").to_string()
+    };
     let copy_payload = dlg.translated_text.clone().unwrap_or_default();
     let orig_for_req = original_text.clone();
+    let orig_for_retry = original_text.clone();
+    let retry_label = dlg.target_lang.clone();
+    let retry_code = map_translation_lang_to_iso(&dlg.target_lang).to_string();
 
-    modal_card(440.0, pal)
+    modal_card(460.0, pal)
         .child(modal_header(
             IconName::Translate,
             tr_str(lang, "翻译消息", "Translate Message"),
@@ -51,8 +101,8 @@ pub fn render_translate_box<V: 'static>(
                 .flex()
                 .flex_wrap()
                 .gap(px(6.0))
-                .children(targets.into_iter().map(|(t, code)| {
-                    let active = dlg.target_lang == t;
+                .children(TRANSLATION_LANGUAGES.iter().map(|&(t, code)| {
+                    let active = dlg.target_lang == t || map_translation_lang_to_iso(&dlg.target_lang) == code;
                     let ts = t.to_string();
                     let code_s = code.to_string();
                     let orig_s = orig_for_req.clone();
@@ -70,6 +120,9 @@ pub fn render_translate_box<V: 'static>(
                                 let d = access(this);
                                 d.target_lang = ts.clone();
                                 d.translated_text = None;
+                                d.translate_error = None;
+                                d.translate_provider = None;
+                                d.translate_loading = true;
                                 d.validation_error = None;
                                 d.pending_outcome =
                                     Some(ModalActionOutcome::RequestTranslateLanguage {
@@ -98,20 +151,79 @@ pub fn render_translate_box<V: 'static>(
                 .rounded(px(8.0))
                 .bg(rgb(pal.card_bg))
                 .border_1()
-                .border_color(rgb(if dlg.validation_error.is_some() {
+                .border_color(rgb(if err_opt.is_some() {
                     pal.danger
                 } else {
                     pal.border_fg
                 }))
-                .text_size(px(13.5))
-                .text_color(rgb(if dlg.validation_error.is_some() {
-                    pal.danger
-                } else if has_translation {
-                    pal.text_primary
-                } else {
-                    pal.text_secondary
-                }))
-                .child(translated_display),
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .text_color(rgb(if err_opt.is_some() {
+                            pal.danger
+                        } else if has_translation {
+                            pal.text_primary
+                        } else {
+                            pal.text_secondary
+                        }))
+                        .child(translated_display),
+                )
+                .when(provider_pill.is_some() || err_opt.is_some(), |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .when_some(provider_pill, |row, prov| {
+                                row.child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(rgb(pal.input_bg))
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(pal.text_secondary))
+                                        .child(format!("via {prov}")),
+                                )
+                            })
+                            .when(err_opt.is_some(), |row| {
+                                row.child(
+                                    div()
+                                        .id("translate-retry-btn")
+                                        .cursor_pointer()
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(pal.accent))
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(pal.active_button_fg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let d = access(this);
+                                                d.translate_error = None;
+                                                d.validation_error = None;
+                                                d.translate_loading = true;
+                                                d.pending_outcome = Some(
+                                                    ModalActionOutcome::RequestTranslateLanguage {
+                                                        original_text: orig_for_retry.clone(),
+                                                        target_lang_label: retry_label.clone(),
+                                                        target_lang_code: retry_code.clone(),
+                                                    },
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "重试", "Retry")),
+                                )
+                            }),
+                    )
+                }),
         )
         .child(
             div()

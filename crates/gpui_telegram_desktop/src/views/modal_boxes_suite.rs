@@ -2,8 +2,10 @@ use crate::theme::palette::{TdesktopThemeMode, TdesktopThemePalette};
 use crate::views::boxes::edit_privacy_box::PrivacyRuleOption;
 use crate::views::boxes::modal_render::render_dialog_overlay;
 pub use crate::views::boxes::modal_types::{
-    ActiveTextField, CallLogEntry, ModalActionOutcome, ModalDialogKind, StorySlideEntry,
+    ActiveTextField, CallLogEntry, ContactModalRecord, ModalActionOutcome, ModalDialogKind,
+    StorySlideEntry,
 };
+use zeroize::Zeroize;
 use crate::views::boxes::report_messages_box::ReportReason;
 use gpui::*;
 use gpui_telegram_client::ProxyEndpointRecord;
@@ -60,6 +62,27 @@ pub struct ActiveModalDialog {
     pub location_mode: u8, // 0 = Static Pin, 1 = Live Location, 2 = Venue
     pub location_live_period_secs: u32,
     pub selected_tag_emoji: String,
+    // M4 Part 2: Translation, Contacts CRUD, Peer Avatar & Group/Channel Admin modal state
+    pub translate_loading: bool,
+    pub translate_error: Option<String>,
+    pub translate_provider: Option<String>,
+    pub translate_message_ctx: Option<(i64, i64)>,
+    pub contacts_meta: Vec<ContactModalRecord>,
+    pub pending_peer_avatar_path: Option<String>,
+    pub admin_member_tab: u8,
+    pub admin_rights_mask: u32,
+    pub admin_banned_mask: u32,
+    pub admin_restrict_duration_secs: Option<i64>,
+    pub admin_slowmode_seconds: u32,
+    pub admin_no_forwards: bool,
+    pub admin_is_forum: bool,
+    pub invite_usage_limit: Option<u32>,
+    pub invite_expire_secs: Option<i64>,
+    pub invite_request_needed: bool,
+    pub selected_transfer_user_id: Option<u64>,
+    pub topic_icon_color: i32,
+    pub topic_is_pinned: bool,
+    pub topic_is_closed: bool,
 }
 
 impl ActiveModalDialog {
@@ -116,6 +139,26 @@ impl ActiveModalDialog {
             location_mode: 0,
             location_live_period_secs: 900,
             selected_tag_emoji: "⭐".to_string(),
+            translate_loading: false,
+            translate_error: None,
+            translate_provider: None,
+            translate_message_ctx: None,
+            contacts_meta: Vec::new(),
+            pending_peer_avatar_path: None,
+            admin_member_tab: 0,
+            admin_rights_mask: 0,
+            admin_banned_mask: 0,
+            admin_restrict_duration_secs: None,
+            admin_slowmode_seconds: 0,
+            admin_no_forwards: false,
+            admin_is_forum: false,
+            invite_usage_limit: None,
+            invite_expire_secs: None,
+            invite_request_needed: false,
+            selected_transfer_user_id: None,
+            topic_icon_color: 0x6FB9F0,
+            topic_is_pinned: false,
+            topic_is_closed: false,
         }
     }
 
@@ -129,6 +172,20 @@ impl ActiveModalDialog {
 
     pub fn sync_contacts(&mut self, contacts: Vec<(String, String, String, u32, bool)>) {
         self.contacts_list = contacts;
+    }
+
+    pub fn sync_contacts_rich(&mut self, contacts: &[gpui_telegram_proto::contracts::auth::ContactDto]) {
+        self.contacts_meta = contacts
+            .iter()
+            .map(|c| ContactModalRecord {
+                user_id: c.user_id,
+                first_name: c.first_name.clone(),
+                last_name: c.last_name.clone().unwrap_or_default(),
+                username: c.username.clone().unwrap_or_default(),
+                phone: c.phone.clone().unwrap_or_default(),
+                chat_id: c.chat_id,
+            })
+            .collect();
     }
 
     pub fn sync_calls(&mut self, calls: Vec<CallLogEntry>) {
@@ -145,9 +202,22 @@ impl ActiveModalDialog {
     }
 
     pub fn close(&mut self) {
+        if matches!(
+            self.kind,
+            Some(ModalDialogKind::TransferOwnership { .. } | ModalDialogKind::PasscodeSetup)
+        ) {
+            self.primary_input.zeroize();
+            self.secondary_input.zeroize();
+            self.tertiary_input.zeroize();
+        }
         self.kind = None;
         self.validation_error = None;
         self.export_status_path = None;
+        self.translate_loading = false;
+        self.translate_error = None;
+        self.translate_provider = None;
+        self.translate_message_ctx = None;
+        self.pending_peer_avatar_path = None;
     }
 
     pub fn open(&mut self, kind: ModalDialogKind, forward_targets: Vec<(u64, String, String, u32)>) {
@@ -164,6 +234,7 @@ impl ActiveModalDialog {
                 self.primary_input = peer_title.clone();
                 self.secondary_input = peer_username.clone();
                 self.tertiary_input = peer_bio.clone();
+                self.pending_peer_avatar_path = None;
             }
             ModalDialogKind::MediaEditor { initial_caption, .. } => {
                 self.primary_input = initial_caption.clone();
@@ -206,6 +277,74 @@ impl ActiveModalDialog {
             }
             ModalDialogKind::CreateStickerSet => {
                 self.tertiary_input = "✨".to_string();
+            }
+            ModalDialogKind::TranslateMessage { .. } => {
+                self.translate_loading = true;
+                self.translate_error = None;
+                self.translate_provider = None;
+                self.translated_text = None;
+            }
+            ModalDialogKind::EditMemberRights {
+                current_admin_title,
+                current_admin_rights,
+                current_banned_rights,
+                ..
+            } => {
+                self.primary_input = current_admin_title.clone();
+                self.admin_member_tab = if *current_banned_rights != 0 && *current_admin_rights == 0 {
+                    1
+                } else {
+                    0
+                };
+                self.admin_rights_mask = *current_admin_rights;
+                self.admin_banned_mask = *current_banned_rights;
+                self.admin_restrict_duration_secs = None;
+            }
+            ModalDialogKind::EditChatPermissions {
+                default_banned_rights,
+                slowmode_seconds,
+                no_forwards,
+                is_forum,
+                ..
+            } => {
+                self.admin_banned_mask = *default_banned_rights;
+                self.admin_slowmode_seconds = *slowmode_seconds;
+                self.admin_no_forwards = *no_forwards;
+                self.admin_is_forum = *is_forum;
+            }
+            ModalDialogKind::ManageInviteLinks { .. } => {
+                self.invite_usage_limit = None;
+                self.invite_expire_secs = None;
+                self.invite_request_needed = false;
+            }
+            ModalDialogKind::JoinByInviteLink => {}
+            ModalDialogKind::AdminLogViewer { search_query, .. } => {
+                self.primary_input = search_query.clone();
+            }
+            ModalDialogKind::TransferOwnership { candidates, .. } => {
+                self.selected_transfer_user_id = candidates.first().map(|(id, _)| *id);
+            }
+            ModalDialogKind::ManageForumTopic {
+                initial_title,
+                icon_color,
+                is_pinned,
+                is_closed,
+                ..
+            } => {
+                self.primary_input = initial_title.clone();
+                self.topic_icon_color = if *icon_color != 0 { *icon_color } else { 0x6FB9F0 };
+                self.topic_is_pinned = *is_pinned;
+                self.topic_is_closed = *is_closed;
+            }
+            ModalDialogKind::EditContact {
+                first_name,
+                last_name,
+                phone,
+                ..
+            } => {
+                self.primary_input = first_name.clone();
+                self.secondary_input = last_name.clone();
+                self.tertiary_input = phone.clone();
             }
             _ => {}
         }
@@ -278,7 +417,14 @@ impl ActiveModalDialog {
                 | ModalDialogKind::AppendTodoItem { .. }
                 | ModalDialogKind::AddSavedTag { .. }
                 | ModalDialogKind::CreateStickerSet
-                | ModalDialogKind::UploadGif,
+                | ModalDialogKind::UploadGif
+                | ModalDialogKind::EditMemberRights { .. }
+                | ModalDialogKind::ManageInviteLinks { .. }
+                | ModalDialogKind::JoinByInviteLink
+                | ModalDialogKind::AdminLogViewer { .. }
+                | ModalDialogKind::TransferOwnership { .. }
+                | ModalDialogKind::ManageForumTopic { .. }
+                | ModalDialogKind::EditContact { .. },
             ) => true,
             Some(ModalDialogKind::StoriesViewer { .. }) => !self.stories.is_empty(),
             _ => false,

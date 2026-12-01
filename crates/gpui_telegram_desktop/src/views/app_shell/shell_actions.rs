@@ -107,6 +107,10 @@ pub fn map_chat_members_to_inspector(members: &[ChatMemberItem], contacts: &[Con
                 avatar_seed: m.agent_id.clone(),
                 avatar_shape: m.avatar_shape.clone(),
                 avatar_color: m.avatar_color.clone(),
+                admin_title: m.custom_title.clone().or_else(|| m.admin_title.clone()),
+                admin_rights: m.admin_rights,
+                banned_rights: m.banned_rights,
+                until_date_ms: m.until_date_ms,
             }
         })
         .collect()

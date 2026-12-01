@@ -491,6 +491,16 @@ impl AppShell {
                     if !uname.is_empty() {
                         shell.session_sync.username = Some(uname.clone());
                     }
+                    let avatar_fid = me
+                        .avatar_media_id
+                        .clone()
+                        .or_else(|| me.photo_file_id.clone())
+                        .filter(|s| !s.trim().is_empty());
+                    shell.session_sync.my_avatar_media_id = avatar_fid.clone();
+                    let cached_avatar_path = avatar_fid
+                        .as_deref()
+                        .and_then(crate::views::stage::rich_meta::lookup_local_media_path)
+                        .map(|p| p.display().to_string());
                     shell.settings_router.update(cx, |sr, scx| {
                         let sm = sr.ensure_main(scx);
                         sm.update(scx, |sm, sm_cx| {
@@ -515,6 +525,7 @@ impl AppShell {
                                 bio,
                                 me.is_premium,
                             );
+                            si.sync_avatar(avatar_fid.clone(), cached_avatar_path.clone());
                             si_cx.notify();
                         });
                         let sprem = sr.ensure_premium(scx);
@@ -528,6 +539,46 @@ impl AppShell {
                             biz_cx.notify();
                         });
                     });
+                    if let (Some(fid), None) = (avatar_fid, cached_avatar_path) {
+                        shell.spawn_authed_shell_fut(
+                            cx,
+                            move |f| {
+                                let fid_req = fid.clone();
+                                async move {
+                                    let bytes = f
+                                        .client
+                                        .get_media_bytes_with_token(&f.token, f.client_epoch, &fid_req)
+                                        .await?;
+                                    Ok::<_, gpui_telegram_client::HttpClientError>((fid_req, bytes))
+                                }
+                            },
+                            |s, res, cx| {
+                                if let Ok((fid, bytes)) = res {
+                                    let cache_dir = std::env::temp_dir().join("fabushi_media_cache");
+                                    let _ = std::fs::create_dir_all(&cache_dir);
+                                    let safe: String = fid
+                                        .chars()
+                                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                                        .collect();
+                                    let dest = cache_dir.join(format!("avatar_{safe}.img"));
+                                    if std::fs::write(&dest, &bytes).is_ok() {
+                                        crate::views::stage::rich_meta::register_local_media_path(
+                                            &fid,
+                                            dest.clone(),
+                                        );
+                                        let path_s = dest.display().to_string();
+                                        let si = s
+                                            .settings_router
+                                            .update(cx, |r, rcx| r.ensure_information(rcx));
+                                        si.update(cx, |si, sicx| {
+                                            si.sync_avatar(Some(fid), Some(path_s));
+                                            sicx.notify();
+                                        });
+                                    }
+                                }
+                            },
+                        );
+                    }
                     shell.main_menu_drawer.update(cx, |drawer, d_cx| {
                         if let Some(acc) = drawer
                             .accounts

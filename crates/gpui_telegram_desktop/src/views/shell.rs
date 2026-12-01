@@ -6884,19 +6884,32 @@ impl AppShell {
             if !fence.preflight_ui(&weak_shell, app).await {
                 return;
             }
-            let res = fence
-                .client
-                .http_client
-                .search_global(&fence.token, &query, "all")
-                .await;
+            let trimmed_q = query.trim();
+            let hashtag_opt = trimmed_q
+                .strip_prefix('#')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let req = gpui_telegram_client::net::m2_dtos::UnifiedSearchQuery {
+                q: if hashtag_opt.is_some() {
+                    String::new()
+                } else {
+                    query.clone()
+                },
+                hashtag: hashtag_opt,
+                include_public: true,
+                limit: Some(40),
+                ..Default::default()
+            };
+            let res = fence.client.search_unified_extended(&req).await;
             let _ = weak_shell.update(app, |shell, cx| {
                 if !fence.is_valid(shell) {
                     return;
                 }
                 match res {
-                    Ok(hits) => {
+                    Ok(resp) => {
                         let mut merged = local_items;
-                        for hit in hits {
+                        for hit in resp.results {
                             let id = format!("msg:{}:{}", hit.chat_id, hit.message_id);
                             if !merged.iter().any(|existing| existing.id == id) {
                                 let title = if hit.title.trim().is_empty() {
@@ -6910,6 +6923,80 @@ impl AppShell {
                                     title,
                                     subtitle: hit.snippet,
                                     badge: None,
+                                    avatar_seed: None,
+                                    shortcut_hint: None,
+                                });
+                            }
+                        }
+                        for hit in resp.hits {
+                            let id = format!("msg:{}:{}", hit.chat_id, hit.message_id);
+                            if !merged.iter().any(|existing| existing.id == id) {
+                                let cid_u64 = u64::try_from(hit.chat_id).unwrap_or(0);
+                                let title = shell
+                                    .sidebar
+                                    .read(cx)
+                                    .dialogs
+                                    .iter()
+                                    .find(|d| d.id == cid_u64)
+                                    .map(|d| d.peer_name.clone())
+                                    .unwrap_or_else(|| format!("Chat #{}", hit.chat_id));
+                                let subtitle = if !hit.text.trim().is_empty() {
+                                    hit.text
+                                } else {
+                                    hit.snippet_html
+                                };
+                                merged.push(GlobalSearchResultItem {
+                                    id,
+                                    section: crate::views::openbot::agent_studio::GlobalSearchSectionKind::Messages,
+                                    title,
+                                    subtitle,
+                                    badge: None,
+                                    avatar_seed: None,
+                                    shortcut_hint: None,
+                                });
+                            }
+                        }
+                        for peer in resp.public_peers {
+                            let uname = peer.username.clone().unwrap_or_default();
+                            let (id, section) = if peer.is_bot {
+                                (
+                                    format!("peer:bot:{}:{uname}", peer.peer_id),
+                                    crate::views::openbot::agent_studio::GlobalSearchSectionKind::Agents,
+                                )
+                            } else if peer.kind.eq_ignore_ascii_case("user") {
+                                (
+                                    format!("peer:user:{}:{uname}", peer.peer_id),
+                                    crate::views::openbot::agent_studio::GlobalSearchSectionKind::Channels,
+                                )
+                            } else {
+                                (
+                                    format!("peer:chat:{}:{uname}", peer.peer_id),
+                                    crate::views::openbot::agent_studio::GlobalSearchSectionKind::Channels,
+                                )
+                            };
+                            if !merged.iter().any(|existing| existing.id == id) {
+                                let title = if !peer.title.trim().is_empty() {
+                                    peer.title
+                                } else if !uname.is_empty() {
+                                    format!("@{uname}")
+                                } else {
+                                    format!("Peer #{}", peer.peer_id)
+                                };
+                                let subtitle = match (
+                                    (!uname.is_empty()).then_some(uname.as_str()),
+                                    peer.about.as_deref().filter(|s| !s.trim().is_empty()),
+                                ) {
+                                    (Some(u), Some(a)) => format!("@{u} · {a}"),
+                                    (Some(u), None) => format!("@{u}"),
+                                    (None, Some(a)) => a.to_string(),
+                                    (None, None) => peer.kind,
+                                };
+                                merged.push(GlobalSearchResultItem {
+                                    id,
+                                    section,
+                                    title,
+                                    subtitle,
+                                    badge: peer.is_verified.then(|| "✓".to_string()),
                                     avatar_seed: None,
                                     shortcut_hint: None,
                                 });
@@ -6978,11 +7065,68 @@ impl AppShell {
             .strip_prefix("msg:")
             .or_else(|| item.id.strip_prefix("file:"))
         {
-            if let Some(cid) = rest.split(':').next().and_then(|s| s.parse::<u64>().ok()) {
+            let mut parts = rest.split(':');
+            if let Some(cid) = parts.next().and_then(|s| s.parse::<u64>().ok()) {
+                let mid = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                self.active_panel = ActiveWorkspacePanel::Chats;
+                if mid > 0 {
+                    self.jump_to_chat_message(cid, mid, Some(item.title), false, cx);
+                } else {
+                    self.open_or_select_chat(cid, Some(item.title), false, cx);
+                }
+                cx.notify();
+            }
+        } else if let Some(rest) = item.id.strip_prefix("peer:bot:") {
+            let mut parts = rest.splitn(2, ':');
+            let _pid = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let uname = parts.next().unwrap_or("").trim();
+            self.active_panel = ActiveWorkspacePanel::Chats;
+            if !uname.is_empty() {
+                self.open_bot_chat_by_username(uname, cx);
+            } else {
+                self.open_bot_chat_by_username(&item.title, cx);
+            }
+            cx.notify();
+        } else if let Some(rest) = item.id.strip_prefix("peer:chat:") {
+            let mut parts = rest.splitn(2, ':');
+            if let Some(cid) = parts.next().and_then(|s| s.parse::<u64>().ok()).filter(|&c| c > 0) {
                 self.active_panel = ActiveWorkspacePanel::Chats;
                 self.open_or_select_chat(cid, Some(item.title), false, cx);
                 cx.notify();
             }
+        } else if let Some(rest) = item.id.strip_prefix("peer:user:") {
+            let mut parts = rest.splitn(2, ':');
+            let uid = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let uname = parts.next().unwrap_or("").trim();
+            self.active_panel = ActiveWorkspacePanel::Chats;
+            if uid > 0 {
+                let title = item.title.clone();
+                let req = gpui_telegram_proto::contracts::CreateChatRequest {
+                    title: title.clone(),
+                    chat_type: Some(serde_json::json!(0)),
+                    peer_user_id: Some(uid),
+                    ..Default::default()
+                };
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |f| async move {
+                        f.client
+                            .create_chat_with_token(&f.token, f.client_epoch, &req)
+                            .await
+                    },
+                    move |s, res, cx| {
+                        if let Ok(created) = res {
+                            if let Ok(cid) = u64::try_from(created.chat_id) {
+                                s.open_or_select_chat(cid, Some(title), false, cx);
+                            }
+                            s.refresh_chats(cx);
+                        }
+                    },
+                );
+            } else if !uname.is_empty() {
+                self.handle_deep_link(&format!("tg://resolve?domain={uname}"), cx);
+            }
+            cx.notify();
         } else if item.id.starts_with("routine:") {
             self.open_openbot_workspace(cx);
         } else {

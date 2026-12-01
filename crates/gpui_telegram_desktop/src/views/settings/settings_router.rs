@@ -70,6 +70,8 @@ pub enum SettingsRouterEvent {
         phone: String,
         bio: String,
     },
+    UploadProfileAvatar,
+    OpenProfileQrCard,
     TwoFactorMutation(Option<String>),
     PushUserSettings,
     RevokeSession(String),

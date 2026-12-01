@@ -405,6 +405,27 @@ impl TelegramClient {
         }
     }
 
+    pub fn join_invite_outcome<'a>(
+        &'a self,
+        code: &'a str,
+    ) -> impl std::future::Future<
+        Output = std::result::Result<crate::net::m2_dtos::JoinInviteOutcomeDto, HttpClientError>,
+    > + Send
+           + 'a {
+        let pinned = self.snapshot_pinned_session();
+        async move {
+            let (expected_epoch, token) = pinned?;
+            self.ensure_pinned_session(expected_epoch, &token)?;
+            let outcome = self.http_client.join_invite_outcome(&token, code).await?;
+            if let crate::net::m2_dtos::JoinInviteOutcomeDto::Joined(ref chat) = outcome {
+                if self.ensure_pinned_session(expected_epoch, &token).is_ok() {
+                    self.local_store.upsert_chat(chat.clone());
+                }
+            }
+            Ok(outcome)
+        }
+    }
+
     pub fn list_forum_topics(
         &self,
         chat_id: i64,
@@ -735,9 +756,40 @@ impl TelegramClient {
         expected_epoch: u64,
         chat_id: i64,
     ) -> std::result::Result<Option<DraftDto>, HttpClientError> {
+        self.get_draft_in_topic_with_token(token, expected_epoch, chat_id, None)
+            .await
+    }
+
+    pub fn get_draft_in_topic(
+        &self,
+        chat_id: i64,
+        topic_id: Option<i64>,
+    ) -> impl std::future::Future<Output = std::result::Result<Option<DraftDto>, HttpClientError>>
+           + Send
+           + '_ {
+        let pinned = self.snapshot_pinned_session();
+        async move {
+            let (expected_epoch, token) = pinned?;
+            self.get_draft_in_topic_with_token(&token, expected_epoch, chat_id, topic_id)
+                .await
+        }
+    }
+
+    pub async fn get_draft_in_topic_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        chat_id: i64,
+        topic_id: Option<i64>,
+    ) -> std::result::Result<Option<DraftDto>, HttpClientError> {
         self.ensure_pinned_session(expected_epoch, token)?;
-        let draft = self.http_client.get_draft(token, chat_id).await?;
-        if self.ensure_pinned_session(expected_epoch, token).is_ok() {
+        let draft = self
+            .http_client
+            .get_draft_in_topic(token, chat_id, topic_id)
+            .await?;
+        if topic_id.filter(|&t| t > 0).is_none()
+            && self.ensure_pinned_session(expected_epoch, token).is_ok()
+        {
             self.local_store.set_draft(ChatId(chat_id), draft.clone());
         }
         Ok(draft)
@@ -790,9 +842,37 @@ impl TelegramClient {
         expected_epoch: u64,
         chat_id: i64,
     ) -> std::result::Result<(), HttpClientError> {
+        self.clear_draft_in_topic_with_token(token, expected_epoch, chat_id, None)
+            .await
+    }
+
+    pub fn clear_draft_in_topic(
+        &self,
+        chat_id: i64,
+        topic_id: Option<i64>,
+    ) -> impl std::future::Future<Output = std::result::Result<(), HttpClientError>> + Send + '_ {
+        let pinned = self.snapshot_pinned_session();
+        async move {
+            let (expected_epoch, token) = pinned?;
+            self.clear_draft_in_topic_with_token(&token, expected_epoch, chat_id, topic_id)
+                .await
+        }
+    }
+
+    pub async fn clear_draft_in_topic_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        chat_id: i64,
+        topic_id: Option<i64>,
+    ) -> std::result::Result<(), HttpClientError> {
         self.ensure_pinned_session(expected_epoch, token)?;
-        self.http_client.clear_draft(token, chat_id).await?;
-        if self.ensure_pinned_session(expected_epoch, token).is_ok() {
+        self.http_client
+            .clear_draft_in_topic(token, chat_id, topic_id)
+            .await?;
+        if topic_id.filter(|&t| t > 0).is_none()
+            && self.ensure_pinned_session(expected_epoch, token).is_ok()
+        {
             self.local_store.set_draft(ChatId(chat_id), None);
         }
         Ok(())

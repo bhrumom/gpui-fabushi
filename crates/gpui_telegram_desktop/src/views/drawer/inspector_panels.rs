@@ -978,7 +978,7 @@ pub fn render_members_panel(
     lang: &str,
     cx: &mut Context<ContextInspector>,
 ) -> AnyElement {
-    render_members_panel_inner(model, false, false, "", None, &[], pal, lang, cx)
+    render_members_panel_inner(model, 0, false, false, "", None, &[], pal, lang, cx)
 }
 
 /// Renders the Group Members inspector tab along with Grok Bot's inline searchable
@@ -995,6 +995,7 @@ pub fn render_members_panel_with_picker(
         .and_then(|ctrl| ctrl.read(cx).ime_preedit.clone());
     render_members_panel_inner(
         &inspector.members,
+        inspector.pending_join_requests_count,
         inspector.add_member_picker_open,
         inspector.add_member_search_focused,
         &inspector.add_member_query,
@@ -1009,6 +1010,7 @@ pub fn render_members_panel_with_picker(
 #[allow(clippy::too_many_arguments)]
 fn render_members_panel_inner(
     model: &MembersTabModel,
+    pending_join_requests_count: usize,
     picker_open: bool,
     search_focused: bool,
     search_query: &str,
@@ -1415,17 +1417,33 @@ fn render_members_panel_inner(
                                     ),
                             ),
                     )
-                    .child(
+                    .child({
+                        let is_banned = (m.banned_rights & (1 << 1)) != 0;
+                        let is_restricted = !is_banned && m.banned_rights != 0;
+                        let badge_text = if is_banned {
+                            tr_str(lang, "已封禁", "Banned").to_string()
+                        } else if is_restricted {
+                            tr_str(lang, "已禁言", "Restricted").to_string()
+                        } else if let Some(ref title) = m.admin_title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            (*title).to_string()
+                        } else {
+                            m.role.clone()
+                        };
+                        let badge_fg = if is_banned || is_restricted {
+                            pal.danger
+                        } else {
+                            pal.accent
+                        };
                         div()
                             .px(px(8.0))
                             .py(px(2.5))
                             .rounded(px(999.0))
-                            .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.12))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(badge_fg, 0.12))
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(pal.accent))
-                            .child(m.role.clone()),
-                    ),
+                            .text_color(rgb(badge_fg))
+                            .child(badge_text)
+                    }),
             );
             if idx < last_idx {
                 card = card.child(card_hairline(pal));
@@ -1546,6 +1564,74 @@ fn render_members_panel_inner(
                     ),
             )
         })
+        .when(model.is_group_or_channel, |el| {
+            let pending_req = pending_join_requests_count;
+            let req_lbl = if pending_req > 0 {
+                format!("{} ({pending_req})", tr_str(lang, "入群申请", "Join Requests"))
+            } else {
+                tr_str(lang, "入群申请", "Join Requests").to_string()
+            };
+            el.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("inspector-members-manage-invites")
+                            .flex_1()
+                            .cursor_pointer()
+                            .py(px(6.0))
+                            .px(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.12))
+                            .hover(move |s| s.bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.2)))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal.accent))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _e, _w, cx| {
+                                    this.pending_action =
+                                        Some(InspectorAction::OpenManageInvitesModal);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tr_str(lang, "管理邀请链接", "Manage Links")),
+                    )
+                    .child(
+                        div()
+                            .id("inspector-members-join-requests")
+                            .flex_1()
+                            .cursor_pointer()
+                            .py(px(6.0))
+                            .px(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(
+                                if pending_req > 0 { pal.danger } else { pal.accent },
+                                0.12,
+                            ))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if pending_req > 0 { pal.danger } else { pal.accent }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _e, _w, cx| {
+                                    this.pending_action =
+                                        Some(InspectorAction::OpenJoinRequestsModal);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(req_lbl),
+                    ),
+            )
+        })
         .child(members_card)
         .into_any_element()
 }
@@ -1558,21 +1644,117 @@ pub fn render_shared_media_panel(
 ) -> AnyElement {
     let tabs = [
         (tr_str(lang, "媒体", "Media"), SharedMediaSubTab::Media),
+        (tr_str(lang, "照片", "Photos"), SharedMediaSubTab::Photos),
+        (tr_str(lang, "视频", "Videos"), SharedMediaSubTab::Videos),
         (tr_str(lang, "文件", "Files"), SharedMediaSubTab::Files),
         (tr_str(lang, "链接", "Links"), SharedMediaSubTab::Links),
         (tr_str(lang, "音乐", "Music"), SharedMediaSubTab::Music),
         (tr_str(lang, "语音", "Voice"), SharedMediaSubTab::Voice),
+        ("GIF", SharedMediaSubTab::Gifs),
+        (tr_str(lang, "圆视频", "Video Notes"), SharedMediaSubTab::RoundVideo),
+        (tr_str(lang, "投票", "Polls"), SharedMediaSubTab::Polls),
+        (tr_str(lang, "置顶", "Pinned"), SharedMediaSubTab::Pinned),
+        (tr_str(lang, "共同群组", "Common"), SharedMediaSubTab::CommonGroups),
+        (tr_str(lang, "动态", "Stories"), SharedMediaSubTab::Stories),
+        (tr_str(lang, "相似频道", "Similar"), SharedMediaSubTab::SimilarChannels),
     ];
 
+    let active_key = model.active_subtab.api_media_type();
+    let remote_items = model.remote_items_by_tab.get(active_key);
+    let has_more = model.has_more_by_tab.get(active_key).copied().unwrap_or(false);
+    let next_offset = model.next_offset_by_tab.get(active_key).copied().flatten();
+    let is_loading_tab = model.loading_tab.as_deref() == Some(active_key);
+
+    let render_remote_list = |items: &[gpui_telegram_client::net::m2_dtos::SharedMediaItemDto],
+                              is_common_groups: bool,
+                              pal: TdesktopThemePalette,
+                              cx: &mut Context<ContextInspector>|
+     -> AnyElement {
+        if items.is_empty() {
+            return grouped_card(pal)
+                .child(empty_panel(
+                    IconName::FileDoc,
+                    if is_loading_tab {
+                        tr_str(lang, "正在加载…", "Loading…")
+                    } else {
+                        tr_str(lang, "暂无共享内容", "No shared items yet")
+                    },
+                    pal,
+                ))
+                .into_any_element();
+        }
+        let mut card = grouped_card(pal).flex().flex_col();
+        let last_idx = items.len().saturating_sub(1);
+        for (idx, it) in items.iter().enumerate() {
+            let title = it
+                .file_name
+                .as_deref()
+                .or(it.caption.as_deref())
+                .or(it.url.as_deref())
+                .or(it.text.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(it.media_type.as_str())
+                .to_string();
+            let subtitle = it
+                .url
+                .as_deref()
+                .or(it.text.as_deref())
+                .or(it.caption.as_deref())
+                .filter(|s| *s != title.as_str() && !s.trim().is_empty())
+                .map(|s| s.chars().take(64).collect::<String>())
+                .unwrap_or_else(|| it.media_type.clone());
+            let target_chat_id = it.chat_id;
+            let target_msg_id = u64::try_from(it.message_id).unwrap_or(0);
+            card = card.child(
+                div()
+                    .id(("shared-remote-item", idx))
+                    .cursor_pointer()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .hover(move |s| s.bg(rgb(pal.dialogs_hover_bg)))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, _w, cx| {
+                            if is_common_groups && target_chat_id > 0 {
+                                this.pending_action =
+                                    Some(InspectorAction::OpenCommonGroup(target_chat_id));
+                            } else if target_msg_id > 0 {
+                                this.pending_action =
+                                    Some(InspectorAction::JumpToSharedMessage(target_msg_id));
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(pal.text_primary))
+                            .truncate()
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(pal.text_secondary))
+                            .truncate()
+                            .child(subtitle),
+                    ),
+            );
+            if idx < last_idx {
+                card = card.child(card_hairline(pal));
+            }
+        }
+        card.into_any_element()
+    };
+
     let body = match model.active_subtab {
-        SharedMediaSubTab::Media if model.media_items.is_empty() => grouped_card(pal)
-            .child(empty_panel(
-                IconName::Camera,
-                tr_str(lang, "暂无共享媒体", "No shared media yet"),
-                pal,
-            ))
-            .into_any_element(),
-        SharedMediaSubTab::Media => grouped_card(pal)
+        SharedMediaSubTab::Media if !model.media_items.is_empty() => grouped_card(pal)
             .p(px(10.0))
             .child(
                 div().flex().flex_wrap().gap(px(6.0)).children(
@@ -1583,30 +1765,50 @@ pub fn render_shared_media_panel(
                 ),
             )
             .into_any_element(),
-        SharedMediaSubTab::Files if model.files.is_empty() => grouped_card(pal)
-            .child(empty_panel(
-                IconName::FileDoc,
-                tr_str(lang, "暂无共享文件", "No shared files yet"),
-                pal,
-            ))
-            .into_any_element(),
-        SharedMediaSubTab::Files => render_file_list(&model.files, pal, cx),
-        SharedMediaSubTab::Music if model.music_items.is_empty() => grouped_card(pal)
-            .child(empty_panel(
-                IconName::Speaker,
-                tr_str(lang, "暂无共享音乐", "No shared music yet"),
-                pal,
-            ))
-            .into_any_element(),
-        SharedMediaSubTab::Music => render_file_list(&model.music_items, pal, cx),
-        SharedMediaSubTab::Links if model.links.is_empty() => grouped_card(pal)
-            .child(empty_panel(
-                IconName::Forward,
-                tr_str(lang, "暂无共享链接", "No shared links yet"),
-                pal,
-            ))
-            .into_any_element(),
-        SharedMediaSubTab::Links => {
+        SharedMediaSubTab::Media => {
+            if let Some(items) = remote_items.filter(|v| !v.is_empty()) {
+                render_remote_list(items, false, pal, cx)
+            } else {
+                grouped_card(pal)
+                    .child(empty_panel(
+                        IconName::Camera,
+                        tr_str(lang, "暂无共享媒体", "No shared media yet"),
+                        pal,
+                    ))
+                    .into_any_element()
+            }
+        }
+        SharedMediaSubTab::Files if !model.files.is_empty() => render_file_list(&model.files, pal, cx),
+        SharedMediaSubTab::Files => {
+            if let Some(items) = remote_items.filter(|v| !v.is_empty()) {
+                render_remote_list(items, false, pal, cx)
+            } else {
+                grouped_card(pal)
+                    .child(empty_panel(
+                        IconName::FileDoc,
+                        tr_str(lang, "暂无共享文件", "No shared files yet"),
+                        pal,
+                    ))
+                    .into_any_element()
+            }
+        }
+        SharedMediaSubTab::Music if !model.music_items.is_empty() => {
+            render_file_list(&model.music_items, pal, cx)
+        }
+        SharedMediaSubTab::Music => {
+            if let Some(items) = remote_items.filter(|v| !v.is_empty()) {
+                render_remote_list(items, false, pal, cx)
+            } else {
+                grouped_card(pal)
+                    .child(empty_panel(
+                        IconName::Speaker,
+                        tr_str(lang, "暂无共享音乐", "No shared music yet"),
+                        pal,
+                    ))
+                    .into_any_element()
+            }
+        }
+        SharedMediaSubTab::Links if !model.links.is_empty() => {
             let mut card = grouped_card(pal).flex().flex_col();
             let last_idx = model.links.len().saturating_sub(1);
             for (idx, l) in model.links.iter().enumerate() {
@@ -1649,14 +1851,20 @@ pub fn render_shared_media_panel(
             }
             card.into_any_element()
         }
-        SharedMediaSubTab::Voice if model.voice_notes.is_empty() => grouped_card(pal)
-            .child(empty_panel(
-                IconName::Mic,
-                tr_str(lang, "暂无语音消息", "No voice messages yet"),
-                pal,
-            ))
-            .into_any_element(),
-        SharedMediaSubTab::Voice => {
+        SharedMediaSubTab::Links => {
+            if let Some(items) = remote_items.filter(|v| !v.is_empty()) {
+                render_remote_list(items, false, pal, cx)
+            } else {
+                grouped_card(pal)
+                    .child(empty_panel(
+                        IconName::Forward,
+                        tr_str(lang, "暂无共享链接", "No shared links yet"),
+                        pal,
+                    ))
+                    .into_any_element()
+            }
+        }
+        SharedMediaSubTab::Voice if !model.voice_notes.is_empty() => {
             let mut card = grouped_card(pal).flex().flex_col();
             let last_idx = model.voice_notes.len().saturating_sub(1);
             for (idx, v) in model.voice_notes.iter().enumerate() {
@@ -1718,6 +1926,34 @@ pub fn render_shared_media_panel(
             }
             card.into_any_element()
         }
+        SharedMediaSubTab::Voice => {
+            if let Some(items) = remote_items.filter(|v| !v.is_empty()) {
+                render_remote_list(items, false, pal, cx)
+            } else {
+                grouped_card(pal)
+                    .child(empty_panel(
+                        IconName::Mic,
+                        tr_str(lang, "暂无语音消息", "No voice messages yet"),
+                        pal,
+                    ))
+                    .into_any_element()
+            }
+        }
+        SharedMediaSubTab::CommonGroups => {
+            let items = remote_items.map(Vec::as_slice).unwrap_or(&[]);
+            render_remote_list(items, true, pal, cx)
+        }
+        SharedMediaSubTab::Photos
+        | SharedMediaSubTab::Videos
+        | SharedMediaSubTab::Gifs
+        | SharedMediaSubTab::RoundVideo
+        | SharedMediaSubTab::Polls
+        | SharedMediaSubTab::Pinned
+        | SharedMediaSubTab::Stories
+        | SharedMediaSubTab::SimilarChannels => {
+            let items = remote_items.map(Vec::as_slice).unwrap_or(&[]);
+            render_remote_list(items, false, pal, cx)
+        }
     };
 
     div()
@@ -1727,20 +1963,22 @@ pub fn render_shared_media_panel(
         .child(
             div()
                 .w_full()
-                .p(px(2.5))
+                .p(px(3.0))
                 .rounded(px(9.0))
                 .bg(rgb(pal.input_bg))
                 .border_1()
                 .border_color(pal.separator_rgba())
                 .flex()
+                .flex_wrap()
                 .items_center()
-                .gap(px(2.0))
+                .gap(px(3.0))
                 .children(tabs.into_iter().map(|(lbl, st)| {
                     let act = model.active_subtab == st;
+                    let api_ty = st.api_media_type().to_string();
                     div()
                         .cursor_pointer()
-                        .flex_1()
-                        .py(px(4.5))
+                        .px(px(7.0))
+                        .py(px(4.0))
                         .rounded(px(7.0))
                         .when(act, |el| {
                             el.bg(segmented_active_bg(pal))
@@ -1772,6 +2010,11 @@ pub fn render_shared_media_panel(
                             MouseButton::Left,
                             cx.listener(move |this, _e, _w, cx| {
                                 this.shared_media.active_subtab = st;
+                                this.shared_media.loading_tab = Some(api_ty.clone());
+                                this.pending_action = Some(InspectorAction::LoadSharedMediaTab {
+                                    media_type: api_ty.clone(),
+                                    offset_id: None,
+                                });
                                 cx.notify();
                             }),
                         )
@@ -1779,6 +2022,37 @@ pub fn render_shared_media_panel(
                 })),
         )
         .child(body)
+        .when(has_more, |el| {
+            let api_ty = active_key.to_string();
+            el.child(
+                div()
+                    .id("inspector-shared-media-load-more")
+                    .cursor_pointer()
+                    .w_full()
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.12))
+                    .hover(move |s| s.bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.2)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(pal.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, _w, cx| {
+                            this.shared_media.loading_tab = Some(api_ty.clone());
+                            this.pending_action = Some(InspectorAction::LoadSharedMediaTab {
+                                media_type: api_ty.clone(),
+                                offset_id: next_offset,
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .child(tr_str(lang, "加载更多", "Load More")),
+            )
+        })
         .into_any_element()
 }
 
@@ -1924,6 +2198,187 @@ pub fn render_settings_and_stats_panel(
                 }),
         )
         .into_any_element()
+}
+
+/// Extended Settings & Admin panel rendering Classic settings + M4 Admin & Moderation suite + Boost Channel button.
+pub fn render_settings_and_stats_panel_with_admin(
+    inspector: &ContextInspector,
+    pal: TdesktopThemePalette,
+    lang: &str,
+    cx: &mut Context<ContextInspector>,
+) -> AnyElement {
+    let base = render_settings_and_stats_panel(
+        &inspector.settings,
+        inspector.channel_boost_level,
+        inspector.channel_boosts_current,
+        inspector.channel_boosts_target,
+        &inspector.channel_stats,
+        pal,
+        lang,
+        cx,
+    );
+
+    let admin_row = |id: &'static str,
+                     label: &str,
+                     detail: String,
+                     danger: bool,
+                     action: InspectorAction,
+                     cx: &mut Context<ContextInspector>|
+     -> AnyElement {
+        let fg = if danger { pal.danger } else { pal.text_primary };
+        div()
+            .id(id)
+            .cursor_pointer()
+            .w_full()
+            .px(px(12.0))
+            .py(px(10.0))
+            .hover(move |s| s.bg(rgb(pal.dialogs_hover_bg)))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.pending_action = Some(action.clone());
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(fg))
+                    .child(label.to_string()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .when(!detail.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(pal.text_secondary))
+                                .child(detail),
+                        )
+                    })
+                    .child(tg_icon(IconName::ChevronRight, 11.0, pal.text_secondary)),
+            )
+            .into_any_element()
+    };
+
+    let mut col = div().flex().flex_col().gap(px(10.0)).child(base);
+
+    if inspector.members.is_group_or_channel {
+        let slow_lbl = if inspector.slowmode_seconds > 0 {
+            format!("{}s", inspector.slowmode_seconds)
+        } else {
+            tr_str(lang, "关闭", "Off").to_string()
+        };
+        let mut rows: Vec<AnyElement> = vec![
+            admin_row(
+                "inspector-admin-permissions",
+                tr_str(lang, "权限与慢速模式", "Permissions & Slow Mode"),
+                slow_lbl,
+                false,
+                InspectorAction::OpenChatPermissionsModal,
+                cx,
+            ),
+            admin_row(
+                "inspector-admin-invites",
+                tr_str(lang, "邀请链接", "Invite Links"),
+                if inspector.active_invites_count > 0 {
+                    format!("{}", inspector.active_invites_count)
+                } else {
+                    String::new()
+                },
+                false,
+                InspectorAction::OpenManageInvitesModal,
+                cx,
+            ),
+            admin_row(
+                "inspector-admin-join-reqs",
+                tr_str(lang, "入群申请", "Join Requests"),
+                if inspector.pending_join_requests_count > 0 {
+                    format!("{}", inspector.pending_join_requests_count)
+                } else {
+                    String::new()
+                },
+                false,
+                InspectorAction::OpenJoinRequestsModal,
+                cx,
+            ),
+            admin_row(
+                "inspector-admin-log",
+                tr_str(lang, "近期操作日志", "Recent Actions (Admin Log)"),
+                String::new(),
+                false,
+                InspectorAction::OpenAdminLogModal,
+                cx,
+            ),
+        ];
+        if inspector.chat_type == 3 {
+            let disc_lbl = inspector
+                .linked_chat_title
+                .clone()
+                .or_else(|| inspector.linked_chat_id.map(|id| format!("#{id}")))
+                .unwrap_or_else(|| tr_str(lang, "未绑定", "None").to_string());
+            rows.push(admin_row(
+                "inspector-admin-discussion",
+                tr_str(lang, "关联讨论组", "Discussion Group"),
+                disc_lbl,
+                false,
+                InspectorAction::OpenLinkDiscussionModal,
+                cx,
+            ));
+        }
+        if inspector.is_forum {
+            rows.push(admin_row(
+                "inspector-admin-new-topic",
+                tr_str(lang, "新建论坛话题", "New Forum Topic"),
+                String::new(),
+                false,
+                InspectorAction::OpenCreateForumTopicModal,
+                cx,
+            ));
+        }
+        rows.push(admin_row(
+            "inspector-admin-boost",
+            tr_str(lang, "助力频道 / 群组", "Boost Channel"),
+            if inspector.my_boosts_count > 0 {
+                format!("⚡ {}", inspector.my_boosts_count)
+            } else {
+                "⚡".to_string()
+            },
+            false,
+            InspectorAction::BoostActiveChannel,
+            cx,
+        ));
+        if inspector.viewer_is_owner {
+            rows.push(admin_row(
+                "inspector-admin-transfer",
+                tr_str(lang, "转让所有权", "Transfer Ownership"),
+                String::new(),
+                true,
+                InspectorAction::OpenTransferOwnershipModal,
+                cx,
+            ));
+        }
+
+        let mut admin_card = grouped_card(pal).flex().flex_col();
+        let last = rows.len().saturating_sub(1);
+        for (i, row) in rows.into_iter().enumerate() {
+            admin_card = admin_card.child(row);
+            if i < last {
+                admin_card = admin_card.child(card_hairline(pal));
+            }
+        }
+        col = col.child(admin_card);
+    }
+
+    col.into_any_element()
 }
 
 fn render_file_list(
@@ -2990,6 +3445,143 @@ pub fn render_openbot_channel_settings_root(
                 .into_any_element(),
         );
     }
+    let slow_detail = if inspector.slowmode_seconds > 0 {
+        Some(format!("{}s", inspector.slowmode_seconds))
+    } else {
+        Some(tr_str(lang, "关闭", "Off").to_string())
+    };
+    link_rows.push(ob_inset_row(
+        "openbot-ch-permissions-row",
+        IconName::SettingsGear,
+        tr_str(lang, "权限与慢速模式", "Permissions & Slow Mode"),
+        slow_detail,
+        true,
+        false,
+        &ob,
+        |this, _| {
+            this.pending_action = Some(InspectorAction::OpenChatPermissionsModal);
+        },
+        cx,
+    ));
+    link_rows.push(ob_inset_row(
+        "openbot-ch-invites-row",
+        IconName::Forward,
+        tr_str(lang, "邀请链接", "Invite Links"),
+        (inspector.active_invites_count > 0).then(|| format!("{}", inspector.active_invites_count)),
+        true,
+        false,
+        &ob,
+        |this, _| {
+            this.pending_action = Some(InspectorAction::OpenManageInvitesModal);
+        },
+        cx,
+    ));
+    link_rows.push(ob_inset_row(
+        "openbot-ch-join-reqs-row",
+        IconName::GroupUsers,
+        tr_str(lang, "入群申请", "Join Requests"),
+        (inspector.pending_join_requests_count > 0)
+            .then(|| format!("{}", inspector.pending_join_requests_count)),
+        true,
+        false,
+        &ob,
+        |this, _| {
+            this.pending_action = Some(InspectorAction::OpenJoinRequestsModal);
+        },
+        cx,
+    ));
+    link_rows.push(ob_inset_row(
+        "openbot-ch-admin-log-row",
+        IconName::FileDoc,
+        tr_str(lang, "近期操作日志", "Recent Actions"),
+        None,
+        true,
+        false,
+        &ob,
+        |this, _| {
+            this.pending_action = Some(InspectorAction::OpenAdminLogModal);
+        },
+        cx,
+    ));
+    if inspector.chat_type == 3 {
+        link_rows.push(ob_inset_row(
+            "openbot-ch-discussion-row",
+            IconName::FolderChat,
+            tr_str(lang, "关联讨论组", "Discussion Group"),
+            inspector
+                .linked_chat_title
+                .clone()
+                .or_else(|| inspector.linked_chat_id.map(|id| format!("#{id}"))),
+            true,
+            false,
+            &ob,
+            |this, _| {
+                this.pending_action = Some(InspectorAction::OpenLinkDiscussionModal);
+            },
+            cx,
+        ));
+    }
+    if inspector.is_forum {
+        link_rows.push(ob_inset_row(
+            "openbot-ch-new-topic-row",
+            IconName::FolderChat,
+            tr_str(lang, "新建论坛话题", "New Forum Topic"),
+            None,
+            true,
+            false,
+            &ob,
+            |this, _| {
+                this.pending_action = Some(InspectorAction::OpenCreateForumTopicModal);
+            },
+            cx,
+        ));
+    }
+    link_rows.push(ob_inset_row(
+        "openbot-ch-boost-row",
+        IconName::PremiumStar,
+        tr_str(lang, "助力频道", "Boost Channel"),
+        Some(format!(
+            "Lv.{} ({}/{})",
+            inspector.channel_boost_level,
+            inspector.channel_boosts_current,
+            inspector.channel_boosts_target
+        )),
+        true,
+        false,
+        &ob,
+        |this, _| {
+            this.pending_action = Some(InspectorAction::BoostActiveChannel);
+        },
+        cx,
+    ));
+    link_rows.push(ob_inset_row(
+        "openbot-ch-qr-row",
+        IconName::Forward,
+        tr_str(lang, "二维码名片", "QR Code"),
+        None,
+        true,
+        false,
+        &ob,
+        |this, _| {
+            this.pending_action = Some(InspectorAction::OpenPeerQrCard);
+        },
+        cx,
+    ));
+    if inspector.viewer_is_owner {
+        link_rows.push(ob_inset_row(
+            "openbot-ch-transfer-owner-row",
+            IconName::Lock,
+            tr_str(lang, "转让所有权", "Transfer Ownership"),
+            None,
+            true,
+            true,
+            &ob,
+            |this, _| {
+                this.pending_action = Some(InspectorAction::OpenTransferOwnershipModal);
+            },
+            cx,
+        ));
+    }
     let links_group = ob_inset_group(tr_str(lang, "频道资源", "Channel Resources"), &ob, link_rows);
 
     // ChannelContextActions (hidden when archived)
@@ -3152,6 +3744,32 @@ pub fn render_openbot_channel_settings_root(
                         .flex()
                         .items_center()
                         .gap(px(4.0))
+                        .when(!read_only, |acts| {
+                            acts.child(
+                                div()
+                                    .id(("openbot-ch-member-rights", mid))
+                                    .cursor_pointer()
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(6.0))
+                                    .hover(|s| s.bg(ob.bg_control_hover()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.pending_action = Some(
+                                                InspectorAction::OpenEditMemberPermissions {
+                                                    user_id: mid,
+                                                },
+                                            );
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(tg_icon_rgba(IconName::SettingsGear, 12.0, ob.text_muted())),
+                            )
+                        })
                         .child(
                             div()
                                 .id(("openbot-ch-member-crown", mid))

@@ -121,6 +121,34 @@ impl ConversationStage {
         if let Some(&first_id) = self.search_match_ids.first() {
             self.jump_to_message(first_id);
         }
+        self.enqueue_remote_in_chat_search();
+    }
+
+    pub fn enqueue_remote_in_chat_search(&mut self) {
+        let Some(cid) = self.active_chat_id else {
+            return;
+        };
+        let q = self.search_query.trim().to_string();
+        let has_filter = self.search_filter_sender_id.is_some()
+            || self.search_filter_date_preset
+                != crate::views::conversation_stage::InChatDateFilter::Any
+            || self.search_filter_media_type.is_some();
+        if q.is_empty() && !has_filter {
+            self.pending_in_chat_search = None;
+            self.search_remote_hits.clear();
+            return;
+        }
+        self.search_remote_seq = self.search_remote_seq.wrapping_add(1).max(1);
+        let now_ms = stage_now_ms() as i64;
+        self.pending_in_chat_search = Some(crate::views::conversation_stage::InChatSearchRequest {
+            seq: self.search_remote_seq,
+            chat_id: cid,
+            query: q,
+            sender_id: self.search_filter_sender_id,
+            from_date: self.search_filter_date_preset.from_timestamp_ms(now_ms),
+            to_date: None,
+            media_type: self.search_filter_media_type.clone(),
+        });
     }
 
     pub fn step_search_match(&mut self, delta: i32) {
@@ -306,6 +334,52 @@ impl ConversationStage {
                 self.search_query.clear();
                 self.search_match_ids.clear();
                 self.search_match_cursor = 0;
+                self.search_filter_sender_id = None;
+                self.search_filter_date_preset =
+                    crate::views::conversation_stage::InChatDateFilter::Any;
+                self.search_filter_media_type = None;
+                self.pending_in_chat_search = None;
+                self.search_remote_hits.clear();
+            }
+            TopBarUiAction::SearchCycleSender => {
+                if self.search_sender_candidates.is_empty() {
+                    self.search_filter_sender_id = None;
+                } else {
+                    let next = match self.search_filter_sender_id {
+                        None => self.search_sender_candidates.first().map(|(id, _)| *id),
+                        Some(cur) => {
+                            let pos = self
+                                .search_sender_candidates
+                                .iter()
+                                .position(|(id, _)| *id == cur);
+                            pos.and_then(|i| self.search_sender_candidates.get(i + 1).map(|(id, _)| *id))
+                        }
+                    };
+                    self.search_filter_sender_id = next;
+                }
+                self.recompute_search_matches();
+            }
+            TopBarUiAction::SearchCycleDate => {
+                self.search_filter_date_preset = self.search_filter_date_preset.next();
+                self.recompute_search_matches();
+            }
+            TopBarUiAction::SearchCycleMediaType => {
+                const TYPES: &[&str] = &["photo", "video", "document", "voice", "audio", "web_page"];
+                self.search_filter_media_type = match self.search_filter_media_type.as_deref() {
+                    None => Some(TYPES[0].to_string()),
+                    Some(cur) => TYPES
+                        .iter()
+                        .position(|&t| t == cur)
+                        .and_then(|idx| TYPES.get(idx + 1).map(|s| s.to_string())),
+                };
+                self.recompute_search_matches();
+            }
+            TopBarUiAction::SearchClearFilters => {
+                self.search_filter_sender_id = None;
+                self.search_filter_date_preset =
+                    crate::views::conversation_stage::InChatDateFilter::Any;
+                self.search_filter_media_type = None;
+                self.recompute_search_matches();
             }
             TopBarUiAction::StartCall { video } => {
                 if video {
@@ -1712,6 +1786,16 @@ impl ConversationStage {
             BubbleUiAction::ClickViaBot(bot_id, handle) => {
                 self.pending_via_bot_click = Some((bot_id, handle));
             }
+            BubbleUiAction::OpenPostComments(msg_id) => {
+                if let Some(cid) = self.active_chat_id {
+                    self.pending_stage_action = Some(
+                        crate::views::conversation_stage::StageAction::OpenPostComments {
+                            channel_chat_id: cid,
+                            post_message_id: msg_id,
+                        },
+                    );
+                }
+            }
         }
         cx.notify();
     }
@@ -1743,8 +1827,16 @@ impl ConversationStage {
                 self.pending_open_url_external = true;
                 cx.notify();
             }
-            RichTextAction::ClickMention(m) | RichTextAction::ClickHashtag(m) | RichTextAction::ClickBotCommand(m) => {
-                self.pending_bot_action = Some(m);
+            RichTextAction::ClickHashtag(tag) => {
+                self.pending_hashtag_search = Some(tag);
+                cx.notify();
+            }
+            RichTextAction::ClickMention(mention) => {
+                self.pending_mention_click = Some(mention);
+                cx.notify();
+            }
+            RichTextAction::ClickBotCommand(cmd) => {
+                self.pending_bot_action = Some(cmd);
             }
         }
     }

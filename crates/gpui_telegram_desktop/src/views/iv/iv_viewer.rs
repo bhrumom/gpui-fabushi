@@ -7,7 +7,9 @@ use crate::i18n::tr_key_or;
 use crate::theme::{tg_icon, IconName, TdesktopThemePalette};
 use super::iv_controller::IvController;
 use super::iv_data::{site_name_from_url, IvData};
-use super::iv_rich_page::{to_roman_numeral, IvRichPage, OrderedMarkerType, RichBlock};
+use super::iv_rich_page::{
+    iv_page_dto_to_rich_page, to_roman_numeral, IvRichPage, OrderedMarkerType, RichBlock,
+};
 use super::iv_search_bar::IvSearchBar;
 use super::iv_zoom_controls::{IvZoomControls, ZoomStepKind};
 
@@ -23,6 +25,10 @@ pub struct IvViewer {
     pub pending_share_url: Option<String>,
     pub copied_notice: bool,
     pub focus_handle: Option<FocusHandle>,
+    pub is_loading: bool,
+    pub error_message: Option<String>,
+    pub cover_image_url: Option<String>,
+    pub pending_open_external_url: Option<String>,
 }
 
 impl IvViewer {
@@ -50,7 +56,49 @@ impl IvViewer {
             pending_share_url: None,
             copied_notice: false,
             focus_handle: None,
+            is_loading: false,
+            error_message: None,
+            cover_image_url: None,
+            pending_open_external_url: None,
         }
+    }
+
+    /// Creates a live `IvViewer` in loading state with zero hardcoded demo placeholder blocks.
+    pub fn new_loading(url: impl Into<String>, title: impl Into<String>) -> Self {
+        let u = url.into();
+        let t = title.into();
+        let mut viewer = Self::new(u.clone(), t.clone());
+        viewer.page = IvRichPage::new(1, if t.is_empty() { site_name_from_url(&u) } else { t });
+        viewer.is_loading = true;
+        viewer.error_message = None;
+        viewer
+    }
+
+    pub fn apply_fetched_page(
+        &mut self,
+        dto: gpui_telegram_client::net::m2_dtos::InstantViewPageDto,
+    ) {
+        self.is_loading = false;
+        self.error_message = None;
+        self.cover_image_url = dto.cover_image_url.clone();
+        if !dto.url.trim().is_empty() {
+            self.controller.current_url = dto.url.clone();
+        }
+        let rich = iv_page_dto_to_rich_page(&dto);
+        self.controller.page_title = rich.title.clone();
+        self.page = rich;
+        self.data = Some(IvData::new(
+            self.page.page_id,
+            0,
+            self.controller.current_url.clone(),
+            false,
+        ));
+        self.recompute_search();
+    }
+
+    pub fn set_load_error(&mut self, err: String) {
+        self.is_loading = false;
+        self.error_message = Some(err);
     }
 
     pub fn from_page(url: impl Into<String>, page: IvRichPage) -> Self {
@@ -97,8 +145,9 @@ impl IvViewer {
 fn block_plain_text(block: &RichBlock) -> String {
     match block {
         RichBlock::Heading { text, .. } | RichBlock::Paragraph { text } | RichBlock::Blockquote { text } | RichBlock::Code { text, .. } => text.clone(),
-        RichBlock::List { items, .. } => items.join(" "),
+        RichBlock::List { items, .. } | RichBlock::UnorderedList { items } => items.join(" "),
         RichBlock::Table { headers, rows } => format!("{} {}", headers.join(" "), rows.iter().map(|r| r.join(" ")).collect::<Vec<_>>().join(" ")),
+        RichBlock::Image { url, caption } => format!("{} {}", url, caption.as_deref().unwrap_or("")),
         RichBlock::Divider => String::new(),
     }
 }
@@ -166,6 +215,56 @@ impl Render for IvViewer {
                             div().w(px(620.0 * zoom)).flex().flex_col().gap(px(14.0))
                                 .child(div().text_size(px(24.0 * zoom)).font_weight(FontWeight::BOLD).text_color(rgb(pal.text_primary)).child(self.page.title.clone()))
                                 .when(!self.page.author.is_empty(), |el| el.child(div().text_size(px(12.5)).text_color(rgb(pal.text_secondary)).child(format!("{} • {}", self.page.author, self.page.date))))
+                                .when(self.is_loading, |el| {
+                                    let is_zh = self.lang_id.starts_with("zh");
+                                    el.child(
+                                        div()
+                                            .p(px(16.0))
+                                            .rounded(px(10.0))
+                                            .bg(rgb(pal.card_bg))
+                                            .text_size(px(13.5))
+                                            .text_color(rgb(pal.text_secondary))
+                                            .child(if is_zh { "正在加载即时预览文章…" } else { "Loading Instant View article…" }),
+                                    )
+                                })
+                                .when_some(self.error_message.clone(), |el, err| {
+                                    let is_zh = self.lang_id.starts_with("zh");
+                                    let fallback_url = self.controller.current_url.clone();
+                                    el.child(
+                                        div()
+                                            .p(px(14.0))
+                                            .rounded(px(10.0))
+                                            .bg(rgb(pal.card_bg))
+                                            .border_1()
+                                            .border_color(rgb(pal.danger))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .text_color(rgb(pal.danger))
+                                                    .child(err),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("iv-open-original-link")
+                                                    .cursor_pointer()
+                                                    .px(px(12.0))
+                                                    .py(px(6.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(rgb(pal.accent))
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(pal.active_button_fg))
+                                                    .on_click(cx.listener(move |t, _, _, cx| {
+                                                        t.pending_open_external_url = Some(fallback_url.clone());
+                                                        cx.notify();
+                                                    }))
+                                                    .child(if is_zh { "打开原始链接" } else { "Open Original Link" }),
+                                            ),
+                                    )
+                                })
                                 .children(self.page.blocks.iter().enumerate().map(|(bi, blk)| render_iv_block(bi, blk, zoom, &q, pal, cx))),
                         ),
                     ),
@@ -209,5 +308,43 @@ fn render_iv_block(idx: usize, blk: &RichBlock, z: f32, q: &str, pal: &TdesktopT
             .child(div().flex().bg(rgb(pal.card_bg)).p(px(6.0)).children(headers.iter().map(|h| div().flex_1().text_size(px(12.5)).font_weight(FontWeight::BOLD).text_color(rgb(pal.text_primary)).child(h.clone()))))
             .children(rows.iter().map(|r| div().flex().p(px(6.0)).border_t_1().border_color(rgb(pal.border_fg)).children(r.iter().map(|c| div().flex_1().text_size(px(12.5)).text_color(rgb(pal.text_secondary)).child(c.clone()))))).into_any_element()),
         RichBlock::Divider => div().h(px(1.0)).w_full().bg(rgb(pal.border_fg)).into_any_element(),
+        RichBlock::UnorderedList { items } => wrap(div().flex().flex_col().gap(px(4.0)).children(items.iter().map(|it| {
+            div().flex().gap(px(8.0)).text_size(px(14.5 * z)).text_color(rgb(pal.text_primary)).child(div().text_color(rgb(pal.accent)).child("•")).child(it.clone())
+        })).into_any_element()),
+        RichBlock::Image { url, caption } => {
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .rounded(px(8.0))
+                .overflow_hidden()
+                .bg(rgb(pal.card_bg))
+                .p(px(8.0));
+            if let Some(src) = crate::views::stage::rich_meta::resolve_image_source(url, None) {
+                card = card.child(
+                    img(src)
+                        .w_full()
+                        .max_h(px(340.0 * z))
+                        .rounded(px(6.0))
+                        .object_fit(ObjectFit::Contain),
+                );
+            } else {
+                card = card.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(pal.text_link))
+                        .child(url.clone()),
+                );
+            }
+            if let Some(cap) = caption {
+                card = card.child(
+                    div()
+                        .text_size(px(12.0 * z))
+                        .text_color(rgb(pal.text_secondary))
+                        .child(cap.clone()),
+                );
+            }
+            wrap(card.into_any_element())
+        }
     }
 }

@@ -785,10 +785,35 @@ impl Render for ChatSidebar {
                             topics_ui,
                             selected_topic,
                             &palette,
+                            &lang_id,
                             cx,
                             |this, fid, tid, cx| {
-                                this.selected_topic_id = Some((fid, tid));
+                                let topic_opt = (tid > 0).then_some(tid);
+                                this.selected_topic_id = topic_opt.map(|t| (fid, t));
+                                this.pending_forum_action = Some(
+                                    crate::views::chat_sidebar::SidebarForumAction::SelectTopic {
+                                        chat_id: fid,
+                                        topic_id: topic_opt,
+                                    },
+                                );
                                 this.select_dialog_from_user(fid);
+                                cx.notify();
+                            },
+                            |this, fid, tid, cx| {
+                                this.pending_forum_action = Some(
+                                    crate::views::chat_sidebar::SidebarForumAction::OpenEditTopic {
+                                        chat_id: fid,
+                                        topic_id: tid,
+                                    },
+                                );
+                                cx.notify();
+                            },
+                            |this, fid, cx| {
+                                this.pending_forum_action = Some(
+                                    crate::views::chat_sidebar::SidebarForumAction::OpenCreateTopic {
+                                        chat_id: fid,
+                                    },
+                                );
                                 cx.notify();
                             },
                         ));

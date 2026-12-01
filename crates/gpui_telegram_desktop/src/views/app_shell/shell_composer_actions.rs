@@ -650,17 +650,30 @@ impl AppShell {
             && self.is_group_chat_by_id(chat_id, cx)
             && self.should_run_local_group_orchestration(chat_id, cx);
         let trimmed_for_group = wire_text.clone();
+        let active_topic_id = self.active_topic_id_for_chat(chat_id);
+        let comment_target = self
+            .stage
+            .read(cx)
+            .active_comments_thread
+            .as_ref()
+            .filter(|t| t.channel_chat_id == chat_id && t.discussion_chat_id > 0)
+            .map(|t| (t.discussion_chat_id, t.discussion_message_id, t.post_message_id));
+        let wire_chat_id = comment_target.map(|(dc, _, _)| dc).unwrap_or(chat_id);
+        let wire_reply_to = comment_target
+            .and_then(|(_, dm, _)| (dm > 0).then_some(dm as i64))
+            .or(reply_to);
+        let wire_topic_id = if comment_target.is_some() { None } else { active_topic_id };
         let req = RichSendMessageRequest {
-            chat_id: chat_id as i64,
+            chat_id: wire_chat_id as i64,
             text: Some(wire_text.clone()),
             content: Some(ProtoMessageContent::Text {
                 text: wire_text,
                 entities: proto_entities.clone(),
             }),
             entities: proto_entities,
-            reply_to,
+            reply_to: wire_reply_to,
             quote_text,
-            topic_id: None,
+            topic_id: wire_topic_id,
             client_nonce: Some(self.client.next_client_nonce()),
             forward_from_chat_id: None,
             forward_from_msg_id: None,
@@ -737,7 +750,7 @@ impl AppShell {
                         text: String::new(),
                         entities: Vec::new(),
                         reply_to_msg_id: None,
-                        topic_id: None,
+                        topic_id: active_topic_id,
                         date_ms: chrono::Utc::now().timestamp_millis(),
                     };
                     let task_client2 = fence.client.clone();
@@ -797,7 +810,7 @@ impl AppShell {
                                     text: cur_text,
                                     entities: Vec::new(),
                                     reply_to_msg_id: None,
-                                    topic_id: None,
+                                    topic_id: active_topic_id,
                                     date_ms: chrono::Utc::now().timestamp_millis(),
                                 }
                             });
@@ -806,8 +819,21 @@ impl AppShell {
                                 dto,
                             );
                         }
-                        if s.stage.read(cx).active_chat_id == Some(chat_id) {
+                        if let Some((_, _, post_mid)) = comment_target {
+                            s.open_comments_thread(chat_id, post_mid, cx);
+                        } else if s.stage.read(cx).active_chat_id == Some(chat_id) {
                             s.load_historical_messages(chat_id, cx);
+                        }
+                        if let Some(secs) = s
+                            .session_sync
+                            .chat_details_by_id
+                            .get(&wire_chat_id)
+                            .map(|d| d.slowmode_seconds)
+                            .filter(|&sec| sec > 0)
+                        {
+                            if !s.inspector.read(cx).viewer_is_admin {
+                                s.arm_slowmode_timer(wire_chat_id, secs, cx);
+                            }
                         }
                         if run_local_group {
                             s.dispatch_local_group_turn(
@@ -821,6 +847,11 @@ impl AppShell {
                         }
                     }
                     Err((is_unauthorized, err)) => {
+                        if let Some(wait_s) =
+                            crate::views::boxes::modal_render_admin::parse_slowmode_retry_after_secs(&err)
+                        {
+                            s.arm_slowmode_timer(wire_chat_id, wait_s, cx);
+                        }
                         if owns_draft
                             && s.session_sync
                                 .last_draft_text_by_chat
@@ -832,7 +863,7 @@ impl AppShell {
                                 text: trimmed.clone(),
                                 entities: Vec::new(),
                                 reply_to_msg_id: None,
-                                topic_id: None,
+                                topic_id: active_topic_id,
                                 date_ms: chrono::Utc::now().timestamp_millis(),
                             };
                             s.session_sync
@@ -920,7 +951,7 @@ impl AppShell {
                                                         text: cur_text,
                                                         entities: Vec::new(),
                                                         reply_to_msg_id: None,
-                                                        topic_id: None,
+                                                        topic_id: active_topic_id,
                                                         date_ms: chrono::Utc::now().timestamp_millis(),
                                                     }
                                                 });
@@ -1066,6 +1097,7 @@ impl AppShell {
         };
 
         let caption_for_bot = clean_caption.clone();
+        let active_topic_id = self.active_topic_id_for_chat(chat_id);
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             let mut remaining_caption = clean_caption;
             for path in paths {
@@ -1336,7 +1368,7 @@ impl AppShell {
                             entities: caption_entities,
                             reply_to: None,
                             quote_text: None,
-                            topic_id: None,
+                            topic_id: active_topic_id,
                             client_nonce: Some(send_client.next_client_nonce()),
                             forward_from_chat_id: None,
                             forward_from_msg_id: None,

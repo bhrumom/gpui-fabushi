@@ -14,7 +14,7 @@ use crate::views::sidebar::dialogs_three_state_icon::DialogsThreeStateIcon;
 use crate::views::sidebar::openbot_sidebar_chrome::{openbot_vector_icon, OpenBotChromeIcon};
 use crate::views::sidebar::ui::dialogs_quick_action::QuickDialogActionType;
 use crate::views::sidebar::ui::dialogs_quick_action_context::DialogsQuickActionContextUi;
-use crate::views::sidebar::ui::dialogs_topics_view::DialogsTopicsViewUi;
+use crate::views::sidebar::ui::dialogs_topics_view::{DialogsTopicsViewUi, ForumTopicEntry};
 
 pub fn localize_folder_label(folder: &str, lang_id: &str) -> String {
     match folder {
@@ -538,12 +538,30 @@ pub fn render_folder_tabs_strip<V: 'static>(
         .into_any_element()
 }
 
+/// Sorts visible forum topics with pinned topics first, then ascending by `topic_id`.
+pub fn sort_forum_topics_for_display(topics: &[ForumTopicEntry]) -> Vec<ForumTopicEntry> {
+    let mut visible: Vec<ForumTopicEntry> = topics
+        .iter()
+        .filter(|t| !t.is_hidden)
+        .cloned()
+        .collect();
+    visible.sort_by(|a, b| {
+        b.is_pinned
+            .cmp(&a.is_pinned)
+            .then_with(|| a.topic_id.cmp(&b.topic_id))
+    });
+    visible
+}
+
 pub fn render_forum_topics_subtree<V: 'static>(
     topics: &DialogsTopicsViewUi,
     selected_topic: Option<(u64, u64)>,
     palette: &TdesktopThemePalette,
+    lang_id: &str,
     cx: &mut Context<V>,
     on_select_topic: impl Fn(&mut V, u64, u64, &mut Context<V>) + Clone + 'static,
+    on_edit_topic: impl Fn(&mut V, u64, u64, &mut Context<V>) + Clone + 'static,
+    on_create_topic: impl Fn(&mut V, u64, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
     let forum_id = topics.forum_id;
     let is_apple = palette.is_apple_style();
@@ -562,39 +580,114 @@ pub fn render_forum_topics_subtree<V: 'static>(
     } else {
         rgb(palette.dialogs_active_bg)
     };
-    let rows: Vec<AnyElement> = topics
-        .topics
-        .iter()
-        .filter(|t| !t.is_hidden)
-        .map(|topic| {
-            let tid = topic.topic_id;
-            let is_sel = selected_topic == Some((forum_id, tid));
-            let cb = on_select_topic.clone();
-            let title_fg = if is_apple {
-                ob.text_primary()
-            } else if is_sel {
-                rgb(0xFFFFFF)
-            } else {
-                rgb(palette.text_primary)
-            };
-            let icon_col = if is_apple {
-                if is_sel { ob.text_primary() } else { ob.text_muted() }
-            } else if is_sel {
-                rgb(0xFFFFFF)
-            } else {
-                rgb(palette.accent)
-            };
-            div()
-                .id(("sidebar-topic-row", tid))
-                .cursor_pointer()
-                .h(px(if is_apple {
-                    OPENBOT_THREAD_SUBROW_HEIGHT_PX
+    let row_h = if is_apple {
+        OPENBOT_THREAD_SUBROW_HEIGHT_PX
+    } else {
+        34.0
+    };
+
+    let mut rows: Vec<AnyElement> = Vec::new();
+
+    // 1. "All / General" row (`tid = 0` clears topic filter)
+    let is_general_sel = match selected_topic {
+        Some((fid, 0)) if fid == forum_id => true,
+        Some((fid, _)) if fid == forum_id => false,
+        _ => false,
+    };
+    let cb_general = on_select_topic.clone();
+    rows.push(
+        div()
+            .id(("sidebar-topic-general", forum_id))
+            .cursor_pointer()
+            .h(px(row_h))
+            .w_full()
+            .pl(px(58.0))
+            .pr(px(10.0))
+            .when(is_apple, |el| el.rounded(px(8.0)))
+            .when(is_general_sel, |el| el.bg(active_bg))
+            .when(!is_general_sel && !is_apple, |el| {
+                el.bg(rgb(palette.dialogs_bg))
+            })
+            .hover(move |s| if is_general_sel { s } else { s.bg(hover_bg) })
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, _w, cx| {
+                    cb_general(this, forum_id, 0, cx);
+                }),
+            )
+            .child(tg_icon_rgba(
+                IconName::FolderChat,
+                12.0,
+                if is_apple {
+                    ob.text_muted()
+                } else if is_general_sel {
+                    rgb(0xFFFFFF)
                 } else {
-                    34.0
-                }))
+                    rgb(palette.accent)
+                },
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if is_apple {
+                        ob.text_primary()
+                    } else if is_general_sel {
+                        rgb(0xFFFFFF)
+                    } else {
+                        rgb(palette.text_primary)
+                    })
+                    .child(tr_str(lang_id, "全部 / 综合", "All / General").to_string()),
+            )
+            .into_any_element(),
+    );
+
+    // 2. Sorted visible forum topics (pinned first, then ascending topic_id)
+    let sorted_topics = sort_forum_topics_for_display(&topics.topics);
+    for topic in sorted_topics {
+        let tid = topic.topic_id;
+        let is_sel = selected_topic == Some((forum_id, tid));
+        let cb = on_select_topic.clone();
+        let cb_edit = on_edit_topic.clone();
+        let title_fg = if is_apple {
+            ob.text_primary()
+        } else if is_sel {
+            rgb(0xFFFFFF)
+        } else {
+            rgb(palette.text_primary)
+        };
+        let badge_rgb = if topic.icon_color != 0 {
+            rgb(topic.icon_color & 0x00FF_FFFF)
+        } else {
+            rgb(palette.accent)
+        };
+        let icon_col = if is_apple {
+            if is_sel {
+                ob.text_primary()
+            } else {
+                ob.text_muted()
+            }
+        } else if is_sel {
+            rgb(0xFFFFFF)
+        } else {
+            rgb(palette.text_secondary)
+        };
+        rows.push(
+            div()
+                .id(("sidebar-topic-row", (forum_id << 20) ^ tid))
+                .cursor_pointer()
+                .h(px(row_h))
                 .w_full()
                 .pl(px(58.0))
-                .pr(px(10.0))
+                .pr(px(8.0))
                 .when(is_apple, |el| el.rounded(px(8.0)))
                 .when(is_sel, |el| el.bg(active_bg))
                 .when(!is_sel && !is_apple, |el| el.bg(rgb(palette.dialogs_bg)))
@@ -602,9 +695,13 @@ pub fn render_forum_topics_subtree<V: 'static>(
                 .flex()
                 .items_center()
                 .justify_between()
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _w, cx| {
-                    cb(this, forum_id, tid, cx);
-                }))
+                .gap(px(4.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _w, cx| {
+                        cb(this, forum_id, tid, cx);
+                    }),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -613,7 +710,14 @@ pub fn render_forum_topics_subtree<V: 'static>(
                         .items_center()
                         .gap(px(6.0))
                         .overflow_hidden()
-                        .child(tg_icon_rgba(IconName::FolderChat, 12.0, icon_col))
+                        .child(
+                            div()
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(badge_rgb),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -625,40 +729,99 @@ pub fn render_forum_topics_subtree<V: 'static>(
                                 .text_color(title_fg)
                                 .child(topic.title.clone()),
                         )
+                        .when(topic.is_pinned, |el| {
+                            el.child(tg_icon_rgba(IconName::Pin, 10.5, icon_col))
+                        })
                         .when(topic.is_closed, |el| {
-                            el.child(tg_icon_rgba(IconName::Lock, 11.0, icon_col))
+                            el.child(tg_icon_rgba(IconName::Lock, 10.5, icon_col))
                         }),
                 )
-                .when(topic.unread_count > 0, |el| {
-                    el.child(
-                        div()
-                            .h(px(16.0))
-                            .min_w(px(16.0))
-                            .px(px(4.0))
-                            .rounded_full()
-                            .bg(if is_apple {
-                                ob.bg_control_active()
-                            } else if is_sel {
-                                TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.25)
-                            } else {
-                                rgb(palette.unread_badge_bg)
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(if is_apple {
-                                ob.text_secondary()
-                            } else {
-                                rgb(palette.unread_badge_fg)
-                            })
-                            .child(format!("{}", topic.unread_count)),
-                    )
-                })
-                .into_any_element()
-        })
-        .collect();
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .flex_shrink_0()
+                        .when(topic.unread_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .h(px(16.0))
+                                    .min_w(px(16.0))
+                                    .px(px(4.0))
+                                    .rounded_full()
+                                    .bg(if is_apple {
+                                        ob.bg_control_active()
+                                    } else if is_sel {
+                                        TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.25)
+                                    } else {
+                                        rgb(palette.unread_badge_bg)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if is_apple {
+                                        ob.text_secondary()
+                                    } else {
+                                        rgb(palette.unread_badge_fg)
+                                    })
+                                    .child(format!("{}", topic.unread_count)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(("sidebar-topic-edit", (forum_id << 20) ^ tid))
+                                .cursor_pointer()
+                                .p(px(3.0))
+                                .rounded(px(4.0))
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        cb_edit(this, forum_id, tid, cx);
+                                    }),
+                                )
+                                .child(tg_icon_rgba(IconName::Edit, 10.5, icon_col)),
+                        ),
+                )
+                .into_any_element(),
+        );
+    }
+
+    // 3. "+ New Topic" footer row
+    let cb_new = on_create_topic.clone();
+    rows.push(
+        div()
+            .id(("sidebar-topic-create", forum_id))
+            .cursor_pointer()
+            .h(px(row_h))
+            .w_full()
+            .pl(px(58.0))
+            .pr(px(10.0))
+            .when(is_apple, |el| el.rounded(px(8.0)))
+            .when(!is_apple, |el| el.bg(rgb(palette.dialogs_bg)))
+            .hover(move |s| s.bg(hover_bg))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, _w, cx| {
+                    cb_new(this, forum_id, cx);
+                }),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.accent))
+                    .child(tr_str(lang_id, "+ 新建话题", "+ New Topic").to_string()),
+            )
+            .into_any_element(),
+    );
+
     div()
         .w_full()
         .when(!is_apple, |el| {

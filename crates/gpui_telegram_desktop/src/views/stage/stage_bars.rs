@@ -88,6 +88,11 @@ pub enum TopBarUiAction {
     DismissProfilePopover,
     ToggleContextUsagePopover,
     ContextPopoverAction(crate::views::openbot::ContextPopoverUiAction),
+    // M4 In-chat filtered search actions (TD-F45)
+    SearchCycleSender,
+    SearchCycleDate,
+    SearchCycleMediaType,
+    SearchClearFilters,
 }
 
 fn format_ttl_badge(ttl_seconds: u32, lang_id: &str) -> String {
@@ -1071,6 +1076,153 @@ pub fn render_stage_search_bar<V: 'static>(
                 ),
         )
         .into_any_element()
+}
+
+/// Compact sibling filter strip rendered beneath `#stage-in-chat-search-bar` (`TD-F45`),
+/// preserving the canonical `308x34` search pill geometry untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn render_stage_search_filter_strip<V: 'static>(
+    sender_label: &str,
+    date_label: &str,
+    media_label: &str,
+    has_active_filters: bool,
+    side_panel_width_px: f32,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, TopBarUiAction, &mut Context<V>) + Clone + 'static,
+) -> AnyElement {
+    let is_apple = palette.is_apple_style();
+    let is_zh = lang_id.starts_with("zh");
+    let a_sender = on_action.clone();
+    let a_date = on_action.clone();
+    let a_media = on_action.clone();
+    let a_clear = on_action;
+    let safe_side_w = if side_panel_width_px.is_finite() && side_panel_width_px > 0.0 {
+        side_panel_width_px
+    } else {
+        0.0
+    };
+    let layout = compute_chat_search_bar_layout(true, "", 0, 0, safe_side_w);
+    let stage_local_right_px =
+        (layout.right_offset_px - safe_side_w).max(CHAT_SEARCH_RIGHT_OFFSET_PX);
+
+    let chip = |id: &'static str, label: String, active: bool, action: TopBarUiAction, cb: Box<dyn Fn(&mut V, TopBarUiAction, &mut Context<V>) + 'static>| {
+        div()
+            .id(id)
+            .px(px(7.0))
+            .py(px(2.5))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .bg(if active {
+                TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.18)
+            } else {
+                TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.25)
+            })
+            .border_1()
+            .border_color(if active {
+                TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.55)
+            } else {
+                TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.4)
+            })
+            .text_size(px(11.0))
+            .text_color(rgb(if active {
+                palette.accent
+            } else {
+                palette.text_secondary
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    cb(this, action.clone(), cx);
+                }),
+            )
+            .child(label)
+    };
+
+    let sender_active = !sender_label.is_empty();
+    let date_active = !date_label.is_empty();
+    let media_active = !media_label.is_empty();
+    let sender_txt = if sender_active {
+        format!("{}: {}", if is_zh { "成员" } else { "From" }, sender_label)
+    } else {
+        if is_zh { "成员: 全部".into() } else { "From: Any".into() }
+    };
+    let date_txt = if date_active {
+        format!("{}: {}", if is_zh { "时间" } else { "Date" }, date_label)
+    } else {
+        if is_zh { "时间: 全部".into() } else { "Date: Any".into() }
+    };
+    let media_txt = if media_active {
+        format!("{}: {}", if is_zh { "类型" } else { "Type" }, media_label)
+    } else {
+        if is_zh { "类型: 全部".into() } else { "Type: All".into() }
+    };
+
+    let mut row = div()
+        .id("stage-in-chat-search-filters")
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .flex_wrap()
+        .child(chip(
+            "search-filter-sender",
+            sender_txt,
+            sender_active,
+            TopBarUiAction::SearchCycleSender,
+            Box::new(a_sender),
+        ))
+        .child(chip(
+            "search-filter-date",
+            date_txt,
+            date_active,
+            TopBarUiAction::SearchCycleDate,
+            Box::new(a_date),
+        ))
+        .child(chip(
+            "search-filter-media",
+            media_txt,
+            media_active,
+            TopBarUiAction::SearchCycleMediaType,
+            Box::new(a_media),
+        ));
+
+    if has_active_filters {
+        row = row.child(chip(
+            "search-filter-clear",
+            if is_zh { "清除筛选".into() } else { "Clear".into() },
+            true,
+            TopBarUiAction::SearchClearFilters,
+            Box::new(a_clear),
+        ));
+    }
+
+    if is_apple {
+        let ob = palette.openbot_palette();
+        row.absolute()
+            .top(px(50.0))
+            .right(px(stage_local_right_px))
+            .max_w(px(CHAT_SEARCH_WIDTH_PX + 48.0))
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(10.0))
+            .bg(ob.bg_control())
+            .border_1()
+            .border_color(ob.border_hairline())
+            .shadow(palette.popover_shadows())
+            .occlude()
+            .into_any_element()
+    } else {
+        row.w_full()
+            .flex_shrink_0()
+            .px(px(16.0))
+            .py(px(5.0))
+            .bg(rgb(palette.topbar_bg))
+            .border_b_1()
+            .border_color(rgb(palette.border_fg))
+            .into_any_element()
+    }
 }
 
 pub fn render_stage_more_menu_overlay<V: 'static>(

@@ -1,5 +1,6 @@
 use crate::net::http_client::{HttpClient, HttpClientError};
-use crate::net::http_helpers::percent_encode_rfc3986;
+use crate::net::http_helpers::{extract_api_error, percent_encode_rfc3986};
+use crate::net::m2_dtos::JoinInviteOutcomeDto;
 use gpui_telegram_proto::contracts::{
     ChatDetailDto, ChatFolderDto, CreateChatRequest, CreatePollHttpRequest, DraftDto,
     EditMessageHttpRequest, InviteLinkDto, PinnedMessageDto, PollHttpResponse, ReactionHttpRequest,
@@ -119,6 +120,34 @@ impl HttpClient {
         self.request_json(Method::POST, "/api/v1/invites/join", Some(token), Some(&body)).await
     }
 
+    /// Joins an invite link and distinguishes `200 OK` (`Joined`) from `202 Accepted` (`PendingApproval`).
+    pub async fn join_invite_outcome(
+        &self,
+        token: &str,
+        code: &str,
+    ) -> Result<JoinInviteOutcomeDto, HttpClientError> {
+        let client = self.client.clone();
+        let url = self.endpoint_url("/api/v1/invites/join");
+        let bearer = token.to_string();
+        let json_body = serde_json::json!({ "code": code });
+        self.run_on_tokio(async move {
+            let resp = client
+                .request(Method::POST, &url)
+                .bearer_auth(&bearer)
+                .json(&json_body)
+                .send()
+                .await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if !status.is_success() {
+                return Err(extract_api_error(status, &text));
+            }
+            JoinInviteOutcomeDto::from_status_and_body(status.as_u16(), &text)
+                .map_err(HttpClientError::from)
+        })
+        .await
+    }
+
     pub async fn list_folders(&self, token: &str) -> Result<Vec<ChatFolderDto>, HttpClientError> {
         self.request_vec_or_field(Method::GET, "/api/v1/folders", Some(token), &["folders", "items"]).await
     }
@@ -172,7 +201,19 @@ impl HttpClient {
     }
 
     pub async fn get_draft(&self, token: &str, chat_id: i64) -> Result<Option<DraftDto>, HttpClientError> {
-        let path = format!("/api/v1/chats/{}/draft", chat_id);
+        self.get_draft_in_topic(token, chat_id, None).await
+    }
+
+    pub async fn get_draft_in_topic(
+        &self,
+        token: &str,
+        chat_id: i64,
+        topic_id: Option<i64>,
+    ) -> Result<Option<DraftDto>, HttpClientError> {
+        let path = match topic_id.filter(|&tid| tid > 0) {
+            Some(tid) => format!("/api/v1/chats/{}/draft?topic_id={}", chat_id, tid),
+            None => format!("/api/v1/chats/{}/draft", chat_id),
+        };
         let val: serde_json::Value = self.request_json(Method::GET, &path, Some(token), None::<&()>).await?;
         if val.is_null() {
             return Ok(None);
@@ -198,7 +239,19 @@ impl HttpClient {
     }
 
     pub async fn clear_draft(&self, token: &str, chat_id: i64) -> Result<(), HttpClientError> {
-        let path = format!("/api/v1/chats/{}/draft", chat_id);
+        self.clear_draft_in_topic(token, chat_id, None).await
+    }
+
+    pub async fn clear_draft_in_topic(
+        &self,
+        token: &str,
+        chat_id: i64,
+        topic_id: Option<i64>,
+    ) -> Result<(), HttpClientError> {
+        let path = match topic_id.filter(|&tid| tid > 0) {
+            Some(tid) => format!("/api/v1/chats/{}/draft?topic_id={}", chat_id, tid),
+            None => format!("/api/v1/chats/{}/draft", chat_id),
+        };
         self.request_empty(Method::DELETE, &path, Some(token), None::<&()>).await
     }
 

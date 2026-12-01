@@ -1322,6 +1322,11 @@ pub fn extract_historical_message_meta(hm: &HistoricalMessage) -> MessageRichMet
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    meta.discussion_chat_id = hm
+        .discussion_chat_id
+        .and_then(|id| u64::try_from(id).ok())
+        .filter(|&id| id > 0);
+    meta.comments_count = hm.comments_count;
     if let Some(ms) = hm.edit_date_ms {
         meta.edit_date = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
             .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string())

@@ -563,6 +563,10 @@ struct HistoricalMessageWire {
     views: Option<u64>,
     #[serde(default)]
     post_author: Option<String>,
+    #[serde(default)]
+    discussion_chat_id: Option<i64>,
+    #[serde(default)]
+    comments_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -615,6 +619,10 @@ pub struct HistoricalMessage {
     pub views: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discussion_chat_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comments_count: Option<u32>,
     #[serde(skip)]
     pub reactions_authoritative: bool,
 }
@@ -657,6 +665,8 @@ impl From<HistoricalMessageWire> for HistoricalMessage {
             via_bot_id: wire.via_bot_id,
             views: wire.views,
             post_author: wire.post_author,
+            discussion_chat_id: wire.discussion_chat_id,
+            comments_count: wire.comments_count,
             reactions_authoritative,
         }
     }
@@ -2048,16 +2058,32 @@ impl HttpClient {
         chat_id: u64,
         limit: Option<usize>,
     ) -> Result<Vec<HistoricalMessage>, HttpClientError> {
+        self.get_chat_messages_in_topic(token, chat_id, limit, None)
+            .await
+    }
+
+    /// Fetches chat message history optionally scoped to a forum `topic_id` (`?topic_id=`).
+    pub async fn get_chat_messages_in_topic(
+        &self,
+        token: &str,
+        chat_id: u64,
+        limit: Option<usize>,
+        topic_id: Option<i64>,
+    ) -> Result<Vec<HistoricalMessage>, HttpClientError> {
         let client = self.client.clone();
         let primary_url = format!("{}/api/v1/chats/{}/messages", self.base_url, chat_id);
         let fallback_url = format!("{}/api/v1/messages/history?chat_id={}", self.base_url, chat_id);
         let token_owned = token.to_string();
+        let valid_topic_id = topic_id.filter(|&tid| tid > 0);
 
         self.run_on_tokio(async move {
             let build_get = |url: &str| {
                 let mut req = client.get(url).bearer_auth(&token_owned);
                 if let Some(l) = limit {
                     req = req.query(&[("limit", l.to_string())]);
+                }
+                if let Some(tid) = valid_topic_id {
+                    req = req.query(&[("topic_id", tid.to_string())]);
                 }
                 req
             };

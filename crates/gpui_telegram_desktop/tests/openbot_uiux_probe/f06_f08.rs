@@ -102,7 +102,7 @@ fn populate_sidebar_list_and_search(root: &mut Map<String, Value>, sc: &mut Map<
     let mut topics_ui = DialogsTopicsViewUi::new(101);
     topics_ui.topics.push(ForumTopicEntry {
         topic_id: 1, title: "Q4 Roadmap".into(), icon_emoji: "📌".into(),
-        unread_count: 1, is_closed: false, is_hidden: false,
+        unread_count: 1, is_closed: false, is_hidden: false, is_pinned: false, icon_color: 0,
     });
     m_topics.topics = Some(topics_ui);
     let ctx_keys: Vec<&str> = openbot_context_menu_actions(101).into_iter().map(sidebar_context_action_key).collect();

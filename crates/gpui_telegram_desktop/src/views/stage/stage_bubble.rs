@@ -290,6 +290,7 @@ pub enum BubbleUiAction {
     // M4 messaging actions
     OpenReactionVoters(u64, Option<String>),
     ClickViaBot(Option<i64>, String),
+    OpenPostComments(u64),
 }
 
 /// Optional OpenBot-specific per-row context passed into `render_message_row_openbot`.
@@ -1387,6 +1388,68 @@ pub fn render_message_row_openbot<V: 'static>(
     bubble = bubble.child(body_el);
     if !is_apple {
         bubble = bubble.child(render_bottom_meta_strip(msg, meta, is_outgoing, palette, lang_id));
+    }
+    if let Some(m) = meta {
+        if m.discussion_chat_id.is_some() || m.comments_count.is_some() {
+            let count = m.comments_count.unwrap_or(0);
+            let is_zh = lang_id.starts_with("zh");
+            let label = if count == 0 {
+                if is_zh {
+                    "发表评论".to_string()
+                } else {
+                    "Leave a comment".to_string()
+                }
+            } else if is_zh {
+                format!("{count} 条评论")
+            } else if count == 1 {
+                "1 Comment".to_string()
+            } else {
+                format!("{count} Comments")
+            };
+            let act_comments = on_action.clone();
+            let accent = rgb(palette.accent);
+            let div_col = TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.45);
+            let hover_bg = TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.08);
+            bubble = bubble.child(
+                div()
+                    .id(SharedString::from(format!("bubble-comments-footer-{msg_id}")))
+                    .mt(px(6.0))
+                    .pt(px(6.0))
+                    .w_full()
+                    .border_t_1()
+                    .border_color(div_col)
+                    .px(px(4.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            act_comments(this, BubbleUiAction::OpenPostComments(msg_id), cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(crate::theme::tg_icon_rgba(IconName::FolderChat, 12.0, accent))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(accent)
+                                    .child(label),
+                            ),
+                    )
+                    .child(crate::theme::tg_icon_rgba(IconName::ChevronRight, 11.0, accent)),
+            );
+        }
     }
 
     if has_any_selection {

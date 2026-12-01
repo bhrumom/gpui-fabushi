@@ -212,18 +212,31 @@ impl AppShell {
             && is_group_or_channel
             && self.should_run_local_group_orchestration(active_chat_id, cx);
 
+        let active_topic_id = self.active_topic_id_for_chat(active_chat_id);
+        let comment_target = self
+            .stage
+            .read(cx)
+            .active_comments_thread
+            .as_ref()
+            .filter(|t| t.channel_chat_id == active_chat_id && t.discussion_chat_id > 0)
+            .map(|t| (t.discussion_chat_id, t.discussion_message_id, t.post_message_id));
+        let wire_chat_id = comment_target.map(|(dc, _, _)| dc).unwrap_or(active_chat_id);
+        let wire_reply_to = comment_target
+            .and_then(|(_, dm, _)| (dm > 0).then_some(dm as i64))
+            .or(reply_to_id);
+        let wire_topic_id = if comment_target.is_some() { None } else { active_topic_id };
         {
             let http_req = RichSendMessageRequest {
-                chat_id: active_chat_id as i64,
+                chat_id: wire_chat_id as i64,
                 text: Some(wire_text.clone()),
                 content: Some(gpui_telegram_proto::message::MessageContent::Text {
                     text: wire_text.clone(),
                     entities: proto_entities.clone(),
                 }),
                 entities: proto_entities,
-                reply_to: reply_to_id,
+                reply_to: wire_reply_to,
                 quote_text,
-                topic_id: None,
+                topic_id: wire_topic_id,
                 client_nonce: Some(msg_id),
                 forward_from_chat_id: None,
                 forward_from_msg_id: None,
@@ -253,7 +266,7 @@ impl AppShell {
                         text: String::new(),
                         entities: Vec::new(),
                         reply_to_msg_id: None,
-                        topic_id: None,
+                        topic_id: active_topic_id,
                         date_ms: chrono::Utc::now().timestamp_millis(),
                     };
                     let _ = fence
@@ -286,24 +299,46 @@ impl AppShell {
                                     .resolved_outgoing_nonces
                                     .insert(sent_msg_id, server_id);
                             }
-                            shell.reconcile_outgoing_message(
-                                active_chat_id,
-                                sent_msg_id,
-                                server_id,
-                                DeliveryStatus::Sent,
-                                resp.pts,
-                                cx,
-                            );
+                            if let Some((_, _, post_mid)) = comment_target {
+                                shell.open_comments_thread(active_chat_id, post_mid, cx);
+                            } else {
+                                shell.reconcile_outgoing_message(
+                                    active_chat_id,
+                                    sent_msg_id,
+                                    server_id,
+                                    DeliveryStatus::Sent,
+                                    resp.pts,
+                                    cx,
+                                );
+                            }
+                            if let Some(secs) = shell
+                                .session_sync
+                                .chat_details_by_id
+                                .get(&wire_chat_id)
+                                .map(|d| d.slowmode_seconds)
+                                .filter(|&s| s > 0)
+                            {
+                                if !shell.inspector.read(cx).viewer_is_admin {
+                                    shell.arm_slowmode_timer(wire_chat_id, secs, cx);
+                                }
+                            }
                         }
                         Err(err) => {
                             shell.session_sync.pending_nonce_reactions.remove(&sent_msg_id);
-                            let err_text = format!(
-                                "{}: {}",
-                                tr_str(shell.active_lang_id(), "发送失败", "Message send failed"),
-                                err
-                            );
-                            if shell.stage.read(cx).active_chat_id == Some(active_chat_id) {
-                                shell.show_chat_toast(active_chat_id, err_text, 3500, cx);
+                            let err_s = err.to_string();
+                            if let Some(wait_s) =
+                                crate::views::boxes::modal_render_admin::parse_slowmode_retry_after_secs(&err_s)
+                            {
+                                shell.arm_slowmode_timer(wire_chat_id, wait_s, cx);
+                            } else {
+                                let err_text = format!(
+                                    "{}: {}",
+                                    tr_str(shell.active_lang_id(), "发送失败", "Message send failed"),
+                                    err_s
+                                );
+                                if shell.stage.read(cx).active_chat_id == Some(active_chat_id) {
+                                    shell.show_chat_toast(active_chat_id, err_text, 3500, cx);
+                                }
                             }
                         }
                     }

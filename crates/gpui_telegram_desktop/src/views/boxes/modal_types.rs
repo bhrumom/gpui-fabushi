@@ -18,6 +18,16 @@ pub struct StorySlideEntry {
     pub bg_color: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContactModalRecord {
+    pub user_id: u64,
+    pub first_name: String,
+    pub last_name: String,
+    pub username: String,
+    pub phone: String,
+    pub chat_id: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModalDialogKind {
     CreatePoll,
@@ -121,6 +131,72 @@ pub enum ModalDialogKind {
     },
     CreateStickerSet,
     UploadGif,
+    // M4 Part 2: Admin Suite, Forum Topics, Invites, Join Requests, Admin Log, Contacts CRUD & QR Card
+    EditMemberRights {
+        chat_id: u64,
+        user_id: u64,
+        member_name: String,
+        current_role: String,
+        current_admin_title: String,
+        current_admin_rights: u32,
+        current_banned_rights: u32,
+        current_until_date_ms: Option<i64>,
+        is_channel: bool,
+        can_add_admins: bool,
+    },
+    EditChatPermissions {
+        chat_id: u64,
+        is_channel: bool,
+        default_banned_rights: u32,
+        slowmode_seconds: u32,
+        no_forwards: bool,
+        is_forum: bool,
+    },
+    ManageInviteLinks {
+        chat_id: u64,
+        invites: Vec<gpui_telegram_proto::contracts::InviteLinkDto>,
+    },
+    JoinByInviteLink,
+    ManageJoinRequests {
+        chat_id: u64,
+        requests: Vec<gpui_telegram_client::net::m2_dtos::JoinRequestDto>,
+    },
+    AdminLogViewer {
+        chat_id: u64,
+        entries: Vec<gpui_telegram_client::net::m2_dtos::AdminLogEntryDto>,
+        has_more: bool,
+        active_filter: String,
+        search_query: String,
+    },
+    LinkDiscussionGroup {
+        channel_id: u64,
+        current_linked_chat_id: Option<i64>,
+        candidate_groups: Vec<(u64, String)>,
+    },
+    TransferOwnership {
+        chat_id: u64,
+        candidates: Vec<(u64, String)>,
+    },
+    ManageForumTopic {
+        chat_id: u64,
+        topic_id: Option<i64>,
+        initial_title: String,
+        icon_color: i32,
+        is_pinned: bool,
+        is_closed: bool,
+    },
+    EditContact {
+        user_id: u64,
+        first_name: String,
+        last_name: String,
+        username: String,
+        phone: String,
+    },
+    QrCard {
+        title: String,
+        subtitle: String,
+        link_url: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -296,6 +372,93 @@ pub enum ModalActionOutcome {
         tags: Vec<String>,
         file_id_or_path: String,
     },
+    // M4 Part 2: Admin Suite, Forum Topics, Invites, Join Requests, Contacts CRUD & Peer Avatar outcomes
+    SaveMemberAdminRights {
+        chat_id: u64,
+        user_id: u64,
+        role: String,
+        admin_rights: u32,
+        admin_title: String,
+        is_anonymous: bool,
+    },
+    SaveMemberRestriction {
+        chat_id: u64,
+        user_id: u64,
+        banned_rights: u32,
+        until_date_ms: Option<i64>,
+    },
+    KickChatMember {
+        chat_id: u64,
+        user_id: u64,
+    },
+    SaveChatPermissionsAndSettings {
+        chat_id: u64,
+        default_banned_rights: u32,
+        slowmode_seconds: u32,
+        no_forwards: bool,
+        is_forum: Option<bool>,
+    },
+    CreateInviteLinkSubmitted {
+        chat_id: u64,
+        title: Option<String>,
+        usage_limit: Option<u32>,
+        expire_date_ms: Option<i64>,
+        request_needed: bool,
+    },
+    RevokeInviteById {
+        chat_id: u64,
+        invite_id: String,
+    },
+    JoinInviteSubmitted {
+        code_or_link: String,
+    },
+    DecideJoinRequest {
+        chat_id: u64,
+        user_id: u64,
+        approve: bool,
+    },
+    ApproveAllJoinRequests {
+        chat_id: u64,
+        user_ids: Vec<u64>,
+    },
+    ReloadAdminLog {
+        chat_id: u64,
+        filter: String,
+        query: String,
+        before_id: Option<i64>,
+    },
+    SaveDiscussionLink {
+        channel_id: u64,
+        linked_chat_id: i64,
+    },
+    TransferOwnershipSubmitted {
+        chat_id: u64,
+        new_owner_user_id: u64,
+        password: String,
+    },
+    SaveForumTopicSubmitted {
+        chat_id: u64,
+        topic_id: Option<i64>,
+        title: String,
+        icon_color: i32,
+        is_pinned: bool,
+        is_closed: bool,
+    },
+    DeleteForumTopicSubmitted {
+        chat_id: u64,
+        topic_id: i64,
+    },
+    EditContactSubmitted {
+        user_id: u64,
+        first_name: String,
+        last_name: String,
+        username: Option<String>,
+        phone: String,
+    },
+    DeleteContact {
+        user_id: u64,
+    },
+    PickPeerAvatar,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

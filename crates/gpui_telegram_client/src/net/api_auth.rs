@@ -1,5 +1,6 @@
 use crate::net::http_client::{HttpClient, HttpClientError};
 use crate::net::http_helpers::percent_encode_rfc3986;
+use crate::net::m2_dtos::ResolvedPeerDto;
 use gpui_telegram_proto::contracts::{
     AuthResponse as ProtoAuthResponse, BlockedUserDto, ContactDto, PhoneSendCodeRequest,
     PhoneSendCodeResponse, PhoneVerifyRequest, QrPairAcceptRequest, QrPairInitResponse,
@@ -219,6 +220,19 @@ impl HttpClient {
         token: &str,
         username: &str,
     ) -> Result<UserProfileDto, HttpClientError> {
+        let path = format!(
+            "/api/v1/peers/resolve?username={}",
+            percent_encode_rfc3986(username.trim_start_matches('@'))
+        );
+        self.request_json(Method::GET, &path, Some(token), None::<&()>)
+            .await
+    }
+
+    pub async fn resolve_peer_typed(
+        &self,
+        token: &str,
+        username: &str,
+    ) -> Result<ResolvedPeerDto, HttpClientError> {
         let path = format!(
             "/api/v1/peers/resolve?username={}",
             percent_encode_rfc3986(username.trim_start_matches('@'))

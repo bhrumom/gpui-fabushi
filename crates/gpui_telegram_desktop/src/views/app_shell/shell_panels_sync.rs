@@ -70,15 +70,16 @@ impl AppShell {
                         .filter_map(|c| c.chat_id.map(|cid| cid as u64))
                         .collect();
                     shell.client.local_store.replace_cached_contacts(&list);
-                    shell.session_sync.contacts_list = list;
+                    shell.session_sync.contacts_list = list.clone();
                     shell.sidebar.update(cx, |sb, sb_cx| {
                         sb.contact_chat_ids = contact_cids;
                         sb.recompute_folder_badges();
                         sb_cx.notify();
                     });
-                    shell
-                        .modal_container
-                        .update(cx, |m, _| m.dialog.sync_contacts(rows));
+                    shell.modal_container.update(cx, |m, _| {
+                        m.dialog.sync_contacts(rows);
+                        m.dialog.sync_contacts_rich(&list);
+                    });
                     cx.notify();
                 });
             }
@@ -491,7 +492,40 @@ impl AppShell {
                     }
                 }
             }
-            InspectorAction::CycleMemberRole(_) => {}
+            InspectorAction::CycleMemberRole(member_uid)
+            | InspectorAction::OpenEditMemberPermissions { user_id: member_uid } => {
+                if let Some(cid) = active_chat {
+                    let (member_opt, is_channel, can_add_admins) = {
+                        let insp = self.inspector.read(cx);
+                        let m = insp.members.members.iter().find(|m| m.id == member_uid).cloned();
+                        let can_add = insp.viewer_is_owner
+                            || (insp.viewer_admin_rights
+                                & crate::views::boxes::modal_render_admin::ADMIN_RIGHTS_ADD_ADMINS)
+                                != 0;
+                        (m, insp.chat_type == 3, can_add)
+                    };
+                    if let Some(m) = member_opt {
+                        self.open_modal_dialog(
+                            tr_str(lang, "成员权限", "Member Rights"),
+                            ModalDialogKind::EditMemberRights {
+                                chat_id: cid,
+                                user_id: m.id,
+                                member_name: m.name,
+                                current_role: m.role,
+                                current_admin_title: m.admin_title.unwrap_or_default(),
+                                current_admin_rights: m.admin_rights,
+                                current_banned_rights: m.banned_rights,
+                                current_until_date_ms: m.until_date_ms,
+                                is_channel,
+                                can_add_admins,
+                            },
+                            460.0,
+                            540.0,
+                            cx,
+                        );
+                    }
+                }
+            }
             InspectorAction::LaunchMiniApp(url) => {
                 if !self.launch_miniapp_from_uri(
                     &url,
@@ -767,10 +801,16 @@ impl AppShell {
                 }
             }
             InspectorAction::ReportBot(_bot_id) => {
-                self.enqueue_localized_toast(
-                    "已提交举报，感谢您的反馈",
-                    "Report submitted. Thank you for your feedback.",
-                    2200,
+                let peer_name = self.inspector.read(cx).profile.name.clone();
+                let title = tr_str(lang, "举报机器人", "Report Bot").to_string();
+                self.open_modal_dialog(
+                    title,
+                    ModalDialogKind::ReportMessage {
+                        message_ids: Vec::new(),
+                        peer_name,
+                    },
+                    420.0,
+                    440.0,
                     cx,
                 );
             }
@@ -811,6 +851,331 @@ impl AppShell {
             | InspectorAction::SetSecretChatTtl { .. }
             | InspectorAction::ToggleEncryptedGroup(_)) => {
                 let _ = self.handle_e2ee_inspector_action(act, active_chat, cx);
+            }
+            InspectorAction::OpenChatPermissionsModal => {
+                if let Some(cid) = active_chat {
+                    let insp = self.inspector.read(cx);
+                    let kind = ModalDialogKind::EditChatPermissions {
+                        chat_id: cid,
+                        is_channel: insp.chat_type == 3,
+                        default_banned_rights: insp.default_banned_rights,
+                        slowmode_seconds: insp.slowmode_seconds,
+                        no_forwards: insp.no_forwards,
+                        is_forum: insp.is_forum,
+                    };
+                    self.open_modal_dialog(
+                        tr_str(lang, "权限与慢速模式", "Permissions & Slow Mode"),
+                        kind,
+                        460.0,
+                        560.0,
+                        cx,
+                    );
+                }
+            }
+            InspectorAction::OpenManageInvitesModal => {
+                if let Some(cid) = active_chat {
+                    self.open_modal_dialog(
+                        tr_str(lang, "管理邀请链接", "Manage Invite Links"),
+                        ModalDialogKind::ManageInviteLinks {
+                            chat_id: cid,
+                            invites: Vec::new(),
+                        },
+                        470.0,
+                        560.0,
+                        cx,
+                    );
+                    self.spawn_authed_shell_fut(
+                        cx,
+                        move |f| async move {
+                            f.client
+                                .list_invites_with_token(&f.token, f.client_epoch, cid as i64)
+                                .await
+                        },
+                        move |s, res, cx| {
+                            if let Ok(invites) = res {
+                                let active_cnt = invites.iter().filter(|i| !i.is_revoked).count();
+                                s.inspector.update(cx, |insp, icx| {
+                                    insp.active_invites_count = active_cnt;
+                                    icx.notify();
+                                });
+                                s.modal_container.update(cx, |m, mcx| {
+                                    if matches!(
+                                        m.dialog.kind,
+                                        Some(ModalDialogKind::ManageInviteLinks { chat_id: c, .. }) if c == cid
+                                    ) {
+                                        m.dialog.kind = Some(ModalDialogKind::ManageInviteLinks {
+                                            chat_id: cid,
+                                            invites,
+                                        });
+                                        mcx.notify();
+                                    }
+                                });
+                            }
+                        },
+                    );
+                }
+            }
+            InspectorAction::OpenJoinRequestsModal => {
+                if let Some(cid) = active_chat {
+                    self.open_modal_dialog(
+                        tr_str(lang, "入群申请", "Pending Join Requests"),
+                        ModalDialogKind::ManageJoinRequests {
+                            chat_id: cid,
+                            requests: Vec::new(),
+                        },
+                        460.0,
+                        480.0,
+                        cx,
+                    );
+                    self.spawn_authed_shell_fut(
+                        cx,
+                        move |f| async move { f.client.list_join_requests(cid as i64, Some("pending")).await },
+                        move |s, res, cx| {
+                            if let Ok(requests) = res {
+                                let pending_cnt = requests.len();
+                                s.inspector.update(cx, |insp, icx| {
+                                    insp.pending_join_requests_count = pending_cnt;
+                                    icx.notify();
+                                });
+                                s.modal_container.update(cx, |m, mcx| {
+                                    if matches!(
+                                        m.dialog.kind,
+                                        Some(ModalDialogKind::ManageJoinRequests { chat_id: c, .. }) if c == cid
+                                    ) {
+                                        m.dialog.kind = Some(ModalDialogKind::ManageJoinRequests {
+                                            chat_id: cid,
+                                            requests,
+                                        });
+                                        mcx.notify();
+                                    }
+                                });
+                            }
+                        },
+                    );
+                }
+            }
+            InspectorAction::OpenAdminLogModal => {
+                if let Some(cid) = active_chat {
+                    self.open_modal_dialog(
+                        tr_str(lang, "近期管理操作日志", "Recent Actions"),
+                        ModalDialogKind::AdminLogViewer {
+                            chat_id: cid,
+                            entries: Vec::new(),
+                            has_more: false,
+                            active_filter: String::new(),
+                            search_query: String::new(),
+                        },
+                        500.0,
+                        560.0,
+                        cx,
+                    );
+                    let query = gpui_telegram_client::net::m2_dtos::AdminLogQuery {
+                        limit: Some(40),
+                        ..Default::default()
+                    };
+                    self.spawn_authed_shell_fut(
+                        cx,
+                        move |f| async move { f.client.get_chat_admin_log(cid as i64, &query).await },
+                        move |s, res, cx| {
+                            if let Ok(page) = res {
+                                s.modal_container.update(cx, |m, mcx| {
+                                    if matches!(
+                                        m.dialog.kind,
+                                        Some(ModalDialogKind::AdminLogViewer { chat_id: c, .. }) if c == cid
+                                    ) {
+                                        m.dialog.kind = Some(ModalDialogKind::AdminLogViewer {
+                                            chat_id: cid,
+                                            entries: page.entries,
+                                            has_more: page.has_more,
+                                            active_filter: String::new(),
+                                            search_query: String::new(),
+                                        });
+                                        mcx.notify();
+                                    }
+                                });
+                            }
+                        },
+                    );
+                }
+            }
+            InspectorAction::OpenLinkDiscussionModal => {
+                if let Some(cid) = active_chat {
+                    let current_linked_chat_id = self.inspector.read(cx).linked_chat_id;
+                    let candidate_groups: Vec<(u64, String)> = {
+                        let sb = self.sidebar.read(cx);
+                        sb.dialogs
+                            .iter()
+                            .filter(|d| d.id != cid && sb.group_chat_ids.contains(&d.id))
+                            .map(|d| (d.id, d.peer_name.clone()))
+                            .collect()
+                    };
+                    self.open_modal_dialog(
+                        tr_str(lang, "关联频道讨论组", "Link Discussion Group"),
+                        ModalDialogKind::LinkDiscussionGroup {
+                            channel_id: cid,
+                            current_linked_chat_id,
+                            candidate_groups,
+                        },
+                        430.0,
+                        460.0,
+                        cx,
+                    );
+                }
+            }
+            InspectorAction::OpenTransferOwnershipModal => {
+                if let Some(cid) = active_chat {
+                    let viewer_uid = self.session_sync.user_id.unwrap_or(0);
+                    let candidates: Vec<(u64, String)> = self
+                        .inspector
+                        .read(cx)
+                        .members
+                        .members
+                        .iter()
+                        .filter(|m| m.id != viewer_uid && !m.is_bot)
+                        .map(|m| (m.id, m.name.clone()))
+                        .collect();
+                    self.open_modal_dialog(
+                        tr_str(lang, "转让所有权", "Transfer Ownership"),
+                        ModalDialogKind::TransferOwnership {
+                            chat_id: cid,
+                            candidates,
+                        },
+                        430.0,
+                        480.0,
+                        cx,
+                    );
+                }
+            }
+            InspectorAction::OpenCreateForumTopicModal => {
+                if let Some(cid) = active_chat {
+                    self.open_modal_dialog(
+                        tr_str(lang, "新建论坛话题", "New Forum Topic"),
+                        ModalDialogKind::ManageForumTopic {
+                            chat_id: cid,
+                            topic_id: None,
+                            initial_title: String::new(),
+                            icon_color: 0x6FB9F0,
+                            is_pinned: false,
+                            is_closed: false,
+                        },
+                        420.0,
+                        360.0,
+                        cx,
+                    );
+                }
+            }
+            InspectorAction::BoostActiveChannel => {
+                if let Some(cid) = active_chat {
+                    self.spawn_authed_shell_fut(
+                        cx,
+                        move |f| async move { f.client.boost_chat(cid as i64, 1).await },
+                        move |s, res, cx| match res {
+                            Ok(status) => {
+                                s.inspector.update(cx, |insp, icx| {
+                                    insp.channel_boost_level = status.level;
+                                    insp.channel_boosts_current = status.boost_count;
+                                    insp.channel_boosts_target = status.next_level_boosts.max(1);
+                                    insp.my_boosts_count = status.my_boosts;
+                                    icx.notify();
+                                });
+                                let msg = if s.active_lang_id().starts_with("zh") {
+                                    format!("助力成功！当前 Lv.{} ({}/{})", status.level, status.boost_count, status.next_level_boosts)
+                                } else {
+                                    format!("Boost applied! Lv.{} ({}/{})", status.level, status.boost_count, status.next_level_boosts)
+                                };
+                                s.show_chat_toast(cid, msg, 2400, cx);
+                            }
+                            Err(e) => {
+                                s.show_chat_toast(cid, format!("Boost failed: {e}"), 2600, cx);
+                            }
+                        },
+                    );
+                }
+            }
+            InspectorAction::LoadSharedMediaTab {
+                media_type,
+                offset_id,
+            } => {
+                if let Some(cid) = active_chat {
+                    let append = offset_id.is_some();
+                    let query = gpui_telegram_client::net::m2_dtos::SharedMediaQuery {
+                        media_type: media_type.clone(),
+                        limit: Some(30),
+                        offset_id,
+                        topic_id: self.active_topic_id_for_chat(cid),
+                    };
+                    self.spawn_authed_shell_fut(
+                        cx,
+                        move |f| async move { f.client.list_shared_media(cid as i64, &query).await },
+                        move |s, res, cx| {
+                            if s.stage.read(cx).active_chat_id != Some(cid) {
+                                return;
+                            }
+                            if let Ok(page) = res {
+                                s.inspector.update(cx, |insp, icx| {
+                                    insp.sync_shared_media_page(page, append);
+                                    icx.notify();
+                                });
+                            } else {
+                                s.inspector.update(cx, |insp, icx| {
+                                    insp.shared_media.loading_tab = None;
+                                    icx.notify();
+                                });
+                            }
+                        },
+                    );
+                }
+            }
+            InspectorAction::OpenCommonGroup(group_cid) => {
+                if let Ok(cid) = u64::try_from(group_cid) {
+                    if cid > 0 {
+                        self.open_or_select_chat(cid, None, false, cx);
+                    }
+                }
+            }
+            InspectorAction::JumpToSharedMessage(msg_id) => {
+                if let Some(cid) = active_chat {
+                    self.jump_to_chat_message(cid, msg_id, None, false, cx);
+                }
+            }
+            InspectorAction::OpenPeerQrCard => {
+                let (title, username, invite_link) = {
+                    let insp = self.inspector.read(cx);
+                    (
+                        insp.profile.name.clone(),
+                        insp.profile
+                            .username
+                            .trim()
+                            .trim_start_matches('@')
+                            .to_string(),
+                        insp.members.invite_link.trim().to_string(),
+                    )
+                };
+                let base_url = self.client.http_client.base_url.trim_end_matches('/');
+                let cid = active_chat.unwrap_or(0);
+                let link_url = if !invite_link.is_empty() {
+                    invite_link
+                } else if !username.is_empty() {
+                    format!("{base_url}/{username}")
+                } else {
+                    format!("{base_url}/c/{cid}")
+                };
+                let subtitle = if !username.is_empty() {
+                    format!("@{username}")
+                } else {
+                    String::new()
+                };
+                self.open_modal_dialog(
+                    tr_str(lang, "二维码名片", "QR Card"),
+                    ModalDialogKind::QrCard {
+                        title,
+                        subtitle,
+                        link_url,
+                    },
+                    380.0,
+                    440.0,
+                    cx,
+                );
             }
         }
         cx.notify();

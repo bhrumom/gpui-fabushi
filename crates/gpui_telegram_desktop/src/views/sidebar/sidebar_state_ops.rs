@@ -1388,6 +1388,7 @@ impl ChatSidebar {
         self.archived_ids.retain(|&x| x != id);
         self.drafts.remove(&id);
         self.unread_marked_ids.remove(&id);
+        self.forum_chat_ids.remove(&id);
         self.forum_topics.remove(&id);
         self.bot_grok_avatars.remove(&id);
         self.bot_execution_states.remove(&id);
@@ -1426,7 +1427,13 @@ impl ChatSidebar {
     }
 
     pub fn dialog_meta(&self, item: &DialogItemModel) -> SidebarDialogMeta {
-        let topics = self.forum_topics.get(&item.id).cloned();
+        let topics = self.forum_topics.get(&item.id).cloned().or_else(|| {
+            if self.forum_chat_ids.contains(&item.id) {
+                Some(crate::views::sidebar::ui::dialogs_topics_view::DialogsTopicsViewUi::new(item.id))
+            } else {
+                None
+            }
+        });
         let mut folder_tags = Vec::new();
         if self.folder_tags_enabled {
             for cf in &self.custom_folders {

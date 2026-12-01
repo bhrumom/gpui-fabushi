@@ -1632,3 +1632,285 @@ pub struct ChosenInlineResultAckResponse {
     #[serde(default)]
     pub result_id: String,
 }
+
+// ============================================================================
+// I. Additive Wire Outcome DTOs (M4: Invite 202 Pending Approval & Peer Resolve)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum JoinInviteOutcomeDto {
+    Joined(gpui_telegram_proto::contracts::ChatDetailDto),
+    PendingApproval {
+        chat_id: i64,
+        invite_id: Option<String>,
+        request_id: Option<i64>,
+        status: String,
+    },
+}
+
+impl JoinInviteOutcomeDto {
+    /// Decodes a `POST /api/v1/invites/join` response handling both `200 OK`
+    /// (`ChatDetailDto`) and `202 Accepted` (`PendingApproval`).
+    pub fn from_status_and_body(status_code: u16, body: &str) -> Result<Self, serde_json::Error> {
+        let val: Value = serde_json::from_str(body)?;
+        Self::from_status_and_value(status_code, val)
+    }
+
+    pub fn from_status_and_value(status_code: u16, val: Value) -> Result<Self, serde_json::Error> {
+        let is_pending = status_code == 202
+            || val.get("pending").and_then(Value::as_bool) == Some(true)
+            || val.get("joined").and_then(Value::as_bool) == Some(false)
+            || val
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|s| s.eq_ignore_ascii_case("pending"))
+                .unwrap_or(false);
+        if is_pending {
+            let chat_id = val
+                .get("chat_id")
+                .and_then(Value::as_i64)
+                .unwrap_or_default();
+            let invite_id = val.get("invite_id").and_then(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            });
+            let request_id = val.get("request_id").and_then(Value::as_i64);
+            let status = val
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("pending")
+                .to_string();
+            return Ok(Self::PendingApproval {
+                chat_id,
+                invite_id,
+                request_id,
+                status,
+            });
+        }
+        let detail: gpui_telegram_proto::contracts::ChatDetailDto = serde_json::from_value(val)?;
+        Ok(Self::Joined(detail))
+    }
+}
+
+impl<'de> Deserialize<'de> for JoinInviteOutcomeDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = Value::deserialize(deserializer)?;
+        Self::from_status_and_value(200, val).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum ResolvedPeerDto {
+    User(gpui_telegram_proto::contracts::UserProfileDto),
+    Chat {
+        chat_id: i64,
+        title: String,
+        username: Option<String>,
+    },
+    MiniApp {
+        mini_app: Value,
+        bot: Option<Value>,
+    },
+}
+
+impl<'de> Deserialize<'de> for ResolvedPeerDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = Value::deserialize(deserializer)?;
+        let kind = val
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(|s| s.to_ascii_lowercase());
+        match kind.as_deref() {
+            Some("user") => {
+                let inner = val.get("user").cloned().unwrap_or(val);
+                let profile: gpui_telegram_proto::contracts::UserProfileDto =
+                    serde_json::from_value(inner).map_err(serde::de::Error::custom)?;
+                Ok(Self::User(profile))
+            }
+            Some("chat") => {
+                let chat_id = val
+                    .get("chat_id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| serde::de::Error::missing_field("chat_id"))?;
+                let title = val
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let username = val
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string());
+                Ok(Self::Chat {
+                    chat_id,
+                    title,
+                    username,
+                })
+            }
+            Some("mini_app") => {
+                let mini_app = val.get("mini_app").cloned().unwrap_or(Value::Null);
+                let bot = val.get("bot").cloned().filter(|v| !v.is_null());
+                Ok(Self::MiniApp { mini_app, bot })
+            }
+            _ => {
+                let profile: gpui_telegram_proto::contracts::UserProfileDto =
+                    serde_json::from_value(val).map_err(serde::de::Error::custom)?;
+                Ok(Self::User(profile))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod m4_additive_wire_tests {
+    use super::*;
+    use crate::net::HistoricalMessage;
+
+    #[test]
+    fn test_join_invite_outcome_deserializes_joined_and_pending_202() {
+        let joined_json = serde_json::json!({
+            "chat_id": 701,
+            "title": "Rust Engineers",
+            "kind": "supergroup",
+            "chat_type": 2,
+            "creator_id": 10,
+            "username": "rust_eng",
+            "about": "Systems chat",
+            "is_group": true,
+            "is_channel": false,
+            "is_bot": false,
+            "is_forum": true,
+            "is_archived": false,
+            "is_pinned": false,
+            "is_muted": false,
+            "pts": 12,
+            "last_message_id": 44,
+            "last_message_date_ms": 1730000000000i64,
+            "unread_count": 0,
+            "read_inbox_max_id": 44,
+            "read_outbox_max_id": 44,
+            "member_count": 25,
+            "joined": true
+        })
+        .to_string();
+        match JoinInviteOutcomeDto::from_status_and_body(200, &joined_json)
+            .expect("200 joined should parse")
+        {
+            JoinInviteOutcomeDto::Joined(chat) => {
+                assert_eq!(chat.chat_id, 701);
+                assert_eq!(chat.title, "Rust Engineers");
+                assert!(chat.is_forum);
+            }
+            other => panic!("expected Joined, got {other:?}"),
+        }
+
+        let pending_json = serde_json::json!({
+            "chat_id": 702,
+            "invite_id": "inv_req_99",
+            "request_id": 5001,
+            "status": "pending",
+            "pending": true,
+            "joined": false
+        })
+        .to_string();
+        match JoinInviteOutcomeDto::from_status_and_body(202, &pending_json)
+            .expect("202 pending should parse")
+        {
+            JoinInviteOutcomeDto::PendingApproval {
+                chat_id,
+                invite_id,
+                request_id,
+                status,
+            } => {
+                assert_eq!(chat_id, 702);
+                assert_eq!(invite_id.as_deref(), Some("inv_req_99"));
+                assert_eq!(request_id, Some(5001));
+                assert_eq!(status, "pending");
+            }
+            other => panic!("expected PendingApproval, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_resolve_peer_typed_deserializes_user_chat_and_mini_app() {
+        let user_json = serde_json::json!({
+            "kind": "user",
+            "user": {
+                "user_id": 88,
+                "username": "alice_dev",
+                "first_name": "Alice",
+                "last_name": "Dev",
+                "phone": null,
+                "bio": "Hello",
+                "is_bot": false
+            }
+        })
+        .to_string();
+        match serde_json::from_str::<ResolvedPeerDto>(&user_json).expect("user peer") {
+            ResolvedPeerDto::User(u) => {
+                assert_eq!(u.user_id, 88);
+                assert_eq!(u.username.as_deref(), Some("alice_dev"));
+                assert_eq!(u.first_name, "Alice");
+            }
+            other => panic!("expected User, got {other:?}"),
+        }
+
+        let chat_json = serde_json::json!({
+            "kind": "chat",
+            "chat_id": 9901,
+            "title": "Announcements",
+            "username": "announcements"
+        })
+        .to_string();
+        match serde_json::from_str::<ResolvedPeerDto>(&chat_json).expect("chat peer") {
+            ResolvedPeerDto::Chat {
+                chat_id,
+                title,
+                username,
+            } => {
+                assert_eq!(chat_id, 9901);
+                assert_eq!(title, "Announcements");
+                assert_eq!(username.as_deref(), Some("announcements"));
+            }
+            other => panic!("expected Chat, got {other:?}"),
+        }
+
+        let miniapp_json = serde_json::json!({
+            "kind": "mini_app",
+            "mini_app": { "short_name": "shop", "title": "Shop" },
+            "bot": { "bot_user_id": 77, "username": "shopbot" }
+        })
+        .to_string();
+        match serde_json::from_str::<ResolvedPeerDto>(&miniapp_json).expect("mini_app peer") {
+            ResolvedPeerDto::MiniApp { mini_app, bot } => {
+                assert_eq!(mini_app["short_name"], "shop");
+                assert!(bot.is_some());
+            }
+            other => panic!("expected MiniApp, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_historical_message_deserializes_discussion_comments_fields() {
+        let json = serde_json::json!({
+            "message_id": 1001,
+            "sender_id": 10,
+            "text": "Release v2.0",
+            "discussion_chat_id": 5002,
+            "comments_count": 14,
+            "post_author": "Editorial"
+        });
+        let hm: HistoricalMessage = serde_json::from_value(json).expect("historical msg");
+        assert_eq!(hm.discussion_chat_id, Some(5002));
+        assert_eq!(hm.comments_count, Some(14));
+        assert_eq!(hm.post_author.as_deref(), Some("Editorial"));
+    }
+}
+

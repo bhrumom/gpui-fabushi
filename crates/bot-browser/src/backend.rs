@@ -170,6 +170,91 @@ impl ChromeLaunchConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserHealthState {
+    Healthy,
+    Loading,
+    FrameStalled,
+    RendererCrashed,
+    LoadError,
+    DialogBlocked,
+    EngineDisconnected,
+    EngineHung,
+}
+
+impl BrowserHealthState {
+    pub fn is_anomaly(self) -> bool {
+        !matches!(self, Self::Healthy | Self::Loading)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::Loading => "loading",
+            Self::FrameStalled => "frame_stalled",
+            Self::RendererCrashed => "renderer_crashed",
+            Self::LoadError => "load_error",
+            Self::DialogBlocked => "dialog_blocked",
+            Self::EngineDisconnected => "engine_disconnected",
+            Self::EngineHung => "engine_hung",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserHealthReport {
+    pub healthy: bool,
+    pub state: BrowserHealthState,
+    pub backend: BrowserBackendKind,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub loading: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loading_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_age_ms: Option<u64>,
+    #[serde(default)]
+    pub frame_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_dialog: Option<String>,
+    #[serde(default)]
+    pub consecutive_cdp_timeouts: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_diagnostics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_recovery: Option<String>,
+    #[serde(default)]
+    pub summary: String,
+}
+
+impl BrowserHealthReport {
+    pub fn healthy_minimal(backend: BrowserBackendKind, url: String, title: String) -> Self {
+        Self {
+            healthy: true,
+            state: BrowserHealthState::Healthy,
+            backend,
+            url,
+            title,
+            loading: false,
+            loading_ms: None,
+            frame_age_ms: None,
+            frame_count: 0,
+            load_error: None,
+            blocking_dialog: None,
+            consecutive_cdp_timeouts: 0,
+            recent_diagnostics: Vec::new(),
+            suggested_recovery: None,
+            summary: "Browser tab is healthy and responsive.".to_string(),
+        }
+    }
+}
+
 #[async_trait]
 pub trait BrowserSessionBackend: Send + Sync {
     fn backend_kind(&self) -> BrowserBackendKind;
@@ -278,6 +363,30 @@ pub trait BrowserSessionBackend: Send + Sync {
     /// can render the native BGRA8 `CefEngineSurface` directly instead of polling PNG screenshots.
     fn cef_surface_target(&self) -> Option<(Arc<crate::engine::CefEngineHost>, u64)> {
         None
+    }
+
+    /// Inspects live browser tab & engine health (renderer crashes, load errors, paint/frame stalls,
+    /// blocking JS dialogs, or hung CEF UI thread) so autonomous bots can detect anomalies and recover.
+    async fn health_report(&self) -> BrowserHealthReport {
+        let url = self.current_url().await.unwrap_or_default();
+        let title = self.page_title().await.unwrap_or_default();
+        BrowserHealthReport::healthy_minimal(self.backend_kind(), url, title)
+    }
+
+    /// Performs a self-healing recovery action (`reload`, `hard_reload`, `dismiss_dialog`,
+    /// `restart_tab`, `restart_engine`) when browser anomalies or freezes are detected.
+    async fn recover(&self, action: &str) -> Result<String, BotBrowserError> {
+        match action.trim().to_ascii_lowercase().as_str() {
+            "reload" | "hard_reload" => {
+                self.reload().await?;
+                Ok("Reloaded browser tab.".to_string())
+            }
+            "inspect" | "" => Ok("Inspected browser tab health.".to_string()),
+            other => Err(BotBrowserError::Cdp(format!(
+                "recovery action '{other}' is not supported by {:?} backend",
+                self.backend_kind()
+            ))),
+        }
     }
 
     async fn close(&self) -> Result<(), BotBrowserError> {
@@ -1383,6 +1492,32 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         self.bridge.transport().cef_surface_target()
     }
 
+    async fn health_report(&self) -> BrowserHealthReport {
+        if let Some((host, tab_id)) = self.cef_surface_target() {
+            return crate::engine::backend_bridge::cef_tab_health_report(&host, tab_id).await;
+        }
+        let url = self.current_url().await.unwrap_or_default();
+        let title = self.page_title().await.unwrap_or_default();
+        BrowserHealthReport::healthy_minimal(self.backend_kind(), url, title)
+    }
+
+    async fn recover(&self, action: &str) -> Result<String, BotBrowserError> {
+        if let Some((host, tab_id)) = self.cef_surface_target() {
+            return crate::engine::backend_bridge::cef_tab_recover(&host, tab_id, action).await;
+        }
+        match action.trim().to_ascii_lowercase().as_str() {
+            "" | "inspect" => Ok("Inspected browser tab health.".to_owned()),
+            "reload" | "hard_reload" => {
+                self.reload().await?;
+                Ok("Reloaded browser tab.".to_owned())
+            }
+            other => Err(BotBrowserError::Cdp(format!(
+                "recovery action '{other}' is not supported by {:?} backend",
+                self.backend_kind()
+            ))),
+        }
+    }
+
     async fn close(&self) -> Result<(), BotBrowserError> {
         let mut lifecycle = self.lifecycle.lock().await.take();
         if let Some(ref mut lc) = lifecycle {
@@ -1562,23 +1697,42 @@ fn build_resolve_locator_js(
   }
 
   function elementText(el) {
-    const raw = (el.innerText || el.textContent || el.getAttribute("aria-label") || el.getAttribute("placeholder") || "");
+    const raw = (el.textContent || el.getAttribute("aria-label") || el.getAttribute("placeholder") || "");
     return String(raw).replace(/\s+/g, " ").trim();
   }
 
   let matched = null;
   let strategy = null;
-  const allEls = Array.from(document.querySelectorAll("*"));
+  let cachedAllEls = null;
+  function getAllEls() {
+    if (!cachedAllEls) {
+      cachedAllEls = Array.from(document.querySelectorAll("*"));
+    }
+    return cachedAllEls;
+  }
+  function escapeAttrVal(v) {
+    return String(v).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  }
 
   if (loc.test_id) {
-    const cands = allEls.filter(el => el.getAttribute && el.getAttribute("data-testid") === loc.test_id);
+    let cands = [];
+    try {
+      cands = Array.from(document.querySelectorAll('[data-testid="' + escapeAttrVal(loc.test_id) + '"]'));
+    } catch (_) {
+      cands = getAllEls().filter(el => el.getAttribute && el.getAttribute("data-testid") === loc.test_id);
+    }
     matched = pickPreferred(cands);
     if (matched) strategy = "test_id";
   }
 
   if (!matched && loc.aria_label) {
     const roleWant = loc.role ? String(loc.role).toLowerCase() : null;
-    const cands = allEls.filter(el => el.getAttribute && el.getAttribute("aria-label") === loc.aria_label);
+    let cands = [];
+    try {
+      cands = Array.from(document.querySelectorAll('[aria-label="' + escapeAttrVal(loc.aria_label) + '"]'));
+    } catch (_) {
+      cands = getAllEls().filter(el => el.getAttribute && el.getAttribute("aria-label") === loc.aria_label);
+    }
     if (roleWant) {
       matched = pickPreferred(cands.filter(el => implicitRole(el) === roleWant));
     }
@@ -1587,7 +1741,12 @@ fn build_resolve_locator_js(
   }
 
   if (!matched && loc.name_attr) {
-    const cands = allEls.filter(el => el.getAttribute && el.getAttribute("name") === loc.name_attr);
+    let cands = [];
+    try {
+      cands = Array.from(document.querySelectorAll('[name="' + escapeAttrVal(loc.name_attr) + '"]'));
+    } catch (_) {
+      cands = getAllEls().filter(el => el.getAttribute && el.getAttribute("name") === loc.name_attr);
+    }
     matched = pickPreferred(cands);
     if (matched) strategy = "name_attr";
   }
@@ -1595,7 +1754,8 @@ fn build_resolve_locator_js(
   if (!matched && loc.role && loc.text_anchor) {
     const roleWant = String(loc.role).toLowerCase();
     const anchor = String(loc.text_anchor).replace(/\s+/g, " ").trim().toLowerCase();
-    const roleCands = allEls.filter(el => implicitRole(el) === roleWant);
+    const targeted = Array.from(document.querySelectorAll('a, button, input, select, textarea, h1, h2, h3, h4, h5, h6, [role], [contenteditable="true"]'));
+    const roleCands = targeted.filter(el => implicitRole(el) === roleWant);
     const exact = roleCands.filter(el => elementText(el).toLowerCase() === anchor);
     const partial = exact.length > 0 ? exact : roleCands.filter(el => elementText(el).toLowerCase().includes(anchor));
     matched = pickPreferred(partial);
@@ -1609,13 +1769,13 @@ fn build_resolve_locator_js(
     const iPart = iExact.length > 0 ? iExact : interactive.filter(el => elementText(el).toLowerCase().includes(anchor));
     matched = pickPreferred(iPart);
     if (!matched) {
-      const leafCands = allEls.filter(el => {
+      const leafCands = getAllEls().filter(el => {
         const tag = String(el.tagName || "").toLowerCase();
-        if (tag === "html" || tag === "body" || tag === "script" || tag === "style") return false;
+        if (tag === "html" || tag === "body" || tag === "script" || tag === "style" || tag === "svg") return false;
         return elementText(el).toLowerCase().includes(anchor);
       });
       leafCands.sort((a, b) => elementText(a).length - elementText(b).length);
-      matched = pickPreferred(leafCands);
+      matched = pickPreferred(leafCands.slice(0, 64));
     }
     if (matched) strategy = "text_anchor";
   }
@@ -1630,7 +1790,8 @@ fn build_resolve_locator_js(
 
   if (!matched && loc.role) {
     const roleWant = String(loc.role).toLowerCase();
-    const cands = allEls.filter(el => implicitRole(el) === roleWant);
+    const targeted = Array.from(document.querySelectorAll('a, button, input, select, textarea, h1, h2, h3, h4, h5, h6, [role], [contenteditable="true"]'));
+    const cands = targeted.filter(el => implicitRole(el) === roleWant);
     matched = pickPreferred(cands);
     if (matched) strategy = "role";
   }

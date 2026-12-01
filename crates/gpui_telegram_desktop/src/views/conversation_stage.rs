@@ -1453,6 +1453,16 @@ impl ConversationStage {
                         "Writing…".to_string()
                     }
                 }),
+            "sleeping" | "waiting" => self
+                .bot_activity_detail
+                .clone()
+                .unwrap_or_else(|| {
+                    if is_zh {
+                        "后台等待自动唤醒…".to_string()
+                    } else {
+                        "Sleeping · waiting for wakeup…".to_string()
+                    }
+                }),
             _ => self
                 .bot_activity_detail
                 .clone()

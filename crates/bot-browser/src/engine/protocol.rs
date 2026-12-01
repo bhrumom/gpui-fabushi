@@ -547,6 +547,7 @@ pub enum HostMsg {
     AnswerAuth { tab_id: u64, id: u64, username: Option<String>, password: Option<String> },
     AnswerDownloadSave { tab_id: u64, id: u64, path: Option<String> },
     SetAgentDriven { tab_id: u64, agent_driven: bool },
+    Ping { request_id: u64 },
     Shutdown,
 }
 
@@ -657,6 +658,13 @@ pub enum EngineMsg {
     },
     DmabufPool { tab_id: u64, pool: u64, buffers: u32, width: u32, height: u32, stride: u32, offset: u32, modifier: u64 },
     DmabufFrame { tab_id: u64, frame_id: u64, pool: u64, slot: u32 },
+    Pong {
+        request_id: u64,
+        #[serde(default)]
+        awake_tabs: usize,
+        #[serde(default)]
+        total_tabs: usize,
+    },
     #[serde(other)]
     Unknown,
 }

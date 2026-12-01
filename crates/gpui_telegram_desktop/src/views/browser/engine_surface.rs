@@ -9,7 +9,9 @@
 //! unsupported fallback).
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use bot_browser::backend::BrowserHealthState;
 use bot_browser::engine::{
     BgraFrame, CefEngineHost, CursorKind, Device, EngineStatus, PointerBtn, TabSurfaceFrame,
     ENGINE_DOWNLOAD_MB,
@@ -215,6 +217,8 @@ pub struct CefEngineSurface {
     palette: TdesktopThemePalette,
     language_id: String,
     wake_generation: u64,
+    last_host_state_generation: u64,
+    last_frame_notify_at: Instant,
 }
 
 impl EventEmitter<CefEngineSurfaceEvent> for CefEngineSurface {}
@@ -230,9 +234,12 @@ impl CefEngineSurface {
     ) -> Self {
         let surface_frame = host.tab_surface(tab_id);
         let initial_ready = host.status().is_ready();
+        let initial_state_gen = host.state_generation();
         cx.on_release(|this: &mut Self, cx: &mut App| {
             if let Some(prev) = this.rendered_frame.take() {
-                cx.drop_image(prev, None);
+                if Arc::strong_count(&prev) <= 1 {
+                    cx.drop_image(prev, None);
+                }
             }
             this.fallback_preview = None;
         })
@@ -255,6 +262,8 @@ impl CefEngineSurface {
             palette,
             language_id,
             wake_generation: 0,
+            last_host_state_generation: initial_state_gen,
+            last_frame_notify_at: Instant::now() - Duration::from_secs(1),
         };
         this.attach_host_waker(cx);
         this.sync_latest_frame(cx);
@@ -271,16 +280,47 @@ impl CefEngineSurface {
         self.host.set_waker(waker);
 
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(16);
             while rx.next().await.is_some() {
                 // Coalesce burst wakes in the channel.
-                while rx.try_next().ok().flatten().is_some() {}
+                while rx.try_recv().is_ok() {}
+
+                // Pace pure video frame updates to <= 60 FPS while letting tab/engine state
+                // transitions pass through immediately.
+                let wait_dur = weak
+                    .read_with(app, |this, _| {
+                        let state_changed =
+                            this.host.state_generation() != this.last_host_state_generation;
+                        if state_changed {
+                            None
+                        } else {
+                            MIN_FRAME_INTERVAL.checked_sub(this.last_frame_notify_at.elapsed())
+                        }
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(d) = wait_dur {
+                    if d >= Duration::from_millis(2) {
+                        app.background_executor().timer(d).await;
+                        while rx.try_recv().is_ok() {}
+                    }
+                }
+
                 let alive = weak
                     .update(app, |this, cx| {
                         if this.wake_generation != gen_id {
                             return false;
                         }
-                        this.sync_latest_frame(cx);
-                        cx.notify();
+                        let frame_updated = this.sync_latest_frame(cx);
+                        let cur_state_gen = this.host.state_generation();
+                        let state_changed = cur_state_gen != this.last_host_state_generation;
+                        if state_changed {
+                            this.last_host_state_generation = cur_state_gen;
+                        }
+                        if frame_updated || state_changed {
+                            this.last_frame_notify_at = Instant::now();
+                            cx.notify();
+                        }
                         true
                     })
                     .unwrap_or(false);
@@ -310,7 +350,9 @@ impl CefEngineSurface {
         self.rendered_generation = 0;
         self.last_sent_viewport = (0, 0, 0);
         if let Some(prev) = self.rendered_frame.take() {
-            cx.drop_image(prev, None);
+            if Arc::strong_count(&prev) <= 1 {
+                cx.drop_image(prev, None);
+            }
         }
         self.frame_pixel_size = None;
         self.sync_latest_frame(cx);
@@ -378,7 +420,9 @@ impl CefEngineSurface {
         match bgra_frame_to_render_image(&frame) {
             Ok((img, dims)) => {
                 if let Some(prev) = self.rendered_frame.replace(img) {
-                    cx.drop_image(prev, None);
+                    if Arc::strong_count(&prev) <= 1 {
+                        cx.drop_image(prev, None);
+                    }
                 }
                 self.fallback_preview = None;
                 self.frame_pixel_size = Some(dims);
@@ -1024,6 +1068,327 @@ impl Render for CefEngineSurface {
         let dev_for_up = device.clone();
         let dev_for_wheel = device;
 
+        let health_report = self.host.tab_health(self.tab_id);
+        let active_dialog = tab_snap
+            .as_ref()
+            .and_then(|t| t.prompts.dialog.open())
+            .cloned();
+        let load_error_text = tab_snap.as_ref().and_then(|t| t.load_error.clone());
+        let show_crash_overlay = load_error_text.is_some()
+            || matches!(
+                health_report.state,
+                BrowserHealthState::RendererCrashed | BrowserHealthState::EngineHung
+            );
+        let show_stalled_pill = !show_crash_overlay
+            && active_dialog.is_none()
+            && health_report.state == BrowserHealthState::FrameStalled;
+
+        let dialog_bar_el: Option<AnyElement> = active_dialog.map(|dlg| {
+            let host_ok = Arc::clone(&self.host);
+            let host_cancel = Arc::clone(&self.host);
+            let tab_id = self.tab_id;
+            let dlg_id = dlg.id;
+            let default_text = dlg.default_text.clone();
+            let title_prefix = if dlg.origin.trim().is_empty() {
+                if is_zh {
+                    "页面提示"
+                } else {
+                    "Page dialog"
+                }
+                .to_string()
+            } else {
+                dlg.origin.clone()
+            };
+            let body_msg = if dlg.message.trim().is_empty() {
+                if is_zh {
+                    "该页面弹出一个需要确认的对话框".to_string()
+                } else {
+                    "This page opened a blocking dialog".to_string()
+                }
+            } else {
+                dlg.message.clone()
+            };
+            div()
+                .id("browser-cef-dialog-bar")
+                .absolute()
+                .top(px(8.0))
+                .left(px(12.0))
+                .right(px(12.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(ob.bg_surface())
+                .border_1()
+                .border_color(ob.warning())
+                .shadow_md()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ob.warning())
+                                .child(title_prefix),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(ob.text_primary())
+                                .truncate()
+                                .child(body_msg),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .id("browser-cef-dialog-cancel")
+                                .h(px(26.0))
+                                .px(px(10.0))
+                                .rounded(px(6.0))
+                                .bg(ob.bg_control())
+                                .border_1()
+                                .border_color(ob.border_hairline())
+                                .hover(|s| s.bg(ob.bg_control_hover()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.5))
+                                .text_color(ob.text_secondary())
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    host_cancel.answer_dialog(
+                                        tab_id,
+                                        dlg_id,
+                                        false,
+                                        String::new(),
+                                        false,
+                                    );
+                                    cx.stop_propagation();
+                                })
+                                .child(if is_zh { "取消" } else { "Cancel" }),
+                        )
+                        .child(
+                            div()
+                                .id("browser-cef-dialog-ok")
+                                .h(px(26.0))
+                                .px(px(10.0))
+                                .rounded(px(6.0))
+                                .bg(ob.accent())
+                                .hover(|s| s.bg(ob.accent_hover()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xffffff))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    host_ok.answer_dialog(
+                                        tab_id,
+                                        dlg_id,
+                                        true,
+                                        default_text.clone(),
+                                        false,
+                                    );
+                                    cx.stop_propagation();
+                                })
+                                .child(if is_zh { "确定" } else { "OK" }),
+                        ),
+                )
+                .into_any_element()
+        });
+
+        let crash_overlay_el: Option<AnyElement> = show_crash_overlay.then(|| {
+            let host_reload = Arc::clone(&self.host);
+            let host_restart = Arc::clone(&self.host);
+            let tab_id = self.tab_id;
+            let headline = match health_report.state {
+                BrowserHealthState::RendererCrashed => {
+                    if is_zh {
+                        "浏览器页面渲染进程意外中断"
+                    } else {
+                        "Browser page renderer crashed"
+                    }
+                }
+                BrowserHealthState::EngineHung => {
+                    if is_zh {
+                        "内置浏览器引擎无响应"
+                    } else {
+                        "Built-in browser engine unresponsive"
+                    }
+                }
+                _ => {
+                    if is_zh {
+                        "页面加载出现问题"
+                    } else {
+                        "Page failed to load"
+                    }
+                }
+            };
+            let detail = load_error_text.unwrap_or_else(|| health_report.summary.clone());
+            let mut crash_bg = ob.bg_canvas();
+            crash_bg.a = 0.92;
+            div()
+                .id("browser-cef-crash-overlay")
+                .absolute()
+                .inset_0()
+                .bg(crash_bg)
+                .p(px(24.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(openbot_browser_icon(
+                    OpenBotBrowserIcon::TriangleAlert,
+                    24.0,
+                    ob.warning(),
+                ))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ob.text_primary())
+                        .text_center()
+                        .child(headline),
+                )
+                .when(!detail.trim().is_empty(), |col| {
+                    col.child(
+                        div()
+                            .max_w(px(420.0))
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(ob.bg_surface())
+                            .border_1()
+                            .border_color(ob.border_hairline())
+                            .text_size(px(11.5))
+                            .text_color(ob.text_secondary())
+                            .text_center()
+                            .child(detail),
+                    )
+                })
+                .child(
+                    div()
+                        .mt(px(4.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("browser-cef-overlay-reload")
+                                .h(px(30.0))
+                                .px(px(14.0))
+                                .rounded(px(6.0))
+                                .bg(ob.accent())
+                                .hover(|s| s.bg(ob.accent_hover()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xffffff))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    host_reload.reload(tab_id, true);
+                                    cx.stop_propagation();
+                                })
+                                .child(if is_zh { "重新加载" } else { "Reload" }),
+                        )
+                        .child(
+                            div()
+                                .id("browser-cef-overlay-restart")
+                                .h(px(30.0))
+                                .px(px(14.0))
+                                .rounded(px(6.0))
+                                .bg(ob.bg_control())
+                                .border_1()
+                                .border_color(ob.border_strong_hairline())
+                                .hover(|s| s.bg(ob.bg_control_hover()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_primary())
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    host_restart.restart_engine();
+                                    cx.stop_propagation();
+                                })
+                                .child(if is_zh {
+                                    "重启引擎"
+                                } else {
+                                    "Restart engine"
+                                }),
+                        ),
+                )
+                .into_any_element()
+        });
+
+        let stalled_pill_el: Option<AnyElement> = show_stalled_pill.then(|| {
+            let host_reload = Arc::clone(&self.host);
+            let tab_id = self.tab_id;
+            div()
+                .id("browser-cef-stalled-pill")
+                .absolute()
+                .bottom(px(12.0))
+                .right(px(12.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(999.0))
+                .bg(ob.bg_surface())
+                .border_1()
+                .border_color(ob.warning())
+                .shadow_md()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(ob.bg_control_hover()))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    host_reload.reload(tab_id, false);
+                    cx.stop_propagation();
+                })
+                .child(openbot_browser_icon(
+                    OpenBotBrowserIcon::TriangleAlert,
+                    13.0,
+                    ob.warning(),
+                ))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ob.text_primary())
+                        .child(if is_zh {
+                            "页面加载缓慢 · 重新加载"
+                        } else {
+                            "Page slow · Reload"
+                        }),
+                )
+                .into_any_element()
+        });
+
         div()
             .id("browser-cef-surface")
             .track_focus(&self.focus_handle)
@@ -1237,6 +1602,9 @@ impl Render for CefEngineSurface {
                 .absolute()
                 .inset_0(),
             )
+            .when_some(dialog_bar_el, |root, bar| root.child(bar))
+            .when_some(crash_overlay_el, |root, overlay| root.child(overlay))
+            .when_some(stalled_pill_el, |root, pill| root.child(pill))
             .into_any_element()
     }
 }

@@ -20,6 +20,7 @@ use cef::{
     wrap_resource_request_handler,
 };
 
+use crate::cdp_ledger::CdpPending;
 use crate::wire::{CursorKind, EngineMsg, MOD_ALT, MOD_CMD, MOD_CTRL, MOD_SHIFT, TabSnapshot};
 
 #[cfg(target_os = "macos")]
@@ -34,6 +35,8 @@ mod mach_tx {
     const MACH_MSG_TYPE_COPY_SEND: u32 = 19;
     const MACH_MSG_PORT_DESCRIPTOR: u8 = 0;
     const MACH_SEND_MSG: i32 = 0x0000_0001;
+    const MACH_SEND_TIMEOUT: i32 = 0x0000_0010;
+    const MACH_SEND_TIMEOUT_MS: u32 = 4;
     const TASK_BOOTSTRAP_PORT: i32 = 4;
 
     unsafe extern "C" {
@@ -110,6 +113,14 @@ mod mach_tx {
         }
     }
 
+    pub fn deallocate(port: u32) {
+        if port != 0 {
+            unsafe {
+                let _ = mach_port_deallocate(mach_task_self(), port);
+            }
+        }
+    }
+
     pub unsafe fn send_surface(
         remote_port: u32,
         tab_id: u64,
@@ -147,8 +158,18 @@ mod mach_tx {
             width,
             height,
         };
+        // Bound send time with `MACH_SEND_TIMEOUT` so a full Mach queue drops the frame instead of
+        // deadlocking CEF's UI thread (which pumps input, CDP, navigation, and paint callbacks).
         let kr = unsafe {
-            mach_msg(&mut msg.header, MACH_SEND_MSG, msg.header.msgh_size, 0, 0, 0, 0)
+            mach_msg(
+                &mut msg.header,
+                MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+                msg.header.msgh_size,
+                0,
+                0,
+                MACH_SEND_TIMEOUT_MS,
+                0,
+            )
         };
         if kr != 0 {
             unsafe {
@@ -162,7 +183,7 @@ mod mach_tx {
 }
 
 #[cfg(target_os = "macos")]
-pub use mach_tx::lookup as lookup_mach_port;
+pub use mach_tx::{deallocate as deallocate_mach_port, lookup as lookup_mach_port};
 
 /// Windows: the tab's D3D11 frame ring; None when the engine has no D3D11 device (CPU frames).
 #[cfg(windows)]
@@ -834,6 +855,7 @@ wrap_request_handler! {
         prompts: Arc<crate::prompts::TabPrompts>,
         media_gate: Arc<crate::media_gate::TabMediaGate>,
         input_guard: Arc<Mutex<crate::input_guard::InputGuard>>,
+        cdp_id_map: Arc<Mutex<std::collections::HashMap<i32, CdpPending>>>,
         emulation_scale: Arc<std::sync::atomic::AtomicU32>,
         next_cdp_id: Arc<std::sync::atomic::AtomicI32>,
         permissions: Arc<crate::permissions::PermissionTracker>,
@@ -1278,6 +1300,28 @@ wrap_request_handler! {
                 .lock()
                 .unwrap()
                 .reset_all(self.tab_id, &self.out_tx, "The page crashed before input completed.");
+            {
+                let drained: Vec<_> = self.cdp_id_map.lock().unwrap().drain().collect();
+                for (_, pending) in drained {
+                    let req_id = match pending {
+                        CdpPending::Raw { request_id, .. }
+                        | CdpPending::CookieCount(request_id)
+                        | CdpPending::ClearSite { request_id, .. } => Some(request_id),
+                        _ => None,
+                    };
+                    if let Some(request_id) = req_id {
+                        let _ = self.out_tx.send(EngineMsg::CdpResponse {
+                            tab_id: self.tab_id,
+                            request_id,
+                            ok: false,
+                            result: serde_json::json!({
+                                "error": "page_crashed",
+                                "message": "The renderer process terminated before the CDP request completed."
+                            }),
+                        });
+                    }
+                }
+            }
             let err_str = error_string.map(CefString::to_string).unwrap_or_default();
             let (_, was_playback) = self.media_gate.reset_audible();
             let (url, was_loading) = {

@@ -193,6 +193,11 @@ impl EngineManager {
     }
 
     pub fn on_host_disconnected(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            let prev = self.mach_port.swap(0, Ordering::AcqRel);
+            crate::handlers::deallocate_mach_port(prev);
+        }
         self.previews.cancel_all_proxies();
         self.downloads.cancel_all_pending_saves();
         self.on_disconnect_lifecycle();
@@ -218,9 +223,15 @@ impl EngineManager {
                 #[cfg(not(target_os = "macos"))]
                 let _ = mach_service;
                 #[cfg(target_os = "macos")]
-                if let Some(name) = mach_service {
-                    let port = crate::handlers::lookup_mach_port(&name);
-                    self.mach_port.store(port, Ordering::Relaxed);
+                {
+                    let next_port = mach_service
+                        .as_deref()
+                        .map(crate::handlers::lookup_mach_port)
+                        .unwrap_or(0);
+                    let prev_port = self.mach_port.swap(next_port, Ordering::AcqRel);
+                    if prev_port != 0 && prev_port != next_port {
+                        crate::handlers::deallocate_mach_port(prev_port);
+                    }
                 }
                 let _ = self.out_tx.send(EngineMsg::Ready {
                     chromium_major: sys::CHROME_VERSION_MAJOR as u32,
@@ -895,6 +906,14 @@ impl EngineManager {
                     ext.set_notifications_enabled(enabled);
                 }
             }
+            HostMsg::Ping { request_id } => {
+                let awake_tabs = self.tabs.values().filter(|t| t.render_mode.is_awake()).count();
+                let _ = self.out_tx.send(EngineMsg::Pong {
+                    request_id,
+                    awake_tabs,
+                    total_tabs: self.tabs.len(),
+                });
+            }
             HostMsg::Shutdown => {
                 self.permissions.shutdown();
                 let drained: Vec<_> = self.tabs.drain().collect();
@@ -1188,6 +1207,7 @@ impl EngineManager {
             self.events.clone(),
         );
         let input_guard = Arc::new(Mutex::new(crate::input_guard::InputGuard::default()));
+        let cdp_id_map = Arc::new(Mutex::new(HashMap::new()));
         let emulation_scale = Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits()));
         let request = TabRequestHandler::new(
             tab_id,
@@ -1204,6 +1224,7 @@ impl EngineManager {
             prompts.clone(),
             media_gate.clone(),
             input_guard.clone(),
+            cdp_id_map.clone(),
             emulation_scale.clone(),
             self.next_cdp_id.clone(),
             self.permissions.clone(),
@@ -1343,7 +1364,6 @@ impl EngineManager {
         // Initial visibility, FPS throttling, and GPU frame ring release are applied
         // uniformly via `self.on_tab_opened` right after insertion into `self.tabs`.
 
-        let cdp_id_map = Arc::new(Mutex::new(HashMap::new()));
         let cdp_ledger = Arc::new(Mutex::new(crate::cdp_ledger::EngineCdpLedger::with_registered_exts(self.registered_ext_ids.clone())));
         let passkeys = Arc::new(crate::passkeys::TabPasskeyGate::new(tab_id, agent_driven));
         let notification_gate = Arc::new(crate::notification_gate::TabNotificationGate::new());

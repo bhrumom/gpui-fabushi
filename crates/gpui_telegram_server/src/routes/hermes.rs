@@ -2095,6 +2095,12 @@ impl StreamConsumerState {
                 }
                 true
             }
+            HermesEvent::TurnSleeping { user_message, .. } => {
+                if !user_message.trim().is_empty() {
+                    self.round_answer_buf = user_message;
+                }
+                true
+            }
             HermesEvent::Error { code, message } => {
                 self.saw_terminal_event = true;
                 self.terminal_error = Some(format!("⚠️ **执行失败 ({code})**：{message}"));

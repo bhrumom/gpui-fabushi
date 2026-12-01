@@ -12,7 +12,7 @@
 //! 3. Passwords/TOTP, browser profile cookies, and AI OAuth subscriptions are encrypted and
 //!    decrypted ONLY client-side via `bot_browser::e2ee_sync`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,7 +43,10 @@ use gpui_telegram_agent::hermes::progress::{
 };
 use gpui_telegram_agent::hermes::security::ApprovalMode;
 use gpui_telegram_agent::hermes::toolsets::ToolsetPreset;
-use gpui_telegram_agent::hermes::{HermesEngineConfig, HermesEvent, HermesTurnRequest};
+use gpui_telegram_agent::hermes::{
+    BackgroundWatchTask, HermesEngineConfig, HermesEvent, HermesTurnRequest, WakeupEvent,
+    WakeupReason, WatchRuntimeEvent, WatchTaskKind, WatchTaskStatus,
+};
 use gpui_telegram_agent::mcp::McpRegistry;
 use gpui_telegram_client::AccountScopeKey;
 use gpui_telegram_core::types::ChatId;
@@ -85,6 +88,7 @@ use crate::views::stage::cards::{
 
 pub const MAX_PROFILE_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
 const AI_OAUTH_VAULT_ITEM_KEY: &str = "subscriptions_v1";
+const MAX_CONSECUTIVE_AUTO_WAKEUPS: u32 = 12;
 
 /// Ephemeral in-memory X25519 Device Trust Ring session awaiting approval from a trusted device.
 /// Secret keypair is strictly zeroized on drop and never persisted or serialized.
@@ -144,6 +148,24 @@ pub struct ShellBotBrowserState {
     pub browser_settings_busy: Option<String>,
     pub browser_poll_generation: u64,
     pub group_orchestrator: super::shell_group_orchestrator::ShellGroupOrchestratorState,
+    /// Active 1:1 local Fabushi bot turn handles keyed by `chat_id` for immediate cancellation
+    /// and wake-up coalescing.
+    pub active_local_turns:
+        Arc<parking_lot::Mutex<HashMap<u64, (u64, tokio::task::JoinHandle<()>)>>>,
+    pub local_turn_seq: u64,
+    /// Live snapshots of background watched tasks rendered in the Antigravity-style bottom
+    /// `"N tasks running"` bar/popover and right-side `Background Task Output` viewer.
+    pub background_watch_tasks: Vec<BackgroundWatchTask>,
+    /// Coalesced reactive wake-up events queued while a bot turn is already executing on `chat_id`.
+    pub pending_watch_wakeups: HashMap<u64, VecDeque<WakeupEvent>>,
+    /// Per-chat consecutive automatic wake-up counter (reset on every user message; capped at 12).
+    pub consecutive_auto_wakeups: HashMap<u64, u32>,
+    /// Whether the floating `"Background Tasks"` popover above the composer is currently expanded.
+    pub tasks_popover_open: bool,
+    /// Currently focused task ID inside the right-side `SidePanelPaneKind::Tasks` output pane.
+    pub selected_background_task_id: Option<String>,
+    /// Generation guard for the `WatchRuntime` broadcast event subscription loop.
+    pub watch_listener_generation: u64,
 }
 
 impl Default for ShellBotBrowserState {
@@ -191,10 +213,21 @@ impl ShellBotBrowserState {
             browser_poll_generation: 0,
             group_orchestrator:
                 super::shell_group_orchestrator::ShellGroupOrchestratorState::default(),
+            active_local_turns: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            local_turn_seq: 0,
+            background_watch_tasks: Vec::new(),
+            pending_watch_wakeups: HashMap::new(),
+            consecutive_auto_wakeups: HashMap::new(),
+            tasks_popover_open: false,
+            selected_background_task_id: None,
+            watch_listener_generation: 0,
         }
     }
 
     pub fn reset_on_logout(&mut self) {
+        for (_, (_, handle)) in self.active_local_turns.lock().drain() {
+            handle.abort();
+        }
         self.orchestrator = None;
         if let Some(host) = self.cef_host.take() {
             host.shutdown();
@@ -237,6 +270,13 @@ impl ShellBotBrowserState {
         self.browser_settings_busy = None;
         self.browser_poll_generation = self.browser_poll_generation.wrapping_add(1);
         self.group_orchestrator.reset_on_logout();
+        self.local_turn_seq = self.local_turn_seq.wrapping_add(1);
+        self.background_watch_tasks.clear();
+        self.pending_watch_wakeups.clear();
+        self.consecutive_auto_wakeups.clear();
+        self.tasks_popover_open = false;
+        self.selected_background_task_id = None;
+        self.watch_listener_generation = self.watch_listener_generation.wrapping_add(1);
     }
 
     /// Returns the deterministic local message ID for `card_id` in `chat_id`, allocating one if new.
@@ -1398,7 +1438,8 @@ impl AppShell {
         host: Arc<FabushiBotHost>,
         cx: &mut Context<Self>,
     ) {
-        self.attach_local_fabushi_host(host);
+        self.attach_local_fabushi_host(Arc::clone(&host));
+        self.spawn_watch_runtime_listener(host, cx);
         self.sync_local_fabushi_to_browser_workspace(cx);
         self.sync_marketplace_connections_to_local_fabushi(cx);
         let needs_server_sync = {
@@ -1408,6 +1449,362 @@ impl AppShell {
         if needs_server_sync {
             self.refresh_marketplace_from_server(cx);
         }
+    }
+
+    /// Subscribes to `WatchRuntime` broadcast events so background tasks stream live status/output
+    /// into the Antigravity-style bottom bar/popover & right split panel, and automatically wake
+    /// sleeping bots when observed processes, browser pages, files, or timers finish or fail.
+    pub fn spawn_watch_runtime_listener(
+        &mut self,
+        host: Arc<FabushiBotHost>,
+        cx: &mut Context<Self>,
+    ) {
+        self.bot_browser.watch_listener_generation =
+            self.bot_browser.watch_listener_generation.wrapping_add(1);
+        let expected_gen = self.bot_browser.watch_listener_generation;
+        self.bot_browser.background_watch_tasks = host.watch_runtime().list_tasks(None, None, false);
+        if self.bot_browser.selected_background_task_id.is_none() {
+            self.bot_browser.selected_background_task_id = self
+                .bot_browser
+                .background_watch_tasks
+                .first()
+                .map(|t| t.watch_id.clone());
+        }
+        let mut rx = host.subscribe_watch_events();
+        cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        let keep_running = weak_shell
+                            .update(app, |shell, cx| {
+                                if shell.bot_browser.watch_listener_generation != expected_gen {
+                                    return false;
+                                }
+                                shell.apply_watch_runtime_event(ev, cx);
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep_running {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let keep_running = weak_shell
+                            .update(app, |shell, cx| {
+                                if shell.bot_browser.watch_listener_generation != expected_gen {
+                                    return false;
+                                }
+                                if let Some(ref h) = shell.bot_browser.local_fabushi {
+                                    shell.bot_browser.background_watch_tasks =
+                                        h.watch_runtime().list_tasks(None, None, false);
+                                    cx.notify();
+                                }
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep_running {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn apply_watch_runtime_event(
+        &mut self,
+        event: WatchRuntimeEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            WatchRuntimeEvent::TaskUpdated(task) => {
+                let watch_id = task.watch_id.clone();
+                if let Some(existing) = self
+                    .bot_browser
+                    .background_watch_tasks
+                    .iter_mut()
+                    .find(|t| t.watch_id == watch_id)
+                {
+                    *existing = task;
+                } else {
+                    self.bot_browser.background_watch_tasks.insert(0, task);
+                    if self.bot_browser.background_watch_tasks.len() > 48 {
+                        self.bot_browser.background_watch_tasks.truncate(48);
+                    }
+                }
+                if self.bot_browser.selected_background_task_id.is_none() {
+                    self.bot_browser.selected_background_task_id = Some(watch_id);
+                }
+                cx.notify();
+            }
+            WatchRuntimeEvent::TaskOutputAppended {
+                watch_id,
+                new_lines,
+                status_note,
+                updated_at_ms,
+            } => {
+                if let Some(task) = self
+                    .bot_browser
+                    .background_watch_tasks
+                    .iter_mut()
+                    .find(|t| t.watch_id == watch_id)
+                {
+                    if !new_lines.is_empty() {
+                        task.output_lines.extend(new_lines);
+                        if task.output_lines.len() > 2_000 {
+                            let overflow = task.output_lines.len() - 2_000;
+                            task.output_lines.drain(0..overflow);
+                        }
+                    }
+                    if let Some(note) = status_note {
+                        task.last_status_note = note;
+                    }
+                    task.updated_at_ms = updated_at_ms;
+                    cx.notify();
+                }
+            }
+            WatchRuntimeEvent::TaskCancelled { watch_id } => {
+                if let Some(task) = self
+                    .bot_browser
+                    .background_watch_tasks
+                    .iter_mut()
+                    .find(|t| t.watch_id == watch_id)
+                {
+                    task.status = WatchTaskStatus::Cancelled;
+                    task.finished_at_ms = Some(chrono::Utc::now().timestamp_millis());
+                }
+                cx.notify();
+            }
+            WatchRuntimeEvent::TaskWoken(wakeup) => {
+                if let Some(task) = self
+                    .bot_browser
+                    .background_watch_tasks
+                    .iter_mut()
+                    .find(|t| t.watch_id == wakeup.watch_id)
+                {
+                    task.wakeup_reason = Some(wakeup.reason);
+                    task.wakeup_summary = Some(wakeup.summary.clone());
+                    if task.status.is_active() {
+                        task.status = match wakeup.reason {
+                            WakeupReason::BrowserAnomaly | WakeupReason::Stalled => {
+                                WatchTaskStatus::AnomalyDetected
+                            }
+                            WakeupReason::TimedOut => WatchTaskStatus::TimedOut,
+                            _ => WatchTaskStatus::Completed,
+                        };
+                    }
+                    task.finished_at_ms = Some(chrono::Utc::now().timestamp_millis());
+                }
+                self.handle_watch_wakeup_event(wakeup, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Dispatches a reactive wake-up event directly back into the sleeping bot (or queues it
+    /// if a turn is currently running on the same chat) with a hard safety cap against runaway loops.
+    pub fn handle_watch_wakeup_event(&mut self, wakeup: WakeupEvent, cx: &mut Context<Self>) {
+        let Some(chat_id) = wakeup
+            .chat_id
+            .filter(|&cid| cid > 0)
+            .map(|cid| cid as u64)
+            .or_else(|| {
+                resolve_active_target_chat_id(
+                    self.stage.read(cx).active_chat_id,
+                    self.sidebar.read(cx).active_chat_id,
+                )
+            })
+        else {
+            return;
+        };
+
+        let is_busy = self.bot_browser.active_local_turns.lock().contains_key(&chat_id);
+        if is_busy {
+            let queue = self
+                .bot_browser
+                .pending_watch_wakeups
+                .entry(chat_id)
+                .or_default();
+            if queue.len() < 8 {
+                queue.push_back(wakeup);
+            }
+            return;
+        }
+
+        let current_count = self
+            .bot_browser
+            .consecutive_auto_wakeups
+            .get(&chat_id)
+            .copied()
+            .unwrap_or(0);
+        if current_count >= MAX_CONSECUTIVE_AUTO_WAKEUPS {
+            let lang = self.active_lang_id();
+            self.show_toast(
+                tr_str(
+                    lang,
+                    "已达到连续自动唤醒次数上限，等待你的下一步指令",
+                    "Automatic wake-up safety limit reached; awaiting your input",
+                ),
+                3200,
+                cx,
+            );
+            return;
+        }
+
+        let target = self.resolve_fabushi_bot_target(chat_id, cx).or_else(|| {
+            if !self.can_run_local_fabushi_turn(cx) {
+                return None;
+            }
+            let bot_uid = wakeup.bot_id.unwrap_or(OFFICIAL_DEFAULT_BOT_USER_ID);
+            let display = self
+                .miniapps
+                .fabushi_bots
+                .iter()
+                .find(|fb| fb.bot_user_id == bot_uid)
+                .map(|fb| {
+                    if fb.display_name.trim().is_empty() {
+                        fb.username.clone()
+                    } else {
+                        fb.display_name.clone()
+                    }
+                })
+                .unwrap_or_else(|| "Fabushi".to_string());
+            Some(LocalFabushiBotTarget {
+                bot_user_id: bot_uid,
+                display_name: display,
+                provision_spec: None,
+            })
+        });
+        let Some(target) = target else {
+            return;
+        };
+
+        self.bot_browser
+            .consecutive_auto_wakeups
+            .insert(chat_id, current_count.saturating_add(1));
+        let lang = self.active_lang_id();
+        let toast_msg = if wakeup.reason.is_anomaly_or_timeout() {
+            if lang.starts_with("zh") {
+                format!("检测到「{}」异常，正在自动唤醒助手处理…", wakeup.title)
+            } else {
+                format!("Issue detected in '{}'; waking assistant…", wakeup.title)
+            }
+        } else if lang.starts_with("zh") {
+            format!("后台任务「{}」已就绪，正在自动唤醒助手…", wakeup.title)
+        } else {
+            format!("Task '{}' ready; waking assistant…", wakeup.title)
+        };
+        self.show_toast(toast_msg, 2400, cx);
+
+        let prompt = wakeup.build_wakeup_prompt();
+        self.spawn_local_fabushi_turn_with_images(
+            chat_id,
+            target,
+            None,
+            prompt,
+            Vec::new(),
+            cx,
+        );
+    }
+
+    /// Cancels an active 1:1 local Fabushi bot turn for `chat_id` and clears any pending queued wakeups.
+    pub fn stop_active_local_turn(&mut self, chat_id: u64, _cx: &mut Context<Self>) -> bool {
+        self.bot_browser.pending_watch_wakeups.remove(&chat_id);
+        if let Some((_, handle)) = self.bot_browser.active_local_turns.lock().remove(&chat_id) {
+            handle.abort();
+            return true;
+        }
+        false
+    }
+
+    /// Immediately wakes a sleeping background watch task on user request (`Wake Now`).
+    pub fn wake_background_watch_task(&mut self, watch_id: String, cx: &mut Context<Self>) {
+        let Some(host) = self.bot_browser.local_fabushi.clone() else {
+            return;
+        };
+        match host.watch_runtime().wake_now(&watch_id) {
+            Ok(true) => {
+                let lang = self.active_lang_id();
+                self.show_toast(
+                    tr_str(lang, "已触发立即唤醒助手", "Waking assistant now"),
+                    1800,
+                    cx,
+                );
+            }
+            Ok(false) => {}
+            Err(err) => {
+                self.show_toast(err, 2200, cx);
+            }
+        }
+    }
+
+    /// Cancels a background watch task (optionally killing its underlying background terminal process).
+    pub fn cancel_background_watch_task(
+        &mut self,
+        watch_id: String,
+        kill_process: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.bot_browser.local_fabushi.clone() else {
+            return;
+        };
+        let rt = self.client.runtime().clone();
+        let watch_rt = host.watch_runtime();
+        let wid = watch_id.clone();
+        rt.spawn(async move {
+            let _ = watch_rt.cancel_watch(&wid, kill_process).await;
+        });
+        if let Some(task) = self
+            .bot_browser
+            .background_watch_tasks
+            .iter_mut()
+            .find(|t| t.watch_id == watch_id)
+        {
+            task.status = WatchTaskStatus::Cancelled;
+            task.finished_at_ms = Some(chrono::Utc::now().timestamp_millis());
+        }
+        cx.notify();
+    }
+
+    /// Jumps directly from a clicked background task (in the bottom popover or switcher) to its
+    /// dedicated content tab in the right split panel:
+    /// - `Browser` watch task -> opens `SidePanelPaneKind::Browser` and focuses that exact browser tab.
+    /// - `Terminal` / `File` / `Http` / `Timer` / `Composite` -> opens `SidePanelPaneKind::Tasks`
+    ///   focused on `watch_id`'s live numbered output viewer.
+    pub fn open_background_watch_task(&mut self, watch_id: String, cx: &mut Context<Self>) {
+        self.bot_browser.tasks_popover_open = false;
+        let task_opt = self
+            .bot_browser
+            .background_watch_tasks
+            .iter()
+            .find(|t| t.watch_id == watch_id)
+            .cloned();
+        let Some(task) = task_opt else {
+            return;
+        };
+        if task.kind == WatchTaskKind::Browser {
+            let bw = self.ensure_browser_workspace_background(cx);
+            let sid = task.browser_session_id.clone();
+            let url = task.browser_url.clone();
+            bw.update(cx, |w, wcx| {
+                let _ = w.activate_tab_for_watch(sid.as_deref(), url.as_deref(), wcx);
+            });
+            self.bot_fusion.side_panel.browser_page_tabs_shown = true;
+            self.open_unified_side_panel_pane(
+                crate::views::openbot::side_panel::SidePanelPaneKind::Browser,
+                cx,
+            );
+            self.sync_side_browser_pane_from_workspace(cx);
+        } else {
+            self.bot_browser.selected_background_task_id = Some(task.watch_id);
+            self.open_unified_side_panel_pane(
+                crate::views::openbot::side_panel::SidePanelPaneKind::Tasks,
+                cx,
+            );
+        }
+        cx.notify();
     }
 
     /// Propagates the current `local_fabushi` pointer unconditionally (`!Arc::ptr_eq`)
@@ -4025,6 +4422,15 @@ impl AppShell {
         let Some(user_id) = self.session_sync.user_id else {
             return;
         };
+        if self.bot_browser.watch_listener_generation == 0 {
+            self.spawn_watch_runtime_listener(Arc::clone(&host), cx);
+        }
+        if !prompt.trim_start().starts_with("[REACTIVE_WAKEUP]") {
+            self.bot_browser.consecutive_auto_wakeups.insert(chat_id, 0);
+        }
+        self.bot_browser.local_turn_seq = self.bot_browser.local_turn_seq.wrapping_add(1);
+        let turn_seq = self.bot_browser.local_turn_seq;
+        let active_turns_arc = Arc::clone(&self.bot_browser.active_local_turns);
         let session_id = explicit_session_id
             .unwrap_or_else(|| format!("local_chat_{chat_id}_bot_{}", target.bot_user_id));
         self.bot_browser
@@ -4048,6 +4454,10 @@ impl AppShell {
                 st.start_bot_activity_ticker(st_cx);
                 st_cx.notify();
             }
+        });
+        self.composer.update(cx, |c, ccx| {
+            c.set_agent_busy(true);
+            ccx.notify();
         });
 
         let Some(fence) = self.capture_client_fence() else {
@@ -4135,6 +4545,7 @@ impl AppShell {
             let runtime_bg = runtime.clone();
             let bot_display_name_bg = bot_display_name.clone();
             let ev_tx_bg = ev_tx.clone();
+            let active_turns_bg = Arc::clone(&active_turns_arc);
             runtime_bg.spawn(async move {
                 let uid_str = user_id.to_string();
                 let core = host.core_engine();
@@ -4190,11 +4601,21 @@ impl AppShell {
                 }
 
                 match engine.start_turn_stream_with_handle(req) {
-                    Ok((mut rx, _handle)) => {
+                    Ok((mut rx, handle)) => {
+                        {
+                            let mut guard = active_turns_bg.lock();
+                            if let Some((_, prev)) = guard.insert(chat_id, (turn_seq, handle)) {
+                                prev.abort();
+                            }
+                        }
                         while let Some(ev) = rx.recv().await {
                             if ev_tx_bg.send(Ok(ev)).is_err() {
                                 break;
                             }
+                        }
+                        let mut guard = active_turns_bg.lock();
+                        if guard.get(&chat_id).is_some_and(|(seq, _)| *seq == turn_seq) {
+                            guard.remove(&chat_id);
                         }
                     }
                     Err(err) => {
@@ -4249,6 +4670,8 @@ impl AppShell {
             let mut plan_card_nonce: Option<u64> = None;
             let mut turn_id_for_plan = format!("turn-{}", client.next_client_nonce());
             let mut turn_finished = false;
+            let mut turn_entered_sleep = false;
+            let mut sleep_status_detail: Option<String> = None;
 
             // Tracks local_nonce -> server_id as background archives complete so late trace
             // attachments always resolve to the authoritative message ID.
@@ -4928,6 +5351,72 @@ impl AppShell {
                             });
                         }
                     }
+                    Ok(HermesEvent::TurnSleeping {
+                        label,
+                        targets_summary,
+                        ..
+                    }) => {
+                        turn_entered_sleep = true;
+                        let detail = if is_zh {
+                            format!("后台监听中 · {label}")
+                        } else {
+                            format!("Watching in background · {label}")
+                        };
+                        sleep_status_detail = Some(detail.clone());
+                        span_seq += 1;
+                        trace_spans.push(TraceSpanItem {
+                            id: format!("sleep-{span_seq}"),
+                            parent_id: None,
+                            depth: 0,
+                            kind: TraceSpanKind::Waiting,
+                            icon: TraceSpanIcon::Tool,
+                            label: detail.clone(),
+                            detail: (!targets_summary.trim().is_empty()).then_some(targets_summary),
+                            start_ms: now_ms,
+                            end_ms: now_ms.saturating_add(1),
+                            hue_band: TraceSpanKind::Waiting.default_hue_band()
+                                % TRACE_HUE_BANDS.len(),
+                            failed: false,
+                            tokens: None,
+                            cached_input: None,
+                            cost_usd: None,
+                            collapsed: false,
+                        });
+                        live_steps.push(AgentStepEntry {
+                            id: format!("sleep-step-{span_seq}"),
+                            kind: AgentStepKind::Progress,
+                            label: detail.clone(),
+                            detail: None,
+                            failed: false,
+                            stderr: None,
+                            memory_op: None,
+                            previous_text: None,
+                            duration_ms: None,
+                        });
+                        let steps_snap = live_steps.clone();
+                        let _ = weak.update(app, |shell, cx| {
+                            if !fence.is_valid(shell) {
+                                return;
+                            }
+                            shell.sidebar.update(cx, |sb, sb_cx| {
+                                sb.set_typing(chat_id, None);
+                                sb.set_bot_execution_state(chat_id, "waiting");
+                                sb_cx.notify();
+                            });
+                            shell.stage.update(cx, |st, st_cx| {
+                                if st.active_chat_id == Some(chat_id) {
+                                    st.set_live_agent_steps(steps_snap);
+                                    st.set_bot_activity("sleeping", Some(detail));
+                                    st_cx.notify();
+                                }
+                            });
+                            shell.composer.update(cx, |c, ccx| {
+                                c.set_agent_busy(false);
+                                ccx.notify();
+                            });
+                            cx.notify();
+                        });
+                    }
                     Ok(HermesEvent::Done {
                         response_text,
                         iterations,
@@ -4936,6 +5425,12 @@ impl AppShell {
                         ..
                     }) => {
                         turn_finished = true;
+                        {
+                            let mut guard = active_turns_arc.lock();
+                            if guard.get(&chat_id).is_some_and(|(seq, _)| *seq == turn_seq) {
+                                guard.remove(&chat_id);
+                            }
+                        }
                         close_open_thought(
                             now_ms,
                             &mut open_thought_span_idx,
@@ -5070,6 +5565,8 @@ impl AppShell {
                             .last()
                             .map(|(_, t)| t.clone())
                             .or_else(|| last_commentary_text.clone());
+                        let is_sleeping_done = turn_entered_sleep;
+                        let sleep_detail_done = sleep_status_detail.clone();
 
                         let _ = weak.update(app, |shell, cx| {
                             if !fence.is_valid(shell) {
@@ -5080,7 +5577,10 @@ impl AppShell {
                             ));
                             shell.sidebar.update(cx, |sb, sb_cx| {
                                 sb.set_typing(chat_id, None);
-                                sb.set_bot_execution_state(chat_id, "responded");
+                                sb.set_bot_execution_state(
+                                    chat_id,
+                                    if is_sleeping_done { "waiting" } else { "responded" },
+                                );
                                 if let Some(ref last_txt) = last_preview_text {
                                     if let Some(d) =
                                         sb.dialogs.iter_mut().find(|d| d.id == chat_id)
@@ -5098,7 +5598,11 @@ impl AppShell {
                             shell.stage.update(cx, |st, st_cx| {
                                 if st.active_chat_id == Some(chat_id) {
                                     st.set_live_agent_steps(Vec::new());
-                                    st.set_bot_activity("idle", None);
+                                    if is_sleeping_done {
+                                        st.set_bot_activity("sleeping", sleep_detail_done);
+                                    } else {
+                                        st.set_bot_activity("idle", None);
+                                    }
                                 }
                                 for (nonce, chunk_txt) in &pairs_for_ui {
                                     st.upsert_streaming_bot_message(
@@ -5126,6 +5630,10 @@ impl AppShell {
                                 }
                                 st_cx.notify();
                             });
+                            shell.composer.update(cx, |c, ccx| {
+                                c.set_agent_busy(false);
+                                ccx.notify();
+                            });
                             shell.push_browser_cookies_for_session_if_unlocked(
                                 Some(session_for_cookies),
                                 cx,
@@ -5138,27 +5646,37 @@ impl AppShell {
                             } else {
                                 shell.refresh_live_provider_usage_rings(cx);
                             }
-                            cx.spawn(async move |weak_reset: WeakEntity<Self>,
-                                                 app_reset: &mut AsyncApp| {
-                                app_reset
-                                    .background_executor()
-                                    .timer(Duration::from_secs(5))
-                                    .await;
-                                let _ = weak_reset.update(app_reset, |shell_reset, cx_reset| {
-                                    shell_reset.sidebar.update(cx_reset, |sb, sb_cx| {
-                                        if sb
-                                            .bot_execution_states
-                                            .get(&chat_id)
-                                            .is_some_and(|st| st == "responded")
-                                        {
-                                            sb.set_bot_execution_state(chat_id, "idle");
-                                            sb_cx.notify();
-                                        }
+                            if !is_sleeping_done {
+                                cx.spawn(async move |weak_reset: WeakEntity<Self>,
+                                                     app_reset: &mut AsyncApp| {
+                                    app_reset
+                                        .background_executor()
+                                        .timer(Duration::from_secs(5))
+                                        .await;
+                                    let _ = weak_reset.update(app_reset, |shell_reset, cx_reset| {
+                                        shell_reset.sidebar.update(cx_reset, |sb, sb_cx| {
+                                            if sb
+                                                .bot_execution_states
+                                                .get(&chat_id)
+                                                .is_some_and(|st| st == "responded")
+                                            {
+                                                sb.set_bot_execution_state(chat_id, "idle");
+                                                sb_cx.notify();
+                                            }
+                                        });
                                     });
-                                });
-                            })
-                            .detach();
+                                })
+                                .detach();
+                            }
                             shell.refresh_chat_context_usage(chat_id, cx);
+                            if let Some(next_wakeup) = shell
+                                .bot_browser
+                                .pending_watch_wakeups
+                                .get_mut(&chat_id)
+                                .and_then(|q| q.pop_front())
+                            {
+                                shell.handle_watch_wakeup_event(next_wakeup, cx);
+                            }
                             cx.notify();
                         });
 
@@ -5179,6 +5697,12 @@ impl AppShell {
                     }
                     Ok(HermesEvent::Error { message, .. }) | Err(message) => {
                         turn_finished = true;
+                        {
+                            let mut guard = active_turns_arc.lock();
+                            if guard.get(&chat_id).is_some_and(|(seq, _)| *seq == turn_seq) {
+                                guard.remove(&chat_id);
+                            }
+                        }
                         let name = bot_name_ui.clone();
                         let _ = weak.update(app, |shell, cx| {
                             if !fence.is_valid(shell) {
@@ -5189,6 +5713,10 @@ impl AppShell {
                                     st.set_live_agent_steps(Vec::new());
                                     st_cx.notify();
                                 }
+                            });
+                            shell.composer.update(cx, |c, ccx| {
+                                c.set_agent_busy(false);
+                                ccx.notify();
                             });
                             shell.apply_local_fabushi_turn_error_to_shell(
                                 chat_id,
@@ -5207,6 +5735,12 @@ impl AppShell {
 
             // Defensive cleanup if the stream dropped without Done or Error.
             if !turn_finished {
+                {
+                    let mut guard = active_turns_arc.lock();
+                    if guard.get(&chat_id).is_some_and(|(seq, _)| *seq == turn_seq) {
+                        guard.remove(&chat_id);
+                    }
+                }
                 let _ = weak.update(app, |shell, cx| {
                     if !fence.is_valid(shell) {
                         return;
@@ -5222,6 +5756,10 @@ impl AppShell {
                             st.set_bot_activity("idle", None);
                             st_cx.notify();
                         }
+                    });
+                    shell.composer.update(cx, |c, ccx| {
+                        c.set_agent_busy(false);
+                        ccx.notify();
                     });
                 });
             }
@@ -6253,6 +6791,7 @@ impl AppShell {
                 if let Some(live_sess) = self.bot_browser.browser_registry.get_session(&session_id)
                 {
                     let backend = live_sess.backend();
+                    let uses_native_cef = backend.cef_surface_target().is_some();
                     let raw_mode = live_sess.control_mode();
                     let mode = if needs_takeover
                         && !matches!(
@@ -6277,7 +6816,7 @@ impl AppShell {
                             live_sess,
                             (!url.trim().is_empty()).then(|| url.clone()),
                             (!title.trim().is_empty()).then(|| title.clone()),
-                            (!png_bytes.is_empty()).then(|| png_bytes.clone()),
+                            (!uses_native_cef && !png_bytes.is_empty()).then(|| png_bytes.clone()),
                             Some(mode),
                             wcx,
                         );
@@ -6416,6 +6955,7 @@ impl AppShell {
                 let live_sess_opt = self.bot_browser.browser_registry.get_session(&session_id);
                 if let Some(ref live_sess) = live_sess_opt {
                     let backend = live_sess.backend();
+                    let uses_native_cef = backend.cef_surface_target().is_some();
                     if let Some((cef_host, cef_tid)) = backend.cef_surface_target() {
                         if let Some(tab) = cef_host.tab(cef_tid) {
                             if !tab.url.trim().is_empty() {
@@ -6441,7 +6981,8 @@ impl AppShell {
                             Arc::clone(live_sess),
                             (!cur_url.trim().is_empty()).then(|| cur_url.clone()),
                             (!cur_title.trim().is_empty()).then(|| cur_title.clone()),
-                            (!live_cef_png.is_empty()).then(|| live_cef_png.clone()),
+                            (!uses_native_cef && !live_cef_png.is_empty())
+                                .then(|| live_cef_png.clone()),
                             Some(bot_browser::BrowserControlMode::WaitingForTakeover {
                                 reason: reason.clone(),
                             }),

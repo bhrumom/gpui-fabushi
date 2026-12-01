@@ -549,6 +549,7 @@ impl EngineManager {
             prompts.clone(),
             media_gate,
             Arc::new(Mutex::new(crate::input_guard::InputGuard::default())),
+            Arc::new(Mutex::new(std::collections::HashMap::new())),
             Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
             self.next_cdp_id.clone(),
             self.permissions.clone(),

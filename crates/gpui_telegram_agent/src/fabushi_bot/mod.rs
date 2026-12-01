@@ -21,7 +21,7 @@ use crate::hermes::security::ApprovalMode;
 use crate::hermes::toolsets::{
     AgenticStateBackend, FabushiTeammateHandler, PlatformImBridge, ToolsetId, ToolsetPreset,
 };
-use crate::hermes::{HermesEngine, HermesEngineConfig};
+use crate::hermes::{HermesEngine, HermesEngineConfig, WatchRuntime, WatchRuntimeEvent};
 use bot_browser::backend::BrowserSessionBackend;
 use bot_browser::script_app::{
     AutomationScriptApp, ScriptAppMetadata, ScriptReplayReport, VaultSecretResolver,
@@ -399,6 +399,7 @@ pub struct FabushiBotHost {
     computer_provider: RwLock<Option<Arc<dyn ComputerCloudProvider>>>,
     bot_browser: RwLock<Option<Arc<bot_browser::orchestrator::BotBrowserOrchestrator>>>,
     browser_registry: RwLock<Arc<BrowserSessionRegistry>>,
+    watch_runtime: RwLock<Arc<WatchRuntime>>,
     teammate_handler: RwLock<Option<Arc<dyn FabushiTeammateHandler>>>,
     platform_im_bridge: RwLock<Option<Arc<dyn PlatformImBridge>>>,
     agentic_backend: RwLock<Option<Arc<dyn AgenticStateBackend>>>,
@@ -439,6 +440,7 @@ impl FabushiBotHost {
         let core_engine = Arc::new(HermesEngine::new(core_config)?);
         core_engine.set_bound_agent_id(OFFICIAL_DEFAULT_AGENT_ID);
         let browser_registry = core_engine.browser_registry();
+        let watch_runtime = core_engine.watch_runtime();
         let acp_runner =
             Arc::new(AcpRunner::new(&default_model).with_hermes_engine(Arc::clone(&core_engine)));
         Ok(Self {
@@ -449,6 +451,7 @@ impl FabushiBotHost {
             computer_provider: RwLock::new(None),
             bot_browser: RwLock::new(None),
             browser_registry: RwLock::new(browser_registry),
+            watch_runtime: RwLock::new(watch_runtime),
             teammate_handler: RwLock::new(None),
             platform_im_bridge: RwLock::new(None),
             agentic_backend: RwLock::new(None),
@@ -482,6 +485,7 @@ impl FabushiBotHost {
         );
         core_engine.set_bound_agent_id(OFFICIAL_DEFAULT_AGENT_ID);
         let browser_registry = core_engine.browser_registry();
+        let watch_runtime = core_engine.watch_runtime();
         let acp_runner =
             Arc::new(AcpRunner::new(&model).with_hermes_engine(Arc::clone(&core_engine)));
         Ok(Self {
@@ -492,6 +496,7 @@ impl FabushiBotHost {
             computer_provider: RwLock::new(None),
             bot_browser: RwLock::new(None),
             browser_registry: RwLock::new(browser_registry),
+            watch_runtime: RwLock::new(watch_runtime),
             teammate_handler: RwLock::new(None),
             platform_im_bridge: RwLock::new(None),
             agentic_backend: RwLock::new(None),
@@ -513,6 +518,7 @@ impl FabushiBotHost {
         std::fs::create_dir_all(&root)?;
         let default_model = core_engine.providers().active_info().1;
         let browser_registry = core_engine.browser_registry();
+        let watch_runtime = core_engine.watch_runtime();
         let acp_runner =
             Arc::new(AcpRunner::new(&default_model).with_hermes_engine(Arc::clone(&core_engine)));
         Ok(Self {
@@ -523,6 +529,7 @@ impl FabushiBotHost {
             computer_provider: RwLock::new(None),
             bot_browser: RwLock::new(None),
             browser_registry: RwLock::new(browser_registry),
+            watch_runtime: RwLock::new(watch_runtime),
             teammate_handler: RwLock::new(None),
             platform_im_bridge: RwLock::new(None),
             agentic_backend: RwLock::new(None),
@@ -543,6 +550,7 @@ impl FabushiBotHost {
         let root = temp_dir.path().to_path_buf();
         let default_model = core_engine.providers().active_info().1;
         let browser_registry = core_engine.browser_registry();
+        let watch_runtime = core_engine.watch_runtime();
         let acp_runner =
             Arc::new(AcpRunner::new(&default_model).with_hermes_engine(Arc::clone(&core_engine)));
         Ok(Self {
@@ -553,6 +561,7 @@ impl FabushiBotHost {
             computer_provider: RwLock::new(None),
             bot_browser: RwLock::new(None),
             browser_registry: RwLock::new(browser_registry),
+            watch_runtime: RwLock::new(watch_runtime),
             teammate_handler: RwLock::new(None),
             platform_im_bridge: RwLock::new(None),
             agentic_backend: RwLock::new(None),
@@ -734,6 +743,31 @@ impl FabushiBotHost {
 
     pub fn subscribe_browser_events(&self) -> broadcast::Receiver<BrowserAutomationEvent> {
         self.browser_registry().subscribe()
+    }
+
+    pub fn watch_runtime(&self) -> Arc<WatchRuntime> {
+        self.watch_runtime
+            .read()
+            .map(|g| Arc::clone(&*g))
+            .unwrap_or_else(|e| Arc::clone(&*e.into_inner()))
+    }
+
+    pub fn set_watch_runtime(&self, runtime: Arc<WatchRuntime>) {
+        if let Ok(mut guard) = self.watch_runtime.write() {
+            *guard = Arc::clone(&runtime);
+        }
+        self.core_engine.set_watch_runtime(Arc::clone(&runtime));
+        if let Ok(instances) = self.instances.read() {
+            for inst in instances.values() {
+                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
+                    inst.hermes.set_watch_runtime(Arc::clone(&runtime));
+                }
+            }
+        }
+    }
+
+    pub fn subscribe_watch_events(&self) -> broadcast::Receiver<WatchRuntimeEvent> {
+        self.watch_runtime().subscribe()
     }
 
     pub fn distill_browser_script(
@@ -918,6 +952,7 @@ impl FabushiBotHost {
                 "compare",
                 "plan",
                 "step-by-step",
+                "[reactive_wakeup]",
                 "terminal",
                 "shell",
                 "command",
@@ -1305,6 +1340,7 @@ impl FabushiBotHost {
                     existing.hermes.set_bot_browser(orch);
                 }
                 existing.hermes.set_browser_registry(self.browser_registry());
+                existing.hermes.set_watch_runtime(self.watch_runtime());
             }
             let prof_snap = existing.profile();
             self.register_in_core_registry(
@@ -1491,6 +1527,7 @@ impl FabushiBotHost {
                 engine.set_bot_browser(orch);
             }
             engine.set_browser_registry(self.browser_registry());
+            engine.set_watch_runtime(self.watch_runtime());
             if let Some(handler) = self.teammate_handler.read().ok().and_then(|g| g.clone()) {
                 engine.set_teammate_handler(handler);
             } else if let Some(handler) = self.core_engine.teammate_handler() {

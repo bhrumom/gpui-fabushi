@@ -53,6 +53,7 @@ pub async fn execute_web_media_tool(
         "browser_wait_for" => tool_browser_wait_for(args, ctx).await,
         "browser_extract_text" => tool_browser_extract_text(args, ctx).await,
         "browser_request_takeover" => tool_browser_request_takeover(args, ctx).await,
+        "browser_health" => tool_browser_health(args, ctx).await,
         "distill_browser_script_app" => tool_distill_browser_script_app(args, ctx).await,
         "vault_list" => tool_vault_list(args, ctx).await,
         "vault_request_card" => tool_vault_request_card(args, ctx).await,
@@ -2122,6 +2123,84 @@ async fn tool_browser_request_takeover(args: Value, ctx: &HermesToolContext) -> 
             HermesToolResult::err("browser_request_takeover", e.to_string())
         }
     }
+}
+
+async fn tool_browser_health(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("inspect")
+        .to_ascii_lowercase();
+
+    let Some(ref registry) = ctx.browser_sessions else {
+        return HermesToolResult::err(
+            "browser_health",
+            "No BrowserSessionRegistry attached to HermesToolContext",
+        );
+    };
+
+    let target_sid = explicit_session_id(&args)
+        .map(str::to_owned)
+        .or_else(|| registry.active_session_id())
+        .unwrap_or_else(|| ctx.session_id.clone());
+
+    let Some(sess) = registry.get_session(&target_sid) else {
+        return HermesToolResult::err(
+            "browser_health",
+            format!("Browser session '{target_sid}' not found; navigate first or inspect active sessions."),
+        );
+    };
+
+    let action_msg = if action != "inspect" {
+        match sess.recover(&action).await {
+            Ok(msg) => Some(msg),
+            Err(err) => {
+                let report = sess.health_report().await;
+                return HermesToolResult::err(
+                    "browser_health",
+                    format!(
+                        "Recovery action '{action}' failed: {err} (current state={})",
+                        report.state.as_str()
+                    ),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let report = sess.health_report().await;
+    let payload = json!({
+        "session_id": target_sid,
+        "action": action,
+        "action_result": action_msg,
+        "health": report,
+    });
+    let mut output = if let Some(ref msg) = action_msg {
+        format!(
+            "[browser_health:{action}] {msg}\nstate={} healthy={} url={} frames={}",
+            report.state.as_str(),
+            report.healthy,
+            report.url,
+            report.frame_count
+        )
+    } else {
+        format!(
+            "[browser_health:inspect] state={} healthy={} url={} loading={} frames={} summary={}",
+            report.state.as_str(),
+            report.healthy,
+            report.url,
+            report.loading,
+            report.frame_count,
+            report.summary
+        )
+    };
+    if let Some(ref rec) = report.suggested_recovery {
+        output.push_str(&format!("\nsuggested_recovery={rec}"));
+    }
+    HermesToolResult::ok("browser_health", output, Some(payload))
 }
 
 async fn tool_distill_browser_script_app(args: Value, ctx: &HermesToolContext) -> HermesToolResult {

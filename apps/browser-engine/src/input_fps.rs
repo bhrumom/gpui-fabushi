@@ -16,7 +16,7 @@ use cef::{BrowserHost, ImplBrowserHost};
 
 pub const MIN_PANE_FPS: i32 = 60;
 pub const MAX_PANE_FPS: i32 = 240;
-pub const AGENT_INPUT_FPS: i32 = 240;
+pub const AGENT_INPUT_FPS: i32 = 60;
 const IDLE_AFTER: Duration = Duration::from_secs(1);
 
 /// Current display-matched pane FPS (0 = uninitialized, seeded lazily from the OS display).

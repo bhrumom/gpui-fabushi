@@ -257,3 +257,21 @@ fn staged_bubbles_and_trace_metadata_survive_remap_message_id_on_cloud_archive()
     assert!(stage.close_turn_trace_modal());
     assert!(stage.active_trace_modal.is_none());
 }
+
+#[test]
+fn active_sleep_and_waiting_bot_activity_labels() {
+    let mut stage = ConversationStage::new();
+    stage.lang_id = "zh-CN".to_string();
+    stage.set_bot_activity("sleeping", None);
+    assert_eq!(stage.format_bot_activity_label(), "后台等待自动唤醒…");
+
+    stage.set_bot_activity("waiting", Some("后台监听中 · 运行测试".to_string()));
+    assert_eq!(stage.format_bot_activity_label(), "后台监听中 · 运行测试");
+
+    stage.lang_id = "en".to_string();
+    stage.set_bot_activity("sleeping", None);
+    assert_eq!(
+        stage.format_bot_activity_label(),
+        "Sleeping · waiting for wakeup…"
+    );
+}

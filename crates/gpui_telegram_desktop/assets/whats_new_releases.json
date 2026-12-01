@@ -1,5 +1,62 @@
 [
   {
+    "version": "2.1.18",
+    "date": "2026-12-01",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.18",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "新增 AI 助手主动休眠与事件驱动智能唤醒运行时（`WatchRuntime` + `sleep_and_watch` / `watch_list` / `watch_cancel`）：终端后台任务（`terminal(background=true, auto_watch=true)`）、浏览器异步生成或页面状态变化、文件变更、HTTP 就绪及定时器任务均由后台事件驱动监听，助手零 Token 主动休眠并在目标完成、内容稳定、卡顿或异常时自动携带结构化 `[REACTIVE_WAKEUP]` 上下文唤醒继续工作，不再消耗轮询步数或要求用户手动回复“继续”。",
+            "新增 Antigravity 风格底部后台任务栏（`N 个后台任务运行中`）、可展开 `Background Tasks` 任务浮层以及右侧分屏 `后台任务输出`（`Background Task Output`）标签页：支持实时流式查看带行号的等宽终端输出、查看唤醒目标与运行命令、一键复制/立即唤醒/停止；点击任意后台任务可直接跳转到对应内容标签（浏览器任务直达对应浏览器标签页，终端与其他任务直达对应输出标签页）。",
+            "新增浏览器健康自感知与自愈能力（`browser_health` 工具 + `WatchRuntime` 持续异常探测 + 侧边栏故障恢复浮层）：实时识别渲染进程崩溃、加载失败、阻塞式 JS 弹窗、画面停滞、DOM 卡死及 CEF 主线程无响应，异常时自动唤醒助手执行 `reload` / `hard_reload` / `dismiss_dialog` / `restart_tab` / `restart_engine` 恢复并继续原任务。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "内置 CEF 156 浏览器引擎升级至 `ENGINE_REVISION = 2`，全面优化渲染与输入吞吐：macOS Mach 帧发送增加 `MACH_SEND_TIMEOUT` 防主线程死锁、队列扩容并支持 drain-and-coalesce、Agent 输入帧率从 240 FPS 调优至 60 FPS、`InputGuard` 增加 10 秒派发超时保护、`BrowserWorkspace` 与 `CefEngineSurface` 按 60 FPS 帧节流与状态代际去重消除桌面端无效全树重绘，并在原生 CEF 激活时跳过冗余 PNG 解码。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "从根本上修复内置浏览器在 Gemini 等现代重前端页面上画面卡死无响应的问题：将 `capture_redacted_snapshot` 改写为纯只读 `TreeWalker` 遍历（零 DOM 写入、零 `innerText` 重排），修复后台 Bot 标签页误隐藏用户正在浏览的标签页、修复 `CpuFrame` 解码与 SQLite 历史写入持锁阻塞，并在渲染进程崩溃或弹窗阻塞时立即排空挂起的 CDP 请求避免永久卡死。",
+            "修复桌面端 1:1 本地 Bot 对话点击「停止」按钮时未取消底层 Tokio 执行句柄的问题，并确保主动休眠状态下侧边栏与聊天顶栏准确展示「后台等待自动唤醒」状态且随时允许用户插话或手动立即唤醒。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Added Intelligent Active Sleep & Event-Driven Reactive Wake-Up (`WatchRuntime` + `sleep_and_watch` / `watch_list` / `watch_cancel`): background terminal tasks (`terminal(background=true, auto_watch=true)`), asynchronous browser generation/state changes, workspace files, HTTP endpoints, and timers are monitored via event-driven observers so bots sleep at zero tokens and automatically wake with structured `[REACTIVE_WAKEUP]` payloads upon completion, stabilization, stall, or error without polling loops or asking users to reply 'continue'.",
+            "Added an Antigravity-style bottom background task pill (`N tasks running`), expandable `Background Tasks` popover, and right split-panel `Background Task Output` (`Tasks`) pane with live line-numbered monospace output, command/cwd banner, copy/Wake Now/Stop controls, and click-to-jump navigation (Browser tasks focus their exact browser tab; Terminal and other tasks open their live output tab).",
+            "Added Browser Health Self-Awareness & Self-Healing (`browser_health` tool, continuous `BrowserAnomaly` watch detection, and side-panel recovery overlays): detects renderer crashes, load errors, blocking JS dialogs, frame/DOM stalls, and hung CEF UI threads, waking the assistant automatically to run `reload`, `hard_reload`, `dismiss_dialog`, `restart_tab`, or `restart_engine` and resume the task."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Upgraded the built-in CEF 156 browser engine to `ENGINE_REVISION = 2` with end-to-end rendering and IPC performance tuning: bounded macOS Mach surface sends (`MACH_SEND_TIMEOUT`), enlarged/coalesced Mach receiver queues, tuned `AGENT_INPUT_FPS` from 240 to 60, added 10s `InputGuard` dispatch timeout, 60 FPS frame pacing and `state_generation`-gated sync to eliminate desktop repaint storms, and skipped redundant UI-thread PNG decodes when native CEF rendering is active."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Root-cause fix for built-in browser freezes on heavy SPA pages such as Gemini: rewrote `capture_redacted_snapshot` into a 100% read-only `TreeWalker` traversal (zero DOM mutation and zero `innerText` reflows), preserved user-visible tab union when background bot tabs open, moved `CpuFrame` decode and SQLite history writes off the host lock, auto-dismissed blocking JS dialogs on agent-driven tabs, and drained pending CDP requests immediately on renderer crash.",
+            "Wired the desktop Stop button to abort active 1:1 local Fabushi bot Tokio turn handles cleanly, and preserved sleeping/waiting status indicators in the sidebar and conversation header while allowing user messages or manual Wake Now at any time."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.17",
     "date": "2026-12-01",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.17",

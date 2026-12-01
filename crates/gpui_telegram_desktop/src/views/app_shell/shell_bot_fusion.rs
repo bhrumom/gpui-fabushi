@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use gpui_telegram_agent::hermes::{BackgroundWatchTask, WatchTaskKind, WatchTaskStatus};
 use gpui_telegram_proto::creations::{CreationKind, CreationReviewStatus};
 use gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto;
 use openbot_contracts::routines::{
@@ -3834,32 +3835,45 @@ impl AppShell {
                         .into_any_element(),
                 );
             }
-            if sections.is_empty() && !stack_layout.visible {
+            let bg_tasks_widget =
+                self.render_background_tasks_composer_widget(&ob, is_dark, is_zh, cx);
+            if sections.is_empty() && !stack_layout.visible && bg_tasks_widget.is_none() {
                 return None;
             }
 
-            let mut tucked = div()
-                .id("bot-fusion-composer-strip")
-                .w_full()
-                .max_w(px(760.0))
-                .rounded_tl(px(stack_layout.radius_px))
-                .rounded_tr(px(stack_layout.radius_px))
-                .rounded_bl(px(10.0))
-                .rounded_br(px(10.0))
-                .pb(px(stack_layout.overlap_bottom_px))
-                .bg(tucked_bg)
-                .border_1()
-                .border_color(tucked_border)
-                .overflow_hidden()
-                .flex()
-                .flex_col();
+            let tucked_opt: Option<AnyElement> =
+                if !sections.is_empty() || stack_layout.visible {
+                    let mut tucked = div()
+                        .id("bot-fusion-composer-strip")
+                        .w_full()
+                        .rounded_tl(px(stack_layout.radius_px))
+                        .rounded_tr(px(stack_layout.radius_px))
+                        .rounded_bl(px(10.0))
+                        .rounded_br(px(10.0))
+                        .pb(px(stack_layout.overlap_bottom_px))
+                        .bg(tucked_bg)
+                        .border_1()
+                        .border_color(tucked_border)
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col();
 
-            for (i, sec) in sections.into_iter().enumerate() {
-                if i > 0 {
-                    tucked = tucked.child(div().w_full().h(px(1.0)).bg(tucked_border));
-                }
-                tucked = tucked.child(sec);
-            }
+                    for (i, sec) in sections.into_iter().enumerate() {
+                        if i > 0 {
+                            tucked = tucked.child(div().w_full().h(px(1.0)).bg(tucked_border));
+                        }
+                        tucked = tucked.child(sec);
+                    }
+                    Some(tucked.into_any_element())
+                } else {
+                    None
+                };
+
+            let overlap_mb = if tucked_opt.is_some() {
+                -stack_layout.overlap_bottom_px
+            } else {
+                0.0
+            };
 
             return Some(
                 div()
@@ -3867,16 +3881,43 @@ impl AppShell {
                     .bg(ob.bg_canvas())
                     .px(px(16.0))
                     .pt(px(2.0))
-                    .mb(px(-stack_layout.overlap_bottom_px))
+                    .mb(px(overlap_mb))
                     .flex()
                     .justify_center()
-                    .child(tucked)
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(760.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .when_some(bg_tasks_widget, |col, widget| col.child(widget))
+                            .when_some(tucked_opt, |col, tucked| col.child(tucked)),
+                    )
                     .into_any_element(),
             );
         }
 
         // Classic (non-OpenBot) fallback preserves original quick bar when a Fabushi bot is active
-        let fab = fab?;
+        let ob = pal.openbot_palette();
+        let is_dark = pal.mode.is_dark();
+        let bg_tasks_widget =
+            self.render_background_tasks_composer_widget(&ob, is_dark, is_zh, cx);
+        let Some(fab) = fab else {
+            return bg_tasks_widget.map(|widget| {
+                div()
+                    .id("bot-fusion-composer-strip")
+                    .w_full()
+                    .bg(rgb(pal.composer_bg))
+                    .px(px(16.0))
+                    .pt(px(4.0))
+                    .pb(px(2.0))
+                    .flex()
+                    .justify_center()
+                    .child(div().w_full().max_w(px(760.0)).child(widget))
+                    .into_any_element()
+            });
+        };
         let mut stack = div()
             .id("bot-fusion-composer-strip")
             .w_full()
@@ -3888,6 +3929,9 @@ impl AppShell {
             .flex_col()
             .items_center()
             .gap(px(6.0));
+        if let Some(widget) = bg_tasks_widget {
+            stack = stack.child(div().w_full().max_w(px(760.0)).child(widget));
+        }
         let bot_label = if fab.display_name.trim().is_empty() {
             fab.agent_id
         } else {
@@ -7286,12 +7330,24 @@ impl AppShell {
             let is_active = !showing_bot && active_top == Some(pane);
             let tab_unavailable = self.bot_fusion.side_panel.is_tab_unavailable(pane.as_str())
                 || (pane == SidePanelPaneKind::Files && hdr_layout.unavailable_tab_flagged);
-            let label = pane.localized_tab_label(target, is_zh);
+            let label: String = if pane == SidePanelPaneKind::Tasks {
+                self.selected_background_watch_task()
+                    .map(|t| t.title.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| pane.localized_tab_label(target, is_zh).to_string())
+            } else {
+                pane.localized_tab_label(target, is_zh).to_string()
+            };
+            let tab_max_w = if pane == SidePanelPaneKind::Tasks {
+                210.0
+            } else {
+                140.0
+            };
             let tab_el = div()
                 .id(("openbot-sp-tab", idx))
                 .cursor_pointer()
                 .h(px(if is_active { 32.0 } else { 28.0 }))
-                .max_w(px(140.0))
+                .max_w(px(tab_max_w))
                 .min_w(px(76.0))
                 .px(px(8.0))
                 .mb(px(if is_active { 0.0 } else { 5.0 }))
@@ -11992,7 +12048,1028 @@ impl AppShell {
                 }
                 col.into_any_element()
             }
+            SidePanelPaneKind::Tasks => {
+                let is_dark = pal.mode.is_dark();
+                let is_zh = lang.starts_with("zh");
+                self.render_background_tasks_side_panel_pane(&ob, is_dark, is_zh, lang, cx)
+            }
         }
+    }
+
+    fn format_watch_elapsed(task: &BackgroundWatchTask) -> String {
+        let end_ms = task
+            .finished_at_ms
+            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+        let secs = end_ms.saturating_sub(task.started_at_ms).max(0) / 1000;
+        if secs < 60 {
+            format!("{secs}s")
+        } else if secs < 3600 {
+            format!("{}m {}s", secs / 60, secs % 60)
+        } else {
+            format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+        }
+    }
+
+    fn watch_kind_glyph(kind: WatchTaskKind) -> &'static str {
+        match kind {
+            WatchTaskKind::Terminal => ">_",
+            WatchTaskKind::Browser => "🌐",
+            WatchTaskKind::File => "📄",
+            WatchTaskKind::Http => "⚡",
+            WatchTaskKind::Timer => "⏱",
+            WatchTaskKind::Composite => "◈",
+        }
+    }
+
+    fn watch_status_label_and_color(
+        status: WatchTaskStatus,
+        ob: &crate::theme::openbot_palette::OpenBotPalette,
+        is_zh: bool,
+    ) -> (&'static str, Rgba) {
+        match status {
+            WatchTaskStatus::Running => (if is_zh { "运行中" } else { "Running" }, ob.success()),
+            WatchTaskStatus::Watching => (if is_zh { "监听中" } else { "Watching" }, ob.accent()),
+            WatchTaskStatus::Completed => {
+                (if is_zh { "已完成" } else { "Completed" }, ob.text_muted())
+            }
+            WatchTaskStatus::AnomalyDetected => {
+                (if is_zh { "检测到异常" } else { "Anomaly" }, ob.warning())
+            }
+            WatchTaskStatus::TimedOut => (if is_zh { "已超时" } else { "Timed out" }, ob.warning()),
+            WatchTaskStatus::Cancelled => {
+                (if is_zh { "已停止" } else { "Stopped" }, ob.text_muted())
+            }
+        }
+    }
+
+    /// Returns background watch tasks relevant to the active conversation (plus any globally active
+    /// tasks), sorted with active tasks first and newest updates at top.
+    pub fn visible_background_watch_tasks(&self, cx: &App) -> Vec<BackgroundWatchTask> {
+        let active_chat_i64 = self.stage.read(cx).active_chat_id.map(|c| c as i64);
+        let mut list: Vec<BackgroundWatchTask> = self
+            .bot_browser
+            .background_watch_tasks
+            .iter()
+            .filter(|t| {
+                t.is_active()
+                    || active_chat_i64.is_none()
+                    || t.chat_id.is_none()
+                    || t.chat_id == active_chat_i64
+            })
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| {
+            b.is_active()
+                .cmp(&a.is_active())
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+        });
+        list
+    }
+
+    pub fn selected_background_watch_task(&self) -> Option<&BackgroundWatchTask> {
+        if let Some(ref sel_id) = self.bot_browser.selected_background_task_id {
+            if let Some(found) = self
+                .bot_browser
+                .background_watch_tasks
+                .iter()
+                .find(|t| &t.watch_id == sel_id)
+            {
+                return Some(found);
+            }
+        }
+        self.bot_browser
+            .background_watch_tasks
+            .iter()
+            .find(|t| t.is_active())
+            .or_else(|| self.bot_browser.background_watch_tasks.first())
+    }
+
+    /// Renders the Antigravity-style bottom `"N task(s) running"` bar and its expandable
+    /// `"Background Tasks"` popover directly above the chat composer. Clicking any task jumps
+    /// straight to its dedicated tab (`Browser` tab or `Background Task Output` viewer).
+    fn render_background_tasks_composer_widget(
+        &self,
+        ob: &crate::theme::openbot_palette::OpenBotPalette,
+        is_dark: bool,
+        is_zh: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let tasks = self.visible_background_watch_tasks(cx);
+        if tasks.is_empty() {
+            return None;
+        }
+        let active_count = tasks.iter().filter(|t| t.is_active()).count();
+        let has_anomaly = tasks
+            .iter()
+            .any(|t| t.status == WatchTaskStatus::AnomalyDetected);
+        let popover_open = self.bot_browser.tasks_popover_open;
+
+        let card_bg: Rgba = if is_dark {
+            rgb(0x18191D).into()
+        } else {
+            rgb(0xFFFFFF).into()
+        };
+        let card_border: Rgba = if is_dark {
+            rgb(0x2B2D35).into()
+        } else {
+            rgb(0xE2E4EA).into()
+        };
+        let row_hover: Rgba = if is_dark {
+            rgb(0x23252C).into()
+        } else {
+            rgb(0xF2F4F8).into()
+        };
+
+        let dot_color = if has_anomaly {
+            ob.warning()
+        } else if active_count > 0 {
+            ob.success()
+        } else {
+            ob.text_muted()
+        };
+
+        let summary_text = if active_count > 0 {
+            if is_zh {
+                format!("{active_count} 个后台任务运行中")
+            } else if active_count == 1 {
+                "1 task running".to_string()
+            } else {
+                format!("{active_count} tasks running")
+            }
+        } else if is_zh {
+            format!("{} 个后台任务已完成", tasks.len())
+        } else if tasks.len() == 1 {
+            "1 background task completed".to_string()
+        } else {
+            format!("{} background tasks", tasks.len())
+        };
+
+        let primary_task = tasks.first().cloned();
+
+        let mut wrapper = div()
+            .id("bg-tasks-composer-wrapper")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.0));
+
+        // Expandable Antigravity-style "Background Tasks" popover card above the trigger bar
+        if popover_open {
+            let mut list_col = div()
+                .id("bg-tasks-popover-list")
+                .w_full()
+                .max_h(px(220.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+
+            for (idx, task) in tasks.iter().enumerate() {
+                let wid_open = task.watch_id.clone();
+                let wid_wake = task.watch_id.clone();
+                let wid_stop = task.watch_id.clone();
+                let glyph = Self::watch_kind_glyph(task.kind);
+                let elapsed = Self::format_watch_elapsed(task);
+                let (st_label, st_color) =
+                    Self::watch_status_label_and_color(task.status, ob, is_zh);
+                let is_active = task.is_active();
+                let title_text = task.title.clone();
+
+                list_col = list_col.child(
+                    div()
+                        .id(("bg-task-popover-row", idx))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(7.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(row_hover))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_background_watch_task(wid_open.clone(), cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family("monospace")
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ob.text_muted())
+                                        .child(glyph),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ob.text_primary())
+                                        .child(title_text),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(10.5))
+                                        .text_color(st_color)
+                                        .child(format!("{st_label} · {elapsed}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .when(is_active, |row| {
+                                    row.child(
+                                        div()
+                                            .id(("bg-task-popover-wake", idx))
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .bg(ob.bg_control())
+                                            .hover(|s| s.bg(ob.bg_control_hover()))
+                                            .cursor_pointer()
+                                            .text_size(px(10.5))
+                                            .text_color(ob.text_primary())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.wake_background_watch_task(
+                                                        wid_wake.clone(),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(if is_zh { "唤醒" } else { "Wake" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("bg-task-popover-stop", idx))
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .hover(|s| s.bg(ob.bg_control_hover()))
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .text_color(ob.text_muted())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.cancel_background_watch_task(
+                                                        wid_stop.clone(),
+                                                        true,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child("×"),
+                                    )
+                                }),
+                        ),
+                );
+            }
+
+            let popover_card = div()
+                .id("bg-tasks-popover-card")
+                .w_full()
+                .max_w(px(440.0))
+                .rounded(px(10.0))
+                .bg(card_bg)
+                .border_1()
+                .border_color(card_border)
+                .shadow_md()
+                .p(px(8.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .pt(px(2.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_muted())
+                                .child(if is_zh {
+                                    "后台任务 · Background Tasks"
+                                } else {
+                                    "Background Tasks"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("bg-tasks-popover-close")
+                                .px(px(5.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(row_hover))
+                                .text_size(px(12.0))
+                                .text_color(ob.text_muted())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.bot_browser.tasks_popover_open = false;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("×"),
+                        ),
+                )
+                .child(list_col);
+
+            wrapper = wrapper.child(popover_card);
+        }
+
+        // Bottom clickable trigger row ("1 task running  ▾" + quick jump chip)
+        let trigger_bar = div()
+            .id("bg-tasks-trigger-row")
+            .w_full()
+            .px(px(4.0))
+            .py(px(2.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .id("bg-tasks-trigger-pill")
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(7.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(row_hover))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.bot_browser.tasks_popover_open =
+                                !this.bot_browser.tasks_popover_open;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .bg(dot_color),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_secondary())
+                            .child(summary_text),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(ob.text_muted())
+                            .child(if popover_open { "▴" } else { "▾" }),
+                    ),
+            )
+            .when_some(primary_task, |row, first_task| {
+                let open_id = first_task.watch_id.clone();
+                let glyph = Self::watch_kind_glyph(first_task.kind);
+                let preview_title = first_task.title.clone();
+                row.child(
+                    div()
+                        .id("bg-tasks-quick-open")
+                        .max_w(px(280.0))
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .bg(ob.bg_surface())
+                        .border_1()
+                        .border_color(ob.border_hairline())
+                        .hover(move |s| s.bg(row_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_background_watch_task(open_id.clone(), cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family("monospace")
+                                .text_size(px(10.5))
+                                .text_color(ob.text_muted())
+                                .child(glyph),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(ob.text_secondary())
+                                .child(preview_title),
+                        ),
+                )
+            });
+
+        wrapper = wrapper.child(trigger_bar);
+        Some(wrapper.into_any_element())
+    }
+
+    /// Renders the Antigravity-style right split panel `Background Task Output` pane with
+    /// command/target header, copy/wake/stop controls, scrollable monospace output with line
+    /// numbers, and a `Background Tasks` switcher sidebar.
+    fn render_background_tasks_side_panel_pane(
+        &self,
+        ob: &crate::theme::openbot_palette::OpenBotPalette,
+        is_dark: bool,
+        is_zh: bool,
+        lang: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tasks = self.visible_background_watch_tasks(cx);
+        let selected = self
+            .selected_background_watch_task()
+            .cloned()
+            .or_else(|| tasks.first().cloned());
+
+        let term_bg: Rgba = if is_dark {
+            rgb(0x0D0E11).into()
+        } else {
+            rgb(0xF6F7FA).into()
+        };
+        let cmd_bg: Rgba = if is_dark {
+            rgb(0x15171C).into()
+        } else {
+            rgb(0xEEF0F5).into()
+        };
+        let sidebar_bg: Rgba = if is_dark {
+            rgb(0x111216).into()
+        } else {
+            rgb(0xF9FAFC).into()
+        };
+        let active_item_bg: Rgba = if is_dark {
+            rgb(0x1F222A).into()
+        } else {
+            rgb(0xE6EAF2).into()
+        };
+
+        let Some(task) = selected else {
+            return div()
+                .id("openbot-sp-pane-tasks-empty")
+                .flex_1()
+                .size_full()
+                .bg(ob.bg_canvas())
+                .p(px(24.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.0))
+                .child(tg_icon_rgba(IconName::TerminalMcp, 22.0, ob.text_muted()))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ob.text_primary())
+                        .child(tr_str(lang, "暂无后台任务", "No background tasks")),
+                )
+                .child(
+                    div()
+                        .max_w(px(300.0))
+                        .text_center()
+                        .text_size(px(11.5))
+                        .text_color(ob.text_muted())
+                        .child(tr_str(
+                            lang,
+                            "当助手在后台等待终端命令、浏览器任务或文件变化时，会在此处实时显示输出并在完成或异常时自动唤醒。",
+                            "When the assistant watches background terminal commands, browser pages, or files, live output appears here and wakes the assistant automatically.",
+                        )),
+                )
+                .into_any_element();
+        };
+
+        let (status_label, status_color) =
+            Self::watch_status_label_and_color(task.status, ob, is_zh);
+        let elapsed = Self::format_watch_elapsed(&task);
+        let is_active = task.is_active();
+        let wid_wake = task.watch_id.clone();
+        let wid_stop = task.watch_id.clone();
+        let command_display = task
+            .command
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| task.browser_url.clone().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| task.target_summary.clone());
+        let command_for_copy = command_display.clone();
+        let full_output_for_copy = task.output_lines.join("\n");
+        let cwd_label = task.cwd.clone().filter(|s| !s.trim().is_empty());
+        let resume_goal = task.resume_goal.clone();
+        let last_note = task.last_status_note.clone();
+        let wakeup_summary = task.wakeup_summary.clone();
+        let selected_id = task.watch_id.clone();
+
+        // Top "Background Task Output" bar
+        let header_bar = div()
+            .id("bg-task-output-header")
+            .h(px(38.0))
+            .px(px(14.0))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(ob.border_hairline())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ob.text_primary())
+                            .child(tr_str(lang, "后台任务输出", "Background Task Output")),
+                    )
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(999.0))
+                            .bg(ob.bg_surface())
+                            .border_1()
+                            .border_color(ob.border_hairline())
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(status_color),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(status_color)
+                                    .child(format!("{status_label} · {elapsed}")),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .when(is_active, |row| {
+                        row.child(
+                            div()
+                                .id("bg-task-pane-wake-btn")
+                                .h(px(24.0))
+                                .px(px(9.0))
+                                .rounded(px(6.0))
+                                .bg(ob.accent())
+                                .hover(|s| s.bg(ob.accent_hover()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xffffff))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.wake_background_watch_task(wid_wake.clone(), cx);
+                                    }),
+                                )
+                                .child(tr_str(lang, "立即唤醒", "Wake Now")),
+                        )
+                        .child(
+                            div()
+                                .id("bg-task-pane-stop-btn")
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(ob.bg_control())
+                                .border_1()
+                                .border_color(ob.border_hairline())
+                                .hover(|s| s.bg(ob.bg_control_hover()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.0))
+                                .text_color(ob.danger())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.cancel_background_watch_task(
+                                            wid_stop.clone(),
+                                            true,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(tr_str(lang, "停止", "Stop")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("bg-task-pane-copy-output-btn")
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(ob.bg_control())
+                            .border_1()
+                            .border_color(ob.border_hairline())
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.0))
+                            .text_color(ob.text_secondary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        full_output_for_copy.clone(),
+                                    ));
+                                    this.show_toast(
+                                        tr_str(
+                                            this.active_lang_id(),
+                                            "已复制任务输出",
+                                            "Copied task output",
+                                        ),
+                                        1600,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(tg_icon_rgba(IconName::Copy, 11.5, ob.text_secondary()))
+                            .child(tr_str(lang, "复制", "Copy")),
+                    ),
+            );
+
+        // Command / Target banner (matching image_3.png monospace command box + copy icon)
+        let cmd_block = div()
+            .id("bg-task-command-banner")
+            .w_full()
+            .flex_shrink_0()
+            .px(px(14.0))
+            .py(px(10.0))
+            .bg(cmd_bg)
+            .border_b_1()
+            .border_color(ob.border_hairline())
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .font_family("monospace")
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ob.text_primary())
+                            .child(command_display),
+                    )
+                    .child(
+                        div()
+                            .id("bg-task-copy-cmd-btn")
+                            .p(px(4.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        command_for_copy.clone(),
+                                    ));
+                                    this.show_toast(
+                                        tr_str(
+                                            this.active_lang_id(),
+                                            "已复制命令",
+                                            "Copied command",
+                                        ),
+                                        1500,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(tg_icon_rgba(IconName::Copy, 13.0, ob.text_muted())),
+                    ),
+            )
+            .when_some(cwd_label, |col, cwd| {
+                col.child(
+                    div()
+                        .font_family("monospace")
+                        .text_size(px(10.5))
+                        .text_color(ob.text_muted())
+                        .truncate()
+                        .child(format!("cwd: {cwd}")),
+                )
+            })
+            .when(!resume_goal.trim().is_empty(), |col| {
+                col.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(ob.text_secondary())
+                        .truncate()
+                        .child(if is_zh {
+                            format!("唤醒后续目标：{resume_goal}")
+                        } else {
+                            format!("Wake goal: {resume_goal}")
+                        }),
+                )
+            });
+
+        // Numbered monospace output viewer (matching image_3.png line gutter + terminal lines)
+        let mut lines_col = div()
+            .id("bg-task-output-lines")
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_y_scroll()
+            .bg(term_bg)
+            .py(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+
+        if task.output_lines.is_empty() {
+            lines_col = lines_col.child(
+                div()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .font_family("monospace")
+                    .text_size(px(11.5))
+                    .text_color(ob.text_muted())
+                    .child(if !last_note.trim().is_empty() {
+                        last_note.clone()
+                    } else {
+                        tr_str(
+                            lang,
+                            "正在后台监听中，完成后将自动唤醒助手继续工作…",
+                            "Watching in background; assistant will wake automatically on completion or issue…",
+                        )
+                        .to_string()
+                    }),
+            );
+        } else {
+            let total_lines = task.output_lines.len();
+            let start_idx = total_lines.saturating_sub(400);
+            if start_idx > 0 {
+                lines_col = lines_col.child(
+                    div()
+                        .px(px(14.0))
+                        .pb(px(4.0))
+                        .font_family("monospace")
+                        .text_size(px(10.5))
+                        .text_color(ob.text_muted())
+                        .child(if is_zh {
+                            format!("… 已折叠前 {start_idx} 行（点击右上角「复制」获取完整输出）")
+                        } else {
+                            format!("… {start_idx} earlier lines folded (click Copy for full output)")
+                        }),
+                );
+            }
+            for (offset, line) in task.output_lines[start_idx..].iter().enumerate() {
+                let line_no = start_idx + offset + 1;
+                lines_col = lines_col.child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .flex()
+                        .items_start()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .w(px(34.0))
+                                .flex_shrink_0()
+                                .text_right()
+                                .font_family("monospace")
+                                .text_size(px(11.0))
+                                .text_color(ob.text_dim())
+                                .child(line_no.to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .font_family("monospace")
+                                .text_size(px(11.5))
+                                .text_color(ob.text_primary())
+                                .child(line.clone()),
+                        ),
+                );
+            }
+        }
+
+        if let Some(ref wsum) = wakeup_summary {
+            lines_col = lines_col.child(
+                div()
+                    .mx(px(12.0))
+                    .mt(px(8.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(ob.bg_surface())
+                    .border_1()
+                    .border_color(ob.border_hairline())
+                    .text_size(px(11.0))
+                    .text_color(status_color)
+                    .child(if is_zh {
+                        format!("已触发唤醒 · {wsum}")
+                    } else {
+                        format!("Wake triggered · {wsum}")
+                    }),
+            );
+        }
+
+        // Right-hand "Background Tasks" switcher sidebar (matching image_3.png)
+        let mut switcher_list = div()
+            .id("bg-task-pane-switcher-list")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(3.0));
+
+        for (idx, item) in tasks.iter().enumerate() {
+            let item_wid = item.watch_id.clone();
+            let is_sel = item.watch_id == selected_id;
+            let glyph = Self::watch_kind_glyph(item.kind);
+            let (_, dot_c) = Self::watch_status_label_and_color(item.status, ob, is_zh);
+            let title_str = item.title.clone();
+            switcher_list = switcher_list.child(
+                div()
+                    .id(("bg-task-switcher-item", idx))
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .when(is_sel, |el| el.bg(active_item_bg))
+                    .when(!is_sel, |el| el.hover(move |s| s.bg(active_item_bg)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_background_watch_task(item_wid.clone(), cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family("monospace")
+                            .text_size(px(10.5))
+                            .text_color(if is_sel {
+                                ob.text_primary()
+                            } else {
+                                ob.text_muted()
+                            })
+                            .child(glyph),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(11.5))
+                            .font_weight(if is_sel {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_sel {
+                                ob.text_primary()
+                            } else {
+                                ob.text_secondary()
+                            })
+                            .child(title_str),
+                    )
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(dot_c),
+                    ),
+            );
+        }
+
+        let switcher_sidebar = div()
+            .id("bg-task-pane-switcher")
+            .w(px(172.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(sidebar_bg)
+            .border_l_1()
+            .border_color(ob.border_hairline())
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(34.0))
+                    .px(px(10.0))
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(ob.border_hairline())
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ob.text_muted())
+                    .child(tr_str(lang, "后台任务", "Background Tasks")),
+            )
+            .child(switcher_list);
+
+        let show_switcher = tasks.len() > 1 || self.bot_fusion.side_panel.state.width_px >= 520.0;
+
+        div()
+            .id("openbot-sp-pane-tasks")
+            .flex_1()
+            .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .bg(ob.bg_canvas())
+            .child(header_bar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(cmd_block)
+                            .child(lines_col),
+                    )
+                    .when(show_switcher, |row| row.child(switcher_sidebar)),
+            )
+            .into_any_element()
     }
 }
 

@@ -399,6 +399,31 @@ impl BrowserSessionBackend for SingleFlightNavBackend {
         self.inner.cef_surface_target()
     }
 
+    fn health_report<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> NavBoxFuture<'async_trait, bot_browser::BrowserHealthReport>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.health_report()
+    }
+
+    fn recover<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        action: &'life1 str,
+    ) -> NavBoxFuture<'async_trait, Result<String, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let _guard = self.nav_mutex.lock().await;
+            self.inner.recover(action).await
+        })
+    }
+
     fn close<'life0, 'async_trait>(
         &'life0 self,
     ) -> NavBoxFuture<'async_trait, Result<(), BotBrowserError>>
@@ -592,6 +617,8 @@ pub struct BrowserWorkspace {
     pub palette: TdesktopThemePalette,
     pub language_id: String,
     nav_request_generation: u64,
+    last_synced_cef_state_gen: u64,
+    last_preview_sync_at: std::time::Instant,
 }
 
 impl BrowserWorkspace {
@@ -768,6 +795,10 @@ impl BrowserWorkspace {
             palette: config.palette,
             language_id: config.language_id,
             nav_request_generation: 0,
+            last_synced_cef_state_gen: 0,
+            last_preview_sync_at: std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(10))
+                .unwrap_or_else(std::time::Instant::now),
         }
     }
 
@@ -1759,7 +1790,11 @@ impl BrowserWorkspace {
                 if !title.trim().is_empty() {
                     self.page_title = title.clone();
                 }
-                if !png_bytes.is_empty() {
+                let native_cef_active = self.active_engine == BrowserEngineKind::CefEngine
+                    && self.cef_surface.is_some()
+                    && (self.tab_cef_ids.contains_key(&session_id)
+                        || self.active_session_id == session_id);
+                if !png_bytes.is_empty() && !native_cef_active {
                     if let Ok((render_img, (w, h))) = decode_png_to_render_image(&png_bytes) {
                         if let Some(ref surface) = self.cdp_surface {
                             let img_for_surf = Arc::clone(&render_img);
@@ -1792,6 +1827,24 @@ impl BrowserWorkspace {
                             tab.preview.failed = false;
                             tab.preview.captured_at_ms = now_ms;
                         }
+                    }
+                } else if native_cef_active {
+                    let target_tab_id = if self.session.tab_by_id(&session_id).is_some() {
+                        Some(session_id.clone())
+                    } else {
+                        self.session.active_tab_id.clone()
+                    };
+                    if let Some(tab) = target_tab_id
+                        .as_deref()
+                        .and_then(|tid| self.session.tab_by_id_mut(tid))
+                    {
+                        if !url.trim().is_empty() {
+                            tab.record_navigation(&url);
+                        }
+                        if !title.trim().is_empty() {
+                            tab.title = title.clone();
+                        }
+                        tab.loading = false;
                     }
                 }
                 self.sync_active_tab_from_fields(cx);
@@ -2232,6 +2285,11 @@ impl BrowserWorkspace {
 
     /// Syncs URL, title, loading, history flags, native BGRA8 preview image, and CEF UI events
     /// (clipboard copy, popup open, element picker) from `CefEngineSurface`.
+    ///
+    /// Crucial performance invariant: `CefEngineSurface` notifies up to 60 FPS for video/animation
+    /// frames. We MUST NOT call `sync_active_tab_from_fields` (which emits `TabsUpdated` to
+    /// `AppShell`) or `cx.notify()` on frame-only ticks — only when CEF metadata (`state_generation`)
+    /// or UI events actually change, and throttle tab-switcher preview snapshots to ~0.5 Hz.
     fn sync_from_cef_surface(
         &mut self,
         surface: &Entity<CefEngineSurface>,
@@ -2240,36 +2298,83 @@ impl BrowserWorkspace {
         if self.active_engine != BrowserEngineKind::CefEngine {
             return;
         }
+        let state_gen = self.cef_host.state_generation();
+        let meta_changed = state_gen != self.last_synced_cef_state_gen;
+        let ui_events = self.cef_host.drain_ui_events();
+        let needs_initial_preview = self
+            .session
+            .active_tab()
+            .is_some_and(|t| t.preview.image.is_none());
+        let preview_due = needs_initial_preview
+            || meta_changed
+            || self.last_preview_sync_at.elapsed() >= std::time::Duration::from_secs(2);
+
+        if !meta_changed && ui_events.is_empty() && !preview_due {
+            return;
+        }
+
         let (tid, surf_img, surf_img_size) = {
             let sr = surface.read(cx);
             (
                 sr.tab_id(),
-                sr.rendered_image().cloned(),
+                if preview_due {
+                    sr.rendered_image().cloned()
+                } else {
+                    None
+                },
                 sr.frame_pixel_size(),
             )
         };
         if let Some(img) = surf_img {
             let (w, h) = surf_img_size.unwrap_or((1280, 800));
             self.update_active_tab_preview(img, w, h);
+            self.last_preview_sync_at = std::time::Instant::now();
         }
+        if !meta_changed && ui_events.is_empty() {
+            return;
+        }
+        self.last_synced_cef_state_gen = state_gen;
+
+        let mut fields_changed = !ui_events.is_empty();
         if let Some(tab) = self.cef_host.tab(tid) {
             if !tab.url.is_empty() && !tab.url.eq_ignore_ascii_case("about:blank") {
-                self.current_url = tab.url.clone();
-                if self.active_input != ActiveBrowserInput::AddressBar {
+                if self.current_url != tab.url {
+                    self.current_url = tab.url.clone();
+                    fields_changed = true;
+                }
+                if self.active_input != ActiveBrowserInput::AddressBar && self.url_input != tab.url
+                {
                     self.url_input = tab.url.clone();
+                    fields_changed = true;
                 }
             }
-            if !tab.title.is_empty() {
+            if !tab.title.is_empty() && self.page_title != tab.title {
                 self.page_title = tab.title.clone();
+                fields_changed = true;
             }
-            self.can_go_back = tab.can_go_back;
-            self.can_go_forward = tab.can_go_forward;
-            self.is_loading = tab.loading;
+            if self.can_go_back != tab.can_go_back {
+                self.can_go_back = tab.can_go_back;
+                fields_changed = true;
+            }
+            if self.can_go_forward != tab.can_go_forward {
+                self.can_go_forward = tab.can_go_forward;
+                fields_changed = true;
+            }
+            if self.is_loading != tab.loading {
+                self.is_loading = tab.loading;
+                fields_changed = true;
+            }
             if let Some(ref err) = tab.load_error {
-                self.last_error = Some(err.clone());
+                if self.last_error.as_deref() != Some(err.as_str()) {
+                    self.last_error = Some(err.clone());
+                    fields_changed = true;
+                }
+            } else if !tab.loading && self.last_error.is_some() {
+                self.last_error = None;
+                fields_changed = true;
             }
         }
-        for ev in self.cef_host.drain_ui_events() {
+        for ev in ui_events {
             match ev {
                 CefHostUiEvent::CopiedText { text, .. } => {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -2300,8 +2405,10 @@ impl BrowserWorkspace {
                 | CefHostUiEvent::DownloadSaveRequested { .. } => {}
             }
         }
-        self.sync_active_tab_from_fields(cx);
-        cx.notify();
+        if fields_changed {
+            self.sync_active_tab_from_fields(cx);
+            cx.notify();
+        }
     }
 
     /// Ensures a real Rust CDP backend is initialized and registered in `BrowserSessionRegistry`
@@ -3140,6 +3247,58 @@ impl BrowserWorkspace {
         cx.emit(BrowserWorkspaceEvent::TabsUpdated);
         cx.notify();
         true
+    }
+
+    /// Activates (or attaches) the specific browser tab watched by a background watch task
+    /// (matching by `session_id` first, then `url_hint`), so clicking a Browser task jumps
+    /// straight to the exact live tab.
+    pub fn activate_tab_for_watch(
+        &mut self,
+        session_id: Option<&str>,
+        url_hint: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if self.session.tab_by_id(sid).is_some() {
+                return self.activate_tab(sid, cx);
+            }
+            if let Some(live_sess) = self.session_registry.get_session(sid) {
+                let backend = live_sess.backend();
+                let mode = live_sess.control_mode();
+                self.attach_live_bot_session(
+                    sid.to_string(),
+                    backend,
+                    live_sess,
+                    url_hint.map(str::to_string),
+                    None,
+                    None,
+                    Some(mode),
+                    cx,
+                );
+                return true;
+            }
+        }
+        if let Some(target_url) = url_hint.map(str::trim).filter(|u| !u.is_empty()) {
+            if let Some(matched_id) = self
+                .session
+                .tabs
+                .iter()
+                .find(|t| {
+                    t.url.eq_ignore_ascii_case(target_url)
+                        || t.url.contains(target_url)
+                        || target_url.contains(&t.url)
+                })
+                .map(|t| t.id.clone())
+            {
+                return self.activate_tab(&matched_id, cx);
+            }
+            if target_url.starts_with("http://") || target_url.starts_with("https://") {
+                return self
+                    .open_new_tab(Some(target_url), None, false, None, cx)
+                    .is_ok();
+            }
+        }
+        false
     }
 
     pub fn duplicate_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) {

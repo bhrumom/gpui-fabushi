@@ -865,7 +865,25 @@ wrap_jsdialog_handler! {
                 _ => DialogKind::Alert,
             };
             let s = |v: Option<&CefString>| v.map(CefString::to_string).unwrap_or_default();
-            self.hold(kind, s(origin_url), s(message_text), s(default_prompt_text), callback)
+            let origin_str = s(origin_url);
+            let msg_str = s(message_text);
+            if self.prompts.agent_driven.load(Ordering::Acquire) {
+                if let Some(cb) = callback {
+                    cb.cont(0, None);
+                }
+                let _ = self.out_tx.send(EngineMsg::PageDiagnostic {
+                    tab_id: self.tab_id,
+                    level: "warn".into(),
+                    event: "js dialog auto-dismissed".into(),
+                    fields: serde_json::json!({
+                        "kind": format!("{kind:?}").to_ascii_lowercase(),
+                        "origin": crate::diagnostics::log_origin(&origin_str),
+                        "message_len": msg_str.chars().count(),
+                    }),
+                });
+                return 1;
+            }
+            self.hold(kind, origin_str, msg_str, s(default_prompt_text), callback)
         }
 
         fn on_before_unload_dialog(

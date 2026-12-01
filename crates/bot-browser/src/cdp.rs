@@ -792,6 +792,7 @@ impl CdpBridge {
   }
 
   function isSensitiveField(el) {
+    if (!el || el.nodeType !== 1) return false;
     const inputType = String(el.getAttribute("type") || el.type || "").toLowerCase();
     const ac = String(el.getAttribute("autocomplete") || "").toLowerCase();
     const nm = String(el.getAttribute("name") || "").toLowerCase();
@@ -800,7 +801,7 @@ impl CdpBridge {
     const ph = String(el.getAttribute("placeholder") || "").toLowerCase();
     const tid = String(el.getAttribute("data-testid") || "").toLowerCase();
     const hay = [ac, nm, eid, aria, ph, tid].join(" ");
-    return (
+    if (
       inputType === "password" ||
       ac.includes("password") ||
       ac === "one-time-code" ||
@@ -815,74 +816,98 @@ impl CdpBridge {
       hay.includes("apikey") ||
       hay.includes("auth_token") ||
       hay.includes("access_token") ||
-      hay.includes("ct0") ||
-      /(?:^|[^a-z0-9])(otp|token|pin)(?:[^a-z0-9]|$)/.test(hay)
-    );
+      hay.includes("ct0")
+    ) {
+      return true;
+    }
+    const tag = String(el.tagName || "").toLowerCase();
+    const isInputLike = tag === "input" || tag === "textarea" || el.getAttribute("contenteditable") === "true" || el.getAttribute("role") === "textbox";
+    if (isInputLike) {
+      return /(?:^|[^a-z0-9])(otp|token|pin)(?:[^a-z0-9]|$)/.test(hay);
+    }
+    return /(?:^|[^a-z0-9])(otp|auth_token|access_token)(?:[^a-z0-9]|$)/.test(hay);
   }
 
-  let textExcerpt = "";
-  if (root) {
-    if (isSensitiveField(root)) {
-      textExcerpt = "[REDACTED]";
-    } else {
-      const hasTreeWalker =
-        typeof document.createTreeWalker === "function" &&
-        typeof NodeFilter !== "undefined";
-      const minFallbackLen = hasTreeWalker ? 4 : 1;
-      const restorations = [];
-      const leakedStrings = [];
-      try {
-        const sensitiveTargets = Array.from(
-          root.querySelectorAll(
-            'textarea, [contenteditable="true"], [type="password"], [autocomplete], [name], [id], [aria-label], [placeholder], [data-testid]'
-          )
-        );
-        for (const el of sensitiveTargets) {
-          if (!isSensitiveField(el)) continue;
-          const rawInner = typeof el.innerText === "string" ? el.innerText.trim() : "";
-          const rawContent = typeof el.textContent === "string" ? el.textContent.trim() : "";
-          if (rawInner.length >= minFallbackLen) leakedStrings.push(rawInner);
-          if (rawContent.length >= minFallbackLen && rawContent !== rawInner) {
-            leakedStrings.push(rawContent);
-          }
-          if (hasTreeWalker) {
-            const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
-            let tNode;
-            let replacedFirst = false;
-            while ((tNode = walker.nextNode())) {
-              const orig = tNode.nodeValue;
-              if (orig && orig.trim().length > 0) {
-                restorations.push({ node: tNode, value: orig });
-                tNode.nodeValue = replacedFirst ? "" : "[REDACTED]";
-                replacedFirst = true;
-              }
-            }
-          }
-        }
-        textExcerpt = typeof root.innerText === "string" ? root.innerText : "";
-      } finally {
-        for (let i = restorations.length - 1; i >= 0; i--) {
-          restorations[i].node.nodeValue = restorations[i].value;
-        }
-      }
-      for (const s of leakedStrings) {
-        if (s && textExcerpt.includes(s)) {
-          textExcerpt = textExcerpt.split(s).join("[REDACTED]");
-        }
-      }
-      textExcerpt = textExcerpt.slice(0, 12000);
+  function isHiddenOrIgnoredTag(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = String(el.tagName || "").toLowerCase();
+    if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template" || tag === "svg") {
+      return true;
     }
+    if (el.hidden || el.getAttribute("aria-hidden") === "true") return true;
+    return false;
   }
+
+  function extractReadOnlyRedactedText(rootNode, maxChars) {
+    if (!rootNode) return "";
+    if (isSensitiveField(rootNode)) return "[REDACTED]";
+    if (typeof document.createTreeWalker !== "function" || typeof NodeFilter === "undefined") {
+      return String(rootNode.textContent || "").slice(0, maxChars);
+    }
+    const out = [];
+    let totalLen = 0;
+    const redactedAncestors = new WeakSet();
+    const walker = document.createTreeWalker(rootNode, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (node.nodeType === 1) {
+          if (isHiddenOrIgnoredTag(node)) return NodeFilter.FILTER_REJECT;
+          if (isSensitiveField(node)) {
+            redactedAncestors.add(node);
+            return NodeFilter.FILTER_ACCEPT;
+          }
+          return NodeFilter.FILTER_SKIP;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    let cur;
+    while ((cur = walker.nextNode())) {
+      if (totalLen >= maxChars) break;
+      if (cur.nodeType === 1) {
+        out.push("[REDACTED]");
+        totalLen += 11;
+        // Skip subtree of sensitive node without mutating DOM.
+        continue;
+      }
+      // Check whether any ancestor up to rootNode was marked sensitive.
+      let p = cur.parentElement;
+      let insideSensitive = false;
+      while (p && p !== rootNode) {
+        if (redactedAncestors.has(p) || isHiddenOrIgnoredTag(p)) {
+          insideSensitive = true;
+          break;
+        }
+        p = p.parentElement;
+      }
+      if (insideSensitive) continue;
+      const raw = String(cur.nodeValue || "").replace(/\s+/g, " ").trim();
+      if (!raw) continue;
+      out.push(raw);
+      totalLen += raw.length + 1;
+    }
+    return out.join("\n").slice(0, maxChars);
+  }
+
+  // Strictly read-only extraction: NEVER mutates live DOM Text nodes (which breaks streaming
+  // Angular/Lit/React SPAs like Gemini) and avoids forced synchronous `innerText` reflow storms.
+  let textExcerpt = root ? extractReadOnlyRedactedText(root, 12000) : "";
 
   const candidates = root
-    ? Array.from(root.querySelectorAll('a, button, input, select, textarea, [data-testid], [role="button"], [role="link"], [role="textbox"], [role="tab"], [role="menuitem"], [role="checkbox"], [role="switch"], [contenteditable="true"]')).slice(0, 200)
+    ? Array.from(root.querySelectorAll('a, button, input, select, textarea, [data-testid], [role="button"], [role="link"], [role="textbox"], [role="tab"], [role="menuitem"], [role="checkbox"], [role="switch"], [contenteditable="true"]')).slice(0, 160)
     : [];
   let redactedCount = 0;
+  const leakedStrings = [];
+  const dpr = Number(window.devicePixelRatio || 1);
   const interactive_elements = candidates.map((el, idx) => {
     const sensitive = isSensitiveField(el);
-    if (sensitive) redactedCount += 1;
+    if (sensitive) {
+      redactedCount += 1;
+      const sv = typeof el.value === "string" ? el.value.trim() : "";
+      if (sv.length >= 3) leakedStrings.push(sv);
+      const st = String(el.textContent || "").trim();
+      if (st.length >= 3) leakedStrings.push(st);
+    }
     const rectRaw = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
-    const dpr = Number(window.devicePixelRatio || 1);
     const rect = rectRaw ? {
       x: Number(rectRaw.x || 0),
       y: Number(rectRaw.y || 0),
@@ -895,7 +920,7 @@ impl CdpBridge {
     const value = sensitive ? "[REDACTED]" : (rawVal !== null ? rawVal.slice(0, 500) : null);
     const text = sensitive
       ? "[REDACTED]"
-      : String(el.innerText || el.textContent || "").trim().slice(0, 200);
+      : String(el.textContent || el.getAttribute("aria-label") || el.getAttribute("placeholder") || "").replace(/\s+/g, " ").trim().slice(0, 200);
     return {
       ref_id: "el_" + (idx + 1),
       tag: String(el.tagName || "").toLowerCase(),
@@ -915,6 +940,14 @@ impl CdpBridge {
       rect
     };
   });
+
+  if (leakedStrings.length > 0 && textExcerpt) {
+    for (const s of leakedStrings) {
+      if (s && textExcerpt.includes(s)) {
+        textExcerpt = textExcerpt.split(s).join("[REDACTED]");
+      }
+    }
+  }
 
   return JSON.stringify({
     url: pageUrl,

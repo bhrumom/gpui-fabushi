@@ -12,9 +12,10 @@ pub mod types;
 pub mod vault;
 
 pub use backend::{
-    ActionOutcome, BrowserPerformanceMetrics, BrowserSessionBackend, CdpBrowserBackend,
-    ChromeLaunchConfig, KeyEventKind, KeyInputEvent, NavigationResult, OffscreenFrameBuffer,
-    PointerButton, PointerEventKind, PointerInputEvent, discover_chrome_binary,
+    ActionOutcome, BrowserHealthReport, BrowserHealthState, BrowserPerformanceMetrics,
+    BrowserSessionBackend, CdpBrowserBackend, ChromeLaunchConfig, KeyEventKind, KeyInputEvent,
+    NavigationResult, OffscreenFrameBuffer, PointerButton, PointerEventKind, PointerInputEvent,
+    discover_chrome_binary,
 };
 pub use engine::*;
 pub use design_mode::{

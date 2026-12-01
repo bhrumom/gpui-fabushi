@@ -93,7 +93,7 @@ pub const LAUNCHER_PRIMARY_PANES: [SidePanelPaneKind; 4] = [
     SidePanelPaneKind::Settings,
 ];
 
-/// All 6 dockable OpenBot right side-panel panes (`SidePanel.tsx`).
+/// All dockable OpenBot right side-panel panes (`SidePanel.tsx` + Background `Tasks` output pane).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SidePanelPaneKind {
@@ -103,16 +103,18 @@ pub enum SidePanelPaneKind {
     Settings,
     Question,
     Subagent,
+    Tasks,
 }
 
 impl SidePanelPaneKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Browser,
         Self::Files,
         Self::Threads,
         Self::Settings,
         Self::Question,
         Self::Subagent,
+        Self::Tasks,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -123,6 +125,7 @@ impl SidePanelPaneKind {
             Self::Settings => "settings",
             Self::Question => "question",
             Self::Subagent => "subagent",
+            Self::Tasks => "tasks",
         }
     }
 
@@ -134,6 +137,7 @@ impl SidePanelPaneKind {
             Self::Settings => "Settings",
             Self::Question => "Question",
             Self::Subagent => "Subagent",
+            Self::Tasks => "Tasks",
         }
     }
 
@@ -145,6 +149,7 @@ impl SidePanelPaneKind {
             "settings" => Some(Self::Settings),
             "question" => Some(Self::Question),
             "subagent" => Some(Self::Subagent),
+            "tasks" => Some(Self::Tasks),
             _ => None,
         }
     }
@@ -157,6 +162,7 @@ impl SidePanelPaneKind {
             Self::Settings => IconName::SettingsGear,
             Self::Question => IconName::Search,
             Self::Subagent => IconName::BotRobot,
+            Self::Tasks => IconName::TerminalMcp,
         }
     }
 
@@ -173,6 +179,8 @@ impl SidePanelPaneKind {
             (Self::Question, false) => "Open Side question",
             (Self::Subagent, true) => "打开 子助手",
             (Self::Subagent, false) => "Open Subagent",
+            (Self::Tasks, true) => "打开 后台任务",
+            (Self::Tasks, false) => "Open Tasks",
         }
     }
 
@@ -193,6 +201,8 @@ impl SidePanelPaneKind {
             (Self::Question, false) => "Side question",
             (Self::Subagent, true) => "子助手",
             (Self::Subagent, false) => "Subagent",
+            (Self::Tasks, true) => "后台任务",
+            (Self::Tasks, false) => "Tasks",
         }
     }
 }
@@ -1263,6 +1273,15 @@ fn render_pane_content(
         SidePanelPaneKind::Settings => render_settings_pane(&state.settings, palette),
         SidePanelPaneKind::Question => render_question_pane(&state.question, palette),
         SidePanelPaneKind::Subagent => render_subagent_pane(&state.subagent, palette, now_sec),
+        SidePanelPaneKind::Tasks => {
+            let text_muted = palette_color(palette, "--openbot-text-muted", 0x979797);
+            div()
+                .flex_1()
+                .p(px(14.0))
+                .text_xs()
+                .text_color(text_muted)
+                .child("Background Task Output")
+        }
     }
 }
 
@@ -1624,5 +1643,23 @@ mod tests {
         assert!(st.open);
         assert!(st.active_splits.is_empty());
         assert!(!st.maximized);
+    }
+
+    #[std::prelude::v1::test]
+    fn openbot_side_panel_tasks_pane_metadata_and_parsing() {
+        assert_eq!(SidePanelPaneKind::parse("tasks"), Some(SidePanelPaneKind::Tasks));
+        assert_eq!(SidePanelPaneKind::Tasks.as_str(), "tasks");
+        assert_eq!(SidePanelPaneKind::Tasks.label(), "Tasks");
+        assert_eq!(SidePanelPaneKind::Tasks.icon(), IconName::TerminalMcp);
+        assert_eq!(
+            SidePanelPaneKind::Tasks.localized_tab_label(SidePanelSettingsTarget::Assistant, true),
+            "后台任务"
+        );
+        assert_eq!(
+            SidePanelPaneKind::Tasks.localized_tab_label(SidePanelSettingsTarget::Assistant, false),
+            "Tasks"
+        );
+        assert!(SidePanelPaneKind::ALL.contains(&SidePanelPaneKind::Tasks));
+        assert_eq!(LAUNCHER_PRIMARY_PANES.len(), 4);
     }
 }

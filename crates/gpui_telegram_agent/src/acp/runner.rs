@@ -967,6 +967,14 @@ impl AcpRunner {
                             })
                             .await;
                     }
+                    HermesEvent::TurnSleeping { label, targets_summary, .. } => {
+                        let _ = tx
+                            .send(AgentTurnOutput::Thinking {
+                                token: format!("[sleeping] {label}: {targets_summary}"),
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                            })
+                            .await;
+                    }
                     HermesEvent::Done { response_text, .. } => {
                         let _ = tx
                             .send(AgentTurnOutput::FinalResponse {

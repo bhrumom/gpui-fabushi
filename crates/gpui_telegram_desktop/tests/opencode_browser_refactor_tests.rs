@@ -49,6 +49,7 @@ fn test_opencode_browser_engine_defaults_and_bgra_frame_conversion() {
         width: 0,
         height: 4,
         bgra: Arc::new(vec![]),
+        captured_at: std::time::Instant::now(),
     };
     assert!(bgra_frame_to_render_image(&empty).is_err());
 
@@ -57,6 +58,7 @@ fn test_opencode_browser_engine_defaults_and_bgra_frame_conversion() {
         width: 4,
         height: 4,
         bgra: Arc::new(vec![0u8; 8]),
+        captured_at: std::time::Instant::now(),
     };
     assert!(bgra_frame_to_render_image(&bad_len).is_err());
 
@@ -72,6 +74,7 @@ fn test_opencode_browser_engine_defaults_and_bgra_frame_conversion() {
         width: 2,
         height: 2,
         bgra: Arc::new(bgra),
+        captured_at: std::time::Instant::now(),
     };
     let (img, dims) = bgra_frame_to_render_image(&frame).expect("convert BGRA8 frame");
     assert_eq!(dims, (2, 2));

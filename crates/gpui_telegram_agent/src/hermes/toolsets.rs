@@ -22,6 +22,9 @@ use super::tools_agentic::{execute_agentic_tool, LocalAgenticStore};
 use super::tools_file::{execute_file_tool, FileCheckpointManager, TodoStore};
 use super::tools_terminal::{execute_terminal_tool, ProcessRegistry, TerminalBackendConfig};
 use super::tools_web_media::execute_web_media_tool;
+use super::watch_runtime::{
+    FileWatchCondition, RegisterWatchRequest, TurnSuspendSpec, WatchRuntime, WatchTarget,
+};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -610,6 +613,8 @@ pub struct HermesToolResult {
     pub duration_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspend_turn: Option<TurnSuspendSpec>,
 }
 
 impl HermesToolResult {
@@ -629,6 +634,7 @@ impl HermesToolResult {
             inline_buttons: Vec::new(),
             duration_ms: 0,
             error: None,
+            suspend_turn: None,
         }
     }
 
@@ -645,6 +651,7 @@ impl HermesToolResult {
             inline_buttons: Vec::new(),
             duration_ms: 0,
             error: Some(msg),
+            suspend_turn: None,
         }
     }
 
@@ -670,6 +677,11 @@ impl HermesToolResult {
 
     pub fn with_inline_buttons(mut self, buttons: Vec<HermesInlineButton>) -> Self {
         self.inline_buttons.extend(buttons);
+        self
+    }
+
+    pub fn with_suspend_turn(mut self, spec: TurnSuspendSpec) -> Self {
+        self.suspend_turn = Some(spec);
         self
     }
 }
@@ -904,6 +916,7 @@ pub struct HermesToolContext {
     pub browser_sessions: Option<Arc<super::browser_session::BrowserSessionRegistry>>,
     pub browser_ai_guards: Option<super::browser_session::TurnBrowserGuardMap>,
     pub terminal_backend: TerminalBackendConfig,
+    pub watch_runtime: Option<Arc<WatchRuntime>>,
 }
 
 impl HermesToolContext {
@@ -949,6 +962,7 @@ impl HermesToolContext {
             browser_sessions: None,
             browser_ai_guards: None,
             terminal_backend: TerminalBackendConfig::default(),
+            watch_runtime: None,
         }
     }
 
@@ -1058,6 +1072,11 @@ impl HermesToolContext {
         self
     }
 
+    pub fn with_watch_runtime(mut self, runtime: Arc<WatchRuntime>) -> Self {
+        self.watch_runtime = Some(runtime);
+        self
+    }
+
     pub fn cancel(&self) {
         self.cancellation.store(true, Ordering::SeqCst);
     }
@@ -1134,6 +1153,102 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
                     "name": { "type": "string", "description": "Toolset name to disable" }
                 },
                 "required": ["name"]
+            }),
+            ToolRiskLevel::Low,
+            false,
+        ),
+        HermesToolSpec::new(
+            "sleep_and_watch",
+            ToolsetId::Core,
+            "Enter zero-token Active Sleep while observing one or more long-running targets (background terminal process, browser page generation/change/health, file creation/change, HTTP readiness, or timer). The runtime streams live progress in the Background Tasks UI and automatically wakes you with structured results when the condition triggers, completes, stalls, or hits a browser anomaly. ALWAYS use this instead of polling loops (`process_poll`, repeated `browser_snapshot` / `browser_wait_for`).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "label": { "type": "string", "description": "Concise human-readable title shown in the Background Tasks UI (e.g. 'Run unit tests', '等待 Gemini 生成文章')" },
+                    "resume_goal": { "type": "string", "description": "Clear instruction describing what you will do immediately upon wakeup" },
+                    "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 3600, "description": "Maximum seconds to watch before waking with TimedOut (default 600)" },
+                    "targets": {
+                        "type": "array",
+                        "description": "One or more watch targets; whichever fires first wakes the bot",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": { "type": "string", "enum": ["terminal_process", "browser_tab", "file_path", "http_endpoint", "timer"] },
+                                "process_id": { "type": "string" },
+                                "wake_on_exit": { "type": "boolean" },
+                                "stdout_pattern": { "type": "string" },
+                                "stderr_pattern": { "type": "string" },
+                                "stall_timeout_secs": { "type": "integer", "minimum": 5 },
+                                "session_id": { "type": "string" },
+                                "selector_present": { "type": "string" },
+                                "selector_gone": { "type": "string" },
+                                "text_contains": { "type": "string" },
+                                "text_absent": { "type": "string" },
+                                "text_stable_secs": { "type": "integer", "minimum": 1 },
+                                "url_contains": { "type": "string" },
+                                "url_changed_from": { "type": "string" },
+                                "js_condition": { "type": "string" },
+                                "wake_on_anomaly": { "type": "boolean" },
+                                "poll_interval_ms": { "type": "integer", "minimum": 400 },
+                                "path": { "type": "string" },
+                                "condition": { "type": "string", "enum": ["exists", "modified", "size_stable", "contains"] },
+                                "needle": { "type": "string" },
+                                "stable_secs": { "type": "integer", "minimum": 1 },
+                                "url": { "type": "string" },
+                                "expect_status": { "type": "integer" },
+                                "body_contains": { "type": "string" },
+                                "wake_on_error": { "type": "boolean" },
+                                "delay_secs": { "type": "integer", "minimum": 1 }
+                            }
+                        }
+                    },
+                    "process_id": { "type": "string", "description": "Shorthand: watch a background terminal process_id until exit or pattern match" },
+                    "stdout_pattern": { "type": "string" },
+                    "stderr_pattern": { "type": "string" },
+                    "browser_session_id": { "type": "string", "description": "Shorthand: watch a browser tab session_id (defaults to active browser tab)" },
+                    "selector_present": { "type": "string" },
+                    "selector_gone": { "type": "string" },
+                    "text_contains": { "type": "string" },
+                    "text_absent": { "type": "string" },
+                    "text_stable_secs": { "type": "integer", "minimum": 1 },
+                    "url_contains": { "type": "string" },
+                    "url_changed_from": { "type": "string" },
+                    "js_condition": { "type": "string" },
+                    "wake_on_anomaly": { "type": "boolean" },
+                    "stall_timeout_secs": { "type": "integer", "minimum": 5 },
+                    "file_path": { "type": "string" },
+                    "http_url": { "type": "string" },
+                    "delay_secs": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["resume_goal"]
+            }),
+            ToolRiskLevel::Low,
+            false,
+        ),
+        HermesToolSpec::new(
+            "watch_list",
+            ToolsetId::Core,
+            "List active and recent background watched tasks for this session.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "active_only": { "type": "boolean", "description": "If true, only list currently running/watching tasks" }
+                }
+            }),
+            ToolRiskLevel::ReadOnly,
+            true,
+        ),
+        HermesToolSpec::new(
+            "watch_cancel",
+            ToolsetId::Core,
+            "Cancel an active background watch task by watch_id (optionally killing its linked background process).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "watch_id": { "type": "string" },
+                    "kill_process": { "type": "boolean", "description": "If true and this watch targets a terminal process, also kill the process" }
+                },
+                "required": ["watch_id"]
             }),
             ToolRiskLevel::Low,
             false,
@@ -1297,7 +1412,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "terminal",
             ToolsetId::Terminal,
-            "Execute a shell command across Local/Docker/SSH/Singularity/Modal/Daytona backends with TIR & danger gates.",
+            "Execute a shell command across Local/Docker/SSH/Singularity/Modal/Daytona backends with TIR & danger gates. For long-running builds/tests/scripts, set `background: true` (and optionally `auto_watch: true` + `label` + `resume_goal`) so the task appears in Background Tasks and wakes you automatically upon completion.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1305,6 +1420,11 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
                     "workdir": { "type": "string" },
                     "timeout_ms": { "type": "integer", "minimum": 100 },
                     "background": { "type": "boolean" },
+                    "label": { "type": "string", "description": "Human-readable task label shown in Background Tasks UI when background=true" },
+                    "auto_watch": { "type": "boolean", "description": "When background=true, immediately enter zero-token Active Sleep and wake automatically when the process finishes" },
+                    "resume_goal": { "type": "string", "description": "Instruction for what to do next when woken after the background command completes" },
+                    "watch_timeout_secs": { "type": "integer", "minimum": 5, "maximum": 3600 },
+                    "stall_timeout_secs": { "type": "integer", "minimum": 5 },
                     "backend": { "type": "string", "enum": ["local", "docker", "ssh", "singularity", "modal", "daytona"] },
                     "max_output_bytes": { "type": "integer" }
                 },
@@ -1600,6 +1720,20 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
                 "required": ["reason"]
             }),
             ToolRiskLevel::Medium,
+            false,
+        ),
+        HermesToolSpec::new(
+            "browser_health",
+            ToolsetId::Browser,
+            "Inspect live built-in browser tab & engine health (detects renderer crashes, load errors, blocking JS dialogs, frame/paint freezes, or hung CEF engine) and execute self-healing recovery actions (`inspect`, `reload`, `hard_reload`, `dismiss_dialog`, `restart_tab`, `restart_engine`).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "description": "Optional browser session_id (defaults to active browser tab)" },
+                    "action": { "type": "string", "enum": ["inspect", "reload", "hard_reload", "dismiss_dialog", "restart_tab", "restart_engine"], "description": "Health action to execute (default 'inspect')" }
+                }
+            }),
+            ToolRiskLevel::Low,
             false,
         ),
         HermesToolSpec::new(
@@ -3211,7 +3345,7 @@ impl HermesToolExecutor {
         }
 
         let res = match spec.toolset {
-            ToolsetId::Core => execute_core_toolset_tool(spec_name, args, ctx),
+            ToolsetId::Core => execute_core_toolset_tool(spec_name, args, ctx).await,
             ToolsetId::File | ToolsetId::Workspace | ToolsetId::Todo | ToolsetId::Planning => {
                 execute_file_tool(spec_name, args, ctx).await
             }
@@ -3246,7 +3380,7 @@ impl HermesToolExecutor {
     }
 }
 
-fn execute_core_toolset_tool(
+async fn execute_core_toolset_tool(
     name: &str,
     args: Value,
     ctx: &HermesToolContext,
@@ -3303,7 +3437,290 @@ fn execute_core_toolset_tool(
                 Err(e) => HermesToolResult::err(name, e),
             }
         }
+        "sleep_and_watch" => execute_sleep_and_watch_tool(args, ctx),
+        "watch_list" => {
+            let Some(ref rt) = ctx.watch_runtime else {
+                return HermesToolResult::ok(
+                    name,
+                    "WatchRuntime is not attached in this environment.",
+                    Some(json!({ "tasks": [] })),
+                );
+            };
+            let active_only = args
+                .get("active_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let tasks = rt.list_tasks(None, Some(&ctx.session_id), active_only);
+            let summary = json!({ "count": tasks.len(), "tasks": tasks });
+            HermesToolResult::ok(
+                name,
+                serde_json::to_string_pretty(&summary).unwrap_or_default(),
+                Some(summary),
+            )
+        }
+        "watch_cancel" => {
+            let Some(watch_id) = extract_non_empty_str(&args, &["watch_id", "id"]) else {
+                return HermesToolResult::err(name, "Missing required 'watch_id' parameter");
+            };
+            let kill_process = args
+                .get("kill_process")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let Some(ref rt) = ctx.watch_runtime else {
+                return HermesToolResult::err(name, "WatchRuntime is not attached");
+            };
+            match rt.cancel_watch(watch_id, kill_process).await {
+                Ok(true) => HermesToolResult::ok(
+                    name,
+                    format!("Cancelled watch '{watch_id}' (kill_process={kill_process})."),
+                    Some(json!({ "watch_id": watch_id, "cancelled": true, "kill_process": kill_process })),
+                ),
+                Ok(false) => HermesToolResult::err(name, format!("Watch '{watch_id}' not found")),
+                Err(e) => HermesToolResult::err(name, e),
+            }
+        }
         _ => HermesToolResult::err(name, format!("Unsupported core tool '{name}'")),
+    }
+}
+
+fn parse_watch_target_obj(obj: &Value, ctx: &HermesToolContext) -> Result<WatchTarget, String> {
+    let kind = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let inferred_kind = if !kind.is_empty() {
+        kind
+    } else if obj.get("process_id").and_then(Value::as_str).is_some() {
+        "terminal_process".to_owned()
+    } else if obj.get("session_id").is_some()
+        || obj.get("browser_session_id").is_some()
+        || obj.get("selector_present").is_some()
+        || obj.get("selector_gone").is_some()
+        || obj.get("text_contains").is_some()
+        || obj.get("text_absent").is_some()
+        || obj.get("text_stable_secs").is_some()
+        || obj.get("url_contains").is_some()
+        || obj.get("url_changed_from").is_some()
+        || obj.get("js_condition").is_some()
+    {
+        "browser_tab".to_owned()
+    } else if obj.get("path").is_some() || obj.get("file_path").is_some() {
+        "file_path".to_owned()
+    } else if obj.get("url").is_some() || obj.get("http_url").is_some() {
+        "http_endpoint".to_owned()
+    } else if obj.get("delay_secs").is_some() {
+        "timer".to_owned()
+    } else {
+        return Err("Unable to infer watch target type; specify 'type' (terminal_process | browser_tab | file_path | http_endpoint | timer)".to_owned());
+    };
+
+    match inferred_kind.as_str() {
+        "terminal_process" | "terminal" | "process" => {
+            let process_id = extract_non_empty_str(obj, &["process_id", "id"])
+                .ok_or_else(|| "terminal_process target requires 'process_id'".to_owned())?
+                .to_owned();
+            let command = ctx
+                .processes
+                .snapshot_full(&process_id)
+                .map(|s| s.command)
+                .unwrap_or_default();
+            Ok(WatchTarget::TerminalProcess {
+                process_id,
+                command,
+                wake_on_exit: obj
+                    .get("wake_on_exit")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                stdout_pattern: extract_non_empty_str(obj, &["stdout_pattern"]).map(str::to_owned),
+                stderr_pattern: extract_non_empty_str(obj, &["stderr_pattern"]).map(str::to_owned),
+                stall_timeout_secs: obj.get("stall_timeout_secs").and_then(Value::as_u64),
+            })
+        }
+        "browser_tab" | "browser" => {
+            let default_sid = ctx
+                .browser_sessions
+                .as_ref()
+                .and_then(|reg| reg.active_session_id())
+                .unwrap_or_else(|| "default".to_owned());
+            let session_id = extract_non_empty_str(obj, &["session_id", "browser_session_id"])
+                .map(str::to_owned)
+                .unwrap_or(default_sid);
+            Ok(WatchTarget::BrowserTab {
+                session_id,
+                url_hint: extract_non_empty_str(obj, &["url_hint"]).map(str::to_owned),
+                selector_present: extract_non_empty_str(obj, &["selector_present"]).map(str::to_owned),
+                selector_gone: extract_non_empty_str(obj, &["selector_gone"]).map(str::to_owned),
+                text_contains: extract_non_empty_str(obj, &["text_contains"]).map(str::to_owned),
+                text_absent: extract_non_empty_str(obj, &["text_absent"]).map(str::to_owned),
+                text_stable_secs: obj.get("text_stable_secs").and_then(Value::as_u64),
+                url_contains: extract_non_empty_str(obj, &["url_contains"]).map(str::to_owned),
+                url_changed_from: extract_non_empty_str(obj, &["url_changed_from"]).map(str::to_owned),
+                js_condition: extract_non_empty_str(obj, &["js_condition"]).map(str::to_owned),
+                wake_on_anomaly: obj
+                    .get("wake_on_anomaly")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                stall_timeout_secs: obj.get("stall_timeout_secs").and_then(Value::as_u64),
+                poll_interval_ms: obj
+                    .get("poll_interval_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1_500),
+            })
+        }
+        "file_path" | "file" => {
+            let raw_path = extract_non_empty_str(obj, &["path", "file_path"])
+                .ok_or_else(|| "file_path target requires 'path'".to_owned())?;
+            let validated = ctx
+                .security
+                .read()
+                .map_err(|_| "SecurityEngine lock poisoned".to_owned())?
+                .validate_path(std::path::Path::new(raw_path))?;
+            let condition = if let Some(cond_val) = obj.get("condition") {
+                if let Ok(parsed) = serde_json::from_value::<FileWatchCondition>(cond_val.clone()) {
+                    parsed
+                } else {
+                    let cond_str = cond_val
+                        .as_str()
+                        .or_else(|| cond_val.get("mode").and_then(Value::as_str))
+                        .unwrap_or("modified")
+                        .trim()
+                        .to_ascii_lowercase();
+                    match cond_str.as_str() {
+                        "exists" => FileWatchCondition::Exists,
+                        "size_stable" | "stable" => FileWatchCondition::SizeStable {
+                            stable_secs: cond_val
+                                .get("stable_secs")
+                                .or_else(|| obj.get("stable_secs"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(3),
+                        },
+                        "contains" => {
+                            let needle = cond_val
+                                .get("needle")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    extract_non_empty_str(obj, &["needle", "text_contains"])
+                                })
+                                .ok_or_else(|| {
+                                    "file_path condition='contains' requires 'needle'".to_owned()
+                                })?;
+                            FileWatchCondition::Contains {
+                                needle: needle.to_owned(),
+                            }
+                        }
+                        _ => FileWatchCondition::Modified,
+                    }
+                }
+            } else {
+                FileWatchCondition::Modified
+            };
+            Ok(WatchTarget::FilePath {
+                path: validated.display().to_string(),
+                condition,
+            })
+        }
+        "http_endpoint" | "http" => {
+            let url = extract_non_empty_str(obj, &["url", "http_url"])
+                .ok_or_else(|| "http_endpoint target requires 'url'".to_owned())?
+                .to_owned();
+            Ok(WatchTarget::HttpEndpoint {
+                url,
+                expect_status: obj
+                    .get("expect_status")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok()),
+                body_contains: extract_non_empty_str(obj, &["body_contains"]).map(str::to_owned),
+                wake_on_error: obj
+                    .get("wake_on_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                poll_interval_ms: obj
+                    .get("poll_interval_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(2_000),
+            })
+        }
+        "timer" | "delay" => {
+            let delay_secs = obj
+                .get("delay_secs")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "timer target requires 'delay_secs'".to_owned())?;
+            Ok(WatchTarget::Timer {
+                delay_secs: delay_secs.max(1),
+            })
+        }
+        other => Err(format!("Unsupported watch target type '{other}'")),
+    }
+}
+
+fn execute_sleep_and_watch_tool(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let Some(ref rt) = ctx.watch_runtime else {
+        return HermesToolResult::err(
+            "sleep_and_watch",
+            "WatchRuntime is not attached in this host environment",
+        );
+    };
+    let resume_goal = extract_non_empty_str(&args, &["resume_goal", "goal"])
+        .unwrap_or("Inspect the completed background task result and continue.")
+        .to_owned();
+    let label = extract_non_empty_str(&args, &["label", "title"])
+        .unwrap_or("")
+        .to_owned();
+    let timeout_secs = args
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(600)
+        .clamp(5, 3600);
+
+    let mut targets = Vec::new();
+    if let Some(arr) = args.get("targets").and_then(Value::as_array) {
+        for item in arr {
+            match parse_watch_target_obj(item, ctx) {
+                Ok(t) => targets.push(t),
+                Err(e) => return HermesToolResult::err("sleep_and_watch", e),
+            }
+        }
+    } else {
+        match parse_watch_target_obj(&args, ctx) {
+            Ok(t) => targets.push(t),
+            Err(e) => return HermesToolResult::err("sleep_and_watch", e),
+        }
+    }
+
+    let req = RegisterWatchRequest {
+        chat_id: ctx.chat_id,
+        bot_id: ctx.bot_id,
+        bound_agent_id: ctx.bound_agent_id.clone(),
+        session_id: ctx.session_id.clone(),
+        title: label,
+        resume_goal,
+        targets,
+        timeout_secs,
+    };
+
+    match rt.register_watch(
+        req,
+        Arc::clone(&ctx.processes),
+        ctx.browser_sessions.clone(),
+        Some(ctx.http_client.clone()),
+    ) {
+        Ok((task, suspend_spec)) => {
+            let output = format!(
+                "Entered zero-token Active Sleep (watch_id='{}', task='{}', targets='{}', timeout={}s). Turn suspended; you will be automatically woken when the target completes, changes, or hits an anomaly.",
+                task.watch_id, task.title, task.target_summary, task.timeout_secs
+            );
+            HermesToolResult::ok(
+                "sleep_and_watch",
+                output,
+                Some(serde_json::to_value(&task).unwrap_or_default()),
+            )
+            .with_suspend_turn(suspend_spec)
+        }
+        Err(e) => HermesToolResult::err("sleep_and_watch", e),
     }
 }
 
@@ -3861,6 +4278,7 @@ async fn execute_platform_im_tool(
                     inline_buttons: Vec::new(),
                     duration_ms: 0,
                     error: Some(err_msg),
+                    suspend_turn: None,
                 }
             } else {
                 HermesToolResult::ok(spec_name, pretty, Some(val))

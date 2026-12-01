@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bot_browser::backend::{BrowserSessionBackend, CdpBrowserBackend};
+use bot_browser::backend::{BrowserHealthReport, BrowserSessionBackend, CdpBrowserBackend};
 use bot_browser::orchestrator::{BotBrowserOrchestrator, QrAssistResult};
 use bot_browser::script_app::{
     AutomationScriptApp, BrowserActionTrace, BrowserControlGate, BrowserControlMode,
@@ -1268,6 +1268,188 @@ impl BrowserAutomationSession {
                 Err(err)
             }
         }
+    }
+
+    /// Inspects live browser tab & engine health without acquiring `ai_lock`.
+    pub async fn health_report(&self) -> BrowserHealthReport {
+        self.backend().health_report().await
+    }
+
+    /// Executes a self-healing recovery action (`inspect`, `reload`, `hard_reload`,
+    /// `dismiss_dialog`, `restart_tab`, `restart_engine`) on the underlying browser backend.
+    pub async fn recover(&self, action: &str) -> Result<String, BotBrowserError> {
+        self.backend().recover(action).await
+    }
+
+    /// Performs a lightweight, strictly read-only passive page probe for [`WatchRuntime`]
+    /// without mutating the DOM, triggering `innerText` layout reflows, or holding `ai_lock`.
+    pub async fn passive_observe_page(
+        &self,
+        selector_present: Option<&str>,
+        selector_gone: Option<&str>,
+        text_contains: Option<&str>,
+        text_absent: Option<&str>,
+        js_condition: Option<&str>,
+    ) -> Result<PassivePageObservation, BotBrowserError> {
+        let backend = self.backend();
+        let sel_present_json = serde_json::to_string(&selector_present).unwrap_or_else(|_| "null".into());
+        let sel_gone_json = serde_json::to_string(&selector_gone).unwrap_or_else(|_| "null".into());
+        let text_contains_json = serde_json::to_string(&text_contains).unwrap_or_else(|_| "null".into());
+        let text_absent_json = serde_json::to_string(&text_absent).unwrap_or_else(|_| "null".into());
+        let js_cond_block = match js_condition.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(expr) => format!("try {{ jsMatched = Boolean(({expr})); }} catch (_) {{ jsMatched = false; }}"),
+            None => "jsMatched = null;".to_owned(),
+        };
+
+        let probe_js = format!(
+            r#"(() => {{
+  const selPresent = {sel_present_json};
+  const selGone = {sel_gone_json};
+  const txtContains = {text_contains_json};
+  const txtAbsent = {text_absent_json};
+  const raw = String((document.body && document.body.textContent) || "").replace(/\s+/g, " ").trim();
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < raw.length; i++) {{
+    h ^= raw.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }}
+  let selectorPresent = null;
+  if (selPresent) {{
+    try {{ selectorPresent = Boolean(document.querySelector(selPresent)); }} catch (_) {{ selectorPresent = false; }}
+  }}
+  let selectorGone = null;
+  if (selGone) {{
+    try {{ selectorGone = !document.querySelector(selGone); }} catch (_) {{ selectorGone = false; }}
+  }}
+  const textContains = txtContains ? raw.includes(txtContains) : null;
+  const textAbsent = txtAbsent ? !raw.includes(txtAbsent) : null;
+  let jsMatched = null;
+  {js_cond_block}
+  return JSON.stringify({{
+    url: String(window.location.href || ""),
+    title: String(document.title || ""),
+    ready_state: String(document.readyState || ""),
+    text_len: raw.length,
+    text_hash: h.toString(16) + ":" + raw.length,
+    text_tail: raw.slice(Math.max(0, raw.length - 1200)),
+    selector_present: selectorPresent,
+    selector_gone: selectorGone,
+    text_contains: textContains,
+    text_absent: textAbsent,
+    js_matched: jsMatched
+  }});
+}})()"#
+        );
+
+        let eval_res = tokio::time::timeout(Duration::from_secs(6), backend.eval_js(&probe_js)).await;
+        match eval_res {
+            Ok(Ok(val)) => {
+                let parsed: Option<PassivePageObservation> = if let Some(s) = val.as_str() {
+                    serde_json::from_str::<PassivePageObservation>(s).ok()
+                } else {
+                    serde_json::from_value::<PassivePageObservation>(val).ok()
+                };
+                if let Some(mut obs) = parsed {
+                    obs.url = redact_url_for_trace(&obs.url);
+                    let redactor = SecretRedactor::default();
+                    obs.text_tail = redactor.redact_text(&obs.text_tail).0;
+                    return Ok(obs);
+                }
+            }
+            Ok(Err(err)) => {
+                // Propagate real transport/CDP failures so WatchRuntime can detect browser hangs/crashes.
+                let low = err.to_string().to_ascii_lowercase();
+                if low.contains("timed out")
+                    || low.contains("disconnected")
+                    || low.contains("crashed")
+                    || low.contains("terminated")
+                {
+                    return Err(err);
+                }
+            }
+            Err(_) => {
+                return Err(BotBrowserError::Cdp(
+                    "passive browser observation timed out after 6s".to_owned(),
+                ));
+            }
+        }
+
+        // Fallback for mock/test backends whose `eval_js` doesn't interpret JS: synthesize from `snapshot_dom()`.
+        let snap = backend.snapshot_dom().await?;
+        let text = snap.text_excerpt;
+        let text_len = text.chars().count();
+        let text_hash = format!("{:x}:{text_len}", fnv1a_32(text.as_bytes()));
+        let redactor = SecretRedactor::default();
+        let text_tail = redactor.redact_text(&tail_chars_str(&text, 1200)).0;
+        let selector_present_res = selector_present.map(|sel| {
+            snap.interactive_elements
+                .iter()
+                .any(|el| el.selector == sel || el.text.contains(sel))
+        });
+        let selector_gone_res = selector_gone.map(|sel| {
+            !snap
+                .interactive_elements
+                .iter()
+                .any(|el| el.selector == sel || el.text.contains(sel))
+        });
+        Ok(PassivePageObservation {
+            url: redact_url_for_trace(&snap.url),
+            title: snap.title,
+            ready_state: "complete".to_owned(),
+            text_len,
+            text_hash,
+            text_tail,
+            selector_present: selector_present_res,
+            selector_gone: selector_gone_res,
+            text_contains: text_contains.map(|n| text.contains(n)),
+            text_absent: text_absent.map(|n| !text.contains(n)),
+            js_matched: None,
+        })
+    }
+}
+
+/// Lightweight, read-only page observation returned by [`BrowserAutomationSession::passive_observe_page`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassivePageObservation {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub ready_state: String,
+    #[serde(default)]
+    pub text_len: usize,
+    #[serde(default)]
+    pub text_hash: String,
+    #[serde(default)]
+    pub text_tail: String,
+    #[serde(default)]
+    pub selector_present: Option<bool>,
+    #[serde(default)]
+    pub selector_gone: Option<bool>,
+    #[serde(default)]
+    pub text_contains: Option<bool>,
+    #[serde(default)]
+    pub text_absent: Option<bool>,
+    #[serde(default)]
+    pub js_matched: Option<bool>,
+}
+
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 2166136261;
+    for &b in bytes {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(16777619);
+    }
+    h
+}
+
+fn tail_chars_str(s: &str, max: usize) -> String {
+    let len = s.chars().count();
+    if len <= max {
+        s.to_owned()
+    } else {
+        s.chars().skip(len - max).collect()
     }
 }
 

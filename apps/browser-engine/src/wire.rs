@@ -350,6 +350,8 @@ pub enum HostMsg {
     },
     /// Whether the app's OS notification sink & Settings > Notifications allow extension toasts.
     SetNotificationsEnabled { enabled: bool },
+    /// Lightweight liveness probe from the host to detect a wedged CEF UI thread.
+    Ping { request_id: u64 },
     Shutdown,
 }
 
@@ -584,6 +586,12 @@ pub enum EngineMsg {
         bytes: u32,
         #[serde(default)]
         cancel: bool,
+    },
+    /// Heartbeat reply to `HostMsg::Ping` proving the CEF UI thread is responsive.
+    Pong {
+        request_id: u64,
+        awake_tabs: usize,
+        total_tabs: usize,
     },
 }
 

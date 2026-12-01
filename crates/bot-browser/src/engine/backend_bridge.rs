@@ -13,9 +13,9 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::backend::{
-    ActionOutcome, BrowserPerformanceMetrics, BrowserSessionBackend, CdpBrowserBackend,
-    KeyEventKind, KeyInputEvent, NavigationResult, PointerButton, PointerEventKind,
-    PointerInputEvent,
+    ActionOutcome, BrowserHealthReport, BrowserHealthState, BrowserPerformanceMetrics,
+    BrowserSessionBackend, CdpBrowserBackend, KeyEventKind, KeyInputEvent, NavigationResult,
+    PointerButton, PointerEventKind, PointerInputEvent,
 };
 use crate::cdp::{CdpBridge, CdpTransport};
 use crate::engine::host::CefEngineHost;
@@ -304,6 +304,19 @@ impl CdpTransport for CefEngineCdpTransport {
                 return Ok(json!({}));
             }
             "Page.captureScreenshot" => {
+                let health = self.host.tab_health(self.tab_id);
+                if matches!(
+                    health.state,
+                    BrowserHealthState::RendererCrashed
+                        | BrowserHealthState::EngineDisconnected
+                        | BrowserHealthState::EngineHung
+                ) {
+                    return Err(BotBrowserError::Cdp(format!(
+                        "browser unhealthy ({}): {}",
+                        health.state.as_str(),
+                        health.summary
+                    )));
+                }
                 let cdp_res = self
                     .host
                     .send_cdp_async(self.tab_id, method, params)
@@ -317,9 +330,27 @@ impl CdpTransport for CefEngineCdpTransport {
                         return Ok(val.clone());
                     }
                 }
-                if let Some(png) = self.capture_surface_png_fallback(600).await {
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(png);
-                    return Ok(json!({ "data": b64 }));
+                // Do not hide a renderer crash, disconnect, or CDP timeout behind a stale cached frame.
+                let cdp_err_fatal = cdp_res.as_ref().err().is_some_and(|e| {
+                    let low = e.to_ascii_lowercase();
+                    low.contains("timed out")
+                        || low.contains("disconnected")
+                        || low.contains("crashed")
+                        || low.contains("terminated")
+                });
+                let post_health = self.host.tab_health(self.tab_id);
+                if !cdp_err_fatal
+                    && !matches!(
+                        post_health.state,
+                        BrowserHealthState::RendererCrashed
+                            | BrowserHealthState::EngineDisconnected
+                            | BrowserHealthState::EngineHung
+                    )
+                {
+                    if let Some(png) = self.capture_surface_png_fallback(600).await {
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+                        return Ok(json!({ "data": b64 }));
+                    }
                 }
                 return cdp_res.map_err(|e| BotBrowserError::Cdp(format!("CEF CDP {method}: {e}")));
             }
@@ -433,6 +464,15 @@ impl BrowserSessionBackend for CefEngineBackend {
         let deadline = Instant::now() + Duration::from_secs(12);
         while Instant::now() < deadline {
             if let Some(tab) = self.host.tab(self.tab_id) {
+                if let Some(refusal) = tab.prompts.refusal {
+                    return Err(BotBrowserError::Cdp(format!(
+                        "navigation refused: {}",
+                        refusal.code
+                    )));
+                }
+                if let Some(err) = tab.load_error {
+                    return Err(BotBrowserError::Cdp(format!("navigation failed: {err}")));
+                }
                 if !tab.loading
                     && !tab.url.is_empty()
                     && !tab.url.eq_ignore_ascii_case("about:blank")
@@ -568,6 +608,19 @@ impl BrowserSessionBackend for CefEngineBackend {
     }
 
     async fn capture_screenshot(&self) -> Result<Vec<u8>, BotBrowserError> {
+        let health = self.host.tab_health(self.tab_id);
+        if matches!(
+            health.state,
+            BrowserHealthState::RendererCrashed
+                | BrowserHealthState::EngineDisconnected
+                | BrowserHealthState::EngineHung
+        ) {
+            return Err(BotBrowserError::Cdp(format!(
+                "browser unhealthy ({}): {}",
+                health.state.as_str(),
+                health.summary
+            )));
+        }
         if let Some(surface) = self.host.tab_surface(self.tab_id) {
             if let Some(frame) = surface.latest() {
                 if let Ok(png) = frame.to_png_bytes() {
@@ -738,9 +791,109 @@ impl BrowserSessionBackend for CefEngineBackend {
         Some((Arc::clone(&self.host), self.tab_id))
     }
 
+    async fn health_report(&self) -> BrowserHealthReport {
+        cef_tab_health_report(&self.host, self.tab_id).await
+    }
+
+    async fn recover(&self, action: &str) -> Result<String, BotBrowserError> {
+        cef_tab_recover(&self.host, self.tab_id, action).await
+    }
+
     async fn close(&self) -> Result<(), BotBrowserError> {
         self.host.close_tab(self.tab_id);
         Ok(())
+    }
+}
+
+/// Shared CEF tab health evaluator used by both `CefEngineBackend` and `CdpBrowserBackend`.
+pub(crate) async fn cef_tab_health_report(
+    host: &Arc<CefEngineHost>,
+    tab_id: u64,
+) -> BrowserHealthReport {
+    let mut report = host.tab_health(tab_id);
+    // Actively ping the CEF main thread when state looks suspicious so hung engines are caught
+    // within 2s instead of waiting for a 30s CDP timeout.
+    let should_ping = host.is_connected()
+        && (report.state == BrowserHealthState::FrameStalled
+            || report.consecutive_cdp_timeouts >= 1
+            || report.loading_ms.unwrap_or(0) >= 15_000);
+    if should_ping {
+        if let Err(err) = host.ping_async(Duration::from_secs(2)).await {
+            report.healthy = false;
+            report.state = BrowserHealthState::EngineHung;
+            report.suggested_recovery = Some("restart_engine".to_owned());
+            report.summary = format!("CEF browser engine main thread unresponsive: {err}");
+        }
+    }
+    report
+}
+
+/// Shared CEF tab self-healing recovery executor used by `CefEngineBackend` and `CdpBrowserBackend`.
+pub(crate) async fn cef_tab_recover(
+    host: &Arc<CefEngineHost>,
+    tab_id: u64,
+    action: &str,
+) -> Result<String, BotBrowserError> {
+    let normalized = action.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "" | "inspect" => {
+            let report = cef_tab_health_report(host, tab_id).await;
+            Ok(report.summary)
+        }
+        "dismiss_dialog" => {
+            let dismissed = host.dismiss_active_dialog(tab_id);
+            if dismissed {
+                Ok("Dismissed active JavaScript dialog on browser tab.".to_owned())
+            } else {
+                Ok("No active JavaScript dialog found on browser tab.".to_owned())
+            }
+        }
+        "reload" | "hard_reload" => {
+            let ignore_cache = normalized == "hard_reload";
+            host.reload(tab_id, ignore_cache);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            while Instant::now() < deadline {
+                if host.tab(tab_id).is_none_or(|t| !t.loading) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+            let report = cef_tab_health_report(host, tab_id).await;
+            Ok(format!(
+                "Executed {normalized}; tab state is now {} ({})",
+                report.state.as_str(),
+                report.summary
+            ))
+        }
+        "restart_tab" => {
+            let cur_url = host
+                .tab(tab_id)
+                .map(|t| t.url)
+                .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("about:blank"));
+            host.stop(tab_id);
+            if let Some(url) = cur_url {
+                let _ = host.navigate(tab_id, &url, false);
+                Ok(format!("Stopped and re-navigated browser tab to {url}."))
+            } else {
+                host.reload(tab_id, true);
+                Ok("Stopped and hard-reloaded browser tab.".to_owned())
+            }
+        }
+        "restart_engine" => {
+            host.restart_engine_async()
+                .await
+                .map_err(BotBrowserError::SidecarStartFailed)?;
+            let report = cef_tab_health_report(host, tab_id).await;
+            Ok(format!(
+                "Restarted CEF browser engine cleanly; tab state is now {} ({})",
+                report.state.as_str(),
+                report.summary
+            ))
+        }
+        other => Err(BotBrowserError::Cdp(format!(
+            "unsupported browser recovery action '{other}' (expected inspect, reload, hard_reload, dismiss_dialog, restart_tab, or restart_engine)"
+        ))),
     }
 }
 
@@ -812,7 +965,10 @@ impl SessionTransportFactory for CefEngineSessionFactory {
         _event_tx: &broadcast::Sender<BotBrowserEvent>,
     ) -> Result<Arc<dyn CdpTransport>, BotBrowserError> {
         let host = self.resolve_or_create_host(data_dir);
-        host.ensure_connected()
+        let host_for_connect = Arc::clone(&host);
+        tokio::task::spawn_blocking(move || host_for_connect.ensure_connected())
+            .await
+            .map_err(|e| BotBrowserError::SidecarStartFailed(format!("connect task join: {e}")))?
             .map_err(|f| BotBrowserError::SidecarStartFailed(f.describe(false)))?;
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline && !host.status().is_ready() {

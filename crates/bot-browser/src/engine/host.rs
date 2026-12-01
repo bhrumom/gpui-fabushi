@@ -19,7 +19,9 @@ use tokio::sync::oneshot;
 #[cfg(windows)]
 use uds_windows::UnixStream;
 
+use crate::backend::{BrowserHealthReport, BrowserHealthState};
 use crate::engine::address::{SearchEngine, resolve_address_with_search_engine};
+use crate::types::BrowserBackendKind;
 use crate::engine::device::Device;
 use crate::engine::engine_log::{self, Ended, StderrTail};
 use crate::engine::find::{FindEvent, FindState};
@@ -76,6 +78,7 @@ enum PendingRequest {
     ProfileCookies(oneshot::Sender<Result<Vec<WireCookie>, String>>),
     ProfileAction(oneshot::Sender<Result<bool, String>>),
     ProfileCookiesImported(oneshot::Sender<Result<u32, String>>),
+    Ping(oneshot::Sender<Result<(usize, usize), String>>),
 }
 
 /// Snapshot of browser engine installation, live status, and diagnostics for Settings > Browser.
@@ -130,6 +133,12 @@ pub struct CefTabState {
     pub responsive_zoom: f64,
     /// Last effective zoom factor sent to CEF for this tab.
     pub applied_zoom: f64,
+    /// Timestamp when `loading` transitioned to `true` (used to detect stuck loads / paint freezes).
+    pub loading_since: Option<Instant>,
+    /// Recent structured diagnostics (`EngineMsg::PageDiagnostic`) for crash/error self-awareness.
+    pub recent_diagnostics: Vec<String>,
+    /// Last `(url, title)` written to SQLite history to prevent cursor-hover disk-write storms.
+    pub last_recorded_history: Option<(String, String)>,
 }
 
 impl CefTabState {
@@ -182,6 +191,8 @@ struct InnerState {
     caps: EngineCapabilities,
     tabs: Vec<CefTabState>,
     focused_tab: Option<u64>,
+    /// User's currently viewed browser tab so opening background agent tabs never hides/freezes it.
+    user_visible_tab: Option<u64>,
     unthrottled_tabs: BTreeSet<u64>,
     last_viewport: ((f32, f32), f32),
     dark_mode: bool,
@@ -189,7 +200,6 @@ struct InnerState {
     pending_opens: Vec<(u64, String)>,
     pending_requests: HashMap<u64, PendingRequest>,
     ui_events: Vec<CefHostUiEvent>,
-    history: Option<HistoryStore>,
     site_zoom: SiteZoomStore,
     site_permissions: SitePermissions,
     conn: Option<ConnectionHandle>,
@@ -199,6 +209,8 @@ struct InnerState {
     waker: Option<FrameWaker>,
     download_in_flight: bool,
     prefetch_started: bool,
+    consecutive_cdp_timeouts: u32,
+    last_pong_at: Option<Instant>,
 }
 
 impl InnerState {
@@ -224,12 +236,33 @@ impl InnerState {
             }
         }
     }
+
+    /// Computes the union of visible tabs (`user_visible_tab` + `focused_tab`) that exist on the
+    /// engine so background agent tabs never steal visibility and freeze the user's viewed tab.
+    fn compute_visible_tab_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = Vec::with_capacity(2);
+        for cand in [self.user_visible_tab, self.focused_tab].into_iter().flatten() {
+            if self.tabs.iter().any(|t| t.id == cand && t.has_engine_tab) && !ids.contains(&cand) {
+                ids.push(cand);
+            }
+        }
+        if ids.is_empty() {
+            if let Some(last) = self.tabs.iter().rev().find(|t| t.has_engine_tab) {
+                ids.push(last.id);
+            }
+        }
+        ids
+    }
 }
 
 /// Thread-safe pure-Rust controller for the standalone CEF 156 Browser Engine sidecar.
 pub struct CefEngineHost {
     inner: Arc<Mutex<InnerState>>,
     surfaces: SurfaceMap,
+    /// Separate lock for SQLite history writes so disk I/O never stalls `inner` or GPUI UI reads.
+    history: Arc<Mutex<Option<HistoryStore>>>,
+    /// Incremented strictly on tab/engine metadata changes (NOT on raw video frames or CDP replies).
+    state_generation: AtomicU64,
     next_tab_id: AtomicU64,
     next_req_id: AtomicU64,
     next_notice_token: AtomicU64,
@@ -299,6 +332,7 @@ impl CefEngineHost {
                 caps: EngineCapabilities::default(),
                 tabs: Vec::new(),
                 focused_tab: None,
+                user_visible_tab: None,
                 unthrottled_tabs: BTreeSet::new(),
                 last_viewport: ((1280.0, 800.0), 2.0),
                 dark_mode: true,
@@ -306,7 +340,6 @@ impl CefEngineHost {
                 pending_opens: Vec::new(),
                 pending_requests: HashMap::new(),
                 ui_events: Vec::new(),
-                history,
                 site_zoom,
                 site_permissions,
                 conn: None,
@@ -316,13 +349,25 @@ impl CefEngineHost {
                 waker: None,
                 download_in_flight: false,
                 prefetch_started: false,
+                consecutive_cdp_timeouts: 0,
+                last_pong_at: None,
             })),
             surfaces: Arc::new(Mutex::new(HashMap::new())),
+            history: Arc::new(Mutex::new(history)),
+            state_generation: AtomicU64::new(1),
             next_tab_id: AtomicU64::new(1),
             next_req_id: AtomicU64::new(1),
             next_notice_token: AtomicU64::new(1),
             shutting_down: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    pub fn state_generation(&self) -> u64 {
+        self.state_generation.load(Ordering::Acquire)
+    }
+
+    fn bump_state_generation(&self) {
+        self.state_generation.fetch_add(1, Ordering::Release);
     }
 
     pub fn set_waker(&self, waker: FrameWaker) {
@@ -340,6 +385,7 @@ impl CefEngineHost {
     }
 
     fn wake(&self) {
+        self.bump_state_generation();
         let waker = self.inner.lock().ok().and_then(|g| g.waker.clone());
         if let Some(w) = waker {
             w();
@@ -476,7 +522,6 @@ impl CefEngineHost {
             recent_stderr,
             caps,
             tab_count,
-            history_count,
             permission_count,
             search_engine,
         ) = match self.inner.lock() {
@@ -501,7 +546,6 @@ impl CefEngineHost {
                     tail,
                     g.caps.clone(),
                     g.tabs.len(),
-                    g.history.as_ref().map(|h| h.count()).unwrap_or(0),
                     g.site_permissions.list().len(),
                     g.search_engine,
                 )
@@ -532,6 +576,12 @@ impl CefEngineHost {
                 };
             }
         };
+        let history_count = self
+            .history
+            .lock()
+            .ok()
+            .and_then(|h| h.as_ref().map(|s| s.count()))
+            .unwrap_or(0);
         let mut install_info = inspect_engine_install(&engine_root);
         if !install_info.installed && engine_root != engine_root_dir(&data_dir) {
             install_info = inspect_engine_install(&engine_root_dir(&data_dir));
@@ -801,6 +851,7 @@ impl CefEngineHost {
             for tab in &mut g.tabs {
                 tab.has_engine_tab = false;
                 tab.loading = false;
+                tab.loading_since = None;
                 tab.prompts.reset_for_engine();
             }
             g.conn.take()
@@ -1338,10 +1389,14 @@ impl CefEngineHost {
                         PendingRequest::ProfileCookiesImported(tx) => {
                             let _ = tx.send(Err("browser engine disconnected".into()));
                         }
+                        PendingRequest::Ping(tx) => {
+                            let _ = tx.send(Err("browser engine disconnected".into()));
+                        }
                     }
                 }
                 for tab in &mut guard.tabs {
                     tab.loading = false;
+                    tab.loading_since = None;
                     tab.has_engine_tab = false;
                     tab.prompts.reset_for_engine();
                 }
@@ -1389,7 +1444,7 @@ impl CefEngineHost {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
             };
-            if guard.conn.is_none() {
+            if guard.conn.is_none() || guard.pending_opens.is_empty() {
                 return;
             }
             let focused = guard
@@ -1452,11 +1507,14 @@ impl CefEngineHost {
                     active: true,
                 });
             }
+            let visible_ids = guard.compute_visible_tab_ids();
+            if !visible_ids.is_empty() {
+                msgs.push(HostMsg::SetVisibleTabs {
+                    tab_ids: visible_ids,
+                });
+            }
             if let Some(fid) = focused {
                 if guard.tabs.iter().any(|t| t.id == fid && t.has_engine_tab) {
-                    msgs.push(HostMsg::SetVisibleTabs {
-                        tab_ids: vec![fid],
-                    });
                     msgs.push(HostMsg::FocusTab { tab_id: fid });
                 }
             }
@@ -1468,7 +1526,33 @@ impl CefEngineHost {
     }
 
     fn handle_engine_msg(&self, msg: EngineMsg) {
+        // Decode CPU video frames completely outside `self.inner` lock so 10-25 MB base64 payloads
+        // never block UI reads, tab operations, or CDP dispatch.
+        if let EngineMsg::CpuFrame {
+            tab_id,
+            frame_id,
+            width,
+            height,
+            bgra_b64,
+        } = msg
+        {
+            if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&bgra_b64) {
+                if let Some(surface) = self
+                    .surfaces
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&tab_id).cloned())
+                {
+                    surface.push_bgra(frame_id, width, height, raw);
+                }
+            }
+            // Surface push already fires its own waker; return early without bumping state_generation.
+            return;
+        }
+
         let mut followups: Vec<HostMsg> = Vec::new();
+        let mut history_records: Vec<(String, String, Option<String>)> = Vec::new();
+        let mut should_wake = true;
         {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
@@ -1498,6 +1582,7 @@ impl CefEngineHost {
                     ..
                 } => {
                     guard.status = EngineStatus::Ready;
+                    guard.consecutive_cdp_timeouts = 0;
                     guard.caps = EngineCapabilities {
                         chromium_major,
                         pid,
@@ -1575,51 +1660,97 @@ impl CefEngineHost {
                             });
                         }
                     }
+                    let visible_ids = guard.compute_visible_tab_ids();
+                    if !visible_ids.is_empty() {
+                        followups.push(HostMsg::SetVisibleTabs {
+                            tab_ids: visible_ids,
+                        });
+                    }
                     let focused = guard
                         .focused_tab
                         .or_else(|| guard.tabs.last().map(|t| t.id));
                     if let Some(fid) = focused {
                         if guard.tabs.iter().any(|t| t.id == fid && t.has_engine_tab) {
-                            followups.push(HostMsg::SetVisibleTabs {
-                                tab_ids: vec![fid],
-                            });
                             followups.push(HostMsg::FocusTab { tab_id: fid });
                         }
                     }
                 }
                 EngineMsg::TabList { tabs } => {
+                    let mut any_changed = false;
                     for snap in tabs {
-                        Self::apply_tab_snapshot(&mut guard, snap, &mut followups);
+                        if Self::apply_tab_snapshot(
+                            &mut guard,
+                            snap,
+                            &mut followups,
+                            &mut history_records,
+                        ) {
+                            any_changed = true;
+                        }
                     }
+                    should_wake = any_changed;
                 }
                 EngineMsg::TabUpdate { tab } => {
-                    Self::apply_tab_snapshot(&mut guard, tab, &mut followups);
+                    should_wake = Self::apply_tab_snapshot(
+                        &mut guard,
+                        tab,
+                        &mut followups,
+                        &mut history_records,
+                    );
                 }
                 EngineMsg::TabClosed { tab_id } => {
                     guard.tabs.retain(|t| t.id != tab_id);
+                    if guard.user_visible_tab == Some(tab_id) {
+                        guard.user_visible_tab = guard.tabs.last().map(|t| t.id);
+                    }
+                    if guard.focused_tab == Some(tab_id) {
+                        guard.focused_tab = guard.tabs.last().map(|t| t.id);
+                    }
                     if let Ok(mut map) = self.surfaces.lock() {
                         map.remove(&tab_id);
                     }
                 }
-                EngineMsg::CpuFrame {
-                    tab_id,
-                    frame_id,
-                    width,
-                    height,
-                    bgra_b64,
+                EngineMsg::CpuFrame { .. } => {
+                    unreachable!("CpuFrame is handled lock-free above");
+                }
+                EngineMsg::Pong {
+                    request_id,
+                    awake_tabs,
+                    total_tabs,
                 } => {
-                    if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&bgra_b64) {
-                        if let Some(surface) = self
-                            .surfaces
-                            .lock()
-                            .ok()
-                            .and_then(|m| m.get(&tab_id).cloned())
-                        {
-                            surface.push_bgra(frame_id, width, height, raw);
+                    guard.consecutive_cdp_timeouts = 0;
+                    guard.last_pong_at = Some(Instant::now());
+                    if let Some(PendingRequest::Ping(tx)) =
+                        guard.pending_requests.remove(&request_id)
+                    {
+                        let _ = tx.send(Ok((awake_tabs, total_tabs)));
+                    }
+                    should_wake = false;
+                }
+                EngineMsg::PageDiagnostic {
+                    tab_id,
+                    level,
+                    event,
+                    fields,
+                } => {
+                    let entry = if fields.is_null()
+                        || fields.as_object().is_some_and(|o| o.is_empty())
+                    {
+                        format!("[{level}] {event}")
+                    } else {
+                        format!("[{level}] {event}: {fields}")
+                    };
+                    tracing::warn!(tab_id, %level, %event, "browser engine page diagnostic");
+                    if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.recent_diagnostics.push(entry);
+                        if tab.recent_diagnostics.len() > 12 {
+                            let excess = tab.recent_diagnostics.len() - 12;
+                            tab.recent_diagnostics.drain(0..excess);
                         }
                     }
-                    // Surface push already fires its own waker; return early to avoid double-wake.
-                    return;
+                    should_wake = level.eq_ignore_ascii_case("error")
+                        || event.contains("crash")
+                        || event.contains("terminated")
+                        || event.contains("dialog");
                 }
                 EngineMsg::FindResult {
                     tab_id,
@@ -1812,6 +1943,7 @@ impl CefEngineHost {
                     result,
                     ..
                 } => {
+                    guard.consecutive_cdp_timeouts = 0;
                     if let Some(pending) = guard.pending_requests.remove(&request_id) {
                         match pending {
                             PendingRequest::Cdp(tx) => {
@@ -1829,7 +1961,8 @@ impl CefEngineHost {
                             PendingRequest::SiteCookies(tx) => {
                                 if ok {
                                     let count = result
-                                        .get("count")
+                                        .get("cookies")
+                                        .or_else(|| result.get("count"))
                                         .and_then(|v| v.as_u64())
                                         .unwrap_or(0) as usize;
                                     let _ = tx.send(Ok(count));
@@ -1843,6 +1976,7 @@ impl CefEngineHost {
                             _ => {}
                         }
                     }
+                    should_wake = false;
                 }
                 EngineMsg::ProfileCookies {
                     request_id,
@@ -1853,6 +1987,7 @@ impl CefEngineHost {
                     {
                         let _ = tx.send(Ok(cookies));
                     }
+                    should_wake = false;
                 }
                 EngineMsg::ProfileCookiesImported {
                     request_id,
@@ -1864,6 +1999,7 @@ impl CefEngineHost {
                     {
                         let _ = tx.send(Ok(imported));
                     }
+                    should_wake = false;
                 }
                 EngineMsg::ProfileActionDone { request_id, ok } => {
                     if let Some(PendingRequest::ProfileAction(tx)) =
@@ -1871,43 +2007,84 @@ impl CefEngineHost {
                     {
                         let _ = tx.send(Ok(ok));
                     }
+                    should_wake = false;
                 }
-                _ => {}
+                _ => {
+                    should_wake = false;
+                }
+            }
+        }
+        if !history_records.is_empty() {
+            if let Ok(hist_guard) = self.history.lock() {
+                if let Some(ref hist) = *hist_guard {
+                    for (url, title, favicon) in history_records {
+                        hist.record(&url, &title, favicon.as_deref());
+                    }
+                }
             }
         }
         for msg in followups {
             self.send(msg);
         }
         self.flush_pending_opens();
-        self.wake();
+        if should_wake {
+            self.wake();
+        }
     }
 
     fn apply_tab_snapshot(
         guard: &mut InnerState,
         snap: TabSnapshot,
         followups: &mut Vec<HostMsg>,
-    ) {
+        history_records: &mut Vec<(String, String, Option<String>)>,
+    ) -> bool {
         let should_record = !snap.loading
             && snap.load_error.is_none()
             && !snap.url.is_empty()
             && !snap.url.eq_ignore_ascii_case("about:blank")
             && snap.context.is_default();
-        if should_record {
-            if let Some(ref hist) = guard.history {
-                hist.record(&snap.url, &snap.title, snap.favicon.as_deref());
-            }
-        }
         let saved_zoom = guard.site_zoom.get(&snap.url);
         if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == snap.tab_id) {
             let url_changed = tab.url != snap.url;
+            let was_loading = tab.loading;
+            let meta_changed = url_changed
+                || tab.title != snap.title
+                || tab.loading != snap.loading
+                || tab.audible != snap.audible
+                || tab.can_go_back != snap.can_go_back
+                || tab.can_go_forward != snap.can_go_forward
+                || tab.load_error != snap.load_error
+                || (snap.favicon.is_some() && tab.favicon != snap.favicon)
+                || (tab.applied_zoom - snap.zoom).abs() > 0.005
+                || tab.cursor != snap.cursor;
+
+            if should_record {
+                let key = (snap.url.clone(), snap.title.clone());
+                if tab.last_recorded_history.as_ref() != Some(&key) {
+                    tab.last_recorded_history = Some(key);
+                    history_records.push((
+                        snap.url.clone(),
+                        snap.title.clone(),
+                        snap.favicon.clone(),
+                    ));
+                }
+            }
+
             tab.url = snap.url.clone();
             tab.title = snap.title;
             tab.loading = snap.loading;
+            if snap.loading && !was_loading {
+                tab.loading_since = Some(Instant::now());
+            } else if !snap.loading {
+                tab.loading_since = None;
+            }
             tab.audible = snap.audible;
             tab.can_go_back = snap.can_go_back;
             tab.can_go_forward = snap.can_go_forward;
             tab.applied_zoom = snap.zoom;
-            if (snap.zoom - tab.effective_zoom()).abs() > 0.01 && (tab.responsive_zoom - 1.0).abs() <= 0.005 {
+            if (snap.zoom - tab.effective_zoom()).abs() > 0.01
+                && (tab.responsive_zoom - 1.0).abs() <= 0.005
+            {
                 tab.zoom = snap.zoom;
             }
             tab.cursor = snap.cursor;
@@ -1932,10 +2109,14 @@ impl CefEngineHost {
                 &mut tab.residency,
                 ResidencyEvent::EngineConfirmed {
                     awake: guard.focused_tab == Some(tab.id)
+                        || guard.user_visible_tab == Some(tab.id)
                         || guard.unthrottled_tabs.contains(&tab.id),
                     now: Instant::now(),
                 },
             );
+            meta_changed
+        } else {
+            false
         }
     }
 
@@ -1956,7 +2137,7 @@ impl CefEngineHost {
         let tab_id = self.next_tab_id.fetch_add(1, Ordering::Relaxed);
         let surface = Arc::new(TabSurfaceFrame::new());
 
-        let (connected, width_pt, height_pt, scale, eff_zoom, should_try_connect) = {
+        let (connected, width_pt, height_pt, scale, eff_zoom, visible_ids, should_focus, should_try_connect) = {
             let Ok(mut guard) = self.inner.lock() else {
                 return tab_id;
             };
@@ -1986,13 +2167,14 @@ impl CefEngineHost {
             );
             let initial_zoom = guard.site_zoom.get(&target_url);
             let responsive_zoom = compute_responsive_narrow_zoom(w);
+            let initial_loading = refusal.is_none()
+                && !target_url.eq_ignore_ascii_case("about:blank")
+                && !engine_unavailable;
             let mut new_tab = CefTabState {
                 id: tab_id,
                 url: target_url.clone(),
                 title: String::new(),
-                loading: refusal.is_none()
-                    && !target_url.eq_ignore_ascii_case("about:blank")
-                    && !engine_unavailable,
+                loading: initial_loading,
                 audible: false,
                 can_go_back: false,
                 can_go_forward: false,
@@ -2017,25 +2199,47 @@ impl CefEngineHost {
                 sent_viewport_pt: connected.then_some((w, h, sc)),
                 responsive_zoom,
                 applied_zoom: 1.0,
+                loading_since: initial_loading.then(Instant::now),
+                recent_diagnostics: Vec::new(),
+                last_recorded_history: None,
             };
             let eff_zoom = new_tab.effective_zoom();
             if connected {
                 new_tab.applied_zoom = eff_zoom;
             }
             guard.tabs.push(new_tab);
-            guard.focused_tab = Some(tab_id);
-            if agent_driven {
+            let should_focus = !agent_driven || guard.user_visible_tab.is_none();
+            if !agent_driven {
+                guard.user_visible_tab = Some(tab_id);
+                guard.focused_tab = Some(tab_id);
+            } else {
                 guard.unthrottled_tabs.insert(tab_id);
+                if guard.focused_tab.is_none() {
+                    guard.focused_tab = Some(tab_id);
+                }
             }
             if !connected {
                 guard.pending_opens.push((tab_id, target_url.clone()));
+            }
+            let mut visible_ids = guard.compute_visible_tab_ids();
+            if connected && !visible_ids.contains(&tab_id) {
+                visible_ids.push(tab_id);
             }
             let try_connect = !connected
                 && matches!(
                     guard.status,
                     EngineStatus::Installed | EngineStatus::Unchecked
                 );
-            (connected, w, h, sc, eff_zoom, try_connect)
+            (
+                connected,
+                w,
+                h,
+                sc,
+                eff_zoom,
+                visible_ids,
+                should_focus,
+                try_connect,
+            )
         };
 
         if connected {
@@ -2045,7 +2249,7 @@ impl CefEngineHost {
                 width_pt,
                 height_pt,
                 scale,
-                focused: true,
+                focused: should_focus,
                 file_roots: Vec::new(),
                 context: ContextKind::Default,
                 preview: None,
@@ -2065,12 +2269,16 @@ impl CefEngineHost {
                     active: true,
                 });
             }
-            // Under `LifecycleMode::Explicit`, explicitly mark the opened tab visible so CEF
-            // immediately wakes its OSR compositor and paints frames.
-            self.send(HostMsg::SetVisibleTabs {
-                tab_ids: vec![tab_id],
-            });
-            self.send(HostMsg::FocusTab { tab_id });
+            // Under `LifecycleMode::Explicit`, send the union of user-visible and opened tabs so
+            // background agent tabs never hide/freeze the user's currently viewed browser tab.
+            if !visible_ids.is_empty() {
+                self.send(HostMsg::SetVisibleTabs {
+                    tab_ids: visible_ids,
+                });
+            }
+            if should_focus {
+                self.send(HostMsg::FocusTab { tab_id });
+            }
             if (eff_zoom - 1.0).abs() > 0.005 {
                 self.send(HostMsg::SetZoom {
                     tab_id,
@@ -2085,7 +2293,7 @@ impl CefEngineHost {
     }
 
     pub fn close_tab(&self, tab_id: u64) {
-        let (was_unthrottled, next_focused) = {
+        let (was_unthrottled, next_focused, visible_ids) = {
             if let Ok(mut guard) = self.inner.lock() {
                 guard.tabs.retain(|t| t.id != tab_id);
                 guard.pending_opens.retain(|(id, _)| *id != tab_id);
@@ -2093,9 +2301,13 @@ impl CefEngineHost {
                 if guard.focused_tab == Some(tab_id) {
                     guard.focused_tab = guard.tabs.last().map(|t| t.id);
                 }
-                (was_unthrottled, guard.focused_tab)
+                if guard.user_visible_tab == Some(tab_id) {
+                    guard.user_visible_tab = guard.focused_tab;
+                }
+                let visible_ids = guard.compute_visible_tab_ids();
+                (was_unthrottled, guard.focused_tab, visible_ids)
             } else {
-                (false, None)
+                (false, None, Vec::new())
             }
         };
         if let Ok(mut map) = self.surfaces.lock() {
@@ -2108,10 +2320,12 @@ impl CefEngineHost {
             });
         }
         self.send(HostMsg::CloseTab { tab_id });
-        if let Some(next_id) = next_focused {
+        if !visible_ids.is_empty() {
             self.send(HostMsg::SetVisibleTabs {
-                tab_ids: vec![next_id],
+                tab_ids: visible_ids,
             });
+        }
+        if let Some(next_id) = next_focused {
             self.send(HostMsg::FocusTab { tab_id: next_id });
         }
         self.wake();
@@ -2134,7 +2348,9 @@ impl CefEngineHost {
     pub fn focus_tab(&self, tab_id: u64) {
         let mut resend_resize: Option<(f32, f32, f32)> = None;
         let mut resend_zoom: Option<f64> = None;
+        let mut visible_ids: Vec<u64> = vec![tab_id];
         if let Ok(mut guard) = self.inner.lock() {
+            guard.user_visible_tab = Some(tab_id);
             guard.focused_tab = Some(tab_id);
             let now = Instant::now();
             let connected = guard.conn.is_some();
@@ -2155,11 +2371,15 @@ impl CefEngineHost {
                     step_residency(&mut tab.residency, ResidencyEvent::BecameHidden { now });
                 }
             }
+            let computed = guard.compute_visible_tab_ids();
+            if !computed.is_empty() {
+                visible_ids = computed;
+            }
         }
         // Always mark the tab visible before focusing so `LifecycleMode::Explicit` wakes the tab
         // and triggers an immediate compositor repaint.
         self.send(HostMsg::SetVisibleTabs {
-            tab_ids: vec![tab_id],
+            tab_ids: visible_ids,
         });
         self.send(HostMsg::FocusTab { tab_id });
         if let Some((w, h, s)) = resend_resize {
@@ -2213,8 +2433,10 @@ impl CefEngineHost {
         }
         if let Ok(mut guard) = self.inner.lock() {
             if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                let will_load = !candidate.eq_ignore_ascii_case("about:blank");
                 tab.url = candidate.clone();
-                tab.loading = !candidate.eq_ignore_ascii_case("about:blank");
+                tab.loading = will_load;
+                tab.loading_since = will_load.then(Instant::now);
                 tab.load_error = None;
                 tab.prompts.refusal = None;
             }
@@ -2243,6 +2465,7 @@ impl CefEngineHost {
             if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
                 tab.load_error = None;
                 tab.loading = true;
+                tab.loading_since = Some(Instant::now());
             }
         }
         self.send(HostMsg::Reload {
@@ -2256,6 +2479,7 @@ impl CefEngineHost {
         if let Ok(mut guard) = self.inner.lock() {
             if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
                 tab.loading = false;
+                tab.loading_since = None;
             }
         }
         self.send(HostMsg::Stop { tab_id });
@@ -2716,10 +2940,10 @@ impl CefEngineHost {
     }
 
     pub fn recent_history(&self, limit: usize) -> Vec<crate::engine::history::HistoryVisit> {
-        self.inner
+        self.history
             .lock()
             .ok()
-            .and_then(|g| g.history.as_ref().map(|h| h.recent(limit)))
+            .and_then(|h| h.as_ref().map(|s| s.recent(limit)))
             .unwrap_or_default()
     }
 
@@ -2728,19 +2952,19 @@ impl CefEngineHost {
         query: &str,
         limit: usize,
     ) -> Vec<crate::engine::history::HistoryVisit> {
-        self.inner
+        self.history
             .lock()
             .ok()
-            .and_then(|g| g.history.as_ref().map(|h| h.search(query, limit)))
+            .and_then(|h| h.as_ref().map(|s| s.search(query, limit)))
             .unwrap_or_default()
     }
 
     pub fn forget_history(&self, url: &str) -> bool {
         let removed = self
-            .inner
+            .history
             .lock()
             .ok()
-            .and_then(|g| g.history.as_ref().map(|h| h.forget(url)))
+            .and_then(|h| h.as_ref().map(|s| s.forget(url)))
             .unwrap_or(false);
         if removed {
             self.wake();
@@ -2750,10 +2974,10 @@ impl CefEngineHost {
 
     pub fn clear_history(&self) -> bool {
         let cleared = self
-            .inner
+            .history
             .lock()
             .ok()
-            .and_then(|g| g.history.as_ref().map(|h| h.clear_all()))
+            .and_then(|h| h.as_ref().map(|s| s.clear_all()))
             .unwrap_or(false);
         if cleared {
             self.wake();
@@ -2762,10 +2986,10 @@ impl CefEngineHost {
     }
 
     pub fn history_count(&self) -> usize {
-        self.inner
+        self.history
             .lock()
             .ok()
-            .and_then(|g| g.history.as_ref().map(|h| h.count()))
+            .and_then(|h| h.as_ref().map(|s| s.count()))
             .unwrap_or(0)
     }
 
@@ -2779,8 +3003,8 @@ impl CefEngineHost {
         let items = read_history_from_profile(profile, engine, limit)?;
         let count = items.len();
         if count > 0 {
-            if let Ok(guard) = self.inner.lock() {
-                if let Some(ref hist) = guard.history {
+            if let Ok(hist_guard) = self.history.lock() {
+                if let Some(ref hist) = *hist_guard {
                     for (url, title) in items {
                         hist.record(&url, &title, None);
                     }
@@ -2859,6 +3083,230 @@ impl CefEngineHost {
         self.wake();
     }
 
+    /// Force-dismisses any active JS dialog (`alert`/`confirm`/`prompt`) on `tab_id` for bot self-healing.
+    pub fn dismiss_active_dialog(&self, tab_id: u64) -> bool {
+        let replies = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return false;
+            };
+            let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                return false;
+            };
+            let Some(id) = tab.prompts.dialog.open().map(|d| d.id) else {
+                return false;
+            };
+            tab.prompts
+                .dialog
+                .answer(id, false, String::new(), true, Instant::now())
+        };
+        if replies.is_empty() {
+            return false;
+        }
+        for (did, acc, reply) in replies {
+            self.send(HostMsg::AnswerDialog {
+                tab_id,
+                id: did,
+                accept: acc,
+                text: reply,
+            });
+        }
+        self.wake();
+        true
+    }
+
+    /// Sends a lightweight Ping heartbeat to the CEF main thread and awaits Pong within `timeout`.
+    pub async fn ping_async(&self, timeout: Duration) -> Result<(usize, usize), String> {
+        let request_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| "engine mutex poisoned".to_string())?;
+            if guard.conn.is_none() {
+                return Err("CEF browser engine is not connected".to_string());
+            }
+            guard
+                .pending_requests
+                .insert(request_id, PendingRequest::Ping(tx));
+        }
+        if !self.send(HostMsg::Ping { request_id }) {
+            if let Ok(mut g) = self.inner.lock() {
+                g.pending_requests.remove(&request_id);
+            }
+            return Err("failed sending Ping to CEF browser engine".to_string());
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("Ping response channel closed".to_string()),
+            Err(_) => {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.pending_requests.remove(&request_id);
+                }
+                Err(format!("CEF engine Ping timed out after {}ms", timeout.as_millis()))
+            }
+        }
+    }
+
+    /// Restarts the browser engine sidecar and waits up to 15s for it to become Ready again.
+    pub async fn restart_engine_async(self: &Arc<Self>) -> Result<(), String> {
+        self.restart_engine();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            let status = self.status();
+            if status.is_ready() {
+                return Ok(());
+            }
+            if let EngineStatus::Failed(ref failure) = status {
+                return Err(format!(
+                    "browser engine restart failed: {}",
+                    failure.describe_full(false)
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        Err("browser engine restart timed out after 15s".to_string())
+    }
+
+    /// Evaluates lock-free/non-blocking health of `tab_id` from host state, surface frames,
+    /// renderer crash status, blocking dialogs, and CDP timeout counters.
+    pub fn tab_health(&self, tab_id: u64) -> BrowserHealthReport {
+        let Ok(guard) = self.inner.lock() else {
+            return BrowserHealthReport {
+                healthy: false,
+                state: BrowserHealthState::EngineDisconnected,
+                backend: BrowserBackendKind::CefEngine,
+                url: String::new(),
+                title: String::new(),
+                loading: false,
+                loading_ms: None,
+                frame_age_ms: None,
+                frame_count: 0,
+                load_error: Some("engine mutex poisoned".to_owned()),
+                blocking_dialog: None,
+                consecutive_cdp_timeouts: 0,
+                recent_diagnostics: Vec::new(),
+                suggested_recovery: Some("restart_engine".to_owned()),
+                summary: "Browser engine mutex is unavailable".to_owned(),
+            };
+        };
+        let connected = guard.conn.is_some();
+        let consecutive_cdp_timeouts = guard.consecutive_cdp_timeouts;
+        let status = guard.status.clone();
+        let tab = guard.tabs.iter().find(|t| t.id == tab_id).cloned();
+        drop(guard);
+
+        let Some(tab) = tab else {
+            return BrowserHealthReport {
+                healthy: false,
+                state: BrowserHealthState::EngineDisconnected,
+                backend: BrowserBackendKind::CefEngine,
+                url: String::new(),
+                title: String::new(),
+                loading: false,
+                loading_ms: None,
+                frame_age_ms: None,
+                frame_count: 0,
+                load_error: Some(format!("tab {tab_id} not found")),
+                blocking_dialog: None,
+                consecutive_cdp_timeouts,
+                recent_diagnostics: Vec::new(),
+                suggested_recovery: Some("restart_tab".to_owned()),
+                summary: format!("Browser tab {tab_id} no longer exists"),
+            };
+        };
+
+        let frame_count = tab.surface.frame_count();
+        let frame_age_ms = tab.surface.last_frame_age_ms();
+        let loading_ms = tab
+            .loading_since
+            .map(|since| since.elapsed().as_millis() as u64);
+        let blocking_dialog = tab
+            .prompts
+            .dialog
+            .open()
+            .map(|d| format!("{:?}: {}", d.kind, d.message));
+
+        let (state, suggested_recovery, summary) = if !connected {
+            (
+                BrowserHealthState::EngineDisconnected,
+                Some("restart_engine".to_owned()),
+                format!("CEF browser engine disconnected (status={status:?})"),
+            )
+        } else if let Some(ref err) = tab.load_error {
+            let low = err.to_ascii_lowercase();
+            if low.contains("page_crashed") || low.contains("crashed") || low.contains("terminated") {
+                (
+                    BrowserHealthState::RendererCrashed,
+                    Some("reload".to_owned()),
+                    format!("Browser renderer crashed: {err}"),
+                )
+            } else {
+                (
+                    BrowserHealthState::LoadError,
+                    Some("reload".to_owned()),
+                    format!("Page load error: {err}"),
+                )
+            }
+        } else if let Some(ref dlg) = blocking_dialog {
+            (
+                BrowserHealthState::DialogBlocked,
+                Some("dismiss_dialog".to_owned()),
+                format!("Blocking JavaScript dialog open: {dlg}"),
+            )
+        } else if consecutive_cdp_timeouts >= 2 {
+            (
+                BrowserHealthState::EngineHung,
+                Some("restart_engine".to_owned()),
+                format!(
+                    "Browser engine unresponsive ({consecutive_cdp_timeouts} consecutive CDP timeouts)"
+                ),
+            )
+        } else if tab.loading
+            && loading_ms.unwrap_or(0) >= 20_000
+            && (frame_count == 0 || frame_age_ms.unwrap_or(u64::MAX) >= 15_000)
+        {
+            (
+                BrowserHealthState::FrameStalled,
+                Some("reload".to_owned()),
+                format!(
+                    "Tab has been loading for {}s without fresh frames (frames={frame_count}, last_frame_age_ms={frame_age_ms:?})",
+                    loading_ms.unwrap_or(0) / 1000
+                ),
+            )
+        } else if tab.loading {
+            (
+                BrowserHealthState::Loading,
+                None,
+                format!("Tab is loading ({})", tab.url),
+            )
+        } else {
+            (
+                BrowserHealthState::Healthy,
+                None,
+                format!("Tab healthy ({}, frames={frame_count})", tab.url),
+            )
+        };
+
+        BrowserHealthReport {
+            healthy: !state.is_anomaly(),
+            state,
+            backend: BrowserBackendKind::CefEngine,
+            url: tab.url,
+            title: tab.title,
+            loading: tab.loading,
+            loading_ms,
+            frame_age_ms,
+            frame_count,
+            load_error: tab.load_error,
+            blocking_dialog,
+            consecutive_cdp_timeouts,
+            recent_diagnostics: tab.recent_diagnostics,
+            suggested_recovery,
+            summary,
+        }
+    }
+
     /// Sends a CDP call over the CEF engine socket and awaits its correlated response.
     pub async fn send_cdp_async(
         &self,
@@ -2916,11 +3364,17 @@ impl CefEngineHost {
         }
 
         match tokio::time::timeout(Duration::from_secs(30), rx).await {
-            Ok(Ok(res)) => res,
+            Ok(Ok(res)) => {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.consecutive_cdp_timeouts = 0;
+                }
+                res
+            }
             Ok(Err(_)) => Err("CDP response channel closed".to_string()),
             Err(_) => {
                 if let Ok(mut g) = self.inner.lock() {
                     g.pending_requests.remove(&request_id);
+                    g.consecutive_cdp_timeouts = g.consecutive_cdp_timeouts.saturating_add(1);
                 }
                 Err(format!("CDP call '{method}' timed out after 30s"))
             }
@@ -2943,12 +3397,21 @@ impl CefEngineHost {
                 .insert(request_id, PendingRequest::SiteCookies(tx));
         }
         if !self.send(HostMsg::SiteCookies { tab_id, request_id }) {
+            if let Ok(mut g) = self.inner.lock() {
+                g.pending_requests.remove(&request_id);
+            }
             return Err("failed sending SiteCookies".to_string());
         }
-        tokio::time::timeout(Duration::from_secs(5), rx)
-            .await
-            .map_err(|_| "SiteCookies timed out".to_string())?
-            .map_err(|_| "SiteCookies channel dropped".to_string())?
+        match tokio::time::timeout(Duration::from_secs(5), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("SiteCookies channel dropped".to_string()),
+            Err(_) => {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.pending_requests.remove(&request_id);
+                }
+                Err("SiteCookies timed out".to_string())
+            }
+        }
     }
 
     pub async fn clear_site_async(&self, tab_id: u64) -> Result<bool, String> {
@@ -2967,12 +3430,21 @@ impl CefEngineHost {
                 .insert(request_id, PendingRequest::ProfileAction(tx));
         }
         if !self.send(HostMsg::ClearSite { tab_id, request_id }) {
+            if let Ok(mut g) = self.inner.lock() {
+                g.pending_requests.remove(&request_id);
+            }
             return Err("failed sending ClearSite".to_string());
         }
-        tokio::time::timeout(Duration::from_secs(35), rx)
-            .await
-            .map_err(|_| "ClearSite timed out".to_string())?
-            .map_err(|_| "ClearSite channel dropped".to_string())?
+        match tokio::time::timeout(Duration::from_secs(35), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("ClearSite channel dropped".to_string()),
+            Err(_) => {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.pending_requests.remove(&request_id);
+                }
+                Err("ClearSite timed out".to_string())
+            }
+        }
     }
 
     pub async fn clear_site_cache_async(&self, tab_id: u64) -> Result<bool, String> {
@@ -2991,12 +3463,21 @@ impl CefEngineHost {
                 .insert(request_id, PendingRequest::ProfileAction(tx));
         }
         if !self.send(HostMsg::ClearSiteCache { tab_id, request_id }) {
+            if let Ok(mut g) = self.inner.lock() {
+                g.pending_requests.remove(&request_id);
+            }
             return Err("failed sending ClearSiteCache".to_string());
         }
-        tokio::time::timeout(Duration::from_secs(35), rx)
-            .await
-            .map_err(|_| "ClearSiteCache timed out".to_string())?
-            .map_err(|_| "ClearSiteCache channel dropped".to_string())?
+        match tokio::time::timeout(Duration::from_secs(35), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("ClearSiteCache channel dropped".to_string()),
+            Err(_) => {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.pending_requests.remove(&request_id);
+                }
+                Err("ClearSiteCache timed out".to_string())
+            }
+        }
     }
 
     pub async fn list_profile_cookies_async(&self) -> Result<Vec<WireCookie>, String> {
@@ -3018,12 +3499,21 @@ impl CefEngineHost {
             request_id,
             partition: None,
         }) {
+            if let Ok(mut g) = self.inner.lock() {
+                g.pending_requests.remove(&request_id);
+            }
             return Err("failed sending ProfileCookiesList".to_string());
         }
-        tokio::time::timeout(Duration::from_secs(10), rx)
-            .await
-            .map_err(|_| "ProfileCookiesList timed out".to_string())?
-            .map_err(|_| "ProfileCookiesList channel dropped".to_string())?
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("ProfileCookiesList channel dropped".to_string()),
+            Err(_) => {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.pending_requests.remove(&request_id);
+                }
+                Err("ProfileCookiesList timed out".to_string())
+            }
+        }
     }
 
     pub async fn cookie_count_async(&self) -> Result<usize, String> {
@@ -3053,12 +3543,21 @@ impl CefEngineHost {
             partition: None,
             cookies,
         }) {
+            if let Ok(mut g) = self.inner.lock() {
+                g.pending_requests.remove(&request_id);
+            }
             return Err("failed sending ProfileCookiesSet".to_string());
         }
-        tokio::time::timeout(Duration::from_secs(10), rx)
-            .await
-            .map_err(|_| "ProfileCookiesSet timed out".to_string())?
-            .map_err(|_| "ProfileCookiesSet channel dropped".to_string())?
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("ProfileCookiesSet channel dropped".to_string()),
+            Err(_) => {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.pending_requests.remove(&request_id);
+                }
+                Err("ProfileCookiesSet timed out".to_string())
+            }
+        }
     }
 
     /// Clears all cookies, caches, site storage, and browsing history (matching OpenCode's
@@ -3094,12 +3593,21 @@ impl CefEngineHost {
                 request_id,
                 sites: Vec::new(),
             }) {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.pending_requests.remove(&request_id);
+                }
                 return Err("failed sending ClearProfileData".to_string());
             }
-            let res = tokio::time::timeout(Duration::from_secs(35), rx)
-                .await
-                .map_err(|_| "ClearProfileData timed out".to_string())?
-                .map_err(|_| "ClearProfileData channel dropped".to_string())?;
+            let res = match tokio::time::timeout(Duration::from_secs(35), rx).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(_)) => Err("ClearProfileData channel dropped".to_string()),
+                Err(_) => {
+                    if let Ok(mut g) = self.inner.lock() {
+                        g.pending_requests.remove(&request_id);
+                    }
+                    Err("ClearProfileData timed out".to_string())
+                }
+            };
             self.wake();
             res
         } else {

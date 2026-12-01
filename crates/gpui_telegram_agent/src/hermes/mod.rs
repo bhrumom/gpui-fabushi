@@ -22,11 +22,17 @@ pub mod tools_web_media;
 pub mod toolsets;
 pub mod trajectory;
 pub mod user_providers;
+pub mod watch_runtime;
 
 pub use progress::{
     HermesPlanStep, HermesPlanStepStatus, extract_command_preview, extract_thought_title,
     human_step_label, is_meaningful_narration, parse_plan_steps_from_tool_result,
     tool_review_label,
+};
+pub use watch_runtime::{
+    BackgroundWatchTask, FileWatchCondition, RegisterBackgroundProcessRequest, RegisterWatchRequest,
+    TurnSuspendSpec, WakeupEvent, WakeupReason, WatchRuntime, WatchRuntimeEvent, WatchTarget,
+    WatchTaskKind, WatchTaskStatus,
 };
 
 use crate::computer::{ComputerCloudProvider, ComputerLeaseBroker};
@@ -297,6 +303,17 @@ pub enum HermesEvent {
     ContextCompaction {
         session_id: String,
         compaction: ContextCompactionSnapshot,
+    },
+    /// Emitted when the bot enters zero-token Active Sleep via `sleep_and_watch` (or `terminal(auto_watch=true)`).
+    TurnSleeping {
+        session_id: String,
+        turn_id: String,
+        watch_id: String,
+        label: String,
+        resume_goal: String,
+        targets_summary: String,
+        timeout_secs: u64,
+        user_message: String,
     },
     Done {
         session_id: String,
@@ -3334,6 +3351,7 @@ struct HermesEngineInner {
     computer_provider: RwLock<Option<Arc<dyn ComputerCloudProvider>>>,
     bot_browser: RwLock<Option<Arc<bot_browser::orchestrator::BotBrowserOrchestrator>>>,
     browser_sessions: RwLock<Arc<BrowserSessionRegistry>>,
+    watch_runtime: RwLock<Arc<WatchRuntime>>,
     todos: Arc<Mutex<TodoStore>>,
     agentic_store: Arc<Mutex<LocalAgenticStore>>,
     commands: SlashCommandRegistry,
@@ -3509,6 +3527,7 @@ impl HermesEngine {
             computer_provider: RwLock::new(None),
             bot_browser: RwLock::new(None),
             browser_sessions: RwLock::new(Arc::new(BrowserSessionRegistry::new())),
+            watch_runtime: RwLock::new(WatchRuntime::new()),
             todos: Arc::new(Mutex::new(TodoStore::new())),
             agentic_store: Arc::new(Mutex::new(LocalAgenticStore::new())),
             commands: SlashCommandRegistry::new(),
@@ -4454,6 +4473,24 @@ impl HermesEngine {
         self.browser_registry().subscribe()
     }
 
+    pub fn watch_runtime(&self) -> Arc<WatchRuntime> {
+        self.inner
+            .watch_runtime
+            .read()
+            .map(|g| Arc::clone(&*g))
+            .unwrap_or_else(|e| Arc::clone(&*e.into_inner()))
+    }
+
+    pub fn set_watch_runtime(&self, runtime: Arc<WatchRuntime>) {
+        if let Ok(mut guard) = self.inner.watch_runtime.write() {
+            *guard = runtime;
+        }
+    }
+
+    pub fn subscribe_watch_events(&self) -> broadcast::Receiver<WatchRuntimeEvent> {
+        self.watch_runtime().subscribe()
+    }
+
     pub fn distill_browser_script(
         &self,
         session_id: &str,
@@ -4832,6 +4869,7 @@ impl HermesEngine {
         ctx.computer_provider = self.computer_provider();
         ctx.bot_browser = self.bot_browser();
         ctx.browser_sessions = Some(self.browser_registry());
+        ctx.watch_runtime = Some(self.watch_runtime());
         ctx.todos = Arc::clone(&self.inner.todos);
         ctx.agentic_store = Arc::clone(&self.inner.agentic_store);
         ctx.caller_depth = caller_depth;
@@ -6477,6 +6515,7 @@ impl HermesEngine {
 
             // Execute each requested tool with JSON repair, non-fatal error envelope, and stall/cycle guardrails.
             let mut short_circuit_after_batch = false;
+            let mut suspended_spec: Option<TurnSuspendSpec> = None;
             for tc in &normalized_calls {
                 if cancel_flag.load(Ordering::SeqCst) {
                     break;
@@ -6484,10 +6523,12 @@ impl HermesEngine {
                 tool_calls_count += 1;
 
                 if short_circuit_after_batch {
-                    let skipped_msg = build_non_fatal_tool_error_envelope(
-                        &tc.name,
-                        "Tool execution skipped: stall/cycle guardrail short-circuited the loop.",
-                    );
+                    let skip_reason = if suspended_spec.is_some() {
+                        "Tool execution skipped: turn entered Active Sleep (`sleep_and_watch`) and will resume upon wakeup."
+                    } else {
+                        "Tool execution skipped: stall/cycle guardrail short-circuited the loop."
+                    };
+                    let skipped_msg = build_non_fatal_tool_error_envelope(&tc.name, skip_reason);
                     let _ = self.inner.store.append_message(AppendMessageRequest {
                         id: None,
                         session_id: session_id.to_string(),
@@ -6681,6 +6722,41 @@ impl HermesEngine {
                     tc.name.clone(),
                     output_for_model,
                 ));
+
+                if let Some(spec) = result.suspend_turn {
+                    suspended_spec = Some(spec);
+                    short_circuit_after_batch = true;
+                }
+            }
+
+            if let Some(spec) = suspended_spec {
+                final_response_text = spec.user_message.clone();
+                let _ = self.inner.store.append_message(AppendMessageRequest {
+                    id: None,
+                    session_id: session_id.to_string(),
+                    role: "assistant".into(),
+                    content: final_response_text.clone(),
+                    reasoning: None,
+                    tool_calls_json: None,
+                    tool_call_id: None,
+                    tool_name: None,
+                    token_count: estimate_tokens(&final_response_text) as i64,
+                    created_at: None,
+                });
+                let sleep_ev = HermesEvent::TurnSleeping {
+                    session_id: session_id.to_string(),
+                    turn_id: turn_id.to_string(),
+                    watch_id: spec.watch_id,
+                    label: spec.label,
+                    resume_goal: spec.resume_goal,
+                    targets_summary: spec.targets_summary,
+                    timeout_secs: spec.timeout_secs,
+                    user_message: spec.user_message,
+                };
+                recorded.push(sleep_ev.clone());
+                let _ = tx.send(sleep_ev).await;
+                grace_synthesis_reason = None;
+                break;
             }
 
             // Emit live mid-turn context utilization and trigger mid-turn auto-compaction
@@ -7195,6 +7271,7 @@ impl HermesEngine {
                 host_shell,
                 workspace_root,
                 connected_integrations,
+                active_watches: self.watch_runtime().active_summary_for_session(session_id),
                 ephemeral_prefetch: ephemeral_prefetch.to_vec(),
             },
             enable_prompt_caching: self.inner.config.enable_prompt_caching,
@@ -8180,6 +8257,20 @@ impl ToolGuardrailTracker {
             .take_while(|sig| *sig == last_sig)
             .count();
 
+        let is_poll_tool = matches!(
+            tool_name,
+            "process_poll" | "browser_snapshot" | "browser_wait_for"
+        );
+        let same_poll_tool_streak = if is_poll_tool {
+            self.history
+                .iter()
+                .rev()
+                .take_while(|sig| sig.tool_name == tool_name)
+                .count()
+        } else {
+            0
+        };
+
         if streak >= 5 {
             eval.warning_messages.push(
                 "[Guardrail Warning: Identical tool call repeated 5 times with identical results. Stopping tool loop and synthesizing final response.]"
@@ -8187,6 +8278,13 @@ impl ToolGuardrailTracker {
             );
             eval.short_circuit = true;
             return eval;
+        }
+
+        if is_poll_tool && (streak == 2 || same_poll_tool_streak == 3) {
+            eval.warning_messages.push(
+                "[Smart Wake-Up Hint: Avoid polling in a loop! Call `sleep_and_watch` with this `process_id` or `browser_session_id` (e.g. `text_stable_secs` / `text_absent` / `wake_on_anomaly=true`) and a `resume_goal` so you enter zero-token Active Sleep and wake automatically when ready. If the browser appears frozen or unchanged, call `browser_health` to inspect and self-heal.]"
+                    .to_string(),
+            );
         }
 
         if streak == 3 {

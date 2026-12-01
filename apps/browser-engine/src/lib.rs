@@ -562,7 +562,13 @@ pub fn run_browser(
             manager.release_passkey_held();
         }
         #[cfg(target_os = "macos")]
-        mac_app::pump_run_loop(0.004);
+        {
+            if manager.has_awake_tabs() {
+                mac_app::pump_run_loop(0.002);
+            } else {
+                mac_app::pump_run_loop(0.0);
+            }
+        }
         manager.poll_frames();
 
         let connected = client_writer.lock().unwrap().is_some();

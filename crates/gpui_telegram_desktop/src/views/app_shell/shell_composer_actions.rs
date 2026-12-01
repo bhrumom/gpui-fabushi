@@ -1465,6 +1465,7 @@ impl AppShell {
         if stop_turn {
             let active_chat_id = self.stage.read(cx).active_chat_id;
             if let Some(cid) = active_chat_id {
+                self.stop_active_local_turn(cid, cx);
                 self.stop_active_group_turns(cid, cx);
                 self.sidebar.update(cx, |sb, sb_cx| {
                     sb.set_typing(cid, None);

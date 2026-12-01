@@ -595,10 +595,12 @@ pub(crate) fn pump(
     loop {
         let next = {
             let mut g = guard.lock().unwrap();
+            const DISPATCH_TIMEOUT: Duration = Duration::from_secs(10);
             if let Some(ref op) = g.active
-                && op.stage.is_probe()
-                && op.started_at.elapsed() >= PROBE_TIMEOUT
+                && ((op.stage.is_probe() && op.started_at.elapsed() >= PROBE_TIMEOUT)
+                    || (!op.stage.is_probe() && op.started_at.elapsed() >= DISPATCH_TIMEOUT))
             {
+                let was_probe = op.stage.is_probe();
                 let timed_out = g.active.take().unwrap();
                 let req_id = timed_out.stage.request_id();
                 let gid = timed_out.stage.group_id();
@@ -614,7 +616,13 @@ pub(crate) fn pump(
                     tab_id,
                     request_id: req_id,
                     ok: false,
-                    result: json!({ "message": CHANGED }),
+                    result: json!({
+                        "message": if was_probe {
+                            CHANGED
+                        } else {
+                            "Input dispatch timed out: renderer appears unresponsive."
+                        }
+                    }),
                 });
                 continue;
             }

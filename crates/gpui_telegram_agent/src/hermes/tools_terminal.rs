@@ -4,16 +4,18 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{broadcast, oneshot};
 
 use super::security::{evaluate_command_risk_detailed, scan_content_for_injection};
 use super::toolsets::{
     BoxFuture, HermesInlineButton, HermesToolContext, HermesToolExecutor, HermesToolResult,
 };
+use super::watch_runtime::{RegisterBackgroundProcessRequest, TurnSuspendSpec};
 
 /// All 6 supported Hermes terminal execution backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -582,6 +584,49 @@ fn truncate_lossy(bytes: &[u8], max_bytes: usize) -> (String, bool) {
     }
 }
 
+/// Real-time push events emitted by background processes in [`ProcessRegistry`].
+#[derive(Debug, Clone)]
+pub enum ProcessEvent {
+    StdoutChunk {
+        process_id: String,
+        chunk: String,
+    },
+    StderrChunk {
+        process_id: String,
+        chunk: String,
+    },
+    Exited {
+        process_id: String,
+        exit_code: Option<i32>,
+        stdout_tail: String,
+        stderr_tail: String,
+    },
+}
+
+/// Non-destructive full snapshot of a background process (does not advance `poll()` cursors).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessFullSnapshot {
+    pub process_id: String,
+    pub pid: Option<u32>,
+    pub command: String,
+    pub cwd: String,
+    pub backend: TerminalBackendKind,
+    pub running: bool,
+    pub exit_code: Option<i32>,
+    pub started_at: DateTime<Utc>,
+    pub last_output_at_ms: i64,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+fn tail_chars_owned(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_owned();
+    }
+    text.chars().skip(total - max_chars).collect()
+}
+
 /// Live background process state tracked in `ProcessRegistry`.
 struct ManagedProcess {
     process_id: String,
@@ -590,9 +635,11 @@ struct ManagedProcess {
     cwd: PathBuf,
     backend: TerminalBackendKind,
     started_at: DateTime<Utc>,
+    last_output_at_ms: Arc<AtomicI64>,
     buffer: Arc<Mutex<ProcessIoBuffer>>,
     stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
-    child: Arc<tokio::sync::Mutex<Option<Child>>>,
+    kill_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    event_tx: broadcast::Sender<ProcessEvent>,
 }
 
 #[derive(Default)]
@@ -694,7 +741,7 @@ impl ProcessRegistry {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = command.spawn().map_err(|e| {
+        let mut child: Child = command.spawn().map_err(|e| {
             format!(
                 "Failed to spawn background process via {}: {e}",
                 spec.backend.as_str()
@@ -707,40 +754,104 @@ impl ProcessRegistry {
 
         let id_num = self.next_id.fetch_add(1, Ordering::SeqCst);
         let process_id = format!("proc_{id_num}");
+        let started_at = Utc::now();
+        let last_output_at_ms = Arc::new(AtomicI64::new(started_at.timestamp_millis()));
         let buffer = Arc::new(Mutex::new(ProcessIoBuffer {
             running: true,
             ..Default::default()
         }));
+        let (event_tx, _) = broadcast::channel::<ProcessEvent>(256);
+        let (kill_tx, kill_rx) = oneshot::channel::<()>();
 
-        if let Some(mut out_reader) = stdout {
+        let out_join = stdout.map(|mut out_reader| {
             let buf_ref = Arc::clone(&buffer);
+            let ev_tx = event_tx.clone();
+            let pid_str = process_id.clone();
+            let ts_ref = Arc::clone(&last_output_at_ms);
             tokio::spawn(async move {
                 let mut tmp = [0u8; 4096];
                 while let Ok(n) = out_reader.read(&mut tmp).await {
                     if n == 0 {
                         break;
                     }
-                    let text = String::from_utf8_lossy(&tmp[..n]);
+                    let text = String::from_utf8_lossy(&tmp[..n]).into_owned();
+                    ts_ref.store(Utc::now().timestamp_millis(), Ordering::Relaxed);
                     if let Ok(mut b) = buf_ref.lock() {
                         b.push_out(&text);
                     }
+                    let _ = ev_tx.send(ProcessEvent::StdoutChunk {
+                        process_id: pid_str.clone(),
+                        chunk: text,
+                    });
                 }
-            });
-        }
+            })
+        });
 
-        if let Some(mut err_reader) = stderr {
+        let err_join = stderr.map(|mut err_reader| {
             let buf_ref = Arc::clone(&buffer);
+            let ev_tx = event_tx.clone();
+            let pid_str = process_id.clone();
+            let ts_ref = Arc::clone(&last_output_at_ms);
             tokio::spawn(async move {
                 let mut tmp = [0u8; 4096];
                 while let Ok(n) = err_reader.read(&mut tmp).await {
                     if n == 0 {
                         break;
                     }
-                    let text = String::from_utf8_lossy(&tmp[..n]);
+                    let text = String::from_utf8_lossy(&tmp[..n]).into_owned();
+                    ts_ref.store(Utc::now().timestamp_millis(), Ordering::Relaxed);
                     if let Ok(mut b) = buf_ref.lock() {
                         b.push_err(&text);
                     }
+                    let _ = ev_tx.send(ProcessEvent::StderrChunk {
+                        process_id: pid_str.clone(),
+                        chunk: text,
+                    });
                 }
+            })
+        });
+
+        // Eager child reaper: immediately detects process exit with zero polling, waits briefly
+        // for stdout/stderr readers to flush final bytes, updates buffer, and pushes `Exited`.
+        {
+            let buf_ref = Arc::clone(&buffer);
+            let ev_tx = event_tx.clone();
+            let pid_str = process_id.clone();
+            tokio::spawn(async move {
+                let exit_code = tokio::select! {
+                    status_res = child.wait() => {
+                        status_res.ok().and_then(|s| s.code())
+                    }
+                    _ = kill_rx => {
+                        let _ = child.kill().await;
+                        child.wait().await.ok().and_then(|s| s.code()).or(Some(-9))
+                    }
+                };
+                let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                    if let Some(h) = out_join {
+                        let _ = h.await;
+                    }
+                    if let Some(h) = err_join {
+                        let _ = h.await;
+                    }
+                })
+                .await;
+                let (stdout_tail, stderr_tail) = if let Ok(mut b) = buf_ref.lock() {
+                    b.running = false;
+                    b.exit_code = exit_code;
+                    (
+                        tail_chars_owned(&b.stdout, 3500),
+                        tail_chars_owned(&b.stderr, 2000),
+                    )
+                } else {
+                    (String::new(), String::new())
+                };
+                let _ = ev_tx.send(ProcessEvent::Exited {
+                    process_id: pid_str,
+                    exit_code,
+                    stdout_tail,
+                    stderr_tail,
+                });
             });
         }
 
@@ -750,10 +861,12 @@ impl ProcessRegistry {
             command: cmd.to_string(),
             cwd: cwd.to_path_buf(),
             backend: spec.backend,
-            started_at: Utc::now(),
+            started_at,
+            last_output_at_ms,
             buffer,
             stdin: Arc::new(tokio::sync::Mutex::new(stdin)),
-            child: Arc::new(tokio::sync::Mutex::new(Some(child))),
+            kill_tx: Arc::new(Mutex::new(Some(kill_tx))),
+            event_tx,
         });
 
         let summary = Self::summarize_entry(&proc_arc).await;
@@ -763,21 +876,7 @@ impl ProcessRegistry {
         Ok(summary)
     }
 
-    async fn refresh_exit_status(proc_entry: &ManagedProcess) {
-        let mut child_guard = proc_entry.child.lock().await;
-        if let Some(child) = child_guard.as_mut() {
-            if let Ok(Some(status)) = child.try_wait() {
-                if let Ok(mut buf) = proc_entry.buffer.lock() {
-                    buf.running = false;
-                    buf.exit_code = status.code();
-                }
-                *child_guard = None;
-            }
-        }
-    }
-
     async fn summarize_entry(proc_entry: &ManagedProcess) -> ProcessSummary {
-        Self::refresh_exit_status(proc_entry).await;
         let (running, exit_code, stdout_bytes, stderr_bytes) = proc_entry
             .buffer
             .lock()
@@ -806,6 +905,34 @@ impl ProcessRegistry {
             .ok_or_else(|| format!("Process '{process_id}' not found"))
     }
 
+    /// Subscribes to real-time stdout/stderr chunks and eager process exit notifications.
+    pub fn subscribe(&self, process_id: &str) -> Result<broadcast::Receiver<ProcessEvent>, String> {
+        let entry = self.get(process_id)?;
+        Ok(entry.event_tx.subscribe())
+    }
+
+    /// Captures a non-destructive full snapshot of a background process without moving `poll()` cursors.
+    pub fn snapshot_full(&self, process_id: &str) -> Result<ProcessFullSnapshot, String> {
+        let entry = self.get(process_id)?;
+        let buf = entry
+            .buffer
+            .lock()
+            .map_err(|_| "Process buffer lock poisoned".to_string())?;
+        Ok(ProcessFullSnapshot {
+            process_id: entry.process_id.clone(),
+            pid: entry.os_pid,
+            command: entry.command.clone(),
+            cwd: entry.cwd.display().to_string(),
+            backend: entry.backend,
+            running: buf.running,
+            exit_code: buf.exit_code,
+            started_at: entry.started_at,
+            last_output_at_ms: entry.last_output_at_ms.load(Ordering::Relaxed),
+            stdout: buf.stdout.clone(),
+            stderr: buf.stderr.clone(),
+        })
+    }
+
     pub async fn list(&self) -> Vec<ProcessSummary> {
         let entries: Vec<Arc<ManagedProcess>> = self
             .processes
@@ -823,9 +950,28 @@ impl ProcessRegistry {
     pub async fn poll(&self, process_id: &str, wait_ms: u64) -> Result<ProcessPollResult, String> {
         let entry = self.get(process_id)?;
         if wait_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(wait_ms.min(5000))).await;
+            let mut rx = entry.event_tx.subscribe();
+            let still_running = entry.buffer.lock().map(|b| b.running).unwrap_or(false);
+            if still_running {
+                let deadline = tokio::time::Instant::now()
+                    + Duration::from_millis(wait_ms.min(5000));
+                loop {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    match tokio::time::timeout(deadline - now, rx.recv()).await {
+                        Ok(Ok(ProcessEvent::Exited { .. })) => break,
+                        Ok(Ok(_)) => {
+                            // Continue waiting briefly or return once exit/timeout reached.
+                        }
+                        Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                        Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                        Err(_) => break,
+                    }
+                }
+            }
         }
-        Self::refresh_exit_status(&entry).await;
 
         let mut buf = entry
             .buffer
@@ -871,14 +1017,24 @@ impl ProcessRegistry {
             let mut stdin_guard = entry.stdin.lock().await;
             *stdin_guard = None;
         }
-        {
-            let mut child_guard = entry.child.lock().await;
-            if let Some(mut child) = child_guard.take() {
-                let _ = child.kill().await;
-                let status = child.wait().await.ok();
-                if let Ok(mut buf) = entry.buffer.lock() {
-                    buf.running = false;
-                    buf.exit_code = status.and_then(|s| s.code()).or(Some(-9));
+        let mut rx = entry.event_tx.subscribe();
+        let sent_kill = entry
+            .kill_tx
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .is_some_and(|tx| tx.send(()).is_ok());
+        if sent_kill {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while entry.buffer.lock().map(|b| b.running).unwrap_or(false)
+                && tokio::time::Instant::now() < deadline
+            {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(rem, rx.recv()).await {
+                    Ok(Ok(ProcessEvent::Exited { .. }))
+                    | Ok(Err(broadcast::error::RecvError::Closed))
+                    | Err(_) => break,
+                    _ => {}
                 }
             }
         }
@@ -1015,17 +1171,104 @@ async fn tool_terminal(args: Value, ctx: &HermesToolContext) -> HermesToolResult
         .unwrap_or(false);
 
     if background {
+        let label = args
+            .get("label")
+            .or_else(|| args.get("title"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let auto_watch = args
+            .get("auto_watch")
+            .or_else(|| args.get("watch"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let resume_goal = args
+            .get("resume_goal")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let watch_timeout_secs = args
+            .get("watch_timeout_secs")
+            .or_else(|| args.get("timeout_secs"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(900);
+        let stall_timeout_secs = args
+            .get("stall_timeout_secs")
+            .and_then(|v| v.as_u64());
+
         return match ctx.processes.spawn_background(&backend_cfg, cmd, &cwd, true).await {
-            Ok(summary) => HermesToolResult::ok(
-                "terminal",
-                format!(
-                    "Started background process '{}' (pid={:?}) via {}",
-                    summary.process_id,
-                    summary.pid,
-                    summary.backend.as_str()
-                ),
-                Some(serde_json::to_value(&summary).unwrap_or_default()),
-            ),
+            Ok(summary) => {
+                let mut watch_id_opt: Option<String> = None;
+                let mut suspend_opt: Option<TurnSuspendSpec> = None;
+                if let Some(ref rt) = ctx.watch_runtime {
+                    if let Ok(task) = rt.register_background_process(
+                        RegisterBackgroundProcessRequest {
+                            chat_id: ctx.chat_id,
+                            bot_id: ctx.bot_id,
+                            bound_agent_id: ctx.bound_agent_id.clone(),
+                            session_id: ctx.session_id.clone(),
+                            process_id: summary.process_id.clone(),
+                            command: summary.command.clone(),
+                            cwd: summary.cwd.clone(),
+                            title: label.clone(),
+                            auto_wake: auto_watch,
+                            resume_goal: resume_goal.clone(),
+                            timeout_secs: watch_timeout_secs,
+                            stall_timeout_secs,
+                        },
+                        Arc::clone(&ctx.processes),
+                    ) {
+                        watch_id_opt = Some(task.watch_id.clone());
+                        if auto_watch {
+                            let goal = task.resume_goal.clone();
+                            let title = task.title.clone();
+                            let targets_summary = task.target_summary.clone();
+                            let timeout_secs = task.timeout_secs;
+                            suspend_opt = Some(TurnSuspendSpec {
+                                watch_id: task.watch_id.clone(),
+                                label: title.clone(),
+                                resume_goal: goal.clone(),
+                                targets_summary: targets_summary.clone(),
+                                timeout_secs,
+                                user_message: format!(
+                                    "已在后台启动任务并进入自动监听：**{}**\n- 命令：`{}`\n- 完成后自动唤醒继续：{}\n\n无需手动盯守或回复「继续」。",
+                                    title, summary.command, goal
+                                ),
+                            });
+                        }
+                    }
+                }
+
+                let mut structured = serde_json::to_value(&summary).unwrap_or_default();
+                if let (Some(wid), Some(obj)) = (watch_id_opt.as_ref(), structured.as_object_mut()) {
+                    obj.insert("watch_id".into(), json!(wid));
+                    obj.insert("auto_watch".into(), json!(auto_watch));
+                }
+                let output = if auto_watch && suspend_opt.is_some() {
+                    format!(
+                        "Started background process '{}' (pid={:?}, watch_id={}) via {} and entered Active Sleep — you will be woken automatically when it exits.",
+                        summary.process_id,
+                        summary.pid,
+                        watch_id_opt.as_deref().unwrap_or(""),
+                        summary.backend.as_str()
+                    )
+                } else {
+                    format!(
+                        "Started background process '{}' (pid={:?}) via {}. Tip: To wait for completion without polling loops, call `sleep_and_watch` targeting process_id='{}' with a `resume_goal`.",
+                        summary.process_id,
+                        summary.pid,
+                        summary.backend.as_str(),
+                        summary.process_id
+                    )
+                };
+                let mut res = HermesToolResult::ok("terminal", output, Some(structured));
+                if let Some(spec) = suspend_opt {
+                    res = res.with_suspend_turn(spec);
+                }
+                res
+            }
             Err(e) => HermesToolResult::err("terminal", e),
         };
     }

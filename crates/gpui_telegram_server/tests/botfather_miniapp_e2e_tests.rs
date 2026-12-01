@@ -535,7 +535,10 @@ async fn test_e2e_botfather_slash_fsm_newbot_mybots_newapp_and_callbacks() {
 
     let (r_app_done, _) = send_dm_and_wait_bot_reply(&router, &alice_tok, bf_cid, "order").await;
     assert!(
-        r_app_done["text"].as_str().unwrap_or("").contains("t.me/CoffeeOrderBot/order"),
+        r_app_done["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("connect.ombhrum.com/miniapps/CoffeeOrderBot/order"),
         "expected live Mini App link: {r_app_done}"
     );
     assert!(
@@ -586,7 +589,7 @@ async fn test_e2e_botfather_nl_creation_and_every_bot_is_ai_bot() {
     let (nl_reply, _) = send_dm_and_wait_bot_reply(&router, &alice_tok, bf_cid, nl_prompt).await;
     let nl_text = nl_reply["text"].as_str().unwrap_or("");
     assert!(
-        nl_text.contains("t.me/") && nl_text.contains('@'),
+        nl_text.contains("connect.ombhrum.com/miniapps/") && nl_text.contains('@'),
         "expected NL Bot + Mini App creation reply, got: {nl_text}"
     );
     assert!(

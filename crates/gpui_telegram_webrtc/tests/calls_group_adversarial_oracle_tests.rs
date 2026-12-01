@@ -330,7 +330,7 @@ fn test_oracle3_rtmp_server_url_format_and_dc_routing() {
         assert!(url.starts_with("rtmps://"), "RTMP URL must enforce TLS (rtmps://)");
 
         // Host DC routing verification
-        let expected_host = format!("dc{}-rtmp.telegram.org", dc);
+        let expected_host = format!("dc{}-rtmp.connect.ombhrum.com", dc);
         assert!(
             url.contains(&expected_host),
             "Host must route to specific DC: {}",
@@ -339,7 +339,7 @@ fn test_oracle3_rtmp_server_url_format_and_dc_routing() {
 
         // Port & live path verification
         assert!(url.contains(":443/live/"), "Port 443 and /live/ endpoint required");
-        assert_eq!(url, format!("rtmps://dc{}-rtmp.telegram.org:443/live/", dc));
+        assert_eq!(url, format!("rtmps://dc{}-rtmp.connect.ombhrum.com:443/live/", dc));
     }
 }
 

@@ -84,8 +84,8 @@ impl AboutCocoonBoxBoxes {
                 },
             ],
             direct_link: CocoonLinkInfo {
-                text: "telegram.org/cocoon".to_string(),
-                url: "https://telegram.org/cocoon".to_string(),
+                text: "connect.ombhrum.com/cocoon".to_string(),
+                url: "https://connect.ombhrum.com/cocoon".to_string(),
             },
             understood_clicked: false,
         }

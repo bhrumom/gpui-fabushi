@@ -26,7 +26,7 @@ impl SessionShowSession {
         Self {
             user_id,
             is_frozen,
-            appeal_url: "https://telegram.org/support".into(),
+            appeal_url: "https://connect.ombhrum.com/support".into(),
             toast_history: Vec::new(),
             active_box: None,
         }
@@ -95,9 +95,9 @@ mod tests {
         let mut show = SessionShowSession::new(1001, false);
         assert!(!show.show_frozen_error());
 
-        show.set_frozen(true, Some("https://t.me/appeal".into()));
+        show.set_frozen(true, Some("https://connect.ombhrum.com/appeal".into()));
         assert!(show.show_frozen_error());
-        assert!(show.last_toast().unwrap().contains("https://t.me/appeal"));
+        assert!(show.last_toast().unwrap().contains("https://connect.ombhrum.com/appeal"));
 
         show.show_box("ConfirmLogoutBox");
         assert!(show.is_box_shown());

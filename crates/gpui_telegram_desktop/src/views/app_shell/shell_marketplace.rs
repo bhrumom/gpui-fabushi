@@ -4066,7 +4066,7 @@ impl AppShell {
     }
 
     /// Starts a real server-brokered browser OAuth redirect for GitHub, Slack, or Discord, or a real
-    /// Telegram `t.me/<bot>?start=<code>` deep-link flow, and polls `/api/v1/marketplace/oauth/attempts/{id}`.
+    /// self-hosted bot `<public_base_url>/<bot>?start=<code>` deep-link flow, and polls `/api/v1/marketplace/oauth/attempts/{id}`.
     pub fn handle_marketplace_start_connector_oauth(
         &mut self,
         connector_id: String,

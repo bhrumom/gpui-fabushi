@@ -2,6 +2,10 @@ use crate::cards::{InvoiceCard, PollCard, TodoCard};
 use crate::e2ee::EncryptedEnvelope;
 use serde::{Deserialize, Serialize};
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value")]
 pub enum MessageEntityType {
@@ -18,9 +22,64 @@ pub enum MessageEntityType {
     Hashtag,
     BotCommand,
     CustomEmoji { document_id: u64 },
+    Blockquote {
+        #[serde(default)]
+        collapsed: bool,
+    },
+    MentionName {
+        user_id: i64,
+    },
+    Email,
+    Phone,
+    Cashtag,
+    BankCard,
+    FormattedDate {
+        timestamp: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<String>,
+    },
+    DiffInsert,
+    DiffDelete,
+    DiffReplace,
 }
 
 pub type MessageEntityKind = MessageEntityType;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntityValidationError {
+    NegativeOffset(i64),
+    NonPositiveLength(i64),
+    ZeroLength,
+    OffsetOverflow { offset: u32, length: u32 },
+    OutOfBounds { offset: u32, length: u32, utf16_len: usize },
+    SurrogateBoundarySplit { index: usize },
+}
+
+impl std::fmt::Display for EntityValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NegativeOffset(o) => write!(f, "entity offset cannot be negative: {o}"),
+            Self::NonPositiveLength(l) => write!(f, "entity length must be positive: {l}"),
+            Self::ZeroLength => write!(f, "entity length must be > 0"),
+            Self::OffsetOverflow { offset, length } => {
+                write!(f, "entity range overflow: offset={offset}, length={length}")
+            }
+            Self::OutOfBounds {
+                offset,
+                length,
+                utf16_len,
+            } => write!(
+                f,
+                "entity range [{offset}..+{length}] exceeds text UTF-16 length {utf16_len}"
+            ),
+            Self::SurrogateBoundarySplit { index } => {
+                write!(f, "entity boundary splits UTF-16 surrogate pair at index {index}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for EntityValidationError {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageEntity {
@@ -73,6 +132,87 @@ impl MessageEntity {
         let length = subslice.encode_utf16().count() as u32;
         Some(Self::new(offset, length, entity_type))
     }
+
+    /// Validates this entity against pre-encoded UTF-16 code units, rejecting zero length,
+    /// overflow, out-of-bounds spans, and splits across UTF-16 surrogate pairs.
+    pub fn validate_utf16_units(&self, utf16_units: &[u16]) -> Result<(), EntityValidationError> {
+        if self.length == 0 {
+            return Err(EntityValidationError::ZeroLength);
+        }
+        let start = self.offset as usize;
+        let len = self.length as usize;
+        let end = start
+            .checked_add(len)
+            .ok_or(EntityValidationError::OffsetOverflow {
+                offset: self.offset,
+                length: self.length,
+            })?;
+        if end > utf16_units.len() {
+            return Err(EntityValidationError::OutOfBounds {
+                offset: self.offset,
+                length: self.length,
+                utf16_len: utf16_units.len(),
+            });
+        }
+        let is_high = |u: u16| (0xD800..=0xDBFF).contains(&u);
+        let is_low = |u: u16| (0xDC00..=0xDFFF).contains(&u);
+        if is_low(utf16_units[start]) {
+            return Err(EntityValidationError::SurrogateBoundarySplit { index: start });
+        }
+        if is_high(utf16_units[end - 1]) {
+            return Err(EntityValidationError::SurrogateBoundarySplit { index: end });
+        }
+        if String::from_utf16(&utf16_units[start..end]).is_err() {
+            return Err(EntityValidationError::SurrogateBoundarySplit { index: start });
+        }
+        Ok(())
+    }
+
+    /// Validates this entity's UTF-16 span against `text`.
+    pub fn validate_utf16(&self, text: &str) -> Result<(), EntityValidationError> {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        self.validate_utf16_units(&units)
+    }
+}
+
+/// Validates all entities against a single UTF-16 encoding of `text`.
+pub fn validate_message_entities(
+    text: &str,
+    entities: &[MessageEntity],
+) -> Result<(), EntityValidationError> {
+    if entities.is_empty() {
+        return Ok(());
+    }
+    let utf16_units: Vec<u16> = text.encode_utf16().collect();
+    for entity in entities {
+        entity.validate_utf16_units(&utf16_units)?;
+    }
+    Ok(())
+}
+
+/// Validates signed offset/length pairs (e.g., from external JSON/Bot API payloads)
+/// against `text` in UTF-16 code units.
+pub fn validate_signed_utf16_range(
+    text: &str,
+    offset: i64,
+    length: i64,
+) -> Result<(u32, u32), EntityValidationError> {
+    if offset < 0 {
+        return Err(EntityValidationError::NegativeOffset(offset));
+    }
+    if length <= 0 {
+        return Err(EntityValidationError::NonPositiveLength(length));
+    }
+    let o = u32::try_from(offset).map_err(|_| EntityValidationError::OffsetOverflow {
+        offset: u32::MAX,
+        length: u32::try_from(length).unwrap_or(u32::MAX),
+    })?;
+    let l = u32::try_from(length).map_err(|_| EntityValidationError::OffsetOverflow {
+        offset: o,
+        length: u32::MAX,
+    })?;
+    MessageEntity::new(o, l, MessageEntityType::Bold).validate_utf16(text)?;
+    Ok((o, l))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -123,6 +263,162 @@ pub struct VideoNoteItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StickerItem {
+    pub file_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emoji: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_name: Option<String>,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_animated: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_video: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<MediaThumbnail>,
+    #[serde(default)]
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnimationItem {
+    pub file_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    pub mime_type: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub duration_seconds: u32,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<MediaThumbnail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactItem {
+    pub phone_number: String,
+    pub first_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcard: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocationItem {
+    pub latitude: f64,
+    pub longitude: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizontal_accuracy: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveLocationItem {
+    pub latitude: f64,
+    pub longitude: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizontal_accuracy: Option<f64>,
+    pub live_period_seconds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proximity_alert_radius: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VenueItem {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub title: String,
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foursquare_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foursquare_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebPageItem {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_instant_view: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub force_large_media: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub force_small_media: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiceItem {
+    pub emoji: String,
+    pub value: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallItem {
+    pub call_id: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_video: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discard_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceActionItem {
+    pub action: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_user_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_user_ids: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_json: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HtmlWidgetItem {
+    pub widget_id: String,
+    pub bot_id: u64,
+    pub title: String,
+    pub widget_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_px: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
 pub enum MessageContent {
     Text {
@@ -163,6 +459,17 @@ pub enum MessageContent {
         size_bytes: u64,
     },
     Encrypted(EncryptedEnvelope),
+    Sticker(StickerItem),
+    Animation(AnimationItem),
+    Contact(ContactItem),
+    Location(LocationItem),
+    LiveLocation(LiveLocationItem),
+    Venue(VenueItem),
+    WebPage(WebPageItem),
+    Dice(DiceItem),
+    Call(CallItem),
+    ServiceAction(ServiceActionItem),
+    HtmlWidget(HtmlWidgetItem),
 }
 
 impl MessageContent {

@@ -92,6 +92,19 @@ pub enum ChatActionEvent {
     PinnedMessageChanged { message_id: Option<MessageId> },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupCallParticipantDto {
+    pub user_id: UserId,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub hand_raised: bool,
+    #[serde(default)]
+    pub screen_sharing: bool,
+    #[serde(default)]
+    pub video_enabled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
 pub enum UpdateEvent {
@@ -209,6 +222,46 @@ pub enum UpdateEvent {
         #[serde(default)]
         payload_json: String,
         timestamp_ms: i64,
+    },
+    CallbackQueryAnswered {
+        query_id: String,
+        chat_id: ChatId,
+        message_id: MessageId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default)]
+        show_alert: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
+    GroupCallUpdated {
+        chat_id: ChatId,
+        room_id: String,
+        #[serde(default)]
+        participants: Vec<GroupCallParticipantDto>,
+        #[serde(default)]
+        active_speakers: Vec<UserId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        screen_sharer: Option<UserId>,
+    },
+    SecretChatUpdated {
+        chat_id: ChatId,
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_public_key_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_fingerprint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_seconds: Option<u32>,
+    },
+    AdminLogEntryAdded {
+        chat_id: ChatId,
+        entry_id: i64,
+    },
+    JoinRequestUpdated {
+        chat_id: ChatId,
+        user_id: UserId,
+        status: String,
     },
 }
 

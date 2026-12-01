@@ -101,7 +101,10 @@ async fn test_cooldown_enforcement_60s() {
 
 #[tokio::test]
 async fn test_max_attempt_limiting_5_failures_then_invalidation() {
-    let state = Arc::new(AppState::new(ServerConfig::default()));
+    let state = Arc::new(AppState::new(ServerConfig {
+        expose_debug_otp: true,
+        ..Default::default()
+    }));
     let app = build_router_with_state(state.clone());
     let email = "attempt_limit_user@example.com";
 
@@ -241,7 +244,10 @@ async fn test_max_attempt_limiting_5_failures_then_invalidation() {
 
 #[tokio::test]
 async fn test_challenge_code_older_than_600s_rejected_as_expired() {
-    let state = Arc::new(AppState::new(ServerConfig::default()));
+    let state = Arc::new(AppState::new(ServerConfig {
+        expose_debug_otp: true,
+        ..Default::default()
+    }));
     let app = build_router_with_state(state.clone());
     let email = "expired_user@example.com";
 

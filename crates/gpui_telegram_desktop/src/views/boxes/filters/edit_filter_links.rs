@@ -33,7 +33,7 @@ impl EditFilterLinksFilters {
             filter_name: filter_name.into(),
             links: vec![
                 FilterShareLinkItem {
-                    url: "t.me/addlist/abCDeFg123".into(),
+                    url: "https://connect.ombhrum.com/addlist/abCDeFg123".into(),
                     title: "Public Share Link".into(),
                     chat_count: 8,
                 },

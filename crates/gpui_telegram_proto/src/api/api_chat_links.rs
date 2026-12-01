@@ -68,7 +68,7 @@ impl ApiChatLinks {
         let title = title.into();
         let message = message.into();
         let random_slug = uuid::Uuid::new_v4().as_fields().0;
-        let link = format!("https://t.me/+link_{:x}", random_slug);
+        let link = format!("https://connect.ombhrum.com/+link_{:x}", random_slug);
         let chat_link = ChatLink {
             link,
             title,

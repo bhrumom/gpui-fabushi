@@ -708,7 +708,10 @@ async fn test_email_challenge_flow() {
 
 #[tokio::test]
 async fn test_email_registration_flow() {
-    let state = Arc::new(AppState::new(ServerConfig::default()));
+    let state = Arc::new(AppState::new(ServerConfig {
+        expose_debug_otp: true,
+        ..Default::default()
+    }));
     let app = gpui_telegram_server::server::build_router_with_state(state.clone());
 
     // 1. Request verification code
@@ -1237,7 +1240,7 @@ async fn test_welcome_bot_provisioning_contacts_groups_and_categorized_search() 
         .iter()
         .find(|c| c["title"] == "Telegram Official Bot")
         .expect("Second user must also get Telegram Official Bot without UNIQUE constraint collision");
-    assert_eq!(welcome_chat2["username"], "telegram_official_bot");
+    assert_eq!(welcome_chat2["username"], "fabushi_ai_bot");
     assert_ne!(welcome_chat2["chat_id"], welcome_chat["chat_id"]);
 }
 

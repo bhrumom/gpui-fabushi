@@ -30,7 +30,7 @@ impl MenuTimecodeAction {
 
 impl Default for MenuTimecodeAction {
     fn default() -> Self {
-        Self::new(0, "https://t.me/example/1")
+        Self::new(0, "https://connect.ombhrum.com/example/1")
     }
 }
 

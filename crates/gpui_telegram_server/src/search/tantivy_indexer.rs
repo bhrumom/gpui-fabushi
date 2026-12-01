@@ -154,6 +154,18 @@ impl TantivyIndexer {
         self.reader.searcher().num_docs()
     }
 
+    pub fn is_healthy(&self) -> bool {
+        let writer_alive = self
+            .writer_sender()
+            .map(|tx| !tx.is_closed())
+            .unwrap_or(false);
+        if !writer_alive {
+            return false;
+        }
+        let _ = self.reader.searcher();
+        self.reader.reload().is_ok()
+    }
+
     pub fn index_message_nonblocking(&self, doc: SearchDocument) {
         if let Ok(tx) = self.writer_sender() {
             let _ = tx.try_send(IndexCommand::IndexMessage(doc));

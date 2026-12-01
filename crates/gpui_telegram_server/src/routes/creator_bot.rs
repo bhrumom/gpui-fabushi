@@ -1096,12 +1096,14 @@ pub(crate) fn build_creator_studio_welcome_reply() -> CreatorBotReply {
             callback_data: Some("/mycreations".into()),
             url: None,
             web_app_url: None,
+            ..Default::default()
         },
         InlineKeyboardButton {
             text: "✨ 热门公开推荐 (/recommend)".into(),
             callback_data: Some("/recommend".into()),
             url: None,
             web_app_url: None,
+            ..Default::default()
         },
     ]];
     CreatorBotReply { card, keyboard }
@@ -1593,12 +1595,14 @@ async fn create_bot_work_and_reply(
                         callback_data: None,
                         url: Some(deep_link),
                         web_app_url: None,
+                        ..Default::default()
                     },
                     InlineKeyboardButton {
                         text: "🚀 提交审核上架".into(),
                         callback_data: Some(format!("/submitwork {}", dto.creation_id)),
                         url: None,
                         web_app_url: None,
+                        ..Default::default()
                     },
                 ],
                 vec![InlineKeyboardButton {
@@ -1606,6 +1610,7 @@ async fn create_bot_work_and_reply(
                     callback_data: Some("/mycreations".into()),
                     url: None,
                     web_app_url: None,
+                    ..Default::default()
                 }],
             ];
             CreatorBotReply { card, keyboard }
@@ -1697,6 +1702,7 @@ fn handle_mycreations_reply(
                         callback_data: Some("/recommend".into()),
                         url: None,
                         web_app_url: None,
+                        ..Default::default()
                     }]],
                 };
             }
@@ -1726,6 +1732,7 @@ fn handle_mycreations_reply(
                         callback_data: None,
                         url: Some(link),
                         web_app_url: None,
+                        ..Default::default()
                     }]);
                 }
             }
@@ -1806,12 +1813,14 @@ fn handle_editwork_reply(
                         callback_data: None,
                         url: Some(link),
                         web_app_url: None,
+                        ..Default::default()
                     },
                     InlineKeyboardButton {
                         text: "🚀 提交审核上架".into(),
                         callback_data: Some(format!("/submitwork {}", dto.creation_id)),
                         url: None,
                         web_app_url: None,
+                        ..Default::default()
                     },
                 ]],
             }
@@ -1870,12 +1879,14 @@ fn handle_submitwork_reply(
                         callback_data: None,
                         url: Some(link),
                         web_app_url: None,
+                        ..Default::default()
                     },
                     InlineKeyboardButton {
                         text: "↩ 撤回审核".into(),
                         callback_data: Some(format!("/withdraw {}", dto.creation_id)),
                         url: None,
                         web_app_url: None,
+                        ..Default::default()
                     },
                 ]],
             }
@@ -1973,6 +1984,7 @@ fn handle_withdraw_reply(
                     callback_data: Some(format!("/submitwork {}", dto.creation_id)),
                     url: None,
                     web_app_url: None,
+                    ..Default::default()
                 }]],
             }
         }
@@ -2024,6 +2036,7 @@ fn handle_unpublish_reply(
                     callback_data: Some(format!("/submitwork {}", res.creation.creation_id)),
                     url: None,
                     web_app_url: None,
+                    ..Default::default()
                 }]],
             }
         }
@@ -2068,6 +2081,7 @@ fn handle_deletework_reply(
                     callback_data: Some("/mycreations".into()),
                     url: None,
                     web_app_url: None,
+                    ..Default::default()
                 }]],
             }
         }
@@ -2122,12 +2136,14 @@ fn handle_reviewqueue_reply(
                 callback_data: Some(format!("/approve {}", item.creation_id)),
                 url: None,
                 web_app_url: None,
+                ..Default::default()
             },
             InlineKeyboardButton {
                 text: "⭐ 精选通过".into(),
                 callback_data: Some(format!("/approve {} featured", item.creation_id)),
                 url: None,
                 web_app_url: None,
+                ..Default::default()
             },
         ]);
     }
@@ -2282,6 +2298,7 @@ fn handle_recommend_reply(state: &Arc<AppState>, raw_args: &str) -> CreatorBotRe
                 callback_data: Some("/recommend".into()),
                 url: None,
                 web_app_url: None,
+                ..Default::default()
             }]],
         };
     }
@@ -2320,6 +2337,7 @@ fn handle_recommend_reply(state: &Arc<AppState>, raw_args: &str) -> CreatorBotRe
             callback_data: None,
             url: Some(item.deep_link.clone()),
             web_app_url: None,
+            ..Default::default()
         }]);
     }
     components.insert(

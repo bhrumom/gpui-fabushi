@@ -46,6 +46,7 @@ fn boot_in_memory_server() -> (TempDir, Arc<AppState>, Router) {
     cfg.media_storage_path = dir.path().join("cas").to_string_lossy().into_owned();
     cfg.host = "127.0.0.1".to_string();
     cfg.port = 0;
+    cfg.expose_debug_otp = true;
     let state = Arc::new(AppState::try_new(cfg).expect("boot in-memory AppState"));
     let router = build_router_with_state(state.clone());
     (dir, state, router)
@@ -457,6 +458,7 @@ async fn test_skip_server_bot_reply_and_archive_local_bot_reply_e2e() {
         inline_keyboard: None,
         send_as_peer_id: None,
         skip_server_bot_reply: true,
+        ..Default::default()
     };
     let send_resp = client_a.send_message_durable(send_req).await.unwrap();
 

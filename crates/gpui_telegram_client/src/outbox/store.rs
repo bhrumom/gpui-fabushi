@@ -489,6 +489,7 @@ mod tests {
             inline_keyboard: None,
             send_as_peer_id: None,
             skip_server_bot_reply: false,
+            ..Default::default()
         };
         store.enqueue(&req, 1001, 10_000).unwrap();
         store.enqueue(&req, 1002, 10_000).unwrap();

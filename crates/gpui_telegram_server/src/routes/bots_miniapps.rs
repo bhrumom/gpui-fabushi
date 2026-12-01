@@ -554,12 +554,14 @@ pub fn build_botfather_welcome_keyboard() -> Vec<Vec<InlineKeyboardButton>> {
                 callback_data: Some("bf:/newbot".to_string()),
                 url: None,
                 web_app_url: None,
+                ..Default::default()
             },
             InlineKeyboardButton {
                 text: "🧩 新建小程序 (/newapp)".to_string(),
                 callback_data: Some("bf:/newapp".to_string()),
                 url: None,
                 web_app_url: None,
+                ..Default::default()
             },
         ],
         vec![
@@ -568,12 +570,14 @@ pub fn build_botfather_welcome_keyboard() -> Vec<Vec<InlineKeyboardButton>> {
                 callback_data: Some("bf:/mybots".to_string()),
                 url: None,
                 web_app_url: None,
+                ..Default::default()
             },
             InlineKeyboardButton {
                 text: "📱 我的小程序 (/myapps)".to_string(),
                 callback_data: Some("bf:/myapps".to_string()),
                 url: None,
                 web_app_url: None,
+                ..Default::default()
             },
         ],
         vec![InlineKeyboardButton {
@@ -581,8 +585,27 @@ pub fn build_botfather_welcome_keyboard() -> Vec<Vec<InlineKeyboardButton>> {
             callback_data: Some("bf:nl_guide".to_string()),
             url: None,
             web_app_url: None,
+            ..Default::default()
         }],
     ]
+}
+
+fn format_miniapp_public_link(
+    public_base_url: &str,
+    bot_username: &str,
+    short_name: &str,
+) -> String {
+    let clean_base = public_base_url.trim().trim_end_matches('/');
+    let base = if clean_base.is_empty() {
+        crate::config::DEFAULT_PUBLIC_BASE_URL
+    } else {
+        clean_base
+    };
+    format!(
+        "{base}/miniapps/{}/{}",
+        bot_username.trim().trim_start_matches('@'),
+        short_name.trim()
+    )
 }
 
 pub fn build_companion_bot_welcome_text_and_keyboard(
@@ -590,6 +613,22 @@ pub fn build_companion_bot_welcome_text_and_keyboard(
     bot_username: &str,
     bot_desc: &str,
     apps: &[MiniAppRecord],
+) -> (String, Vec<Vec<InlineKeyboardButton>>) {
+    build_companion_bot_welcome_text_and_keyboard_with_base(
+        bot_title,
+        bot_username,
+        bot_desc,
+        apps,
+        crate::config::DEFAULT_PUBLIC_BASE_URL,
+    )
+}
+
+pub fn build_companion_bot_welcome_text_and_keyboard_with_base(
+    bot_title: &str,
+    bot_username: &str,
+    bot_desc: &str,
+    apps: &[MiniAppRecord],
+    public_base_url: &str,
 ) -> (String, Vec<Vec<InlineKeyboardButton>>) {
     let mut lines = vec![format!("👋 你好！我是 **{}** (`@{}`)。", bot_title, bot_username)];
     if !bot_desc.trim().is_empty() {
@@ -599,9 +638,10 @@ pub fn build_companion_bot_welcome_text_and_keyboard(
         lines.push(String::new());
         lines.push("📱 **已关联伴生小程序（Mini App）**：".to_string());
         for a in apps {
+            let link = format_miniapp_public_link(public_base_url, &a.bot_username, &a.short_name);
             lines.push(format!(
-                "• {} **{}** (`t.me/{}/{}`) — {}",
-                a.icon_emoji, a.title, a.bot_username, a.short_name, a.description
+                "• {} **{}** (`{}`) — {}",
+                a.icon_emoji, a.title, link, a.description
             ));
         }
         lines.push("你可以点击下方按钮直接启动小程序，也可以直接向我提问或发送 `/app`、`/help`！".to_string());
@@ -616,6 +656,7 @@ pub fn build_companion_bot_welcome_text_and_keyboard(
             callback_data: None,
             url: None,
             web_app_url: Some(format!("gpui-miniapp://{}/{}", a.bot_username, a.short_name)),
+            ..Default::default()
         }]);
     }
     rows.push(vec![
@@ -624,12 +665,14 @@ pub fn build_companion_bot_welcome_text_and_keyboard(
             callback_data: Some("/help".to_string()),
             url: None,
             web_app_url: None,
+            ..Default::default()
         },
         InlineKeyboardButton {
             text: "🎙️ Talk Mode".to_string(),
             callback_data: Some("talk:start".to_string()),
             url: None,
             web_app_url: None,
+            ..Default::default()
         },
     ]);
     (lines.join("\n"), rows)
@@ -1313,6 +1356,7 @@ fn format_bot_pick_keyboard(
                 callback_data: Some(format!("bf:{}:{}", action_prefix, b.username)),
                 url: None,
                 web_app_url: None,
+                ..Default::default()
             }]
         })
         .collect()
@@ -1321,7 +1365,9 @@ fn format_bot_pick_keyboard(
 fn format_nl_created_reply(
     bot: &BotRegistryRecord,
     app: &MiniAppRecord,
+    public_base_url: &str,
 ) -> (String, Vec<Vec<InlineKeyboardButton>>) {
+    let link = format_miniapp_public_link(public_base_url, &bot.username, &app.short_name);
     let text = [
         "🎉 **已为你用自然语言一键生成 AI 机器人 + 伴生小程序！**".to_string(),
         String::new(),
@@ -1331,8 +1377,8 @@ fn format_nl_created_reply(
         String::new(),
         format!("🧩 **伴生小程序**：{} **{}**", app.icon_emoji, app.title),
         format!(
-            "🔗 **小程序直达**：`t.me/{}/{}` (`gpui-miniapp://{}/{}`)",
-            bot.username, app.short_name, bot.username, app.short_name
+            "🔗 **小程序直达**：`{}` (`gpui-miniapp://{}/{}`)",
+            link, bot.username, app.short_name
         ),
         format!("🌐 **WebApp URL**：`{}`", app.web_url),
         String::new(),
@@ -1346,6 +1392,7 @@ fn format_nl_created_reply(
             callback_data: None,
             url: None,
             web_app_url: Some(format!("gpui-miniapp://{}/{}", bot.username, app.short_name)),
+            ..Default::default()
         }],
         vec![
             InlineKeyboardButton {
@@ -1353,12 +1400,14 @@ fn format_nl_created_reply(
                 callback_data: Some(format!("bf:open_bot:{}", bot.username)),
                 url: None,
                 web_app_url: None,
+                ..Default::default()
             },
             InlineKeyboardButton {
                 text: "📋 我的机器人".to_string(),
                 callback_data: Some("bf:/mybots".to_string()),
                 url: None,
                 web_app_url: None,
+                ..Default::default()
             },
         ],
     ];
@@ -1433,7 +1482,9 @@ pub async fn handle_botfather_message(
             );
         }
         return match execute_nl_create(state, sender_id, prompt) {
-            Ok((bot, app)) => format_nl_created_reply(&bot, &app),
+            Ok((bot, app)) => {
+                format_nl_created_reply(&bot, &app, state.config.normalized_public_base_url())
+            }
             Err(err) => (format!("❌ AI 创建失败: {}", err), Vec::new()),
         };
     }
@@ -1484,6 +1535,7 @@ pub async fn handle_botfather_message(
             callback_data: Some("bf:/newbot".to_string()),
             url: None,
             web_app_url: None,
+            ..Default::default()
         }]);
         return (lines.join("\n"), kb);
     }
@@ -1498,10 +1550,12 @@ pub async fn handle_botfather_message(
         }
         let mut lines = vec![format!("📱 **你名下共有 {} 个小程序**：", apps.len())];
         let mut kb = Vec::new();
+        let base = state.config.normalized_public_base_url();
         for a in &apps {
+            let link = format_miniapp_public_link(base, &a.bot_username, &a.short_name);
             lines.push(format!(
-                "• {} **{}** (`t.me/{}/{}`) — 安装数 {}",
-                a.icon_emoji, a.title, a.bot_username, a.short_name, a.install_count
+                "• {} **{}** (`{}`) — 安装数 {}",
+                a.icon_emoji, a.title, link, a.install_count
             ));
             kb.push(vec![
                 InlineKeyboardButton {
@@ -1509,12 +1563,14 @@ pub async fn handle_botfather_message(
                     callback_data: None,
                     url: None,
                     web_app_url: Some(format!("gpui-miniapp://{}/{}", a.bot_username, a.short_name)),
+                    ..Default::default()
                 },
                 InlineKeyboardButton {
                     text: "🗑️ 删除".to_string(),
                     callback_data: Some(format!("bf:deleteapp:{}:{}", a.bot_username, a.short_name)),
                     url: None,
                     web_app_url: None,
+                    ..Default::default()
                 },
             ]);
         }
@@ -1568,6 +1624,7 @@ pub async fn handle_botfather_message(
                     callback_data: Some(format!("bf:deleteapp:{}:{}", a.bot_username, a.short_name)),
                     url: None,
                     web_app_url: None,
+                    ..Default::default()
                 }]
             })
             .collect();
@@ -1645,12 +1702,14 @@ pub async fn handle_botfather_message(
                                     callback_data: Some(format!("bf:open_bot:{}", bot.username)),
                                     url: None,
                                     web_app_url: None,
+                                    ..Default::default()
                                 },
                                 InlineKeyboardButton {
                                     text: "🧩 创建小程序 (/newapp)".to_string(),
                                     callback_data: Some(format!("bf:newapp_for:{}", bot.username)),
                                     url: None,
                                     web_app_url: None,
+                                    ..Default::default()
                                 },
                             ],
                             vec![InlineKeyboardButton {
@@ -1658,6 +1717,7 @@ pub async fn handle_botfather_message(
                                 callback_data: Some(format!("bf:avatar_menu:{}", bot.username)),
                                 url: None,
                                 web_app_url: None,
+                                ..Default::default()
                             }],
                         ];
                         (reply, kb)
@@ -1737,8 +1797,11 @@ pub async fn handle_botfather_message(
                     "awaiting_app_short_name",
                     &Value::Object(draft).to_string(),
                 );
+                let base = state.config.normalized_public_base_url();
                 return (
-                    "最后一步！请发送 Mini App 的 **short_name**（2-32位字母/数字/下划线，将用于 `t.me/<bot>/<short_name>`，例如 `order` 或 `shop`）：".to_string(),
+                    format!(
+                        "最后一步！请发送 Mini App 的 **short_name**（2-32位字母/数字/下划线，将用于 `{base}/miniapps/<bot>/<short_name>`，例如 `order` 或 `shop`）："
+                    ),
                     Vec::new(),
                 );
             }
@@ -1818,15 +1881,21 @@ pub async fn handle_botfather_message(
                         } else {
                             "已自动为你开启伴生机器人的 Menu Button 并设为 Main Mini App！"
                         };
+                        let link = format_miniapp_public_link(
+                            state.config.normalized_public_base_url(),
+                            &app.bot_username,
+                            &app.short_name,
+                        );
                         let reply = format!(
-                            "✅ **Mini App 创建并发布成功！**\n\n{} **{}**\n🔗 链接：`t.me/{}/{}`\n🌐 URL：`{}`\n{}",
-                            app.icon_emoji, app.title, app.bot_username, app.short_name, app.web_url, menu_note
+                            "✅ **Mini App 创建并发布成功！**\n\n{} **{}**\n🔗 链接：`{}`\n🌐 URL：`{}`\n{}",
+                            app.icon_emoji, app.title, link, app.web_url, menu_note
                         );
                         let kb = vec![vec![InlineKeyboardButton {
                             text: format!("{} 立即打开 {}", app.icon_emoji, app.title),
                             callback_data: None,
                             url: None,
                             web_app_url: Some(format!("gpui-miniapp://{}/{}", app.bot_username, app.short_name)),
+                            ..Default::default()
                         }]];
                         (reply, kb)
                     }
@@ -1853,7 +1922,14 @@ pub async fn handle_botfather_message(
                 let _ = state.db.clear_botfather_session(uid);
                 return match state.db.delete_mini_app(&bot_part, &short_part, uid) {
                     Ok(true) => (
-                        format!("🗑️ 已删除小程序 `t.me/{}/{}`。", bot_part, short_part),
+                        format!(
+                            "🗑️ 已删除小程序 `{}`。",
+                            format_miniapp_public_link(
+                                state.config.normalized_public_base_url(),
+                                &bot_part,
+                                &short_part
+                            )
+                        ),
                         Vec::new(),
                     ),
                     Ok(false) => ("未找到指定小程序。".to_string(), Vec::new()),
@@ -1980,7 +2056,14 @@ pub async fn handle_botfather_message(
                             }
                             match state.db.update_bot_main_app(bot_id, true, text) {
                                 Ok(b) => (
-                                    format!("✅ 已将 `t.me/{}/{}` 设为 Main Mini App！", b.username, b.main_app_short_name),
+                                    format!(
+                                        "✅ 已将 `{}` 设为 Main Mini App！",
+                                        format_miniapp_public_link(
+                                            state.config.normalized_public_base_url(),
+                                            &b.username,
+                                            &b.main_app_short_name
+                                        )
+                                    ),
                                     Vec::new(),
                                 ),
                                 Err(e) => (format!("❌ {}", e), Vec::new()),
@@ -1998,7 +2081,9 @@ pub async fn handle_botfather_message(
 
     if should_trigger_nl_from_text(text) {
         return match execute_nl_create(state, sender_id, text) {
-            Ok((bot, app)) => format_nl_created_reply(&bot, &app),
+            Ok((bot, app)) => {
+                format_nl_created_reply(&bot, &app, state.config.normalized_public_base_url())
+            }
             Err(e) => (format!("❌ 创建失败：{}", e), Vec::new()),
         };
     }
@@ -2058,6 +2143,7 @@ fn build_botfather_avatar_menu(bot: &BotRegistryRecord) -> (String, Vec<Vec<Inli
                     callback_data: Some(format!("bf:set_shape:{}:{}", bot.username, shape)),
                     url: None,
                     web_app_url: None,
+                    ..Default::default()
                 }
             })
             .collect();
@@ -2077,6 +2163,7 @@ fn build_botfather_avatar_menu(bot: &BotRegistryRecord) -> (String, Vec<Vec<Inli
                     callback_data: Some(format!("bf:set_color:{}:{}", bot.username, color)),
                     url: None,
                     web_app_url: None,
+                    ..Default::default()
                 }
             })
             .collect();
@@ -2087,6 +2174,7 @@ fn build_botfather_avatar_menu(bot: &BotRegistryRecord) -> (String, Vec<Vec<Inli
         callback_data: Some(format!("bf:open_bot:{}", bot.username)),
         url: None,
         web_app_url: None,
+        ..Default::default()
     }]);
 
     (text, kb)
@@ -2255,12 +2343,14 @@ fn handle_botfather_pick_bot_for_action(
                         callback_data: Some(format!("bf:pick:token:{}", bot.username)),
                         url: None,
                         web_app_url: None,
+                        ..Default::default()
                     },
                     InlineKeyboardButton {
                         text: "♻️ 重置 Token".into(),
                         callback_data: Some(format!("bf:pick:revoke:{}", bot.username)),
                         url: None,
                         web_app_url: None,
+                        ..Default::default()
                     },
                 ],
                 vec![
@@ -2269,12 +2359,14 @@ fn handle_botfather_pick_bot_for_action(
                         callback_data: Some(format!("bf:open_bot:{}", bot.username)),
                         url: None,
                         web_app_url: None,
+                        ..Default::default()
                     },
                     InlineKeyboardButton {
                         text: "🧩 新建小程序".into(),
                         callback_data: Some(format!("bf:newapp_for:{}", bot.username)),
                         url: None,
                         web_app_url: None,
+                        ..Default::default()
                     },
                 ],
                 vec![
@@ -2283,12 +2375,14 @@ fn handle_botfather_pick_bot_for_action(
                         callback_data: Some(format!("bf:pick:setinline:{}", bot.username)),
                         url: None,
                         web_app_url: None,
+                        ..Default::default()
                     },
                     InlineKeyboardButton {
                         text: "🗑️ 删除".into(),
                         callback_data: Some(format!("bf:pick:deletebot:{}", bot.username)),
                         url: None,
                         web_app_url: None,
+                        ..Default::default()
                     },
                 ],
             ];
@@ -2298,6 +2392,7 @@ fn handle_botfather_pick_bot_for_action(
                     callback_data: None,
                     url: None,
                     web_app_url: Some(format!("gpui-miniapp://{}/{}", first_app.bot_username, first_app.short_name)),
+                    ..Default::default()
                 }]);
             }
             (
@@ -2436,7 +2531,14 @@ pub async fn handle_botfather_callback(
     if let Some(rest) = data.strip_prefix("bf:deleteapp:") {
         if let Some((bot_un, short)) = rest.split_once(':') {
             let reply = match state.db.delete_mini_app(bot_un, short, uid) {
-                Ok(true) => format!("🗑️ 已删除小程序 `t.me/{}/{}`。", bot_un, short),
+                Ok(true) => format!(
+                    "🗑️ 已删除小程序 `{}`。",
+                    format_miniapp_public_link(
+                        state.config.normalized_public_base_url(),
+                        bot_un,
+                        short
+                    )
+                ),
                 Ok(false) => "小程序不存在或已删除。".to_string(),
                 Err(e) => format!("❌ {}", e),
             };
@@ -2642,11 +2744,12 @@ pub fn ensure_companion_bot_dm_with_welcome(
                             .db
                             .list_mini_apps_for_bot(bot_user_id.0 as i64)
                             .unwrap_or_default();
-                        build_companion_bot_welcome_text_and_keyboard(
+                        build_companion_bot_welcome_text_and_keyboard_with_base(
                             &reg.display_name,
                             &reg.username,
                             &reg.description,
                             &apps,
+                            state.config.normalized_public_base_url(),
                         )
                     }
                 } else {
@@ -2660,7 +2763,13 @@ pub fn ensure_companion_bot_dm_with_welcome(
                         .and_then(|u| u.username.as_deref())
                         .unwrap_or("bot");
                     let bio = user.as_ref().and_then(|u| u.bio.as_deref()).unwrap_or("");
-                    build_companion_bot_welcome_text_and_keyboard(title, uname, bio, &[])
+                    build_companion_bot_welcome_text_and_keyboard_with_base(
+                        title,
+                        uname,
+                        bio,
+                        &[],
+                        state.config.normalized_public_base_url(),
+                    )
                 };
                 let _ = send_bot_chat_reply(state, chat_id, bot_user_id, &welcome_text, kb);
             }
@@ -2874,11 +2983,12 @@ pub(crate) async fn handle_ai_bot_reply_with_options(
                 chat_id,
                 bot_user_id,
             );
-            let (mut welcome, kb) = build_companion_bot_welcome_text_and_keyboard(
+            let (mut welcome, kb) = build_companion_bot_welcome_text_and_keyboard_with_base(
                 &b.display_name,
                 &b.username,
                 &b.description,
                 &apps,
+                state.config.normalized_public_base_url(),
             );
             let live_runtime = crate::routes::hermes::format_live_bot_runtime_card_section(
                 state,
@@ -3062,18 +3172,21 @@ fn coding_mode_inline_keyboard(bot_user_id: i64) -> Vec<Vec<InlineKeyboardButton
             callback_data: Some(format!("coding:mode:{bot_user_id}:ask")),
             url: None,
             web_app_url: None,
+            ..Default::default()
         },
         InlineKeyboardButton {
             text: "✏️ 自动编辑 (auto_edit)".to_string(),
             callback_data: Some(format!("coding:mode:{bot_user_id}:auto_edit")),
             url: None,
             web_app_url: None,
+            ..Default::default()
         },
         InlineKeyboardButton {
             text: "⚡ 完全访问 (full_access)".to_string(),
             callback_data: Some(format!("coding:mode:{bot_user_id}:full_access")),
             url: None,
             web_app_url: None,
+            ..Default::default()
         },
     ]]
 }
@@ -4339,12 +4452,14 @@ async fn handle_coding_callback(
                 callback_data: Some(format!("coding:rollback_confirm:{bot_id}:{turn_idx}")),
                 url: None,
                 web_app_url: None,
+                ..Default::default()
             },
             InlineKeyboardButton {
                 text: "❎ 取消".to_string(),
                 callback_data: Some(format!("coding:rollback_cancel:{bot_id}:{turn_idx}")),
                 url: None,
                 web_app_url: None,
+                ..Default::default()
             },
         ]];
         let mid = send_bot_chat_reply_in_topic(
@@ -6035,7 +6150,8 @@ pub async fn botfather_nl_create(
     )
     .unwrap_or((ChatId(0), false));
 
-    let (summary_markdown, _) = format_nl_created_reply(&bot, &app);
+    let (summary_markdown, _) =
+        format_nl_created_reply(&bot, &app, state.config.normalized_public_base_url());
     let resp = NaturalLanguageCreateResponse {
         bot: bot_record_to_entry(&bot),
         app: Some(miniapp_record_to_entry(
@@ -6863,6 +6979,7 @@ pub async fn miniapps_action(
                     callback_data: None,
                     url: None,
                     web_app_url: Some(format!("gpui-miniapp://{}/{}", bot.username, app.short_name)),
+                    ..Default::default()
                 }]];
                 let _ = send_bot_chat_reply(
                     &state,
@@ -8306,7 +8423,10 @@ mod tests {
         let msgs = send_chat_text_and_wait_bot_reply(&router, &token, bf_cid, "auto", msgs.len() + 2).await;
         let msgs = send_chat_text_and_wait_bot_reply(&router, &token, bf_cid, "weather", msgs.len() + 2).await;
         let app_reply = msgs.last().unwrap();
-        assert!(app_reply["text"].as_str().unwrap().contains("t.me/weather_helper_bot/weather"));
+        assert!(app_reply["text"]
+            .as_str()
+            .unwrap()
+            .contains("connect.ombhrum.com/miniapps/weather_helper_bot/weather"));
         assert!(
             app_reply["inline_keyboard"].to_string().contains("gpui-miniapp://weather_helper_bot/weather"),
             "expected web_app_url button in reply: {app_reply}"
@@ -8459,7 +8579,10 @@ mod tests {
         .await;
         let nl_chat_reply = bf_msgs.last().unwrap();
         assert!(
-            nl_chat_reply["text"].as_str().unwrap().contains("t.me/"),
+            nl_chat_reply["text"]
+                .as_str()
+                .unwrap()
+                .contains("connect.ombhrum.com/miniapps/"),
             "BotFather NL reply should contain published link: {nl_chat_reply}"
         );
         assert!(

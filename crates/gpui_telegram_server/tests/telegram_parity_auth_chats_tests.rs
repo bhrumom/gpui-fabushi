@@ -21,6 +21,7 @@ fn durable_app(dir: &TempDirGuard) -> (Arc<AppState>, Router) {
     let cfg = ServerConfig {
         database_url: dir.0.join("parity.db").to_string_lossy().into_owned(),
         media_storage_path: dir.0.join("cas").to_string_lossy().into_owned(),
+        expose_debug_otp: true,
         ..Default::default()
     };
     let state = Arc::new(AppState::try_new(cfg).expect("durable AppState must open"));

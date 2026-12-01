@@ -30,7 +30,11 @@ pub fn convert_peer_search_query(query: &str) -> String {
     let trimmed = query.trim();
     if let Some(username) = trimmed.strip_prefix('@') {
         username.to_string()
-    } else if let Some(stripped) = trimmed.strip_prefix("https://t.me/") {
+    } else if let Some(stripped) = trimmed
+        .strip_prefix("https://connect.ombhrum.com/")
+        .or_else(|| trimmed.strip_prefix("http://connect.ombhrum.com/"))
+        .or_else(|| trimmed.strip_prefix("https://t.me/"))
+    {
         stripped.to_string()
     } else {
         trimmed.to_string()

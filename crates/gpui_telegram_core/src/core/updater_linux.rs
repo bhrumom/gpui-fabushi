@@ -15,9 +15,9 @@ impl UpdaterLinux {
     pub fn desktop_entry_path() -> PathBuf {
         if let Ok(home) = std::env::var("HOME") {
             PathBuf::from(home)
-                .join(".local/share/applications/org.telegram.desktop.desktop")
+                .join(".local/share/applications/com.ombhrum.fabushi.desktop")
         } else {
-            PathBuf::from("/usr/share/applications/org.telegram.desktop.desktop")
+            PathBuf::from("/usr/share/applications/com.ombhrum.fabushi.desktop")
         }
     }
 

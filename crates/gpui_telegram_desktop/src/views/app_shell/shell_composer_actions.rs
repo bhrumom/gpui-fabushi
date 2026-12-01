@@ -654,6 +654,7 @@ impl AppShell {
             inline_keyboard: None,
             send_as_peer_id,
             skip_server_bot_reply: run_local_group,
+            ..Default::default()
         };
         let Some(fence) = self.capture_client_fence() else {
             return;
@@ -1151,6 +1152,7 @@ impl AppShell {
                             inline_keyboard: None,
                             send_as_peer_id,
                             skip_server_bot_reply,
+                            ..Default::default()
                         };
                         let _ = send_client
                             .send_message_durable_with_token(&exp_tok, exp_epoch, req)

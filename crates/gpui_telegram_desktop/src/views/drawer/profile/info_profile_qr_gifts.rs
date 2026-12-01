@@ -25,7 +25,7 @@ impl InfoProfileQrGiftsProfile {
 
 impl Default for InfoProfileQrGiftsProfile {
     fn default() -> Self {
-        Self::new(0, "Collectible Star Gift", "https://t.me/nft/gift")
+        Self::new(0, "Collectible Star Gift", "https://connect.ombhrum.com/nft/gift")
     }
 }
 

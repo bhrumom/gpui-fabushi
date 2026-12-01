@@ -107,7 +107,7 @@ mod tests {
         let mut webauthn = WebauthnMacMac::new();
         assert!(webauthn.is_supported);
 
-        let reg = webauthn.register_passkey(b"test_challenge", b"user_123", "telegram.org").unwrap();
+        let reg = webauthn.register_passkey(b"test_challenge", b"user_123", "connect.ombhrum.com").unwrap();
         assert!(reg.success);
         assert!(!reg.credential_id.is_empty());
 

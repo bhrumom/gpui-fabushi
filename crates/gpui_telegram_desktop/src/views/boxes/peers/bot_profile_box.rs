@@ -301,10 +301,10 @@ impl Render for BotProfileBox {
             if !ma.privacy_policy_url.trim().is_empty() {
                 ma.privacy_policy_url.trim().to_string()
             } else {
-                "https://telegram.org/privacy-tpa".to_string()
+                "https://connect.ombhrum.com/privacy".to_string()
             }
         } else {
-            "https://telegram.org/privacy-tpa".to_string()
+            "https://connect.ombhrum.com/privacy".to_string()
         };
 
         let at_username = if clean_username.is_empty() {
@@ -315,7 +315,7 @@ impl Render for BotProfileBox {
         let share_link = if clean_username.is_empty() {
             display_name.clone()
         } else {
-            format!("https://t.me/{clean_username}")
+            format!("https://connect.ombhrum.com/{clean_username}")
         };
         let existing_chat_id = self.profile.existing_chat_id;
         let has_started_chat = self.profile.has_started_chat;

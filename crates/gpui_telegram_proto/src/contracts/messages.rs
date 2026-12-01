@@ -1,9 +1,13 @@
 use serde::{Deserialize, Serialize};
 use crate::cards::PollCard;
-pub use crate::message::InlineKeyboardButton;
+pub use crate::message::{InlineKeyboardButton, ReplyMarkup};
 use crate::message::{MessageContent, MessageEntity, ReactionCount};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct SendMessageHttpRequest {
     pub chat_id: i64,
     #[serde(default)]
@@ -30,6 +34,16 @@ pub struct SendMessageHttpRequest {
     pub scheduled_at_ms: Option<i64>,
     #[serde(default)]
     pub inline_keyboard: Option<Vec<Vec<InlineKeyboardButton>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_markup: Option<ReplyMarkup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grouped_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub media_spoiler: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub invert_caption: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_as_peer_id: Option<u64>,
     #[serde(default)]

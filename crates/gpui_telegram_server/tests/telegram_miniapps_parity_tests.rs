@@ -575,7 +575,7 @@ async fn test_parity_flows_2_3_4_5_6_botfather_bot_api_launch_write_access_block
         newapp_done["text"]
             .as_str()
             .unwrap_or("")
-            .contains("t.me/PizzaShopBot/tracker"),
+            .contains("connect.ombhrum.com/miniapps/PizzaShopBot/tracker"),
         "expected /newapp confirmation: {newapp_done}"
     );
 

@@ -40,7 +40,7 @@ pub struct PeerQrBoxBoxes {
 
 impl Default for PeerQrBoxBoxes {
     fn default() -> Self {
-        Self::new("https://t.me/durov", "Pavel Durov")
+        Self::new("https://connect.ombhrum.com/user", "Fabushi User")
     }
 }
 

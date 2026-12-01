@@ -2663,7 +2663,7 @@ pub fn render_connector_wizard_modal(
                                 MouseButton::Left,
                                 cx.listener(|_this, _, _, cx| {
                                     cx.emit(ContentHubEvent::MarketplaceOpenExternalUrl {
-                                        url: "https://t.me/BotFather".to_string(),
+                                        url: "https://connect.ombhrum.com/BotFather".to_string(),
                                     });
                                 }),
                             ),

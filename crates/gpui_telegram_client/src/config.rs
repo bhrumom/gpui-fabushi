@@ -51,7 +51,7 @@ impl AccountScopeKey {
     }
 }
 
-pub const DEFAULT_SERVER_URL: &str = "http://34.46.77.133:8080";
+pub const DEFAULT_SERVER_URL: &str = "https://connect.ombhrum.com";
 pub const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_WS_PING_INTERVAL_SECS: u64 = 25;
 pub const DEFAULT_MAX_RECONNECT_ATTEMPTS: u32 = 10;
@@ -126,9 +126,9 @@ impl ClientConfig {
     /// Resolves configuration with explicit command-line arguments.
     /// Follows the 4-tier precedence:
     /// 1. CLI arguments (`--server-url <url>`, `--server-url=<url>`, `-s <url>`)
-    /// 2. Environment variable `GPUI_TELEGRAM_SERVER_URL`
+    /// 2. Environment variables `GPUI_TELEGRAM_SERVER_URL` / `FABUSHI_SERVER_URL`
     /// 3. Configuration file `~/.config/gpui_telegram/config.json`
-    /// 4. Fallback default (`http://127.0.0.1:8080`)
+    /// 4. Fallback default (`https://connect.ombhrum.com`)
     pub fn resolve_with_args(args: &[String]) -> Self {
         let mut cli_url: Option<String> = None;
         let mut cli_proxy: Option<String> = None;
@@ -197,12 +197,15 @@ impl ClientConfig {
             }
         }
 
-        // Layer 2: Environment Variable (GPUI_TELEGRAM_SERVER_URL, GPUI_TELEGRAM_PROXY_URL)
-        if let Ok(env_url) = env::var("GPUI_TELEGRAM_SERVER_URL") {
-            let trimmed = env_url.trim();
-            if !trimmed.is_empty() {
-                final_url = Self::normalize_url(trimmed);
-                source = ConfigSource::EnvironmentVariable;
+        // Layer 2: Environment Variable (GPUI_TELEGRAM_SERVER_URL / FABUSHI_SERVER_URL, GPUI_TELEGRAM_PROXY_URL)
+        for env_key in ["GPUI_TELEGRAM_SERVER_URL", "FABUSHI_SERVER_URL"] {
+            if let Ok(env_url) = env::var(env_key) {
+                let trimmed = env_url.trim();
+                if !trimmed.is_empty() {
+                    final_url = Self::normalize_url(trimmed);
+                    source = ConfigSource::EnvironmentVariable;
+                    break;
+                }
             }
         }
         if let Ok(env_proxy) = env::var("GPUI_TELEGRAM_PROXY_URL") {
@@ -677,5 +680,28 @@ mod tests {
                 .join("gpui_telegram")
                 .join("session.json")
         );
+    }
+
+    #[test]
+    fn test_default_server_url_is_self_hosted_https() {
+        assert_eq!(DEFAULT_SERVER_URL, "https://connect.ombhrum.com");
+        assert_eq!(ClientConfig::default().server_url, "https://connect.ombhrum.com");
+    }
+
+    #[test]
+    fn test_fabushi_server_url_env_fallback() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g1 = EnvGuard::capture("GPUI_TELEGRAM_SERVER_URL");
+        let _g2 = EnvGuard::capture("FABUSHI_SERVER_URL");
+        let _g3 = EnvGuard::capture("GPUI_TELEGRAM_CONFIG_DIR");
+        let tmp = env::temp_dir().join(format!("fabushi_env_fallback_{}", std::process::id()));
+        unsafe {
+            env::remove_var("GPUI_TELEGRAM_SERVER_URL");
+            env::set_var("FABUSHI_SERVER_URL", "https://selfhosted.example.org/");
+            env::set_var("GPUI_TELEGRAM_CONFIG_DIR", &tmp);
+        }
+        let cfg = ClientConfig::resolve_with_args(&["app".into()]);
+        assert_eq!(cfg.server_url, "https://selfhosted.example.org");
+        assert_eq!(cfg.config_source, ConfigSource::EnvironmentVariable);
     }
 }

@@ -8,8 +8,9 @@ use gpui_telegram_webrtc::ice::TurnToken;
 use gpui_telegram_webrtc::media::AiMediaTap;
 use gpui_telegram_webrtc::sfu::{SfuAudioFrame, SfuBridge};
 use gpui_telegram_webrtc::signaling::{CallState, SignalingFrame};
+use hmac::{Hmac, Mac};
 use parking_lot::RwLock;
-use sha2::{Digest, Sha256};
+use sha1::Sha1;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
@@ -568,38 +569,18 @@ fn counterpart_device(
     }
 }
 
-/// Computes HMAC-SHA256 according to RFC 2104.
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    const BLOCK_SIZE: usize = 64;
-    let mut k = [0u8; BLOCK_SIZE];
-    if key.len() > BLOCK_SIZE {
-        let mut h = Sha256::new();
-        h.update(key);
-        let digest = h.finalize();
-        k[..32].copy_from_slice(&digest);
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
+type HmacSha1 = Hmac<Sha1>;
 
-    let mut ipad = [0x36u8; BLOCK_SIZE];
-    let mut opad = [0x5cu8; BLOCK_SIZE];
-    for i in 0..BLOCK_SIZE {
-        ipad[i] ^= k[i];
-        opad[i] ^= k[i];
-    }
-
-    let mut inner_hasher = Sha256::new();
-    inner_hasher.update(&ipad);
-    inner_hasher.update(message);
-    let inner_digest = inner_hasher.finalize();
-
-    let mut outer_hasher = Sha256::new();
-    outer_hasher.update(&opad);
-    outer_hasher.update(&inner_digest);
-    outer_hasher.finalize().into()
+/// Computes RFC 2104 / coturn REST API HMAC-SHA1 (20 bytes).
+fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
+    let mut mac =
+        HmacSha1::new_from_slice(key).expect("HMAC-SHA1 accepts keys of any length");
+    mac.update(message);
+    mac.finalize().into_bytes().into()
 }
 
-/// Generates RFC 5766 REST API ephemeral STUN/TURN credentials for NAT traversal.
+/// Generates RFC 5389 / RFC 5766 / coturn REST API ephemeral STUN/TURN credentials
+/// (`credential = base64(HMAC-SHA1(turn_secret, "{expiry}:{user_id}"))`).
 pub fn generate_turn_token(
     user_id: UserId,
     turn_secret: &str,
@@ -608,7 +589,7 @@ pub fn generate_turn_token(
 ) -> TurnToken {
     let expires_at: DateTime<Utc> = Utc::now() + Duration::hours(ttl_hours);
     let username = format!("{}:{}", expires_at.timestamp(), user_id.raw());
-    let mac = hmac_sha256(turn_secret.as_bytes(), username.as_bytes());
+    let mac = hmac_sha1(turn_secret.as_bytes(), username.as_bytes());
     let credential = BASE64.encode(mac);
 
     TurnToken {

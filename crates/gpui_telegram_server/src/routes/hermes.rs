@@ -171,6 +171,7 @@ pub(crate) fn map_proto_buttons(
                     },
                     url: b.url.clone(),
                     web_app_url: None,
+                    ..Default::default()
                 })
                 .collect()
         })
@@ -855,18 +856,21 @@ pub(crate) fn build_bot_quick_actions_from_parts(
                 callback_data: Some(format!("hermes:approve:{approval_id}:approve_once")),
                 url: None,
                 web_app_url: None,
+                ..Default::default()
             },
             InlineKeyboardButton {
                 text: "🛡️ Session".to_string(),
                 callback_data: Some(format!("hermes:approve:{approval_id}:approve_session")),
                 url: None,
                 web_app_url: None,
+                ..Default::default()
             },
             InlineKeyboardButton {
                 text: "❌ Deny".to_string(),
                 callback_data: Some(format!("hermes:approve:{approval_id}:deny")),
                 url: None,
                 web_app_url: None,
+                ..Default::default()
             },
         ]];
     }
@@ -883,6 +887,7 @@ pub(crate) fn build_bot_quick_actions_from_parts(
             callback_data: Some("talk:start".to_string()),
             url: None,
             web_app_url: None,
+            ..Default::default()
         });
     }
     if lower.contains("desktop")
@@ -895,6 +900,7 @@ pub(crate) fn build_bot_quick_actions_from_parts(
             callback_data: Some("computer:start".to_string()),
             url: None,
             web_app_url: None,
+            ..Default::default()
         });
     }
     if row.is_empty() {
@@ -2382,6 +2388,7 @@ fn attach_companion_webapp_button(
                     "gpui-miniapp://{}/{}",
                     first.bot_username, first.short_name
                 )),
+                ..Default::default()
             }],
         );
     }

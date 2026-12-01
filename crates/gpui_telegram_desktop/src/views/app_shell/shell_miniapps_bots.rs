@@ -1002,6 +1002,10 @@ impl AppShell {
                     } else {
                         let clean = raw_link
                             .trim()
+                            .trim_start_matches("https://connect.ombhrum.com/miniapps/")
+                            .trim_start_matches("http://connect.ombhrum.com/miniapps/")
+                            .trim_start_matches("https://connect.ombhrum.com/")
+                            .trim_start_matches("http://connect.ombhrum.com/")
                             .trim_start_matches("https://t.me/")
                             .trim_start_matches("http://t.me/")
                             .trim_start_matches("tg://resolve?domain=")

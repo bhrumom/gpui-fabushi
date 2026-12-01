@@ -139,7 +139,7 @@ impl Render for StickerSetBox {
                             .flex()
                             .flex_col()
                             .child(div().text_size(px(16.0)).font_weight(FontWeight::BOLD).text_color(rgb(0x222222)).child(self.title.clone()))
-                            .child(div().text_size(px(12.0)).text_color(rgb(0x888888)).child(format!("t.me/addstickers/{}", self.short_name))),
+                            .child(div().text_size(px(12.0)).text_color(rgb(0x888888)).child(format!("connect.ombhrum.com/addstickers/{}", self.short_name))),
                     )
                     .child(
                         div()

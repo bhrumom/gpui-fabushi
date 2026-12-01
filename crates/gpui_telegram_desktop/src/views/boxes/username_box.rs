@@ -166,7 +166,7 @@ impl Render for UsernameBox {
                 .line_height(relative(1.4))
                 .text_color(rgb(0x64748B))
                 .child(format!(
-                    "People will be able to find you by this username and contact you without needing your phone number: https://t.me/{}",
+                    "People will be able to find you by this username and contact you without needing your phone number: https://connect.ombhrum.com/{}",
                     self.username_input
                 )),
         );

@@ -47,7 +47,7 @@ pub struct EditInviteLinkBoxes {
 impl Default for EditInviteLinkBoxes {
     fn default() -> Self {
         Self::new(InviteLinkFields {
-            link: "https://t.me/+AbCdEfGhIjK".to_string(),
+            link: "https://connect.ombhrum.com/+AbCdEfGhIjK".to_string(),
             label: "Community Invite".to_string(),
             expire_date: 0,
             usage_limit: 0,

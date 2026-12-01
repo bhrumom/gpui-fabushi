@@ -27,7 +27,7 @@ impl InfoProfileQrLinkProfile {
 
 impl Default for InfoProfileQrLinkProfile {
     fn default() -> Self {
-        Self::new("https://t.me/telegram", "Telegram")
+        Self::new("https://connect.ombhrum.com", "Fabushi")
     }
 }
 

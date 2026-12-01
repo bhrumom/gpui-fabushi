@@ -7,7 +7,9 @@ use gpui_telegram_proto::contracts::{
 use gpui_telegram_proto::creations::{CreationKind, CreationReviewStatus};
 use gpui_telegram_proto::message::{MessageItem, ReactionCount};
 use gpui_telegram_proto::miniapp_contracts::{MiniAppControlMode, MiniAppWebMcpCommand};
-use gpui_telegram_proto::sync::{ChatActionEvent, TypingEvent, UpdateEvent};
+use gpui_telegram_proto::sync::{
+    ChatActionEvent, GroupCallParticipantDto, TypingEvent, UpdateEvent,
+};
 use gpui_telegram_proto::ws::WsServerFrame;
 use gpui_telegram_proto::{CodingHostCommand, PollCard, TodoCard};
 
@@ -129,6 +131,37 @@ pub enum ClientDomainEvent {
         actor_id: Option<String>,
         payload_json: String,
         timestamp_ms: i64,
+    },
+    CallbackQueryAnswered {
+        query_id: String,
+        chat_id: ChatId,
+        message_id: MessageId,
+        text: Option<String>,
+        show_alert: bool,
+        url: Option<String>,
+    },
+    GroupCallUpdated {
+        chat_id: ChatId,
+        room_id: String,
+        participants: Vec<GroupCallParticipantDto>,
+        active_speakers: Vec<UserId>,
+        screen_sharer: Option<UserId>,
+    },
+    SecretChatUpdated {
+        chat_id: ChatId,
+        state: String,
+        peer_public_key_b64: Option<String>,
+        key_fingerprint: Option<String>,
+        ttl_seconds: Option<u32>,
+    },
+    AdminLogEntryAdded {
+        chat_id: ChatId,
+        entry_id: i64,
+    },
+    JoinRequestUpdated {
+        chat_id: ChatId,
+        user_id: UserId,
+        status: String,
     },
     ChatAction {
         chat_id: Option<ChatId>,
@@ -457,6 +490,67 @@ pub(crate) fn apply_update_event(
                 actor_id: actor_id.filter(|s| !s.trim().is_empty()),
                 payload_json,
                 timestamp_ms,
+            });
+        }
+        UpdateEvent::CallbackQueryAnswered {
+            query_id,
+            chat_id,
+            message_id,
+            text,
+            show_alert,
+            url,
+        } => {
+            out_events.push(ClientDomainEvent::CallbackQueryAnswered {
+                query_id,
+                chat_id,
+                message_id,
+                text,
+                show_alert,
+                url,
+            });
+        }
+        UpdateEvent::GroupCallUpdated {
+            chat_id,
+            room_id,
+            participants,
+            active_speakers,
+            screen_sharer,
+        } => {
+            out_events.push(ClientDomainEvent::GroupCallUpdated {
+                chat_id,
+                room_id,
+                participants,
+                active_speakers,
+                screen_sharer,
+            });
+        }
+        UpdateEvent::SecretChatUpdated {
+            chat_id,
+            state,
+            peer_public_key_b64,
+            key_fingerprint,
+            ttl_seconds,
+        } => {
+            out_events.push(ClientDomainEvent::SecretChatUpdated {
+                chat_id,
+                state,
+                peer_public_key_b64,
+                key_fingerprint,
+                ttl_seconds,
+            });
+        }
+        UpdateEvent::AdminLogEntryAdded { chat_id, entry_id } => {
+            out_events.push(ClientDomainEvent::AdminLogEntryAdded { chat_id, entry_id });
+        }
+        UpdateEvent::JoinRequestUpdated {
+            chat_id,
+            user_id,
+            status,
+        } => {
+            out_events.push(ClientDomainEvent::JoinRequestUpdated {
+                chat_id,
+                user_id,
+                status,
             });
         }
     }

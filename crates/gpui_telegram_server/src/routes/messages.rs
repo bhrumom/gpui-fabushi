@@ -139,11 +139,8 @@ fn validate_msg_content(c: &MessageContent) -> Result<(), Response> {
             if text.trim().is_empty() || text.chars().count() > 4096 {
                 return Err(err_resp(StatusCode::BAD_REQUEST, "invalid_text", "Message text must be 1..=4096 characters"));
             }
-            let u16_len = text.encode_utf16().count();
-            for e in entities {
-                if (e.offset as usize).saturating_add(e.length as usize) > u16_len {
-                    return Err(err_resp(StatusCode::BAD_REQUEST, "invalid_entities", "Message entity offset/length out of UTF-16 bounds"));
-                }
+            if let Err(err) = gpui_telegram_proto::message::validate_message_entities(text, entities) {
+                return Err(err_resp(StatusCode::BAD_REQUEST, "invalid_entities", &err.to_string()));
             }
             Ok(())
         }
@@ -153,6 +150,88 @@ fn validate_msg_content(c: &MessageContent) -> Result<(), Response> {
         MessageContent::Media(m) => if m.file_id.trim().is_empty() { Err(err_resp(StatusCode::BAD_REQUEST, "invalid_media", "file_id cannot be empty")) } else { Ok(()) },
         MessageContent::Voice(v) => if v.file_id.trim().is_empty() { Err(err_resp(StatusCode::BAD_REQUEST, "invalid_media", "file_id cannot be empty")) } else { Ok(()) },
         MessageContent::VideoNote(v) => if v.file_id.trim().is_empty() { Err(err_resp(StatusCode::BAD_REQUEST, "invalid_media", "file_id cannot be empty")) } else { Ok(()) },
+        MessageContent::Sticker(s) => if s.file_id.trim().is_empty() { Err(err_resp(StatusCode::BAD_REQUEST, "invalid_media", "Sticker file_id cannot be empty")) } else { Ok(()) },
+        MessageContent::Animation(a) => if a.file_id.trim().is_empty() { Err(err_resp(StatusCode::BAD_REQUEST, "invalid_media", "Animation file_id cannot be empty")) } else { Ok(()) },
+        MessageContent::Contact(c) => {
+            if c.phone_number.trim().is_empty() && c.first_name.trim().is_empty() {
+                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_contact", "Contact requires phone_number or first_name"))
+            } else {
+                Ok(())
+            }
+        }
+        MessageContent::Location(l) => {
+            if !l.latitude.is_finite() || !(-90.0..=90.0).contains(&l.latitude)
+                || !l.longitude.is_finite() || !(-180.0..=180.0).contains(&l.longitude)
+            {
+                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_location", "Location coordinates out of range"))
+            } else {
+                Ok(())
+            }
+        }
+        MessageContent::LiveLocation(l) => {
+            if !l.latitude.is_finite() || !(-90.0..=90.0).contains(&l.latitude)
+                || !l.longitude.is_finite() || !(-180.0..=180.0).contains(&l.longitude)
+                || !(60..=86400).contains(&l.live_period_seconds)
+            {
+                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_live_location", "LiveLocation requires valid coordinates and live_period_seconds in 60..=86400"))
+            } else {
+                Ok(())
+            }
+        }
+        MessageContent::Venue(v) => {
+            if !v.latitude.is_finite() || !(-90.0..=90.0).contains(&v.latitude)
+                || !v.longitude.is_finite() || !(-180.0..=180.0).contains(&v.longitude)
+                || v.title.trim().is_empty()
+                || v.address.trim().is_empty()
+            {
+                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_venue", "Venue requires valid coordinates, title, and address"))
+            } else {
+                Ok(())
+            }
+        }
+        MessageContent::WebPage(w) => {
+            if w.url.trim().is_empty() {
+                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_webpage", "WebPage url cannot be empty"))
+            } else {
+                Ok(())
+            }
+        }
+        MessageContent::Dice(d) => {
+            if d.emoji.trim().is_empty() {
+                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_dice", "Dice emoji cannot be empty"))
+            } else {
+                Ok(())
+            }
+        }
+        MessageContent::Call(c) => {
+            if c.call_id.trim().is_empty() {
+                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_call", "Call call_id cannot be empty"))
+            } else {
+                Ok(())
+            }
+        }
+        MessageContent::ServiceAction(s) => {
+            if s.action.trim().is_empty() {
+                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_service_action", "ServiceAction action cannot be empty"))
+            } else {
+                Ok(())
+            }
+        }
+        MessageContent::HtmlWidget(w) => {
+            let trimmed_url = w.widget_url.trim();
+            let lower = trimmed_url.to_ascii_lowercase();
+            if w.widget_id.trim().is_empty()
+                || trimmed_url.is_empty()
+                || lower.starts_with("javascript:")
+                || lower.starts_with("data:")
+                || lower.starts_with("file:")
+                || lower.starts_with("vbscript:")
+            {
+                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_html_widget", "HtmlWidget requires valid widget_id and safe widget_url"))
+            } else {
+                Ok(())
+            }
+        }
         MessageContent::Poll(p) => if p.question.trim().is_empty() || p.options.len() < 2 { Err(err_resp(StatusCode::BAD_REQUEST, "invalid_poll", "Poll requires question and >= 2 options")) } else { Ok(()) },
         MessageContent::Todo(t) => if t.title.trim().is_empty() { Err(err_resp(StatusCode::BAD_REQUEST, "invalid_todo", "Todo title cannot be empty")) } else { Ok(()) },
         MessageContent::Invoice(i) => if i.title.trim().is_empty() { Err(err_resp(StatusCode::BAD_REQUEST, "invalid_invoice", "Invoice title cannot be empty")) } else { Ok(()) },

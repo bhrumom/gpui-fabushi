@@ -5,7 +5,7 @@ use gpui::*;
 
 /// Generates the localized Telegram FAQ link per `about_box.cpp:L136-L151`.
 pub fn telegram_faq_link(lang_code: &str) -> String {
-    let base = "https://telegram.org/faq";
+    let base = "https://connect.ombhrum.com/faq";
     for lang in &["de", "es", "it", "ko"] {
         if lang_code.starts_with(lang) {
             return format!("{}/{}", base, lang);
@@ -57,7 +57,7 @@ pub fn alpha_version_download_url(alpha_version: u64, platform: &str) -> String 
         _ => "linux/%1.tar.xz",
     };
     let slug = format!("talpha{}_{}", alpha_version, alpha_version ^ 0x5F3759DF);
-    format!("https://tdesktop.com/{}", ext.replace("%1", &slug))
+    format!("https://connect.ombhrum.com/downloads/{}", ext.replace("%1", &slug))
 }
 
 /// AboutBox view component.
@@ -79,9 +79,9 @@ impl AboutBox {
         Self {
             version_text: version,
             faq_url: faq,
-            api_url: "https://core.telegram.org/api".to_string(),
-            github_url: "https://github.com/telegramdesktop/tdesktop".to_string(),
-            license_url: "https://github.com/telegramdesktop/tdesktop/blob/master/LICENSE".to_string(),
+            api_url: "https://connect.ombhrum.com/api".to_string(),
+            github_url: "https://github.com/bhrumom/gpui-telegram".to_string(),
+            license_url: "https://github.com/bhrumom/gpui-telegram/blob/main/LICENSE".to_string(),
             is_closed: false,
         }
     }

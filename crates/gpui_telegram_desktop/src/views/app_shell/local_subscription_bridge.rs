@@ -3,7 +3,7 @@
 //! Runs `magpie_gateway::discover_syncable_subscriptions_in_home` directly on the user's desktop
 //! machine (macOS / Windows / Linux) so local credentials (`~/.config/gcloud`, `~/.config/magpie`,
 //! `~/.codex`, `~/.claude`, `~/.gemini`, GitHub Copilot, Antigravity, Grok) are discovered even
-//! when the desktop client is connected to a remote cloud server (e.g. `34.46.77.133:8080`).
+//! when the desktop client is connected to a remote cloud server (e.g. `https://connect.ombhrum.com`).
 //!
 //! Dual-mode sync ensures instant out-of-the-box functionality:
 //! 1. **Native sync (v1.3.3+ server)**: `POST /api/v1/hermes/magpie/subscriptions/sync` uploads the

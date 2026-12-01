@@ -98,7 +98,7 @@ impl ShareBoxView {
 
 impl Default for ShareBoxView {
     fn default() -> Self {
-        Self::new("https://t.me/example".to_string())
+        Self::new("https://connect.ombhrum.com/example".to_string())
     }
 }
 

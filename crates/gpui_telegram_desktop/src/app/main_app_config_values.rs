@@ -22,25 +22,25 @@ impl MainAppConfigValues {
     pub fn new() -> Self {
         Self {
             fragment_prefixes: vec![
-                "https://fragment.com/".into(),
-                "https://t.me/".into(),
+                "https://connect.ombhrum.com/collectibles/".into(),
+                "https://connect.ombhrum.com/".into(),
             ],
             starref_prefixes: vec![
-                "https://t.me/starref/".into(),
+                "https://connect.ombhrum.com/starref/".into(),
             ],
         }
     }
 
-    /// Resolves a Fragment username auction or purchase link.
+    /// Resolves a collectible username link on the self-hosted server.
     /// In accordance with C++ `AppConfig::FragmentLink`:
     pub fn fragment_link(&self, username: &str) -> String {
         let clean = username.trim().trim_start_matches('@');
-        format!("https://fragment.com/username/{}", clean)
+        format!("https://connect.ombhrum.com/collectibles/username/{}", clean)
     }
 
-    /// Resolves a Telegram Stars referral program setup or join URL.
+    /// Resolves a Stars referral program setup or join URL on the self-hosted server.
     pub fn starref_link(&self, ref_hash: &str) -> String {
-        format!("https://t.me/starref/{}", ref_hash)
+        format!("https://connect.ombhrum.com/starref/{}", ref_hash)
     }
 
     /// Checks if a given URL matches configured Fragment link prefixes.
@@ -61,8 +61,14 @@ mod tests {
     #[test]
     fn test_fragment_link_formatting() {
         let values = MainAppConfigValues::new();
-        assert_eq!(values.fragment_link("@durov"), "https://fragment.com/username/durov");
-        assert_eq!(values.fragment_link("telegram"), "https://fragment.com/username/telegram");
-        assert!(values.is_fragment_url("https://fragment.com/username/test"));
+        assert_eq!(
+            values.fragment_link("@durov"),
+            "https://connect.ombhrum.com/collectibles/username/durov"
+        );
+        assert_eq!(
+            values.fragment_link("fabushi"),
+            "https://connect.ombhrum.com/collectibles/username/fabushi"
+        );
+        assert!(values.is_fragment_url("https://connect.ombhrum.com/collectibles/username/test"));
     }
 }

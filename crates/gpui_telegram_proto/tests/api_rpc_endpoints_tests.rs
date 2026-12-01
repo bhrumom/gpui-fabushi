@@ -178,7 +178,7 @@ fn test_chat_invite_link_validation_and_lifecycle() {
     // 2. Chat Links
     let mut chat_links = ApiChatLinks::new();
     let link = chat_links.create("Test Invite", "Welcome to the group!");
-    assert!(link.link.starts_with("https://t.me/+link_"));
+    assert!(link.link.starts_with("https://connect.ombhrum.com/+link_"));
     assert_eq!(link.title, "Test Invite");
 
     let edited = chat_links.edit(&link.link, "Updated Title", "Updated message");

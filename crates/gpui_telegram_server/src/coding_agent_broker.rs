@@ -1088,6 +1088,7 @@ impl CodingAgentBroker {
                             callback_data: Some(format!("coding:approve:{turn_id}:{request_id}:once")),
                             url: None,
                             web_app_url: None,
+                            ..Default::default()
                         },
                         InlineKeyboardButton {
                             text: "🔓 本会话允许".to_string(),
@@ -1096,12 +1097,14 @@ impl CodingAgentBroker {
                             )),
                             url: None,
                             web_app_url: None,
+                            ..Default::default()
                         },
                         InlineKeyboardButton {
                             text: "❌ 拒绝".to_string(),
                             callback_data: Some(format!("coding:approve:{turn_id}:{request_id}:deny")),
                             url: None,
                             web_app_url: None,
+                            ..Default::default()
                         },
                     ]];
                     if let Ok(msg_id) = send_bot_chat_reply_in_topic(
@@ -1283,6 +1286,7 @@ impl CodingAgentBroker {
                 callback_data: Some(format!("coding:stop:{}", inner.turn_id)),
                 url: None,
                 web_app_url: None,
+                ..Default::default()
             }]]
         } else if let Some(c) = completion {
             if let Some(ref diff) = c.diff_stat {
@@ -1299,6 +1303,7 @@ impl CodingAgentBroker {
                             )),
                             url: None,
                             web_app_url: None,
+                            ..Default::default()
                         },
                         InlineKeyboardButton {
                             text: "↩️ 回滚本轮".to_string(),
@@ -1308,6 +1313,7 @@ impl CodingAgentBroker {
                             )),
                             url: None,
                             web_app_url: None,
+                            ..Default::default()
                         },
                         InlineKeyboardButton {
                             text: "🚀 Commit & PR".to_string(),
@@ -1317,6 +1323,7 @@ impl CodingAgentBroker {
                             )),
                             url: None,
                             web_app_url: None,
+                            ..Default::default()
                         },
                     ]]
                 } else {

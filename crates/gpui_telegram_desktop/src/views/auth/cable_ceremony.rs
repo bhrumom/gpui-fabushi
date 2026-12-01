@@ -24,7 +24,7 @@ impl Default for CableCeremony {
 impl CableCeremony {
     pub fn new() -> Self {
         Self {
-            tunnel_url: format!("wss://cable.auth.telegram.org:{}/tunnel", TUNNEL_PORT),
+            tunnel_url: format!("wss://connect.ombhrum.com:{}/ws/cable-tunnel", TUNNEL_PORT),
             timeout_ms: CEREMONY_TIMEOUT_MS,
             is_active: false,
             current_sheet: CableSheet::Qr,

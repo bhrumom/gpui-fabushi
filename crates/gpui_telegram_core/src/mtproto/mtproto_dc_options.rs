@@ -94,23 +94,22 @@ impl MtprotoDcOptions {
     pub fn construct_from_built_in(&mut self) {
         self.endpoints.clear();
         if self.environment == Environment::Test {
-            self.endpoints.push(DcEndpoint::new(1, "149.154.175.10", 443, 0));
-            self.endpoints.push(DcEndpoint::new(2, "149.154.167.40", 443, 0));
-            self.endpoints.push(DcEndpoint::new(3, "149.154.175.117", 443, 0));
+            for dc_id in 1..=3 {
+                self.endpoints.push(DcEndpoint::new(dc_id, "127.0.0.1", 8080, 0));
+                self.endpoints
+                    .push(DcEndpoint::new(dc_id, "::1", 8080, dc_flags::IPV6));
+            }
         } else {
-            // Production default endpoints for DC 1 to 5
-            self.endpoints.push(DcEndpoint::new(1, "149.154.175.50", 443, 0));
-            self.endpoints.push(DcEndpoint::new(2, "149.154.167.51", 443, 0));
-            self.endpoints.push(DcEndpoint::new(3, "149.154.175.100", 443, 0));
-            self.endpoints.push(DcEndpoint::new(4, "149.154.167.91", 443, 0));
-            self.endpoints.push(DcEndpoint::new(5, "91.108.56.130", 443, 0));
-
-            // IPv6 endpoints
-            self.endpoints.push(DcEndpoint::new(1, "2001:b28:f23d:f001::a", 443, dc_flags::IPV6));
-            self.endpoints.push(DcEndpoint::new(2, "2001:67c:4e8:f002::a", 443, dc_flags::IPV6));
-            self.endpoints.push(DcEndpoint::new(3, "2001:b28:f23d:f003::a", 443, dc_flags::IPV6));
-            self.endpoints.push(DcEndpoint::new(4, "2001:67c:4e8:f004::a", 443, dc_flags::IPV6));
-            self.endpoints.push(DcEndpoint::new(5, "2001:b28:f23f:f005::a", 443, dc_flags::IPV6));
+            let host = std::env::var("GPUI_TELEGRAM_SERVER_HOST")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "connect.ombhrum.com".to_string());
+            for dc_id in 1..=5 {
+                self.endpoints.push(DcEndpoint::new(dc_id, &host, 443, 0));
+                self.endpoints
+                    .push(DcEndpoint::new(dc_id, &host, 443, dc_flags::IPV6));
+            }
         }
     }
 

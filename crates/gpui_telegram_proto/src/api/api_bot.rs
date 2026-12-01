@@ -56,36 +56,39 @@ impl BotButton {
             BotButtonType::Callback(data) => InlineKeyboardButton {
                 text: self.text.clone(),
                 callback_data: Some(String::from_utf8_lossy(data).to_string()),
-                url: None,
-                web_app_url: None,
+                ..InlineKeyboardButton::default()
             },
             BotButtonType::Url(url) => InlineKeyboardButton {
                 text: self.text.clone(),
-                callback_data: None,
                 url: Some(url.clone()),
-                web_app_url: None,
+                ..InlineKeyboardButton::default()
             },
             BotButtonType::WebApp(web_app_url) => InlineKeyboardButton {
                 text: self.text.clone(),
-                callback_data: None,
-                url: None,
                 web_app_url: Some(web_app_url.clone()),
+                ..InlineKeyboardButton::default()
             },
             BotButtonType::SwitchInline(query) => InlineKeyboardButton {
                 text: self.text.clone(),
                 callback_data: Some(format!("switch_inline:{}", query)),
-                url: None,
-                web_app_url: None,
+                switch_inline_query: Some(query.clone()),
+                ..InlineKeyboardButton::default()
             },
         }
     }
 
     pub fn from_inline_keyboard_button(btn: &InlineKeyboardButton) -> Option<Self> {
-        if let Some(ref web_app_url) = btn.web_app_url {
-            return Some(Self::web_app(btn.text.clone(), web_app_url.clone()));
+        if let Some(web_app_url) = btn.effective_web_app_url() {
+            return Some(Self::web_app(btn.text.clone(), web_app_url.to_string()));
         }
         if let Some(ref url) = btn.url {
             return Some(Self::url(btn.text.clone(), url.clone()));
+        }
+        if let Some(ref query) = btn.switch_inline_query {
+            return Some(Self::switch_inline(btn.text.clone(), query.clone()));
+        }
+        if let Some(ref query) = btn.switch_inline_query_current_chat {
+            return Some(Self::switch_inline(btn.text.clone(), query.clone()));
         }
         if let Some(ref data) = btn.callback_data {
             if let Some(query) = data.strip_prefix("switch_inline:") {

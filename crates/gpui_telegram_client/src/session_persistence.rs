@@ -187,7 +187,7 @@ impl PersistedClientState {
             custom_folders: Vec::new(),
             drafts_by_chat: HashMap::new(),
             archived_chat_ids: vec![5],
-            blocked_peers: vec!["@spam_crypto_bot".to_string()],
+            blocked_peers: Vec::new(),
             local_passcode_pin: None,
             two_factor_password_hint: Some("GPUI Cloud Vault".to_string()),
             auto_delete_ttl_label: "Off".to_string(),
@@ -202,7 +202,7 @@ impl PersistedClientState {
                 ProxyEndpointRecord {
                     id: 1,
                     kind: "Direct".to_string(),
-                    host: "149.154.167.50".to_string(),
+                    host: "connect.ombhrum.com".to_string(),
                     port: 443,
                     secret_or_user: String::new(),
                     username: None,
@@ -235,9 +235,9 @@ impl PersistedClientState {
             ],
             active_devices: vec![
                 ActiveDeviceSession {
-                    session_id: "sess-mac-gpui-01".to_string(),
+                    session_id: "sess-fabushi-local-01".to_string(),
                     device_model: "Apple MacBook Pro (M-Series Metal GPUI)".to_string(),
-                    platform: "Telegram Desktop GPUI 7.4.2 • macOS".to_string(),
+                    platform: "Fabushi Desktop GPUI • macOS".to_string(),
                     ip_region: "Eugene, OR, United States".to_string(),
                     last_active: "Online now".to_string(),
                     is_current: true,
@@ -245,7 +245,7 @@ impl PersistedClientState {
                 ActiveDeviceSession {
                     session_id: "sess-ios-02".to_string(),
                     device_model: "iPhone 16 Pro".to_string(),
-                    platform: "Telegram iOS 11.4".to_string(),
+                    platform: "Fabushi iOS".to_string(),
                     ip_region: "Oregon, United States".to_string(),
                     last_active: "2 hours ago".to_string(),
                     is_current: false,
@@ -253,7 +253,7 @@ impl PersistedClientState {
                 ActiveDeviceSession {
                     session_id: "sess-android-03".to_string(),
                     device_model: "Pixel 9 Pro (arm64-v8a)".to_string(),
-                    platform: "Telegram Android 11.4".to_string(),
+                    platform: "Fabushi Android".to_string(),
                     ip_region: "Oregon, United States".to_string(),
                     last_active: "Yesterday".to_string(),
                     is_current: false,
@@ -282,8 +282,8 @@ impl PersistedClientState {
                 },
                 WalletTransactionRecord {
                     tx_id: "TON-TX-65109".to_string(),
-                    title: "TON Deposit from Fragment".to_string(),
-                    peer: "Fragment.com".to_string(),
+                    title: "Credits Deposit".to_string(),
+                    peer: "Fabushi Treasury".to_string(),
                     amount_ton: 85.95,
                     amount_stars: 0,
                     timestamp: "Nov 10, 09:15".to_string(),

@@ -60,7 +60,11 @@ pub async fn phone_send_code(
     if let Err(e) = state.db.save_phone_challenge(&rec) {
         return map_telegram_err(e);
     }
-    let debug_code = if std::env::var("GPUI_HIDE_DEBUG_CODE").is_ok() { None } else { Some(code) };
+    let debug_code = if state.config.should_expose_debug_otp() {
+        Some(code)
+    } else {
+        None
+    };
     (
         StatusCode::OK,
         Json(PhoneSendCodeResponse {

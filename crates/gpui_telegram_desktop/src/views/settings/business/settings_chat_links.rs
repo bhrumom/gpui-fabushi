@@ -29,7 +29,7 @@ impl SettingsChatLinksBusiness {
         Self {
             links: vec![
                 ChatLinkItem {
-                    link: "https://t.me/m/abc123XYZ".into(),
+                    link: "https://connect.ombhrum.com/m/abc123XYZ".into(),
                     title: "Orders Inquiry".into(),
                     message: "Hi, I have a question about my purchase.".into(),
                     clicks: 14,
@@ -50,7 +50,7 @@ impl SettingsChatLinksBusiness {
         if !self.can_create() {
             return Err("LIMIT_REACHED");
         }
-        let link_slug = format!("https://t.me/m/{}", self.links.len() + 101);
+        let link_slug = format!("https://connect.ombhrum.com/m/{}", self.links.len() + 101);
         let item = ChatLinkItem {
             link: link_slug.clone(),
             title,

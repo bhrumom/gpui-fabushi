@@ -74,7 +74,7 @@ impl CollectibleInfoBoxBoxes {
             owner_name: "Anonymous Owner".to_string(),
             crypto_amount_nano_ton: 10_500_000_000, // 10.5 TON
             crypto_currency: "TON".to_string(),
-            url: "https://fragment.com".to_string(),
+            url: "https://connect.ombhrum.com/collectibles".to_string(),
             date: 1794025000,
         }
     }

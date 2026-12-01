@@ -26,22 +26,22 @@ impl SettingsFaqSuggestions {
                 FaqSuggestionEntry {
                     title: "General Questions".into(),
                     anchor: "general".into(),
-                    url: "https://telegram.org/faq#general-questions".into(),
+                    url: "https://connect.ombhrum.com/faq#general-questions".into(),
                 },
                 FaqSuggestionEntry {
                     title: "Premium".into(),
                     anchor: "premium".into(),
-                    url: "https://telegram.org/faq#telegram-premium".into(),
+                    url: "https://connect.ombhrum.com/faq#premium".into(),
                 },
                 FaqSuggestionEntry {
                     title: "Two-Step Verification".into(),
                     anchor: "two-step".into(),
-                    url: "https://telegram.org/faq#two-step-verification".into(),
+                    url: "https://connect.ombhrum.com/faq#two-step-verification".into(),
                 },
                 FaqSuggestionEntry {
                     title: "Login and Passwords".into(),
                     anchor: "login".into(),
-                    url: "https://telegram.org/faq#login-and-sms".into(),
+                    url: "https://connect.ombhrum.com/faq#login-and-passwords".into(),
                 },
             ],
             is_loaded: true,
@@ -93,7 +93,7 @@ impl SettingsFaqSuggestions {
 
     /// Upstream method: `tr::lng_settings_faq_link`
     pub fn lng_settings_faq_link(&self) -> &'static str {
-        "https://telegram.org/faq"
+        "https://connect.ombhrum.com/faq"
     }
 }
 

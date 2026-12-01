@@ -233,11 +233,21 @@ pub struct UserOrcaContext {
     pub telegram_links: Arc<RwLock<HashMap<String, i64>>>,
 }
 
+/// Atomic server observability counters exported via `GET /metrics`.
+#[derive(Debug, Default)]
+pub struct ServerMetrics {
+    pub http_requests_total: std::sync::atomic::AtomicU64,
+    pub rate_limited_total: std::sync::atomic::AtomicU64,
+}
+
 /// Global application state shared across HTTP and WebSocket handlers
 #[derive(Clone)]
 pub struct AppState {
     _shutdown_guard: Arc<AppShutdownGuard>,
     pub config: ServerConfig,
+    pub metrics: Arc<ServerMetrics>,
+    pub rate_limiter: Arc<crate::security::rate_limit::IpRateLimiter>,
+    pub started_at: std::time::Instant,
     pub db: Arc<crate::db::ServerDatabase>,
     pub cas: Arc<crate::media::cas_store::CasStore>,
     pub pts_engine: Arc<crate::sync::pts_engine::PtsEngine>,
@@ -974,8 +984,13 @@ impl AppState {
         if config.is_in_memory() {
             push_hub.register_dispatcher(Arc::new(crate::push::dispatchers::MockPushDispatcher::new()));
         }
+        let apns_bundle_id = std::env::var("APNS_BUNDLE_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "com.ombhrum.fabushi".to_string());
         push_hub.register_dispatcher(Arc::new(crate::push::dispatchers::ApnsDispatcher::new(
-            "org.telegram.GPUI",
+            apns_bundle_id,
         )));
         push_hub.register_dispatcher(Arc::new(crate::push::dispatchers::WebPushDispatcher::new()));
         push_hub.register_dispatcher(Arc::new(crate::push::dispatchers::FcmDispatcher::new(
@@ -1063,9 +1078,18 @@ impl AppState {
         let _shutdown_guard = Arc::new(AppShutdownGuard {
             gateway_hub: Arc::downgrade(&gateway_hub),
         });
+        let metrics = Arc::new(ServerMetrics::default());
+        let rate_limiter = Arc::new(crate::security::rate_limit::IpRateLimiter::new(
+            config.rate_limit_rps,
+            config.rate_limit_burst,
+        ));
+        let started_at = std::time::Instant::now();
         Self {
             _shutdown_guard,
             config,
+            metrics,
+            rate_limiter,
+            started_at,
             db,
             cas,
             pts_engine,
@@ -1411,11 +1435,15 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         }
     }
 
+    let max_upload = state.config.max_upload_bytes.max(1024 * 1024);
+
     Router::new()
         .merge(routes::community::router())
         .merge(routes::orca_router())
         // --- Public Routes ---
         .route("/health", get(health_check))
+        .route("/ready", get(readiness_check))
+        .route("/metrics", get(prometheus_metrics))
         .route("/api/v1/status", get(server_status))
         .route("/api/v1/updates/latest-mac.json", get(routes::updates::updates_latest_manifest))
         .route("/api/v1/updates/assets/{tag}/{filename}", get(routes::updates::updates_download_asset))
@@ -1531,9 +1559,18 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         .route("/api/v1/sync/difference", get(sync_difference).post(routes::sync_polls::sync_get_difference_clean))
         .route("/api/v1/sync/get_difference", post(routes::sync_polls::sync_get_difference_clean))
         // --- Protected Media CAS & Streaming Routes ---
-        .route("/api/v1/media/upload", post(routes::media::media_upload_direct))
+        .route(
+            "/api/v1/media/upload",
+            post(routes::media::media_upload_direct)
+                .layer(axum::extract::DefaultBodyLimit::max(max_upload)),
+        )
         .route("/api/v1/media/upload/init", post(routes::media::media_upload_init_clean))
-        .route("/api/v1/media/upload/{upload_id}/part/{part_index}", put(routes::media::media_upload_part_clean).post(routes::media::media_upload_part_clean))
+        .route(
+            "/api/v1/media/upload/{upload_id}/part/{part_index}",
+            put(routes::media::media_upload_part_clean)
+                .post(routes::media::media_upload_part_clean)
+                .layer(axum::extract::DefaultBodyLimit::max(max_upload)),
+        )
         .route("/api/v1/media/upload/{upload_id}/status", get(routes::media::media_upload_status))
         .route("/api/v1/media/upload/{upload_id}/complete", post(routes::media::media_upload_complete_clean))
         .route("/api/v1/media/stream/{file_id}", get(routes::media::media_stream_clean))
@@ -2193,22 +2230,177 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
             ]),
         )
         .layer(TraceLayer::new_for_http())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            http_metrics_and_rate_limit_middleware,
+        ))
         .with_state(state)
 }
 
 // ============================================================================
-// Public Route Handlers
+// Public Route Handlers & Production Observability Middleware
 // ============================================================================
+
+fn extract_client_ip(req: &axum::http::Request<axum::body::Body>) -> String {
+    let headers = req.headers();
+    if let Some(ip) = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ip.to_string();
+    }
+    if let Some(xff) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+            return first.to_string();
+        }
+    }
+    if let Some(ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ip.to_string();
+    }
+    if let Some(ci) = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+    {
+        return ci.0.ip().to_string();
+    }
+    "local".to_string()
+}
+
+async fn http_metrics_and_rate_limit_middleware(
+    State(state): State<Arc<AppState>>,
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    state
+        .metrics
+        .http_requests_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    let path = req.uri().path();
+    if path != "/health" && path != "/ready" && state.rate_limiter.is_enabled() {
+        let client_ip = extract_client_ip(&req);
+        let decision = state.rate_limiter.check(&client_ip);
+        if !decision.allowed {
+            state
+                .metrics
+                .rate_limited_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let retry_after = decision.retry_after_secs.max(1).to_string();
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": "rate_limited",
+                    "message": "Too many requests; please retry shortly",
+                    "retry_after_seconds": decision.retry_after_secs.max(1),
+                })),
+            )
+                .into_response();
+            if let Ok(hv) = axum::http::HeaderValue::from_str(&retry_after) {
+                resp.headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, hv);
+            }
+            return resp;
+        }
+    }
+
+    next.run(req).await
+}
 
 async fn health_check() -> &'static str {
     "OK"
 }
 
-async fn server_status() -> Json<Value> {
+async fn readiness_check(State(state): State<Arc<AppState>>) -> Response {
+    let sqlite_ok = state.db.check_read_write_health().is_ok();
+    let tantivy_ok = state.search_indexer.is_healthy();
+    let ready = sqlite_ok && tantivy_ok;
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(json!({
+            "status": if ready { "ready" } else { "not_ready" },
+            "checks": {
+                "sqlite_rw": if sqlite_ok { "ok" } else { "error" },
+                "tantivy": if tantivy_ok { "ok" } else { "error" },
+            }
+        })),
+    )
+        .into_response()
+}
+
+async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
+    let http_requests = state
+        .metrics
+        .http_requests_total
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let rate_limited = state
+        .metrics
+        .rate_limited_total
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let ws_active = state.gateway_hub.total_connections();
+    let uptime_secs = state.started_at.elapsed().as_secs();
+    let db_healthy = if state.db.check_read_write_health().is_ok() {
+        1
+    } else {
+        0
+    };
+
+    let body = format!(
+        "# HELP gpui_telegram_http_requests_total Total HTTP requests handled by the server\n\
+         # TYPE gpui_telegram_http_requests_total counter\n\
+         gpui_telegram_http_requests_total {http_requests}\n\
+         # HELP gpui_telegram_ws_active_connections Active WebSocket client connections\n\
+         # TYPE gpui_telegram_ws_active_connections gauge\n\
+         gpui_telegram_ws_active_connections {ws_active}\n\
+         # HELP gpui_telegram_uptime_seconds Server process uptime in seconds\n\
+         # TYPE gpui_telegram_uptime_seconds gauge\n\
+         gpui_telegram_uptime_seconds {uptime_secs}\n\
+         # HELP gpui_telegram_db_healthy SQLite database read/write health (1=healthy, 0=unhealthy)\n\
+         # TYPE gpui_telegram_db_healthy gauge\n\
+         gpui_telegram_db_healthy {db_healthy}\n\
+         # HELP gpui_telegram_rate_limited_total Total HTTP requests rejected with 429 Too Many Requests\n\
+         # TYPE gpui_telegram_rate_limited_total counter\n\
+         gpui_telegram_rate_limited_total {rate_limited}\n"
+    );
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )
+        .body(axum::body::Body::from(body))
+        .unwrap_or_default()
+}
+
+async fn server_status(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let base = state.config.normalized_public_base_url();
     Json(json!({
         "server": "gpui_telegram_server",
         "status": "healthy",
         "version": env!("CARGO_PKG_VERSION"),
+        "public_base_url": base,
+        "bot_api_base": format!("{base}/bot"),
+        "turn_enabled": state.config.turn_enabled(),
+        "auth_methods": [
+            "password", "split_key_v2", "phone_otp", "email_otp",
+            "2fa", "qr_pair", "passkey", "alipay"
+        ],
+        "max_upload_bytes": state.config.max_upload_bytes,
         "capabilities": [
             "auth", "phone_otp", "email_otp", "2fa", "qr_pair", "passkey",
             "chats", "topics", "folders", "drafts", "invites", "pins",
@@ -2889,13 +3081,14 @@ async fn auth_email_send_code(
         }
     }
 
-    tracing::info!("Sent email registration code to {}: {}", email_clean, code);
-
-    let debug_code = if std::env::var("GPUI_HIDE_DEBUG_CODE").is_ok() {
-        None
+    let expose_debug_otp = state.config.should_expose_debug_otp();
+    if expose_debug_otp {
+        tracing::info!("Sent email registration code to {} (debug OTP enabled)", email_clean);
     } else {
-        Some(code)
-    };
+        tracing::info!("Sent email registration code to {}", email_clean);
+    }
+
+    let debug_code = if expose_debug_otp { Some(code) } else { None };
 
     (
         StatusCode::OK,
@@ -5744,7 +5937,7 @@ pub(crate) fn ensure_user_welcome_bot(
     if !has_messages {
         let greet_name = display_name.unwrap_or_else(|| "新朋友".to_string());
         let welcome_text_1 = format!(
-            "👋 欢迎来到 Telegram Desktop (GPUI Edition)，{}！\n\n我是 Telegram 官方机器人 (@telegram_official_bot)。您的账号已成功连接至云端，所有消息、联系人、群组与 AI Bot 均已启用实时同步。",
+            "👋 欢迎来到 Fabushi Desktop (GPUI Edition)，{}！\n\n我是 Fabushi 官方 AI 机器人 (@fabushi_ai_bot)。您的账号已成功连接至云端，所有消息、联系人、群组与 AI Bot 均已启用实时同步。",
             greet_name
         );
         let welcome_text_2 = "✨ 快速上手指南：\n• 点击左上角搜索框右侧的「＋」按钮，可随时【添加联系人】（支持创建专属 AI Bot 或添加好友）或【创建群组】。\n• 点击顶部搜索框即可进入 Telegram 分类搜索视图（聊天 / 频道 / 应用 / 贴文 / 图片 / 视频 / 链接 / 文件 / 音乐 / 语音）。\n• 您也可以直接向我发送任何问题，我将作为您的官方 AI 助手为您解答！";
@@ -5808,6 +6001,49 @@ pub(crate) fn extract_message_content_text(content: &MessageContent) -> String {
             }
         }
         MessageContent::Encrypted(_) => "[Encrypted message]".to_string(),
+        MessageContent::Sticker(s) => match s.emoji.as_deref() {
+            Some(e) if !e.is_empty() => format!("[Sticker {}]", e),
+            _ => "[Sticker]".to_string(),
+        },
+        MessageContent::Animation(a) => a
+            .caption
+            .clone()
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or_else(|| "[GIF]".to_string()),
+        MessageContent::Contact(c) => match c.last_name.as_deref() {
+            Some(last) if !last.trim().is_empty() => format!("[Contact: {} {}]", c.first_name, last),
+            _ => format!("[Contact: {}]", c.first_name),
+        },
+        MessageContent::Location(l) => format!("[Location: {:.5}, {:.5}]", l.latitude, l.longitude),
+        MessageContent::LiveLocation(l) => {
+            format!("[Live Location: {:.5}, {:.5}]", l.latitude, l.longitude)
+        }
+        MessageContent::Venue(v) => format!("[Venue: {}]", v.title),
+        MessageContent::WebPage(w) => w
+            .title
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| w.url.clone()),
+        MessageContent::Dice(d) => format!("{} ({})", d.emoji, d.value),
+        MessageContent::Call(c) => {
+            if c.is_video {
+                "[Video call]".to_string()
+            } else {
+                "[Voice call]".to_string()
+            }
+        }
+        MessageContent::ServiceAction(s) => {
+            if !s.text.trim().is_empty() {
+                s.text.clone()
+            } else {
+                format!("[Action: {}]", s.action)
+            }
+        }
+        MessageContent::HtmlWidget(w) => w
+            .fallback_text
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| format!("[Widget: {}]", w.title)),
     }
 }
 

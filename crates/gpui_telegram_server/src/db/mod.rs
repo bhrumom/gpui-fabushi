@@ -71,6 +71,26 @@ impl ServerDatabase {
         &self.pool
     }
 
+    /// Performs a genuine SQLite read + transactional write health check using a TEMP table
+    /// so persistent schema and WAL stay clean while verifying full RW availability.
+    pub fn check_read_write_health(&self) -> Result<()> {
+        let one: i64 = self.pool.with_reader(|conn| {
+            conn.query_row("SELECT 1", [], |r| r.get(0)).map_db()
+        })?;
+        if one != 1 {
+            return Err(TelegramError::Database("SQLite read probe failed".into()));
+        }
+        self.pool.with_transaction(|tx| {
+            tx.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS _ready_probe (id INTEGER PRIMARY KEY);
+                 INSERT OR REPLACE INTO _ready_probe (id) VALUES (1);
+                 DELETE FROM _ready_probe WHERE id = 1;",
+            )
+            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            Ok(())
+        })
+    }
+
     pub fn is_inactive_member_role(role: &str) -> bool {
         matches!(
             role.trim().to_ascii_lowercase().as_str(),

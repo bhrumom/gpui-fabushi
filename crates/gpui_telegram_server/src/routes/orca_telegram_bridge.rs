@@ -339,6 +339,7 @@ fn cb_button(text: impl Into<String>, callback_data: impl Into<String>) -> Inlin
         callback_data: Some(callback_data.into()),
         url: None,
         web_app_url: None,
+        ..Default::default()
     }
 }
 

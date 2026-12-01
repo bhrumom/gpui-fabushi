@@ -8589,6 +8589,7 @@ async fn t5_44_body(app: AsyncApp) {
         inline_keyboard: None,
         send_as_peer_id: None,
         skip_server_bot_reply: false,
+        ..Default::default()
     };
     let (tx1, rx1) = futures::channel::oneshot::channel();
     {
@@ -8708,6 +8709,7 @@ async fn t5_44_body(app: AsyncApp) {
         inline_keyboard: None,
         send_as_peer_id: None,
         skip_server_bot_reply: false,
+        ..Default::default()
     };
     let (tx2, rx2) = futures::channel::oneshot::channel();
     {

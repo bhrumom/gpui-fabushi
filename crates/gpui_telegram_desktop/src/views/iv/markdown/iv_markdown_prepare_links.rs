@@ -23,7 +23,9 @@ pub fn external_link_display_text(url: &str) -> String {
 
 pub fn external_entity_link_data(url: &str, custom_label: Option<&str>) -> ExternalEntityLinkData {
     let clean = url.trim().to_string();
-    let is_tg = clean.starts_with("tg://") || clean.starts_with("https://t.me/");
+    let is_tg = clean.starts_with("tg://")
+        || clean.starts_with("https://connect.ombhrum.com/")
+        || clean.starts_with("https://t.me/");
     let display = custom_label
         .map(|s| s.to_string())
         .unwrap_or_else(|| external_link_display_text(&clean));

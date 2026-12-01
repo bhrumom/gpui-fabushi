@@ -48,7 +48,10 @@ impl PlatformLauncher {
                 self.start_in_tray = true;
             } else if arg == "-debug" || arg == "--debug" {
                 self.debug_mode = true;
-            } else if arg.starts_with("tg://") || arg.starts_with("https://t.me/") {
+            } else if arg.starts_with("tg://")
+                || arg.starts_with("https://connect.ombhrum.com/")
+                || arg.starts_with("https://t.me/")
+            {
                 self.launch_url = Some(arg.clone());
             } else if let Some(dir) = arg.strip_prefix("-workdir=") {
                 self.custom_working_dir = Some(PathBuf::from(dir));

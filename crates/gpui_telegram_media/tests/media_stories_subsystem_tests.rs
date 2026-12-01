@@ -228,7 +228,7 @@ fn test_share_at_time_formatter_and_deep_links() {
 
     // Story deep link with timestamp
     let link = share.generate_story_link(Some("durov")).unwrap();
-    assert_eq!(link, "https://t.me/durov/s/88?t=45");
+    assert_eq!(link, "https://connect.ombhrum.com/durov/s/88?t=45");
 
     // Comment count: 1 if empty, 2 if has comment
     assert_eq!(share.config.count_messages_for_comment(""), 1);

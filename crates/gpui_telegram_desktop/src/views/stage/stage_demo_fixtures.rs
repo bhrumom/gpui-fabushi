@@ -330,7 +330,7 @@ impl ConversationStage {
                     },
                     InlineKeyboardButton {
                         text: "Docs".to_string(),
-                        button_type: InlineButtonType::Url("https://telegram.org".to_string()),
+                        button_type: InlineButtonType::Url("https://connect.ombhrum.com".to_string()),
                     },
                 ],
             ]),

@@ -941,8 +941,19 @@ pub struct MiniAppEntry {
 
 impl MiniAppEntry {
     pub fn deep_link(&self) -> String {
+        self.deep_link_with_base("https://connect.ombhrum.com")
+    }
+
+    pub fn deep_link_with_base(&self, base_url: &str) -> String {
+        let clean = base_url.trim().trim_end_matches('/');
+        let base = if clean.is_empty() {
+            "https://connect.ombhrum.com"
+        } else {
+            clean
+        };
         format!(
-            "https://t.me/{}/{}",
+            "{}/miniapps/{}/{}",
+            base,
             self.bot_username.trim_start_matches('@'),
             self.short_name
         )
@@ -1596,7 +1607,9 @@ pub fn parse_miniapp_uri(raw: &str) -> Option<(String, String, Option<String>)> 
     } else if let Some(idx) = path_part.find("/miniapps/") {
         &path_part[idx + "/miniapps/".len()..]
     } else if let Some(after) = path_part
-        .strip_prefix("https://t.me/")
+        .strip_prefix("https://connect.ombhrum.com/")
+        .or_else(|| path_part.strip_prefix("http://connect.ombhrum.com/"))
+        .or_else(|| path_part.strip_prefix("https://t.me/"))
         .or_else(|| path_part.strip_prefix("http://t.me/"))
         .or_else(|| path_part.strip_prefix("t.me/"))
     {

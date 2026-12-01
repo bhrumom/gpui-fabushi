@@ -43,7 +43,7 @@ impl CurrentGeoLocationLinuxLinux {
             platform_name: "Linux (GeoClue2)".into(),
             accuracy_level: GeoClueAccuracyLevel::Exact,
             current_coords: None,
-            desktop_name: "org.telegram.desktop".into(),
+            desktop_name: "com.ombhrum.fabushi".into(),
         }
     }
 
@@ -123,7 +123,7 @@ mod tests {
     fn test_current_geo_location_linux() {
         let mut geo = CurrentGeoLocationLinuxLinux::new();
         assert!(geo.is_supported);
-        assert_eq!(geo.desktop_file_name(), "org.telegram.desktop");
+        assert_eq!(geo.desktop_file_name(), "com.ombhrum.fabushi");
         assert!(geo.current_coords.is_none());
 
         geo.update_location(37.7749, -122.4194, 15.0);

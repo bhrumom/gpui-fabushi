@@ -109,7 +109,7 @@ mod tests {
         let mut utils = PlatformFileUtilities::new();
         assert_eq!(PlatformFileUtilities::url_to_local("file:///Users/photo.jpg"), "/Users/photo.jpg");
 
-        assert!(utils.unsafe_open_url("https://telegram.org").unwrap());
+        assert!(utils.unsafe_open_url("https://connect.ombhrum.com").unwrap());
         assert_eq!(utils.launch_history.len(), 1);
 
         // Turn on test fuse

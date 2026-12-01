@@ -191,7 +191,10 @@ async fn test_challenge_constant_time_otp_verification() {
     }
 
     // 2.2 Exhaustion of attempts (Max 5 attempts allowed)
-    let state = Arc::new(AppState::new(ServerConfig::default()));
+    let state = Arc::new(AppState::new(ServerConfig {
+        expose_debug_otp: true,
+        ..Default::default()
+    }));
     let app = build_router_with_state(state.clone());
 
     let email = "adversarial_exhaust@example.com";
@@ -296,7 +299,10 @@ async fn test_challenge_argon2id_enforcement_and_zero_password_hash_leakage() {
     assert!(hash_password("   ").is_err(), "Whitespace-only password must be rejected");
 
     // 3.2 Full API Responses Leakage Audit
-    let state = Arc::new(AppState::new(ServerConfig::default()));
+    let state = Arc::new(AppState::new(ServerConfig {
+        expose_debug_otp: true,
+        ..Default::default()
+    }));
     let app = build_router_with_state(state.clone());
 
     // Audit Endpoint 1: POST /api/v1/auth/register

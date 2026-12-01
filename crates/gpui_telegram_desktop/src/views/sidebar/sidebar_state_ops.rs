@@ -199,7 +199,7 @@ impl ChatSidebar {
             title: "Premium Subscription Paused".to_string(),
             description: "Update payment method to keep Telegram Premium active.".to_string(),
             button_text: Some("Renew".to_string()),
-            action_url: Some("https://t.me/premiumbot?start=status".to_string()),
+            action_url: Some("https://connect.ombhrum.com/premium?start=status".to_string()),
             can_close: true,
         });
         sidebar.suggestions.update_from_manager(&sidebar.suggestion_manager);
@@ -1276,7 +1276,7 @@ impl ChatSidebar {
             let subtitle = match cat.as_str() {
                 "media" => format!("{} • {}", tr_str(lang, "共享照片与视频", "Shared Photos & Videos"), d.last_message),
                 "downloads" => format!("{} • {}", tr_str(lang, "已下载文件", "Downloads"), d.last_message),
-                "links" => format!("{} (https://t.me/{}) • {}", tr_str(lang, "共享链接", "Shared Link"), d.id, d.last_message),
+                "links" => format!("{} • {}", tr_str(lang, "共享链接", "Shared Link"), d.last_message),
                 "files" => format!("{} • {}", tr_str(lang, "共享文档与源码", "Shared Files"), d.last_message),
                 "music" => format!("{} • {}", tr_str(lang, "音频播放列表", "Audio Playlist"), d.last_message),
                 "voice" => format!("{} • {}", tr_str(lang, "语音消息记录", "Voice Messages"), d.last_message),

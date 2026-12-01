@@ -24,15 +24,20 @@ pub use computer_contracts::*;
 pub use contracts::*;
 pub use e2ee::*;
 pub use message::{
-    DeleteTombstone, ForwardInfo, InlineKeyboardButton, MediaItem, MediaThumbnail, MessageContent,
-    MessageEntity, MessageEntityKind, MessageEntityType, MessageItem, ReactionCount, ReplyHeader,
-    VideoNoteItem, VoiceItem,
+    validate_message_entities, validate_signed_utf16_range, AnimationItem, CallItem, ContactItem,
+    DeleteTombstone, DiceItem, EntityValidationError, ForceReply, ForwardInfo, HtmlWidgetItem,
+    InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, KeyboardButtonPollType,
+    KeyboardButtonRequestPeer, LiveLocationItem, LocationItem, LoginUrl, MediaItem, MediaThumbnail,
+    MessageContent, MessageEntity, MessageEntityKind, MessageEntityType, MessageEnvelopeMeta,
+    MessageItem, ReactionCount, ReplyHeader, ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyMarkup,
+    ServiceActionItem, StickerItem, VenueItem, VideoNoteItem, VoiceItem, WebAppInfo, WebPageItem,
 };
 pub use miniapp_contracts::*;
 pub use remote_control_contracts::*;
 pub use sync::{
-    ChatActionEvent, PtsUpdate, ReadHistoryEvent, ReactionEvent, SyncFilter,
-    SyncGetDifferenceRequest, SyncGetDifferenceResponse, TypingAction, TypingEvent, UpdateEvent,
+    ChatActionEvent, GroupCallParticipantDto, PtsUpdate, ReadHistoryEvent, ReactionEvent,
+    SyncFilter, SyncGetDifferenceRequest, SyncGetDifferenceResponse, TypingAction, TypingEvent,
+    UpdateEvent,
 };
 pub use tailnet_contracts::*;
 pub use ws::{

@@ -261,9 +261,11 @@ impl WindowSessionControllerLinkInfo {
             }
         }
 
-        // 3. https://t.me/username or https://telegram.me/username
+        // 3. https://connect.ombhrum.com/username or legacy https://t.me/username / https://telegram.me/username
         if let Some(path) = trimmed
-            .strip_prefix("https://t.me/")
+            .strip_prefix("https://connect.ombhrum.com/")
+            .or_else(|| trimmed.strip_prefix("http://connect.ombhrum.com/"))
+            .or_else(|| trimmed.strip_prefix("https://t.me/"))
             .or_else(|| trimmed.strip_prefix("http://t.me/"))
             .or_else(|| trimmed.strip_prefix("https://telegram.me/"))
         {

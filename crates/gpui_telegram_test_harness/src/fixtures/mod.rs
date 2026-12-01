@@ -22,6 +22,10 @@ pub fn make_test_message(id: i64, chat_id: i64, user_id: u64, text: &str) -> Mes
         reactions: Vec::new(),
         client_nonce: Some(rand_nonce()),
         inline_keyboard: None,
+        reply_markup: None,
+        grouped_id: None,
+        media_spoiler: false,
+        invert_caption: false,
         ttl_seconds: None,
         expires_at_ms: None,
     }

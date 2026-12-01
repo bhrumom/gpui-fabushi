@@ -4,7 +4,7 @@
 use gpui::*;
 
 /// Anonymous-namespace constant from `about_sponsored_box.cpp:L22`.
-pub const K_SPONSORED_ADS_URL: &str = "https://ads.telegram.org";
+pub const K_SPONSORED_ADS_URL: &str = "https://connect.ombhrum.com/ads";
 
 /// AboutSponsoredBox view component.
 /// Cites upstream `Ui::AboutSponsoredBox(GenericBox *box)` (`about_sponsored_box.cpp:L26-L75`).

@@ -116,7 +116,7 @@ fn test_settings_faq_suggestions_query() {
     let faq = SettingsFaqSuggestions::new();
     let results = faq.query("login");
     assert!(!results.is_empty());
-    assert!(results[0].url.contains("telegram.org/faq"));
+    assert!(results[0].url.contains("connect.ombhrum.com/faq"));
 }
 
 #[test]

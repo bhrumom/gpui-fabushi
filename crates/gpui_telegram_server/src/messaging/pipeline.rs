@@ -223,6 +223,10 @@ impl MessagePipeline {
             reactions,
             client_nonce: rec.client_nonce,
             inline_keyboard: None,
+            reply_markup: None,
+            grouped_id: None,
+            media_spoiler: false,
+            invert_caption: false,
             ttl_seconds: None,
             expires_at_ms: None,
         })

@@ -24,7 +24,7 @@ impl InviteLinkButtonsControls {
 
 impl Default for InviteLinkButtonsControls {
     fn default() -> Self {
-        Self::new("https://t.me/+")
+        Self::new("https://connect.ombhrum.com/+")
     }
 }
 

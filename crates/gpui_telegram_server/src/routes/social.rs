@@ -45,6 +45,33 @@ pub async fn stories_list(auth: AuthBearer, State(state): State<Arc<AppState>>) 
     }
 }
 
+fn extract_u64_array(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Vec<u64> {
+    let mut out = Vec::new();
+    for key in keys {
+        if let Some(arr) = obj.get(*key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(id) = item.as_u64() {
+                    if !out.contains(&id) {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn normalize_story_privacy_mode(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "everyone" | "everybody" | "public" => Some("everyone"),
+        "contacts" => Some("contacts"),
+        "close_friends" => Some("close_friends"),
+        "selected_users" | "selected_contacts" | "allowlist" => Some("selected_users"),
+        "nobody" | "private" => Some("nobody"),
+        _ => None,
+    }
+}
+
 pub async fn stories_create(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
     let media_id = payload.get("media_id").and_then(|v| v.as_str());
@@ -54,9 +81,82 @@ pub async fn stories_create(auth: AuthBearer, State(state): State<Arc<AppState>>
     }
     let media_type = payload.get("media_type").and_then(|v| v.as_str()).unwrap_or("photo");
     let caption = payload.get("caption").and_then(|v| v.as_str());
-    let privacy = payload.get("privacy").and_then(|v| v.as_str()).unwrap_or("contacts");
+
+    let mut allow_ids = payload
+        .as_object()
+        .map(|obj| {
+            extract_u64_array(
+                obj,
+                &["allow_user_ids", "allowed_user_ids", "selected_user_ids", "close_friend_ids"],
+            )
+        })
+        .unwrap_or_default();
+    let mut deny_ids = payload
+        .as_object()
+        .map(|obj| extract_u64_array(obj, &["deny_user_ids", "excluded_user_ids"]))
+        .unwrap_or_default();
+
+    let (mode_str, had_obj) = match payload.get("privacy") {
+        None | Some(Value::Null) => ("contacts", false),
+        Some(Value::String(s)) => match normalize_story_privacy_mode(s) {
+            Some(m) => (m, false),
+            None => {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_privacy",
+                    "Unknown story privacy mode",
+                )
+            }
+        },
+        Some(Value::Object(obj)) => {
+            let raw_mode = obj
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("contacts");
+            let Some(m) = normalize_story_privacy_mode(raw_mode) else {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_privacy",
+                    "Unknown story privacy mode",
+                );
+            };
+            for id in extract_u64_array(
+                obj,
+                &["allow_user_ids", "allowed_user_ids", "selected_user_ids", "close_friend_ids"],
+            ) {
+                if !allow_ids.contains(&id) {
+                    allow_ids.push(id);
+                }
+            }
+            for id in extract_u64_array(obj, &["deny_user_ids", "excluded_user_ids"]) {
+                if !deny_ids.contains(&id) {
+                    deny_ids.push(id);
+                }
+            }
+            (m, true)
+        }
+        Some(_) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_privacy",
+                "privacy must be a string or object",
+            )
+        }
+    };
+
+    let privacy_storage = if had_obj || !allow_ids.is_empty() || !deny_ids.is_empty() {
+        serde_json::to_string(&json!({
+            "mode": mode_str,
+            "allow_user_ids": allow_ids,
+            "deny_user_ids": deny_ids,
+        }))
+        .unwrap_or_else(|_| mode_str.to_string())
+    } else {
+        mode_str.to_string()
+    };
+
     let ttl_secs = payload.get("ttl_hours").and_then(|v| v.as_i64()).unwrap_or(24).clamp(1, 48) * 3600;
-    match state.db.create_story(auth.user_id, media_id, media_url, media_type, caption, privacy, ttl_secs) {
+    match state.db.create_story(auth.user_id, media_id, media_url, media_type, caption, &privacy_storage, ttl_secs) {
         Ok(story) => {
             state.gateway_hub.broadcast_to_user(auth.user_id, WsServerFrame::Update(UpdateEvent::StoryUpdated { story: story.clone() }));
             (StatusCode::CREATED, Json(story)).into_response()
@@ -413,15 +513,42 @@ pub async fn calls_rate(auth: AuthBearer, State(state): State<Arc<AppState>>, Pa
     }
 }
 
-pub async fn webrtc_turn_credentials_clean(auth: AuthBearer) -> Response {
-    let secret = std::env::var("TURN_SECRET").unwrap_or_else(|_| "gpui_telegram_turn_ephemeral_secret".into());
-    let uris = vec![
-        std::env::var("STUN_URL").unwrap_or_else(|_| "stun:stun.l.google.com:19302".into()),
-        std::env::var("TURN_URL").unwrap_or_else(|_| "turn:turn.gpui-telegram.local:3478?transport=udp".into()),
-    ];
-    let token = generate_turn_token(auth.user_id, &secret, uris, 12);
-    (StatusCode::OK, Json(json!({
-        "urls": token.uris, "uris": token.uris, "username": token.username,
-        "credential": token.credential, "ttl_seconds": 43200, "expires_at": token.expires_at.to_rfc3339(),
-    }))).into_response()
+pub async fn webrtc_turn_credentials_clean(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    if state.config.turn_enabled() {
+        let mut uris = state.config.stun_urls.clone();
+        uris.extend(state.config.turn_urls.iter().cloned());
+        let secret = state.config.turn_secret.as_deref().unwrap_or("");
+        let token = generate_turn_token(auth.user_id, secret, uris, 12);
+        (
+            StatusCode::OK,
+            Json(json!({
+                "turn_enabled": true,
+                "urls": token.uris,
+                "uris": token.uris,
+                "username": token.username,
+                "credential": token.credential,
+                "ttl_seconds": 43200,
+                "expires_at": token.expires_at.to_rfc3339(),
+            })),
+        )
+            .into_response()
+    } else {
+        let uris = state.config.stun_urls.clone();
+        (
+            StatusCode::OK,
+            Json(json!({
+                "turn_enabled": false,
+                "urls": uris,
+                "uris": uris,
+                "username": "",
+                "credential": "",
+                "ttl_seconds": 0,
+                "expires_at": Value::Null,
+            })),
+        )
+            .into_response()
+    }
 }

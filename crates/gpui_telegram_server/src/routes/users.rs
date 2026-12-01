@@ -504,11 +504,12 @@ pub async fn contacts_add_or_upsert(
                     .collect();
                 if welcome_message.is_none() && !bot_apps.is_empty() {
                     let (text, kb) =
-                        crate::routes::bots_miniapps::build_companion_bot_welcome_text_and_keyboard(
+                        crate::routes::bots_miniapps::build_companion_bot_welcome_text_and_keyboard_with_base(
                             &full_title,
                             &db_un,
                             effective_bio.as_deref().unwrap_or(""),
                             &bot_apps,
+                            state.config.normalized_public_base_url(),
                         );
                     let _ = crate::routes::bots_miniapps::send_bot_chat_reply(
                         &state,

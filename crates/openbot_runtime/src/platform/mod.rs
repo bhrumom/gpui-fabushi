@@ -31,11 +31,12 @@ pub use bridges::{
     WhatsAppSenderFacts, WhatsAppSenderRules,
 };
 pub use connector_driver::{
-    DEFAULT_GITHUB_APP_SLUG, DEFAULT_GITHUB_DEVICE_CLIENT_ID, DISCORD_BOT_PERMISSIONS,
-    GITHUB_ACCESS_TOKEN_URL, GITHUB_DEVICE_CODE_URL, GITHUB_OAUTH_AUTHORIZE_URL,
-    GitHubDeviceCode, GitHubDeviceTokenSet, GitHubRepoSummary, NativeConnectorVerified,
-    SLACK_BOT_SCOPES, VaultCliProbeStatus, build_discord_oauth_authorize_url,
-    build_github_oauth_authorize_url, build_github_oauth_authorize_url_at,
+    DEFAULT_GITHUB_APP_SLUG, DEFAULT_GITHUB_DEVICE_CLIENT_ID, DEFAULT_SELF_HOSTED_BOT_API_BASE,
+    DISCORD_BOT_PERMISSIONS, GITHUB_ACCESS_TOKEN_URL, GITHUB_DEVICE_CODE_URL,
+    GITHUB_OAUTH_AUTHORIZE_URL, GitHubDeviceCode, GitHubDeviceTokenSet, GitHubRepoSummary,
+    NativeConnectorVerified, SLACK_BOT_SCOPES, VaultCliProbeStatus,
+    build_discord_oauth_authorize_url, build_github_oauth_authorize_url,
+    build_github_oauth_authorize_url_at, build_self_hosted_bot_link_url,
     build_slack_app_manifest_url, build_slack_oauth_authorize_url, build_telegram_link_url,
     exchange_github_oauth_code, exchange_github_oauth_code_at, execute_native_connector_tool,
     fetch_github_repositories, fetch_github_repositories_from_base, github_app_install_url,

@@ -245,7 +245,14 @@ async fn test_bot_api_all_11_community_methods_both_route_shapes_and_5_hop_anti_
 #[tokio::test]
 async fn test_bot_api_get_updates_live_webhook_secret_header_and_unreachable_nonblocking() {
     let dir = TempDir::new().expect("tempdir");
-    let (_state, app) = test_state(&dir, "bot_webhook.db");
+    let mut cfg = ServerConfig::default();
+    cfg.database_url = dir.path().join("bot_webhook.db").display().to_string();
+    cfg.media_storage_path = dir.path().join("media").display().to_string();
+    cfg.allow_deterministic_bot_fallback = true;
+    cfg.ssrf_allow_private_nets = true;
+    let state = Arc::new(AppState::try_new(cfg).expect("AppState::try_new"));
+    let app = build_router_with_state(state.clone());
+    let _state = state;
     let (_uid, tok) = register_human(&app, "alice_hook").await;
     let bearer = format!("Bearer {tok}");
     let (_bid, b_tok, _b_actor) = register_bot(&app, &bearer, "hook_watch_bot", "manual").await;

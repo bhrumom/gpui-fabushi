@@ -78,10 +78,73 @@ impl ServerDatabase {
         })
     }
 
-    pub fn create_chat_invite(&self, chat_id: ChatId, creator_id: UserId, title: Option<&str>, usage_limit: Option<u32>, expire_date_ms: Option<i64>, request_needed: bool) -> Result<InviteLinkDto> {
+    pub fn format_invite_link(public_base_url: &str, code: &str) -> String {
+        let base = public_base_url.trim().trim_end_matches('/');
+        let clean_base = if base.is_empty() {
+            crate::config::DEFAULT_PUBLIC_BASE_URL
+        } else {
+            base
+        };
+        let clean_code = code.trim().trim_start_matches('+');
+        format!("{clean_base}/+{clean_code}")
+    }
+
+    pub fn extract_invite_code(code_or_link: &str) -> &str {
+        let trimmed = code_or_link.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("tg://join?invite=")
+            .or_else(|| trimmed.strip_prefix("TG://join?invite="))
+        {
+            return rest.split('&').next().unwrap_or(rest).trim();
+        }
+        let no_scheme = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))
+            .unwrap_or(trimmed);
+        if let Some(idx) = no_scheme.find("/+") {
+            let after = &no_scheme[idx + 2..];
+            return after.split(['?', '#', '/']).next().unwrap_or(after).trim();
+        }
+        if let Some(idx) = no_scheme.find("joinchat/") {
+            let after = &no_scheme[idx + "joinchat/".len()..];
+            return after.split(['?', '#', '/']).next().unwrap_or(after).trim();
+        }
+        trimmed.trim_start_matches('+')
+    }
+
+    pub fn create_chat_invite(
+        &self,
+        chat_id: ChatId,
+        creator_id: UserId,
+        title: Option<&str>,
+        usage_limit: Option<u32>,
+        expire_date_ms: Option<i64>,
+        request_needed: bool,
+    ) -> Result<InviteLinkDto> {
+        self.create_chat_invite_with_base_url(
+            chat_id,
+            creator_id,
+            title,
+            usage_limit,
+            expire_date_ms,
+            request_needed,
+            crate::config::DEFAULT_PUBLIC_BASE_URL,
+        )
+    }
+
+    pub fn create_chat_invite_with_base_url(
+        &self,
+        chat_id: ChatId,
+        creator_id: UserId,
+        title: Option<&str>,
+        usage_limit: Option<u32>,
+        expire_date_ms: Option<i64>,
+        request_needed: bool,
+        public_base_url: &str,
+    ) -> Result<InviteLinkDto> {
         let invite_id = uuid::Uuid::new_v4().to_string();
         let code = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
-        let link = format!("https://t.me/+{}", code);
+        let link = Self::format_invite_link(public_base_url, &code);
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {
             conn.execute(
@@ -98,6 +161,14 @@ impl ServerDatabase {
     }
 
     pub fn list_chat_invites(&self, chat_id: ChatId) -> Result<Vec<InviteLinkDto>> {
+        self.list_chat_invites_with_base_url(chat_id, crate::config::DEFAULT_PUBLIC_BASE_URL)
+    }
+
+    pub fn list_chat_invites_with_base_url(
+        &self,
+        chat_id: ChatId,
+        public_base_url: &str,
+    ) -> Result<Vec<InviteLinkDto>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT invite_id, chat_id, creator_id, code, title, usage_limit, usage_count, expire_date_ms, request_needed, is_revoked, created_at_ms FROM chat_invites WHERE chat_id = ?1 ORDER BY created_at_ms DESC"
@@ -106,7 +177,7 @@ impl ServerDatabase {
                 let code: String = r.get(3)?;
                 Ok(InviteLinkDto {
                     invite_id: r.get(0)?, chat_id: r.get(1)?, creator_id: r.get::<_, i64>(2)? as u64,
-                    link: format!("https://t.me/+{}", code), code, title: r.get(4)?,
+                    link: Self::format_invite_link(public_base_url, &code), code, title: r.get(4)?,
                     usage_limit: r.get::<_, Option<i64>>(5)?.map(|v| v as u32),
                     usage_count: r.get::<_, i64>(6)? as u32, expire_date_ms: r.get(7)?,
                     request_needed: r.get::<_, i64>(8)? != 0, is_revoked: r.get::<_, i64>(9)? != 0,
@@ -125,7 +196,7 @@ impl ServerDatabase {
     }
 
     pub fn join_chat_by_invite_code(&self, user_id: UserId, code_or_link: &str) -> Result<ChatId> {
-        let code = code_or_link.trim().trim_start_matches("https://t.me/+").trim_start_matches('+');
+        let code = Self::extract_invite_code(code_or_link);
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
             let row: Option<(String, i64, Option<i64>, i64, Option<i64>, i64)> = tx.query_row(

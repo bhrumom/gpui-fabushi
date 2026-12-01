@@ -24,7 +24,7 @@ impl InviteLinkLabelControls {
 
 impl Default for InviteLinkLabelControls {
     fn default() -> Self {
-        Self::new("https://t.me/joinchat/...")
+        Self::new("https://connect.ombhrum.com/+...")
     }
 }
 

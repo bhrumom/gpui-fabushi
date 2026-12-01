@@ -63,8 +63,10 @@ impl LocalUrlHandlers {
             }
         }
 
-        // Check for t.me or telegram.me or telegram.dog prefix
+        // Check for self-hosted connect.ombhrum.com or legacy incoming t.me/telegram.me/telegram.dog prefixes (local only)
         let domain_prefixes = [
+            "https://connect.ombhrum.com/",
+            "http://connect.ombhrum.com/",
             "https://t.me/",
             "http://t.me/",
             "https://www.t.me/",

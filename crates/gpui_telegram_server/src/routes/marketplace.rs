@@ -34,7 +34,7 @@ use gpui_telegram_proto::marketplace::{
 use openbot_runtime::{
     GITHUB_ACCESS_TOKEN_URL, GITHUB_OAUTH_AUTHORIZE_URL, MCP_OAUTH_PREFERRED_PORT,
     MCP_OAUTH_REDIRECT_PATH, McpDiscoveredTool, build_discord_oauth_authorize_url,
-    build_github_oauth_authorize_url_at, build_slack_oauth_authorize_url, build_telegram_link_url,
+    build_github_oauth_authorize_url_at, build_slack_oauth_authorize_url,
     call_http_mcp_endpoint_jsonrpc, exchange_github_oauth_code_at, execute_native_connector_tool,
     generate_pkce_s256, native_connector_tools, probe_http_mcp_endpoint,
     refresh_github_user_token_at, resolve_github_app_config, resolve_github_client_secret,
@@ -1968,7 +1968,12 @@ pub async fn marketplace_connector_oauth_start(
                 .place
                 .as_deref()
                 .is_some_and(|p| p.eq_ignore_ascii_case("group"));
-            let authorize_url = build_telegram_link_url(&bot_username, &pair_code, is_group);
+            let authorize_url = openbot_runtime::platform::connector_driver::build_self_hosted_bot_link_url(
+                &oauth_public_base_url,
+                &bot_username,
+                &pair_code,
+                is_group,
+            );
             state
                 .marketplace_oauth_broker
                 .insert(PendingConnectorOAuthAttempt {
@@ -2000,7 +2005,7 @@ pub async fn marketplace_connector_oauth_start(
             tokio::spawn(async move {
                 let client = build_http_client();
                 let tg_base = non_empty_env("TELEGRAM_API_BASE")
-                    .unwrap_or_else(|| "https://api.telegram.org".to_string());
+                    .unwrap_or_else(|| bg_state.config.normalized_public_base_url().to_string());
                 let tg_base = tg_base.trim_end_matches('/');
                 let mut offset: i64 = 0;
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
@@ -2072,7 +2077,7 @@ pub async fn marketplace_connector_oauth_start(
                                             format!("@{}", bg_bot_username),
                                             to_proto_tools(&native_connector_tools("telegram")),
                                             meta,
-                                            "https://api.telegram.org".into(),
+                                            tg_base.to_string(),
                                         ),
                                     };
                                     let server_id =

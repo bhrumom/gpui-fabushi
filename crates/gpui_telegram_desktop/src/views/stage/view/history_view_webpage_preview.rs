@@ -136,7 +136,7 @@ impl HistoryViewWebpagePreviewView {
 
 impl Default for HistoryViewWebpagePreviewView {
     fn default() -> Self {
-        Self::new("https://telegram.org")
+        Self::new("https://connect.ombhrum.com")
     }
 }
 

@@ -201,6 +201,18 @@ async fn test_media_206_social_calls_search_stats_export_wallet_and_acp_reopen()
     assert_eq!(api(&app, Method::POST, &format!("/api/v1/stickers/sets/{set_id}/install"), Some(&a_tok), None).await.0, StatusCode::OK);
     assert!(!api(&app, Method::GET, "/api/v1/gifs/search?q=rocket", Some(&a_tok), None).await.1["gifs"].as_array().unwrap().is_empty());
 
+    assert_eq!(
+        api(
+            &app,
+            Method::POST,
+            "/api/v1/contacts",
+            Some(&a_tok),
+            Some(json!({ "user_id": bid, "first_name": "Bob" }))
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
     let (st, story) = api(&app, Method::POST, "/api/v1/stories", Some(&a_tok), Some(json!({ "media_id": file_id, "caption": "24h" }))).await;
     assert_eq!(st, StatusCode::CREATED);
     let sid = story["story_id"].as_str().unwrap().to_string();

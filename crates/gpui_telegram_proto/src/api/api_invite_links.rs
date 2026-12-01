@@ -84,8 +84,22 @@ impl ApiInviteLinks {
     }
 
     pub fn create(&mut self, args: CreateInviteLinkArgs) -> InviteLink {
+        self.create_with_base_url(args, "https://connect.ombhrum.com")
+    }
+
+    pub fn create_with_base_url(
+        &mut self,
+        args: CreateInviteLinkArgs,
+        base_url: &str,
+    ) -> InviteLink {
         let slug = uuid::Uuid::new_v4().as_fields().0;
-        let link_url = format!("https://t.me/+join_{:x}", slug);
+        let base = base_url.trim().trim_end_matches('/');
+        let base = if base.is_empty() {
+            "https://connect.ombhrum.com"
+        } else {
+            base
+        };
+        let link_url = format!("{}/+join_{:x}", base, slug);
         let link = InviteLink {
             link: link_url,
             label: args.label,

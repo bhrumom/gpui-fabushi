@@ -63,7 +63,7 @@ impl BoostBoxBoxes {
             lifting: 0,
             fireworks_active: false,
             selected_reason: None,
-            link: "https://t.me/boost/channel".to_string(),
+            link: "https://connect.ombhrum.com/boost/channel".to_string(),
         }
     }
 

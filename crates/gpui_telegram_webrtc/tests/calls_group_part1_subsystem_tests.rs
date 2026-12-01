@@ -242,7 +242,7 @@ fn test_invite_controller_batch_slicing_and_links() {
 
     // Invite link generation
     let link = controller.generate_invite_link(calls_group_invite_controller::InviteLinkType::CanSpeak);
-    assert!(link.contains("https://t.me/call?video_chat=777"));
+    assert!(link.contains("https://connect.ombhrum.com/call?video_chat=777"));
     assert!(link.contains("speak"));
 }
 #[test]
@@ -443,7 +443,7 @@ fn test_spacebar_push_to_talk_throttling() {
 #[test]
 fn test_rtmp_url_generation_and_stream_key_masking() {
     let rtmp = CallsGroupRtmpGroup::new(123456, 2, "secret_live_hash_abcdef");
-    assert_eq!(rtmp.server_url(), "rtmps://dc2-rtmp.telegram.org:443/live/");
+    assert_eq!(rtmp.server_url(), "rtmps://dc2-rtmp.connect.ombhrum.com:443/live/");
     assert_eq!(rtmp.stream_key(), "123456_secret_live_hash_abcdef");
 
     // Masked stream key for UI display
@@ -453,7 +453,7 @@ fn test_rtmp_url_generation_and_stream_key_masking() {
     assert!(!masked.contains("secret_live_hash"));
 
     let info = rtmp.to_rtmp_info();
-    assert_eq!(info.url, "rtmps://dc2-rtmp.telegram.org:443/live/");
+    assert_eq!(info.url, "rtmps://dc2-rtmp.connect.ombhrum.com:443/live/");
     assert_eq!(info.key, "123456_secret_live_hash_abcdef");
 }
 

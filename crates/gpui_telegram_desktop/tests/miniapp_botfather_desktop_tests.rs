@@ -2500,6 +2500,7 @@ async fn headless_body_altery_inline_webapp_custom_url_and_live_bot_pin_banner(a
                     callback_data: None,
                     url: None,
                     web_app_url: Some(resume_url.to_string()),
+                    ..Default::default()
                 },
             ]]);
             s.apply_update_event(

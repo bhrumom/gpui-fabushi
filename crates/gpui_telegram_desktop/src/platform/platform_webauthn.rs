@@ -44,7 +44,7 @@ impl PlatformWebauthn {
         Self {
             is_available: true,
             last_error: WebAuthnError::None,
-            relying_party_id: "telegram.org".into(),
+            relying_party_id: "connect.ombhrum.com".into(),
             is_supported: true,
             is_enabled: true,
             platform_name: std::env::consts::OS.to_string(),

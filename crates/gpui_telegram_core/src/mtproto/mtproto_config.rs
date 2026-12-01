@@ -35,7 +35,7 @@ impl Default for MtprotoConfig {
             expires: 0,
             test_mode: false,
             this_dc: 2,
-            dc_txt_domain_name: "dns.telegram.org".to_string(),
+            dc_txt_domain_name: "connect.ombhrum.com".to_string(),
             chat_size_max: 200,
             megagroup_size_max: 200_000,
             forwarded_count_max: 100,

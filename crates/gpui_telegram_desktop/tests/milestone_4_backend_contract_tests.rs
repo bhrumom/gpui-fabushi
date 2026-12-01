@@ -153,6 +153,7 @@ impl LocalServerGuard {
             .env("HOST", "127.0.0.1")
             .env("PORT", port.to_string())
             .env("DATABASE_URL", ":memory:")
+            .env("GPUI_EXPOSE_DEBUG_OTP", "true")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()

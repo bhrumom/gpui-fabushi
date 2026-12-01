@@ -137,7 +137,7 @@ mod tests {
                 commission_basis_points: 500,
                 duration_months: 12,
             },
-            link: "https://t.me/bot?start=ref123".to_string(),
+            link: "https://connect.ombhrum.com/bot?start=ref123".to_string(),
             date: 1700000000,
             users_count: 42,
             revoked: false,

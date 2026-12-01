@@ -33,7 +33,8 @@ impl IvInstance {
 
     pub fn is_iv_preferred(url: &str) -> bool {
         let lower = url.to_lowercase();
-        lower.contains("t.me/iv?")
+        lower.contains("connect.ombhrum.com/iv?")
+            || lower.contains("t.me/iv?")
             || lower.contains("telegram.org/")
             || lower.starts_with("ton://")
             || lower.contains(".ton/")

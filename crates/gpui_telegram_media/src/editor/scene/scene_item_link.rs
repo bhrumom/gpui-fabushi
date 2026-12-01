@@ -50,7 +50,7 @@ pub struct SceneItemLinkScene {
 
 impl Default for SceneItemLinkScene {
     fn default() -> Self {
-        Self::new("https://t.me/telegram".to_string(), "Telegram".to_string(), 1080.0)
+        Self::new("https://connect.ombhrum.com".to_string(), "Fabushi".to_string(), 1080.0)
     }
 }
 

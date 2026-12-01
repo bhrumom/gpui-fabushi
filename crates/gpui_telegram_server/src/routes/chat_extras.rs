@@ -36,7 +36,7 @@ pub async fn chats_welcome(auth: AuthBearer, State(state): State<Arc<AppState>>)
 
 pub async fn invites_list(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(chat_id): Path<i64>) -> Response {
     if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) { return r; }
-    match state.db.list_chat_invites(ChatId(chat_id)) {
+    match state.db.list_chat_invites_with_base_url(ChatId(chat_id), state.config.normalized_public_base_url()) {
         Ok(invites) => (StatusCode::OK, Json(json!({ "invites": invites }))).into_response(),
         Err(e) => map_telegram_err(e),
     }
@@ -50,7 +50,15 @@ pub async fn invites_create(auth: AuthBearer, State(state): State<Arc<AppState>>
     let usage_limit = payload.get("usage_limit").and_then(|v| v.as_u64()).map(|v| v as u32);
     let expire_date_ms = payload.get("expire_date_ms").and_then(|v| v.as_i64());
     let request_needed = payload.get("request_needed").and_then(|v| v.as_bool()).unwrap_or(false);
-    match state.db.create_chat_invite(ChatId(chat_id), auth.user_id, title, usage_limit, expire_date_ms, request_needed) {
+    match state.db.create_chat_invite_with_base_url(
+        ChatId(chat_id),
+        auth.user_id,
+        title,
+        usage_limit,
+        expire_date_ms,
+        request_needed,
+        state.config.normalized_public_base_url(),
+    ) {
         Ok(inv) => (StatusCode::CREATED, Json(inv)).into_response(),
         Err(e) => map_telegram_err(e),
     }

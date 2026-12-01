@@ -15,7 +15,7 @@ fn chat_kind_str(chat_type: u8, is_bot: bool) -> &'static str {
 
 fn exposed_chat_username(chat: &ChatRecord) -> Option<String> {
     if is_welcome_bot_chat(chat.chat_id) {
-        Some("telegram_official_bot".to_string())
+        Some("fabushi_ai_bot".to_string())
     } else {
         chat.username.clone()
     }

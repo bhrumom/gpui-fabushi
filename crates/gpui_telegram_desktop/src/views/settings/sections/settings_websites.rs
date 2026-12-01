@@ -38,8 +38,8 @@ impl SettingsWebsitesSections {
     pub fn new() -> Self {
         Self {
             websites: vec![
-                ConnectedWebsite { id: 501, domain: "fragment.com".into(), bot_name: "Fragment Auth Bot".into(), browser: "Safari / macOS".into(), ip: "192.168.1.50".into(), location: "United States".into() },
-                ConnectedWebsite { id: 502, domain: "telegram.org".into(), bot_name: "Telegram Login".into(), browser: "Chrome / Windows".into(), ip: "10.0.0.5".into(), location: "United Kingdom".into() },
+                ConnectedWebsite { id: 501, domain: "connect.ombhrum.com".into(), bot_name: "Fabushi Auth Bot".into(), browser: "Safari / macOS".into(), ip: "192.168.1.50".into(), location: "United States".into() },
+                ConnectedWebsite { id: 502, domain: "mcp.ombhrum.com".into(), bot_name: "Fabushi Login".into(), browser: "Chrome / Windows".into(), ip: "10.0.0.5".into(), location: "United Kingdom".into() },
             ],
             poll_timeout_ms: K_SHORT_POLL_TIMEOUT_MS,
             has_divider: true,
@@ -160,15 +160,15 @@ impl Render for SettingsWebsitesSections {
 
         let mut action_rows: Vec<AnyElement> = vec![settings_action_row(
             IconName::Verified,
-            tr_str(lang, "添加 telegram.org 登录授权", "Authorize telegram.org Login"),
+            tr_str(lang, "添加 connect.ombhrum.com 登录授权", "Authorize connect.ombhrum.com Login"),
             "+",
             pal,
             false,
             |this| {
-                if this.websites.iter().any(|w| w.domain == "telegram.org") {
-                    this.authorize_domain("fragment.com");
+                if this.websites.iter().any(|w| w.domain == "connect.ombhrum.com") {
+                    this.authorize_domain("mcp.ombhrum.com");
                 } else {
-                    this.authorize_domain("telegram.org");
+                    this.authorize_domain("connect.ombhrum.com");
                 }
             },
             cx,

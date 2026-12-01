@@ -203,12 +203,12 @@ fn test_delete_box_and_messages_box_semantics() {
 
 #[test]
 fn test_about_box_and_sponsored_box_parity() {
-    assert_eq!(telegram_faq_link("en_US"), "https://telegram.org/faq");
-    assert_eq!(telegram_faq_link("de_DE"), "https://telegram.org/faq/de");
-    assert_eq!(telegram_faq_link("es_ES"), "https://telegram.org/faq/es");
-    assert_eq!(telegram_faq_link("it_IT"), "https://telegram.org/faq/it");
-    assert_eq!(telegram_faq_link("ko_KR"), "https://telegram.org/faq/ko");
-    assert_eq!(telegram_faq_link("pt-br"), "https://telegram.org/faq/br");
+    assert_eq!(telegram_faq_link("en_US"), "https://connect.ombhrum.com/faq");
+    assert_eq!(telegram_faq_link("de_DE"), "https://connect.ombhrum.com/faq/de");
+    assert_eq!(telegram_faq_link("es_ES"), "https://connect.ombhrum.com/faq/es");
+    assert_eq!(telegram_faq_link("it_IT"), "https://connect.ombhrum.com/faq/it");
+    assert_eq!(telegram_faq_link("ko_KR"), "https://connect.ombhrum.com/faq/ko");
+    assert_eq!(telegram_faq_link("pt-br"), "https://connect.ombhrum.com/faq/br");
 
     let v_release = current_version_text("5.8.1", false, false, None);
     assert!(v_release.starts_with("5.8.1"));
@@ -218,12 +218,12 @@ fn test_about_box_and_sponsored_box_parity() {
     assert!(v_canary.contains("a1b2c3d"));
 
     let alpha_url = alpha_version_download_url(100500, "mac");
-    assert!(alpha_url.starts_with("https://tdesktop.com/mac/"));
+    assert!(alpha_url.starts_with("https://connect.ombhrum.com/downloads/mac/"));
     assert!(alpha_url.ends_with(".zip"));
 
     let sponsored = AboutSponsoredBox::new();
-    assert_eq!(K_SPONSORED_ADS_URL, "https://ads.telegram.org");
-    assert_eq!(sponsored.ads_url, "https://ads.telegram.org");
+    assert_eq!(K_SPONSORED_ADS_URL, "https://connect.ombhrum.com/ads");
+    assert_eq!(sponsored.ads_url, "https://connect.ombhrum.com/ads");
     assert!(!sponsored.is_closed);
 
     let about = AboutBox::new();

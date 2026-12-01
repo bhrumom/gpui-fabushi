@@ -49,12 +49,37 @@ pub struct NativeConnectorVerified {
     pub metadata: BTreeMap<String, String>,
 }
 
+pub const DEFAULT_SELF_HOSTED_BOT_API_BASE: &str = "https://connect.ombhrum.com";
+
+fn self_hosted_bot_api_base(metadata: &BTreeMap<String, String>) -> String {
+    if let Some(raw) = metadata
+        .get("api_base_url")
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+    {
+        return raw.to_string();
+    }
+    for key in [
+        "PUBLIC_BASE_URL",
+        "GPUI_TELEGRAM_SERVER_URL",
+        "FABUSHI_SERVER_URL",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    DEFAULT_SELF_HOSTED_BOT_API_BASE.to_string()
+}
+
 /// Returns the authentic official API / MCP / CLI endpoint for each native OpenBot connector.
 pub fn native_connector_real_endpoint(connector_id: &str) -> &'static str {
     match connector_id.trim().to_ascii_lowercase().as_str() {
         "slack" => "https://slack.com/api",
         "discord" => "https://discord.com/api/v10",
-        "telegram" => "https://api.telegram.org",
+        "telegram" => DEFAULT_SELF_HOSTED_BOT_API_BASE,
         "whatsapp" => "https://graph.facebook.com/v21.0",
         "github" => GITHUB_CONNECTOR_MCP_SERVER_URL,
         "x" => "https://api.x.com/2",
@@ -543,7 +568,7 @@ pub async fn verify_native_connector(
     match cid.as_str() {
         "telegram" => {
             let token = require_token(credential, "Telegram Bot Token (from @BotFather)")?;
-            let base = api_base(metadata, "https://api.telegram.org");
+            let base = self_hosted_bot_api_base(metadata);
             let url = format!("{base}/bot{token}/getMe");
             let resp = http.get(&url).send().await.map_err(|e| {
                 OpenBotRuntimeError::Http(redact_secrets(&format!(
@@ -1008,20 +1033,20 @@ pub async fn execute_native_connector_tool(
     let cid = connector_id.trim().to_ascii_lowercase();
     match (cid.as_str(), tool_name) {
         ("telegram", "telegram_get_me") => {
-            let base = api_base(metadata, "https://api.telegram.org");
+            let base = self_hosted_bot_api_base(metadata);
             let resp = http.get(format!("{base}/bot{credential}/getMe")).send().await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
             parse_native_api_json("Telegram", resp, true).await
         }
         ("telegram", "telegram_get_updates") => {
-            let base = api_base(metadata, "https://api.telegram.org");
+            let base = self_hosted_bot_api_base(metadata);
             let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(20).clamp(1, 100);
             let resp = http.get(format!("{base}/bot{credential}/getUpdates?limit={limit}")).send().await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
             parse_native_api_json("Telegram", resp, true).await
         }
         ("telegram", "telegram_send_message") => {
-            let base = api_base(metadata, "https://api.telegram.org");
+            let base = self_hosted_bot_api_base(metadata);
             let chat_id = args.get("chat_id").and_then(JsonValue::as_str).ok_or_else(|| OpenBotRuntimeError::Validation("chat_id is required".into()))?;
             let text = args.get("text").and_then(JsonValue::as_str).ok_or_else(|| OpenBotRuntimeError::Validation("text is required".into()))?;
             let resp = http
@@ -1033,7 +1058,7 @@ pub async fn execute_native_connector_tool(
             parse_native_api_json("Telegram", resp, true).await
         }
         ("telegram", "telegram_get_chat") => {
-            let base = api_base(metadata, "https://api.telegram.org");
+            let base = self_hosted_bot_api_base(metadata);
             let chat_id = args.get("chat_id").and_then(JsonValue::as_str).ok_or_else(|| OpenBotRuntimeError::Validation("chat_id is required".into()))?;
             let resp = http
                 .post(format!("{base}/bot{credential}/getChat"))
@@ -3155,13 +3180,29 @@ pub fn build_discord_oauth_authorize_url(
     url.to_string()
 }
 
-/// Builds a Telegram deep-link pairing URL (`https://t.me/<bot>?start=<code>` or `startgroup=<code>`).
-pub fn build_telegram_link_url(bot_username: &str, code: &str, is_group: bool) -> String {
+/// Builds a self-hosted deep-link pairing URL (`<base_url>/<bot>?start=<code>` or `startgroup=<code>`).
+pub fn build_self_hosted_bot_link_url(
+    base_url: &str,
+    bot_username: &str,
+    code: &str,
+    is_group: bool,
+) -> String {
+    let clean_base = base_url.trim().trim_end_matches('/');
+    let base = if clean_base.is_empty() {
+        DEFAULT_SELF_HOSTED_BOT_API_BASE
+    } else {
+        clean_base
+    };
     let clean_bot = bot_username.trim().trim_start_matches('@');
     let param = if is_group { "startgroup" } else { "start" };
     let encoded_code: String =
         url::form_urlencoded::byte_serialize(code.trim().as_bytes()).collect();
-    format!("https://t.me/{clean_bot}?{param}={encoded_code}")
+    format!("{base}/{clean_bot}?{param}={encoded_code}")
+}
+
+/// Builds a self-hosted deep-link pairing URL using the default self-hosted public base URL.
+pub fn build_telegram_link_url(bot_username: &str, code: &str, is_group: bool) -> String {
+    build_self_hosted_bot_link_url(DEFAULT_SELF_HOSTED_BOT_API_BASE, bot_username, code, is_group)
 }
 
 /// Probes local CLI availability and live authentication state for password vault connectors
@@ -3413,9 +3454,9 @@ mod openbot_connector_redirect_tests {
         assert!(discord_url.contains("response_type=code"));
 
         let tg_dm = build_telegram_link_url("@FabushiBot", "fb_1234", false);
-        assert_eq!(tg_dm, "https://t.me/FabushiBot?start=fb_1234");
+        assert_eq!(tg_dm, "https://connect.ombhrum.com/FabushiBot?start=fb_1234");
         let tg_grp = build_telegram_link_url("FabushiBot", "fb_1234", true);
-        assert_eq!(tg_grp, "https://t.me/FabushiBot?startgroup=fb_1234");
+        assert_eq!(tg_grp, "https://connect.ombhrum.com/FabushiBot?startgroup=fb_1234");
 
         assert_eq!(DEFAULT_GITHUB_DEVICE_CLIENT_ID, "Iv23liL2h8S0YhSRlDgh");
         assert_eq!(DEFAULT_GITHUB_APP_SLUG, "fabushi-ai");

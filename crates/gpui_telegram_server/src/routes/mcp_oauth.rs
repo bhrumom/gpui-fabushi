@@ -154,8 +154,15 @@ pub fn resolve_public_base_url(headers: &HeaderMap, state: &AppState) -> String 
         .filter(|s| !s.is_empty() && !s.contains('/') && !s.chars().any(char::is_whitespace));
     if let Some(h) = host {
         format!("{proto}://{h}")
+    } else if let Ok(env_pub) = std::env::var("PUBLIC_BASE_URL") {
+        let trimmed = env_pub.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else {
+            state.config.normalized_public_base_url().to_string()
+        }
     } else {
-        format!("http://{}:{}", state.config.host, state.config.port)
+        state.config.normalized_public_base_url().to_string()
     }
 }
 

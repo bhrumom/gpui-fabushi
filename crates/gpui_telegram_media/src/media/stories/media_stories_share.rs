@@ -64,13 +64,27 @@ impl MediaStoriesShareStories {
     }
 
     pub fn generate_story_link(&self, username: Option<&str>) -> Option<String> {
+        self.generate_story_link_with_base(username, "https://connect.ombhrum.com")
+    }
+
+    pub fn generate_story_link_with_base(
+        &self,
+        username: Option<&str>,
+        base_url: &str,
+    ) -> Option<String> {
         if !self.config.has_direct_link {
             return None;
         }
+        let clean = base_url.trim().trim_end_matches('/');
+        let host_base = if clean.is_empty() {
+            "https://connect.ombhrum.com"
+        } else {
+            clean
+        };
 
         let base = match username {
-            Some(u) => format!("https://t.me/{}/s/{}", u, self.config.story_id),
-            None => format!("https://t.me/c/{}/s/{}", self.config.peer_id, self.config.story_id),
+            Some(u) => format!("{}/{}/s/{}", host_base, u, self.config.story_id),
+            None => format!("{}/c/{}/s/{}", host_base, self.config.peer_id, self.config.story_id),
         };
 
         if let Some(ts) = self.config.video_timestamp {

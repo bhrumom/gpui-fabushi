@@ -3285,6 +3285,7 @@ async fn t1_f12_body(app: AsyncApp) {
                 callback_data: None,
                 url: None,
                 web_app_url: Some("gpui-miniapp://fabushi_bot/fabushi".to_string()),
+                ..Default::default()
             }]]),
         );
         s.handle_ws_server_frame(WsServerFrame::Update(UpdateEvent::EditMessage(edited_msg)), cx);
@@ -5215,6 +5216,7 @@ async fn t3_pair_d_body(app: AsyncApp) {
                 callback_data: None,
                 url: None,
                 web_app_url: Some("gpui-miniapp://fabushi_bot/fabushi".into()),
+                ..Default::default()
             }]]),
         );
         s.handle_ws_server_frame(WsServerFrame::Update(UpdateEvent::NewMessage(guard_msg)), cx);

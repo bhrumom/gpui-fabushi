@@ -107,6 +107,17 @@ pub fn commit_incoming_message_tx(
             MessageContent::Poll(_) => Some("poll"),
             MessageContent::Todo(_) => Some("todo"),
             MessageContent::GenerativeCard(_) => Some("generative_card"),
+            MessageContent::Sticker(_) => Some("sticker"),
+            MessageContent::Animation(_) => Some("animation"),
+            MessageContent::Contact(_) => Some("contact"),
+            MessageContent::Location(_) => Some("location"),
+            MessageContent::LiveLocation(_) => Some("live_location"),
+            MessageContent::Venue(_) => Some("venue"),
+            MessageContent::WebPage(_) => Some("web_page"),
+            MessageContent::Dice(_) => Some("dice"),
+            MessageContent::Call(_) => Some("call"),
+            MessageContent::ServiceAction(_) => Some("service_action"),
+            MessageContent::HtmlWidget(_) => Some("html_widget"),
             _ => None,
         };
 

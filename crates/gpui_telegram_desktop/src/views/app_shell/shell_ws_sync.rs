@@ -210,6 +210,7 @@ impl AppShell {
                 inline_keyboard: None,
                 send_as_peer_id,
                 skip_server_bot_reply: run_local_fabushi || run_local_group,
+                ..Default::default()
             };
             let sent_msg_id = msg_id;
 

@@ -133,6 +133,7 @@ impl TelegramClient {
                 inline_keyboard: None,
                 send_as_peer_id: None,
                 skip_server_bot_reply: false,
+                ..Default::default()
             };
             self.send_message_durable_with_token(&token, expected_epoch, req)
                 .await
@@ -176,6 +177,7 @@ impl TelegramClient {
                     inline_keyboard: None,
                     send_as_peer_id: None,
                     skip_server_bot_reply: false,
+                    ..Default::default()
                 };
                 self.send_message_durable_with_token(&token, expected_epoch, dist_req)
                     .await?;
@@ -196,6 +198,7 @@ impl TelegramClient {
                 inline_keyboard: None,
                 send_as_peer_id: None,
                 skip_server_bot_reply: false,
+                ..Default::default()
             };
             self.send_message_durable_with_token(&token, expected_epoch, msg_req)
                 .await
@@ -227,6 +230,7 @@ impl TelegramClient {
             inline_keyboard: None,
             send_as_peer_id: None,
             skip_server_bot_reply: false,
+            ..Default::default()
         };
         self.send_message_durable(req)
     }

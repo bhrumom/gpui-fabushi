@@ -38,7 +38,7 @@ impl HistoryViewSponsoredClickHandlerView {
 
 impl Default for HistoryViewSponsoredClickHandlerView {
     fn default() -> Self {
-        Self::new("https://telegram.org".into(), false, "Sponsored Message".into())
+        Self::new("https://connect.ombhrum.com".into(), false, "Sponsored Message".into())
     }
 }
 

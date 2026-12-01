@@ -1,7 +1,11 @@
-use crate::message::{InlineKeyboardButton, MessageContent, MessageEntity};
+use crate::message::{InlineKeyboardButton, MessageContent, MessageEntity, ReplyMarkup};
 use crate::sync::{PtsUpdate, SyncGetDifferenceRequest, SyncGetDifferenceResponse, TypingEvent, UpdateEvent};
 use gpui_telegram_core::types::{ChatId, MessageId, TopicId};
 use serde::{Deserialize, Serialize};
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SendMessageRequest {
@@ -27,7 +31,17 @@ pub struct SendMessageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_keyboard: Option<Vec<Vec<InlineKeyboardButton>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_markup: Option<ReplyMarkup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grouped_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub media_spoiler: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub invert_caption: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u32>,
 }
 
 impl SendMessageRequest {
@@ -45,7 +59,12 @@ impl SendMessageRequest {
             forward_from_msg_id: None,
             scheduled_at_ms: None,
             inline_keyboard: None,
+            reply_markup: None,
             media_id: None,
+            grouped_id: None,
+            media_spoiler: false,
+            invert_caption: false,
+            ttl_seconds: None,
         }
     }
 }

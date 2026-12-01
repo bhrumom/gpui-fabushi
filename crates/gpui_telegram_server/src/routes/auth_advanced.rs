@@ -31,10 +31,15 @@ pub async fn passkey_challenge(
             .as_deref()
             .and_then(|u| state.db.get_user_by_username(u.trim()).ok().flatten().map(|r| r.user_id))
     });
-    let challenge = PasskeyService::generate_challenge(uid);
+    let challenge = PasskeyService::generate_challenge_for_rp(uid, &state.config.webauthn_rp_id);
     let now_ms = Utc::now().timestamp_millis();
-    let _ = state.db.save_passkey_challenge(&challenge.challenge, uid, "auth", now_ms + 300_000);
-    state.passkey_challenges.write().insert(challenge.challenge.clone(), now_ms);
+    let _ = state
+        .db
+        .save_passkey_challenge(&challenge.challenge, uid, "auth", now_ms + 300_000);
+    state
+        .passkey_challenges
+        .write()
+        .insert(challenge.challenge.clone(), now_ms);
     Json(challenge)
 }
 
@@ -50,14 +55,38 @@ pub async fn passkey_register(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PasskeyRegisterReq>,
 ) -> Response {
-    if req.credential_id.trim().is_empty() || req.public_key.trim().is_empty() {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_passkey", "credential_id and public_key required");
+    let cid = req.credential_id.trim();
+    let pk = req.public_key.trim();
+    if cid.is_empty() || pk.is_empty() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_passkey",
+            "credential_id and public_key required",
+        );
+    }
+    if let Err(e) = PasskeyService::parse_public_key(pk) {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_public_key",
+            &format!("Unsupported or malformed passkey public_key: {e}"),
+        );
+    }
+    match state.db.get_passkey_credential(cid) {
+        Ok(Some(existing)) if existing.user_id != auth.user_id => {
+            return err_resp(
+                StatusCode::CONFLICT,
+                "credential_already_registered",
+                "Passkey credential_id is already registered to another account",
+            );
+        }
+        Err(e) => return map_telegram_err(e),
+        _ => {}
     }
     let now_ms = Utc::now().timestamp_millis();
     let rec = PasskeyCredentialRecord {
-        credential_id: req.credential_id.trim().to_string(),
+        credential_id: cid.to_string(),
         user_id: auth.user_id,
-        public_key: req.public_key.trim().to_string(),
+        public_key: pk.to_string(),
         sign_count: 0,
         device_name: req.device_name,
         created_at_ms: now_ms,
@@ -71,7 +100,11 @@ pub async fn passkey_register(
 
 pub async fn passkey_list(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
     match state.db.list_user_passkeys(auth.user_id) {
-        Ok(list) => (StatusCode::OK, Json(json!({ "passkeys": list, "total": list.len() }))).into_response(),
+        Ok(list) => (
+            StatusCode::OK,
+            Json(json!({ "passkeys": list, "total": list.len() })),
+        )
+            .into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -80,27 +113,92 @@ pub async fn passkey_verify(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PasskeyVerifyRequest>,
 ) -> Response {
-    let mem_hit = state.passkey_challenges.write().remove(&req.challenge).is_some();
-    let db_hit = match state.db.consume_passkey_challenge(&req.challenge) {
-        Ok(Some((_uid, _kind, exp))) => Utc::now().timestamp_millis() <= exp,
-        Ok(None) => mem_hit,
-        Err(_) => mem_hit,
+    let now_ms = Utc::now().timestamp_millis();
+    let _mem_hit = state.passkey_challenges.write().remove(&req.challenge);
+    let bound_uid = match state.db.consume_passkey_challenge(&req.challenge) {
+        Ok(Some((uid, _kind, exp))) => {
+            if now_ms > exp {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "expired_challenge",
+                    "Passkey challenge has expired",
+                );
+            }
+            uid
+        }
+        Ok(None) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_challenge",
+                "Unknown or already-consumed passkey challenge",
+            );
+        }
+        Err(e) => return map_telegram_err(e),
     };
-    if !db_hit {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_challenge", "Unknown or expired challenge");
-    }
-    let cred = match state.db.get_passkey_credential(&req.credential_id) {
+
+    let cred = match state.db.get_passkey_credential(req.credential_id.trim()) {
         Ok(Some(c)) => c,
-        _ => return err_resp(StatusCode::UNAUTHORIZED, "unknown_credential", "Passkey credential is not registered"),
+        Ok(None) => {
+            return err_resp(
+                StatusCode::UNAUTHORIZED,
+                "unknown_credential",
+                "Passkey credential is not registered",
+            )
+        }
+        Err(e) => return map_telegram_err(e),
     };
-    if !PasskeyService::verify_assertion(&req).unwrap_or(false) {
-        return err_resp(StatusCode::UNAUTHORIZED, "verification_failed", "Passkey assertion failed");
+
+    if let Some(expected_uid) = bound_uid {
+        if cred.user_id != expected_uid {
+            return err_resp(
+                StatusCode::UNAUTHORIZED,
+                "credential_user_mismatch",
+                "Passkey credential does not belong to challenged account",
+            );
+        }
     }
-    let Some(user) = state.db.get_user(cred.user_id).ok().flatten() else {
-        return err_resp(StatusCode::NOT_FOUND, "user_not_found", "Passkey owner account not found");
+
+    let verified = match PasskeyService::verify_assertion_crypto(
+        &req,
+        &cred.public_key,
+        cred.sign_count.max(0) as u32,
+        &req.challenge,
+        &state.config.webauthn_rp_id,
+        Some(&state.config.webauthn_origin),
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            return err_resp(
+                StatusCode::UNAUTHORIZED,
+                "verification_failed",
+                &e.to_string(),
+            );
+        }
     };
-    let dev = cred.device_name.as_deref().unwrap_or("Passkey Authenticator");
-    (StatusCode::OK, Json(issue_persistent_session(&state, &user, dev))).into_response()
+
+    if let Err(e) = state
+        .db
+        .update_passkey_usage(&cred.credential_id, verified.new_sign_count as i64, now_ms)
+    {
+        return map_telegram_err(e);
+    }
+
+    let Some(user) = state.db.get_user(cred.user_id).ok().flatten() else {
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "user_not_found",
+            "Passkey owner account not found",
+        );
+    };
+    let dev = cred
+        .device_name
+        .as_deref()
+        .unwrap_or("Passkey Authenticator");
+    (
+        StatusCode::OK,
+        Json(issue_persistent_session(&state, &user, dev)),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize, Default)]

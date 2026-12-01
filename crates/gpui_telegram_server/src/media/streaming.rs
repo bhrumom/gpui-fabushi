@@ -90,7 +90,7 @@ pub async fn stream_cas_file(
                         .header(header::ACCEPT_RANGES, "bytes")
                         .header(header::CONTENT_RANGE, content_range)
                         .header(header::CONTENT_LENGTH, length.to_string())
-                        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+                        .header(header::CACHE_CONTROL, "private, max-age=3600")
                         .body(body)
                         .unwrap_or_default();
                 }
@@ -130,7 +130,7 @@ pub async fn stream_cas_file(
         .header(header::CONTENT_TYPE, content_type)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, total_size.to_string())
-        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .header(header::CACHE_CONTROL, "private, max-age=3600")
         .body(Body::from_stream(stream))
         .unwrap_or_default()
 }

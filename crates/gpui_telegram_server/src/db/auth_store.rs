@@ -260,6 +260,22 @@ impl ServerDatabase {
         })
     }
 
+    pub fn update_passkey_usage(
+        &self,
+        credential_id: &str,
+        sign_count: i64,
+        last_used_at_ms: i64,
+    ) -> Result<()> {
+        self.pool.with_conn(|conn| {
+            conn.execute(
+                "UPDATE passkey_credentials SET sign_count = ?2, last_used_at_ms = ?3 WHERE credential_id = ?1",
+                params![credential_id, sign_count, last_used_at_ms],
+            )
+            .map_db()?;
+            Ok(())
+        })
+    }
+
     pub fn create_qr_session(&self, pair_token: &str, expires_at_ms: i64) -> Result<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {

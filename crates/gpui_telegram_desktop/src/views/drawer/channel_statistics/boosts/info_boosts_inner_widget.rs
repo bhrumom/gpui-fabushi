@@ -30,7 +30,7 @@ impl Default for ChannelBoostStatus {
             level: 4,
             current_boosts: 18,
             next_level_boosts: 24,
-            boost_link: "t.me/boost/telegram".into(),
+            boost_link: "https://connect.ombhrum.com/boost/channel".into(),
             boosters: vec![
                 BoosterMember {
                     user_id: 201,

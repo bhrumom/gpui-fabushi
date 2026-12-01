@@ -63,11 +63,9 @@ pub fn url_requires_confirmation(url: &str) -> bool {
     let domain = host.split(':').next().unwrap_or("");
 
     let trusted_domains = [
-        "telegram.org",
-        "t.me",
-        "telesco.pe",
-        "fragment.com",
-        "ton.org",
+        "connect.ombhrum.com",
+        "mcp.ombhrum.com",
+        "ombhrum.com",
     ];
 
     for trusted in trusted_domains {
@@ -142,5 +140,17 @@ impl ClickHandlerTypes {
 
     pub fn add_trusted_domain(&mut self, domain: impl Into<String>) {
         self.custom_whitelist.push(domain.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_self_hosted_domains_trusted_and_external_require_confirmation() {
+        assert!(!url_requires_confirmation("https://connect.ombhrum.com/help"));
+        assert!(!url_requires_confirmation("https://mcp.ombhrum.com/oauth"));
+        assert!(url_requires_confirmation("https://external.example.com/phish"));
     }
 }

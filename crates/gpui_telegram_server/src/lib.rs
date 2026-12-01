@@ -12,6 +12,7 @@ pub mod miniapp_webmcp;
 pub mod push;
 pub mod routes;
 pub mod search;
+pub mod security;
 pub mod server;
 pub mod sync;
 pub mod webrtc;

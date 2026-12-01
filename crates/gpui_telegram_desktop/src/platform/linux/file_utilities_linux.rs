@@ -156,8 +156,8 @@ mod tests {
         assert_eq!(utils.get_default(), "/home/user/document.pdf");
         assert_eq!(utils.recent_launches.len(), 1);
 
-        let email = utils.open_email_link("test@telegram.org", Some("Support")).unwrap();
-        assert_eq!(email, "mailto:test@telegram.org?subject=Support");
+        let email = utils.open_email_link("test@connect.ombhrum.com", Some("Support")).unwrap();
+        assert_eq!(email, "mailto:test@connect.ombhrum.com?subject=Support");
         assert_eq!(utils.recent_launches.len(), 2);
     }
 }

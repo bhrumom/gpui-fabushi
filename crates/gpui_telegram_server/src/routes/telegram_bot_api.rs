@@ -119,12 +119,29 @@ fn tg_inline_keyboard_reply_markup(kb: &[Vec<InlineKeyboardButton>]) -> Value {
                         if let Some(url) = b.url.as_deref() {
                             m.insert("url".to_string(), json!(url));
                         }
-                        if let Some(wurl) = b.web_app_url.as_deref() {
+                        if let Some(wurl) = b.effective_web_app_url() {
                             m.insert("web_app".to_string(), json!({ "url": wurl }));
+                        }
+                        if let Some(sq) = b.switch_inline_query.as_deref() {
+                            m.insert("switch_inline_query".to_string(), json!(sq));
+                        }
+                        if let Some(sqc) = b.switch_inline_query_current_chat.as_deref() {
+                            m.insert("switch_inline_query_current_chat".to_string(), json!(sqc));
+                        }
+                        if let Some(ct) = b.copy_text.as_deref() {
+                            m.insert("copy_text".to_string(), json!({ "text": ct }));
+                        }
+                        if let Some(ref login) = b.login_url {
+                            m.insert("login_url".to_string(), json!(login));
+                        }
+                        if b.pay {
+                            m.insert("pay".to_string(), json!(true));
                         }
                         if let Some(cb) = b.callback_data.as_deref() {
                             if let Some(sq) = cb.strip_prefix("switch_inline:") {
-                                m.insert("switch_inline_query".to_string(), json!(sq));
+                                if !m.contains_key("switch_inline_query") {
+                                    m.insert("switch_inline_query".to_string(), json!(sq));
+                                }
                             } else {
                                 m.insert("callback_data".to_string(), json!(cb));
                             }
@@ -171,13 +188,42 @@ fn build_tg_message_json(
                     MessageEntityType::Hashtag => Some("hashtag"),
                     MessageEntityType::BotCommand => Some("bot_command"),
                     MessageEntityType::CustomEmoji { .. } => Some("custom_emoji"),
+                    MessageEntityType::Blockquote { collapsed: false } => Some("blockquote"),
+                    MessageEntityType::Blockquote { collapsed: true } => Some("expandable_blockquote"),
+                    MessageEntityType::MentionName { .. } => Some("text_mention"),
+                    MessageEntityType::Email => Some("email"),
+                    MessageEntityType::Phone => Some("phone_number"),
+                    MessageEntityType::Cashtag => Some("cashtag"),
+                    MessageEntityType::BankCard => Some("bank_card"),
+                    MessageEntityType::FormattedDate { .. } => Some("date_time"),
+                    MessageEntityType::DiffInsert => Some("diff_insert"),
+                    MessageEntityType::DiffDelete => Some("diff_delete"),
+                    MessageEntityType::DiffReplace => Some("diff_replace"),
                 }?;
                 let mut em = Map::new();
                 em.insert("offset".to_string(), json!(e.offset));
                 em.insert("length".to_string(), json!(e.length));
                 em.insert("type".to_string(), json!(kind));
-                if let MessageEntityType::TextUrl { url } = &e.entity_type {
-                    em.insert("url".to_string(), json!(url));
+                match &e.entity_type {
+                    MessageEntityType::TextUrl { url } => {
+                        em.insert("url".to_string(), json!(url));
+                    }
+                    MessageEntityType::Pre { language: Some(lang) } => {
+                        em.insert("language".to_string(), json!(lang));
+                    }
+                    MessageEntityType::CustomEmoji { document_id } => {
+                        em.insert("custom_emoji_id".to_string(), json!(document_id.to_string()));
+                    }
+                    MessageEntityType::MentionName { user_id } => {
+                        em.insert("user".to_string(), json!({ "id": user_id }));
+                    }
+                    MessageEntityType::FormattedDate { timestamp, format } => {
+                        em.insert("unix_time".to_string(), json!(timestamp));
+                        if let Some(fmt) = format {
+                            em.insert("date_time_format".to_string(), json!(fmt));
+                        }
+                    }
+                    _ => {}
                 }
                 Some(Value::Object(em))
             })
@@ -237,15 +283,27 @@ pub(crate) fn enqueue_update_and_maybe_webhook(
     };
     full_update.insert("update_id".to_string(), json!(saved.update_id));
     let delivery_body = Value::Object(full_update);
+    let allow_private = state.config.ssrf_allow_private_nets;
     tokio::spawn(async move {
-        let Ok(client) = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(2))
-            .timeout(std::time::Duration::from_secs(4))
-            .build()
-        else {
+        let validated = match crate::security::ssrf::validate_outbound_url(&webhook_url, allow_private).await {
+            Ok(v) => v,
+            Err(reason) => {
+                tracing::warn!(
+                    webhook_url = %webhook_url,
+                    reason = %reason,
+                    "Blocked Bot API webhook delivery by SSRF guard"
+                );
+                return;
+            }
+        };
+        let Ok(client) = crate::security::ssrf::build_ssrf_safe_http_client(
+            &validated,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(4),
+        ) else {
             return;
         };
-        let mut req = client.post(&webhook_url).json(&delivery_body);
+        let mut req = client.post(validated.url).json(&delivery_body);
         if !secret_token.trim().is_empty() {
             req = req.header("X-Telegram-Bot-Api-Secret-Token", secret_token.trim());
         }
@@ -706,11 +764,39 @@ fn parse_inline_keyboard_markup(val: Option<&Value>) -> Vec<Vec<InlineKeyboardBu
                                 .and_then(|v| v.as_str())
                                 .map(|q| format!("switch_inline:{}", q))
                         });
+                    let switch_inline_query = btn
+                        .get("switch_inline_query")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let switch_inline_query_current_chat = btn
+                        .get("switch_inline_query_current_chat")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let copy_text = btn
+                        .get("copy_text")
+                        .and_then(|v| {
+                            v.as_str()
+                                .or_else(|| v.get("text").and_then(|t| t.as_str()))
+                        })
+                        .map(String::from);
+                    let login_url = btn
+                        .get("login_url")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    let pay = btn.get("pay").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let web_app = web_app_url
+                        .as_ref()
+                        .map(|u| gpui_telegram_proto::message::WebAppInfo { url: u.clone() });
                     Some(InlineKeyboardButton {
                         text,
                         callback_data,
                         url,
                         web_app_url,
+                        web_app,
+                        switch_inline_query,
+                        switch_inline_query_current_chat,
+                        copy_text,
+                        login_url,
+                        pay,
                     })
                 })
                 .collect::<Vec<_>>()
@@ -927,7 +1013,7 @@ async fn dispatch_bot_api_call(
     match method_lc.as_str() {
         "getme" => handle_get_me(&bot),
         "getupdates" => handle_get_updates(state, &bot, params),
-        "setwebhook" => handle_set_webhook(state, &bot, params),
+        "setwebhook" => handle_set_webhook(state, &bot, params).await,
         "deletewebhook" => handle_delete_webhook(state, &bot, params),
         "getwebhookinfo" => handle_get_webhook_info(state, &bot),
         "sendmessage" => handle_send_message(state, &bot, params),
@@ -1001,18 +1087,25 @@ fn handle_get_updates(
     }
 }
 
-fn handle_set_webhook(
+async fn handle_set_webhook(
     state: &AppState,
     bot: &BotRegistryRecord,
     params: &Map<String, Value>,
 ) -> Response {
     let url = param_str(params, "url").unwrap_or("").trim();
-    if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
-        return bot_err(
-            StatusCode::BAD_REQUEST,
-            400,
-            "Bad Request: bad webhook: HTTPS/HTTP URL expected",
-        );
+    if !url.is_empty() {
+        if let Err(msg) = crate::security::ssrf::validate_outbound_url(
+            url,
+            state.config.ssrf_allow_private_nets,
+        )
+        .await
+        {
+            return bot_err(
+                StatusCode::BAD_REQUEST,
+                400,
+                &format!("Bad Request: bad webhook: {msg}"),
+            );
+        }
     }
     let secret = param_str(params, "secret_token").unwrap_or("");
     if param_bool(params, "drop_pending_updates").unwrap_or(false) {
@@ -1172,14 +1265,17 @@ fn handle_send_message(
     bot_ok(msg_json)
 }
 
-fn parse_message_entities_from_params(params: &Map<String, Value>, _text: &str) -> Vec<MessageEntity> {
+fn parse_message_entities_from_params(params: &Map<String, Value>, text: &str) -> Vec<MessageEntity> {
     let Some(arr) = params.get("entities").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
     arr.iter()
         .filter_map(|v| {
-            let offset = v.get("offset").and_then(|o| o.as_u64())? as u32;
-            let length = v.get("length").and_then(|l| l.as_u64())? as u32;
+            let raw_offset = v.get("offset").and_then(|o| o.as_i64())?;
+            let raw_length = v.get("length").and_then(|l| l.as_i64())?;
+            let (offset, length) =
+                gpui_telegram_proto::message::validate_signed_utf16_range(text, raw_offset, raw_length)
+                    .ok()?;
             let kind = v.get("type").and_then(|t| t.as_str())?;
             let entity_type = match kind {
                 "bold" => MessageEntityType::Bold,
@@ -1205,6 +1301,39 @@ fn parse_message_entities_from_params(params: &Map<String, Value>, _text: &str) 
                 "mention" => MessageEntityType::Mention,
                 "hashtag" => MessageEntityType::Hashtag,
                 "bot_command" => MessageEntityType::BotCommand,
+                "custom_emoji" => MessageEntityType::CustomEmoji {
+                    document_id: v
+                        .get("custom_emoji_id")
+                        .and_then(|c| {
+                            c.as_u64()
+                                .or_else(|| c.as_str().and_then(|s| s.parse::<u64>().ok()))
+                        })
+                        .unwrap_or(0),
+                },
+                "blockquote" => MessageEntityType::Blockquote { collapsed: false },
+                "expandable_blockquote" => MessageEntityType::Blockquote { collapsed: true },
+                "text_mention" => MessageEntityType::MentionName {
+                    user_id: v
+                        .get("user")
+                        .and_then(|u| u.get("id"))
+                        .and_then(|id| id.as_i64())
+                        .or_else(|| v.get("user_id").and_then(|id| id.as_i64()))
+                        .unwrap_or(0),
+                },
+                "email" => MessageEntityType::Email,
+                "phone_number" => MessageEntityType::Phone,
+                "cashtag" => MessageEntityType::Cashtag,
+                "bank_card" => MessageEntityType::BankCard,
+                "date_time" => MessageEntityType::FormattedDate {
+                    timestamp: v.get("unix_time").and_then(|t| t.as_i64()).unwrap_or(0),
+                    format: v
+                        .get("date_time_format")
+                        .and_then(|f| f.as_str())
+                        .map(String::from),
+                },
+                "diff_insert" => MessageEntityType::DiffInsert,
+                "diff_delete" => MessageEntityType::DiffDelete,
+                "diff_replace" => MessageEntityType::DiffReplace,
                 _ => return None,
             };
             Some(MessageEntity::new(offset, length, entity_type))

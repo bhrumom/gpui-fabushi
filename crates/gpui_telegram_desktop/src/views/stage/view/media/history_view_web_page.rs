@@ -63,7 +63,7 @@ impl HistoryViewWebPageViewMedia {
 
 impl Default for HistoryViewWebPageViewMedia {
     fn default() -> Self {
-        Self::new("https://telegram.org", "Telegram Messenger")
+        Self::new("https://connect.ombhrum.com", "Fabushi Messenger")
     }
 }
 

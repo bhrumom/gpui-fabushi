@@ -67,7 +67,17 @@ impl CallsGroupRtmpGroup {
     /// Server URL for RTMP ingest.
     /// Upstream: `calls_group_rtmp.cpp:L90-L105`
     pub fn server_url(&self) -> String {
-        format!("rtmps://dc{}-rtmp.telegram.org:443/live/", self.dc_id)
+        self.server_url_with_domain("connect.ombhrum.com")
+    }
+
+    pub fn server_url_with_domain(&self, domain: &str) -> String {
+        let clean = domain.trim().trim_matches('.');
+        let host = if clean.is_empty() {
+            "connect.ombhrum.com"
+        } else {
+            clean
+        };
+        format!("rtmps://dc{}-rtmp.{}:443/live/", self.dc_id, host)
     }
 
     /// Full stream key formatted as `{channel_id}_{stream_hash}`.

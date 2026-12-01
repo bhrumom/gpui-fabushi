@@ -57,12 +57,26 @@ impl CallsGroupInviteControllerGroup {
     }
 
     pub fn generate_invite_link(&mut self, link_type: InviteLinkType) -> String {
+        self.generate_invite_link_with_base(link_type, "https://connect.ombhrum.com")
+    }
+
+    pub fn generate_invite_link_with_base(
+        &mut self,
+        link_type: InviteLinkType,
+        base_url: &str,
+    ) -> String {
         let suffix = match link_type {
             InviteLinkType::ListenOnly => "listen",
             InviteLinkType::CanSpeak => "speak",
         };
         let hash = format!("{:x}_{}", self.call_id, suffix);
         self.custom_invite_hash = Some(hash.clone());
-        format!("https://t.me/call?video_chat={}&hash={}", self.call_id, hash)
+        let clean = base_url.trim().trim_end_matches('/');
+        let base = if clean.is_empty() {
+            "https://connect.ombhrum.com"
+        } else {
+            clean
+        };
+        format!("{}/call?video_chat={}&hash={}", base, self.call_id, hash)
     }
 }

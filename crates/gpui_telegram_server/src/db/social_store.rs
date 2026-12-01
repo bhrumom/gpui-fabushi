@@ -213,7 +213,15 @@ impl ServerDatabase {
             let mut stmt = conn.prepare(
                 r#"SELECT s.story_id, s.user_id, u.username, u.first_name, s.media_id, s.media_type, s.caption, s.privacy, s.view_count,
                           EXISTS(SELECT 1 FROM story_views sv WHERE sv.story_id = s.story_id AND sv.viewer_user_id = ?1), s.created_at_ms, s.expires_at_ms
-                   FROM stories s JOIN users u ON u.user_id = s.user_id WHERE s.expires_at_ms > ?2 ORDER BY s.created_at_ms DESC"#
+                   FROM stories s
+                   JOIN users u ON u.user_id = s.user_id
+                   WHERE s.expires_at_ms > ?2
+                     AND (s.user_id = ?1 OR NOT EXISTS (
+                         SELECT 1 FROM blocked_users b
+                         WHERE (b.owner_user_id = s.user_id AND b.blocked_user_id = ?1)
+                            OR (b.owner_user_id = ?1 AND b.blocked_user_id = s.user_id)
+                     ))
+                   ORDER BY s.created_at_ms DESC"#
             ).map_db()?;
             let rows = stmt.query_map(params![viewer.0 as i64, now_ms], |r| Ok(StoryDto {
                 story_id: r.get(0)?, user_id: r.get::<_, i64>(1)? as u64, username: r.get(2)?,
@@ -221,24 +229,101 @@ impl ServerDatabase {
                 privacy: r.get(7)?, views_count: r.get::<_, i64>(8)? as u32,
                 is_viewed: r.get::<_, i64>(9)? != 0, created_at_ms: r.get(10)?, expires_at_ms: r.get(11)?,
             })).map_db()?;
-            rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
+            let mut visible = Vec::new();
+            for row in rows {
+                let dto = row.map_db()?;
+                if Self::can_viewer_see_story_conn(conn, UserId(dto.user_id), viewer, &dto.privacy)? {
+                    visible.push(dto);
+                }
+            }
+            Ok(visible)
         })
     }
 
     pub fn view_story(&self, story_id: &str, viewer: UserId, reaction: Option<&str>) -> Result<u32> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
-            let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM stories WHERE story_id = ?1 AND expires_at_ms > ?2)", params![story_id, now_ms], |r| r.get(0))
+            let story_row: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT user_id, privacy FROM stories WHERE story_id = ?1 AND expires_at_ms > ?2",
+                    params![story_id, now_ms],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
                 .map_err(|e| TelegramError::Database(e.to_string()))?;
-            if !exists { return Err(TelegramError::NotFound("Story not found or expired".into())); }
-            tx.execute("INSERT OR REPLACE INTO story_views (story_id, viewer_user_id, reaction, viewed_at_ms) VALUES (?1, ?2, ?3, ?4)",
-                params![story_id, viewer.0 as i64, reaction, now_ms]).map_err(|e| TelegramError::Database(e.to_string()))?;
-            let cnt: i64 = tx.query_row("SELECT COUNT(*) FROM story_views WHERE story_id = ?1", params![story_id], |r| r.get(0))
+            let Some((author_id_raw, privacy_raw)) = story_row else {
+                return Err(TelegramError::NotFound("Story not found or expired".into()));
+            };
+            let author_id = UserId(author_id_raw as u64);
+            if !Self::can_viewer_see_story_conn(tx, author_id, viewer, &privacy_raw)? {
+                return Err(TelegramError::PermissionDenied(
+                    "Story is not visible to viewer".into(),
+                ));
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO story_views (story_id, viewer_user_id, reaction, viewed_at_ms) VALUES (?1, ?2, ?3, ?4)",
+                params![story_id, viewer.0 as i64, reaction, now_ms],
+            )
+            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            let cnt: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM story_views WHERE story_id = ?1",
+                    params![story_id],
+                    |r| r.get(0),
+                )
                 .map_err(|e| TelegramError::Database(e.to_string()))?;
-            tx.execute("UPDATE stories SET view_count = ?1 WHERE story_id = ?2", params![cnt, story_id])
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
+            tx.execute(
+                "UPDATE stories SET view_count = ?1 WHERE story_id = ?2",
+                params![cnt, story_id],
+            )
+            .map_err(|e| TelegramError::Database(e.to_string()))?;
             Ok(cnt as u32)
         })
+    }
+
+    fn can_viewer_see_story_conn(
+        conn: &rusqlite::Connection,
+        author: UserId,
+        viewer: UserId,
+        privacy_raw: &str,
+    ) -> Result<bool> {
+        if viewer == author {
+            return Ok(true);
+        }
+        let blocked: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM blocked_users WHERE (owner_user_id = ?1 AND blocked_user_id = ?2) OR (owner_user_id = ?2 AND blocked_user_id = ?1))",
+                params![author.0 as i64, viewer.0 as i64],
+                |r| r.get(0),
+            )
+            .map_db()?;
+        if blocked {
+            return Ok(false);
+        }
+
+        let policy = StoryPrivacyPolicy::parse(privacy_raw);
+        if policy.deny_user_ids.contains(&viewer.0) {
+            return Ok(false);
+        }
+        if policy.allow_user_ids.contains(&viewer.0) {
+            return Ok(true);
+        }
+        match policy.mode {
+            StoryPrivacyMode::Everyone => Ok(true),
+            StoryPrivacyMode::Contacts => {
+                let is_contact: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM contacts WHERE owner_user_id = ?1 AND contact_user_id = ?2)",
+                        params![author.0 as i64, viewer.0 as i64],
+                        |r| r.get(0),
+                    )
+                    .map_db()?;
+                Ok(is_contact)
+            }
+            StoryPrivacyMode::CloseFriends
+            | StoryPrivacyMode::SelectedUsers
+            | StoryPrivacyMode::Nobody => Ok(false),
+        }
     }
 
     pub fn delete_story(&self, story_id: &str, owner: UserId) -> Result<bool> {
@@ -392,3 +477,92 @@ impl ServerDatabase {
         })
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoryPrivacyMode {
+    Everyone,
+    Contacts,
+    CloseFriends,
+    SelectedUsers,
+    Nobody,
+}
+
+#[derive(Debug, Clone)]
+struct StoryPrivacyPolicy {
+    mode: StoryPrivacyMode,
+    allow_user_ids: Vec<u64>,
+    deny_user_ids: Vec<u64>,
+}
+
+impl StoryPrivacyPolicy {
+    fn parse_mode(raw: &str) -> StoryPrivacyMode {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "everyone" | "everybody" | "public" => StoryPrivacyMode::Everyone,
+            "contacts" => StoryPrivacyMode::Contacts,
+            "close_friends" => StoryPrivacyMode::CloseFriends,
+            "selected_users" | "selected_contacts" | "allowlist" => StoryPrivacyMode::SelectedUsers,
+            "nobody" | "private" => StoryPrivacyMode::Nobody,
+            _ => StoryPrivacyMode::Nobody, // Fail closed on unknown policy
+        }
+    }
+
+    fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('{') {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if let Some(obj) = val.as_object() {
+                    let mode = obj
+                        .get("mode")
+                        .and_then(|v| v.as_str())
+                        .map(Self::parse_mode)
+                        .unwrap_or(StoryPrivacyMode::Nobody);
+                    let mut allow_user_ids = Vec::new();
+                    for key in [
+                        "allow_user_ids",
+                        "allowed_user_ids",
+                        "selected_user_ids",
+                        "close_friend_ids",
+                    ] {
+                        if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+                            for item in arr {
+                                if let Some(id) = item.as_u64() {
+                                    if !allow_user_ids.contains(&id) {
+                                        allow_user_ids.push(id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut deny_user_ids = Vec::new();
+                    for key in ["deny_user_ids", "excluded_user_ids"] {
+                        if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+                            for item in arr {
+                                if let Some(id) = item.as_u64() {
+                                    if !deny_user_ids.contains(&id) {
+                                        deny_user_ids.push(id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Self {
+                        mode,
+                        allow_user_ids,
+                        deny_user_ids,
+                    };
+                }
+            }
+            return Self {
+                mode: StoryPrivacyMode::Nobody,
+                allow_user_ids: Vec::new(),
+                deny_user_ids: Vec::new(),
+            };
+        }
+        Self {
+            mode: Self::parse_mode(trimmed),
+            allow_user_ids: Vec::new(),
+            deny_user_ids: Vec::new(),
+        }
+    }
+}
+

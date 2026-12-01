@@ -98,8 +98,18 @@ impl WalletApi {
     }
 
     pub fn request_streaming_url(&mut self) -> (u64, String) {
+        self.request_streaming_url_with_base("https://connect.ombhrum.com")
+    }
+
+    pub fn request_streaming_url_with_base(&mut self, base_url: &str) -> (u64, String) {
         let req_id = self.request(STREAMING_URL_ENDPOINT, "", Vec::new(), false);
-        let endpoint_url = format!("https://t.me/wallet/{}", STREAMING_URL_ENDPOINT);
+        let clean = base_url.trim().trim_end_matches('/');
+        let base = if clean.is_empty() {
+            "https://connect.ombhrum.com"
+        } else {
+            clean
+        };
+        let endpoint_url = format!("{}/wallet/{}", base, STREAMING_URL_ENDPOINT);
         (req_id, endpoint_url)
     }
 

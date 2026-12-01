@@ -109,6 +109,11 @@ impl PtsEngine {
             UpdateEvent::UserCreationChanged { .. } => "user_creation_changed",
             UpdateEvent::PublicCatalogChanged { .. } => "public_catalog_changed",
             UpdateEvent::CommunityEvent { .. } => "community_event",
+            UpdateEvent::CallbackQueryAnswered { .. } => "callback_query_answered",
+            UpdateEvent::GroupCallUpdated { .. } => "group_call_updated",
+            UpdateEvent::SecretChatUpdated { .. } => "secret_chat_updated",
+            UpdateEvent::AdminLogEntryAdded { .. } => "admin_log_entry_added",
+            UpdateEvent::JoinRequestUpdated { .. } => "join_request_updated",
         };
 
         let (new_pts, pts_update) = self.db.pool().with_transaction(|tx| {

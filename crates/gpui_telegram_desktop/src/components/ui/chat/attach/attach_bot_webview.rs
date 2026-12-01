@@ -36,7 +36,7 @@ impl AttachBotWebviewChatAttach {
 
 impl Default for AttachBotWebviewChatAttach {
     fn default() -> Self {
-        Self::new("MiniApp", "https://t.me")
+        Self::new("MiniApp", "https://connect.ombhrum.com")
     }
 }
 

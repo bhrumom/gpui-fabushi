@@ -1164,7 +1164,11 @@ impl GatewayHub {
                         reactions: Vec::new(),
                         client_nonce: Some(req.client_nonce),
                         inline_keyboard: req.inline_keyboard.clone(),
-                        ttl_seconds: None,
+                        reply_markup: req.reply_markup.clone(),
+                        grouped_id: req.grouped_id,
+                        media_spoiler: req.media_spoiler,
+                        invert_caption: req.invert_caption,
+                        ttl_seconds: req.ttl_seconds,
                         expires_at_ms: None,
                     };
 
@@ -1232,7 +1236,11 @@ impl GatewayHub {
                         reactions: Vec::new(),
                         client_nonce: Some(req.client_nonce),
                         inline_keyboard: req.inline_keyboard.clone(),
-                        ttl_seconds: None,
+                        reply_markup: req.reply_markup.clone(),
+                        grouped_id: req.grouped_id,
+                        media_spoiler: req.media_spoiler,
+                        invert_caption: req.invert_caption,
+                        ttl_seconds: req.ttl_seconds,
                         expires_at_ms: None,
                     };
                     let _ = reply_tx.send(WsServerFrame::Ack {
@@ -1301,6 +1309,10 @@ impl GatewayHub {
                         date: now, edit_date: Some(now), content: req.content, reply_to: None,
                         forward_info: None, reactions: Vec::new(), client_nonce: None,
                         inline_keyboard: None,
+                        reply_markup: None,
+                        grouped_id: None,
+                        media_spoiler: false,
+                        invert_caption: false,
                         ttl_seconds: None,
                         expires_at_ms: None,
                     };

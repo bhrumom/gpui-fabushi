@@ -1,8 +1,24 @@
 use crate::message::content::MessageContent;
-use crate::message::InlineKeyboardButton;
+use crate::message::{InlineKeyboardButton, ReplyMarkup};
 use chrono::{DateTime, Utc};
 use gpui_telegram_core::types::{ChatId, MessageFlags, MessageId, PeerId, TopicId, UserId};
 use serde::{Deserialize, Serialize};
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MessageEnvelopeMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grouped_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub media_spoiler: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub invert_caption: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u32>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplyHeader {
@@ -82,6 +98,14 @@ pub struct MessageItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_keyboard: Option<Vec<Vec<InlineKeyboardButton>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_markup: Option<ReplyMarkup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grouped_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub media_spoiler: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub invert_caption: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_seconds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<i64>,
@@ -111,6 +135,10 @@ impl MessageItem {
             reactions: Vec::new(),
             client_nonce: None,
             inline_keyboard: None,
+            reply_markup: None,
+            grouped_id: None,
+            media_spoiler: false,
+            invert_caption: false,
             ttl_seconds: None,
             expires_at_ms: None,
         }
@@ -129,6 +157,40 @@ impl MessageItem {
     pub fn with_client_nonce(mut self, nonce: u64) -> Self {
         self.client_nonce = Some(nonce);
         self
+    }
+
+    pub fn with_grouped_id(mut self, grouped_id: i64) -> Self {
+        self.grouped_id = Some(grouped_id);
+        self
+    }
+
+    pub fn with_media_spoiler(mut self, media_spoiler: bool) -> Self {
+        self.media_spoiler = media_spoiler;
+        self
+    }
+
+    pub fn with_invert_caption(mut self, invert_caption: bool) -> Self {
+        self.invert_caption = invert_caption;
+        self
+    }
+
+    pub fn with_ttl_seconds(mut self, ttl_seconds: u32) -> Self {
+        self.ttl_seconds = Some(ttl_seconds);
+        self
+    }
+
+    pub fn with_reply_markup(mut self, reply_markup: ReplyMarkup) -> Self {
+        self.reply_markup = Some(reply_markup);
+        self
+    }
+
+    pub fn envelope_meta(&self) -> MessageEnvelopeMeta {
+        MessageEnvelopeMeta {
+            grouped_id: self.grouped_id,
+            media_spoiler: self.media_spoiler,
+            invert_caption: self.invert_caption,
+            ttl_seconds: self.ttl_seconds,
+        }
     }
 
     pub fn add_reaction(&mut self, emoji: impl Into<String>, by_me: bool) {

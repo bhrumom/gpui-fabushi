@@ -1153,7 +1153,7 @@ impl ComputerCloudProvider for ComputerControlService {
             let caller_label = req
                 .caller_bot_id
                 .map(|bid| format!("Bot {bid}"))
-                .unwrap_or_else(|| format!("Hermes User {user_id}"));
+                .unwrap_or_else(|| format!("Fabushi User {user_id}"));
 
             let cmd_req = RemoteComputerCommandRequest {
                 node_id: resolved_node_id.clone(),

@@ -921,6 +921,7 @@ async fn test_api_modes_fallback_moa_commands_trajectory_and_acp_runner() {
                 reasoning: None,
                 cache_control: Some(CacheControl::ephemeral()),
                 images: Vec::new(),
+                phase: None,
             },
         ],
         tools: vec![ProviderToolSpec {

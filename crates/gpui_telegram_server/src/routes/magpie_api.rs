@@ -663,7 +663,7 @@ pub async fn magpie_provider_probe(
                 "provider_id": cfg.id,
                 "model": model,
                 "latency_ms": 0,
-                "reply_preview": "Local Hermes runtime ready.",
+                "reply_preview": "Local Fabushi runtime ready.",
                 "error": Value::Null,
             })),
         )
@@ -1504,6 +1504,7 @@ fn unified_to_provider_request(req: UnifiedRequest) -> ProviderRequest {
                         filename: img.filename,
                     })
                     .collect(),
+                phase: None,
             }),
             UnifiedRole::Assistant => messages.push(ProviderChatMessage {
                 role: ProviderMessageRole::Assistant,
@@ -1523,6 +1524,7 @@ fn unified_to_provider_request(req: UnifiedRequest) -> ProviderRequest {
                 reasoning: msg.reasoning,
                 cache_control: None,
                 images: Vec::new(),
+                phase: None,
             }),
             UnifiedRole::Tool => messages.push(ProviderChatMessage {
                 role: ProviderMessageRole::Tool,
@@ -1533,6 +1535,7 @@ fn unified_to_provider_request(req: UnifiedRequest) -> ProviderRequest {
                 reasoning: None,
                 cache_control: None,
                 images: Vec::new(),
+                phase: None,
             }),
         }
     }

@@ -404,7 +404,7 @@ pub fn parse_args(
         "export-schema" => parse_export_schema_args(args, idx, opts, help_requested),
         "schema" => parse_schema_args(args, idx, opts, help_requested),
         "approve" => parse_approve_args(args, idx, opts, help_requested),
-        "openbot" => parse_openbot_args(args, idx, opts, help_requested),
+        "fabushi" | "runtime" | "openbot" => parse_openbot_args(args, idx, opts, help_requested),
         other => {
             if let Some(outcome) =
                 parse_unified_command(other, args, idx, &mut opts, help_requested)?
@@ -639,10 +639,10 @@ fn parse_export_schema_args(
                     "cli" => ExportFormat::Cli,
                     "openapi" => ExportFormat::OpenApi,
                     "mcp" => ExportFormat::Mcp,
-                    "hermes" => ExportFormat::Hermes,
+                    "fabushi" | "hermes" => ExportFormat::Hermes,
                     other => {
                         return Err(CliError::Usage(format!(
-                            "Unsupported export format '{other}' (expected cli, openapi, mcp, or hermes)"
+                            "Unsupported export format '{other}' (expected cli, openapi, mcp, fabushi, or hermes)"
                         )));
                     }
                 };

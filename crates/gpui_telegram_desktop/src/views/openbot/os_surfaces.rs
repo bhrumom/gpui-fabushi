@@ -351,7 +351,7 @@ pub fn render_close_guard_dialog(state: &MainWindowState, palette: &OpenBotPalet
                             div()
                                 .text_size(px(12.0))
                                 .text_color(text_muted)
-                                .child("Keep OpenBot running in the background or stop active turns."),
+                                .child("Keep Fabushi running in the background or stop active turns."),
                         ),
                 ),
         )
@@ -1144,9 +1144,9 @@ pub fn render_dynamic_island(
         let compact_label = if !state.current.title.is_empty() {
             state.current.title.clone()
         } else if state.current.mode == DynamicIslandMode::Idle {
-            format!("{front_emoji} OpenBot")
+            format!("{front_emoji} Fabushi")
         } else {
-            format!("OpenBot · {}", state.current.mode.as_str())
+            format!("Fabushi · {}", state.current.mode.as_str())
         };
         return div()
             .w(px(compact_w))
@@ -1183,7 +1183,7 @@ pub fn render_dynamic_island(
             DynamicIslandMode::Failed => "Agent turn failed".to_string(),
             DynamicIslandMode::Working => "Working on task".to_string(),
             DynamicIslandMode::Message => "New agent message".to_string(),
-            DynamicIslandMode::Idle => "OpenBot Ready".to_string(),
+            DynamicIslandMode::Idle => "Fabushi Ready".to_string(),
         }
     } else {
         state.current.title.clone()
@@ -2421,7 +2421,7 @@ impl RecoveryAction {
             Self::LatestVersion => "Install Latest Version",
             Self::ExportDiagnostics => "Export Diagnostics",
             Self::OpenDataFolder => "Open Data Folder",
-            Self::Quit => "Quit OpenBot",
+            Self::Quit => "Quit Fabushi",
         }
     }
 
@@ -2506,7 +2506,7 @@ impl RecoverySurfaceState {
             .map(|a| format!("<button data-action=\"{}\">{}</button>", a.as_str(), a.label()))
             .collect();
         let html = format!(
-            "<!doctype html><html><body data-character=\"{RECOVERY_PLUSH_CHARACTER}\">{svg}<h1>OpenBot Recovery</h1><p>{}</p><div>{actions_html}</div></body></html>",
+            "<!doctype html><html><body data-character=\"{RECOVERY_PLUSH_CHARACTER}\">{svg}<h1>Fabushi Recovery</h1><p>{}</p><div>{actions_html}</div></body></html>",
             self.crash_reason
         );
         format!("data:text/html;charset=utf-8,{html}")
@@ -2657,7 +2657,7 @@ pub fn render_recovery_surface(state: &RecoverySurfaceState, palette: &OpenBotPa
                         .text_size(px(20.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(text_primary)
-                        .child("OpenBot Recovery Mode"),
+                        .child("Fabushi Recovery Mode"),
                 )
                 .child(
                     div()

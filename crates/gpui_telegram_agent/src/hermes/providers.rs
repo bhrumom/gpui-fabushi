@@ -210,6 +210,8 @@ pub struct ProviderChatMessage {
     pub cache_control: Option<CacheControl>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ProviderImageAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
 }
 
 impl ProviderChatMessage {
@@ -223,6 +225,7 @@ impl ProviderChatMessage {
             reasoning: None,
             cache_control: None,
             images: Vec::new(),
+            phase: None,
         }
     }
 
@@ -239,6 +242,7 @@ impl ProviderChatMessage {
             reasoning: None,
             cache_control: None,
             images,
+            phase: None,
         }
     }
 
@@ -252,6 +256,7 @@ impl ProviderChatMessage {
             reasoning: None,
             cache_control: None,
             images: Vec::new(),
+            phase: None,
         }
     }
 
@@ -269,7 +274,13 @@ impl ProviderChatMessage {
             reasoning,
             cache_control: None,
             images: Vec::new(),
+            phase: None,
         }
+    }
+
+    pub fn with_phase(mut self, phase: impl Into<String>) -> Self {
+        self.phase = Some(phase.into());
+        self
     }
 
     pub fn tool_result(
@@ -286,6 +297,7 @@ impl ProviderChatMessage {
             reasoning: None,
             cache_control: None,
             images: Vec::new(),
+            phase: None,
         }
     }
 }
@@ -373,6 +385,17 @@ pub struct ProviderResponse {
     pub provider_id: String,
     pub model: String,
     pub api_mode: ApiMode,
+    /// Optional explicit turn completion flag from Codex Responses (`response.end_turn`).
+    /// `Some(false)` signals the model has NOT finished and the harness should continue looping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_turn: Option<bool>,
+    /// True when the upstream Responses stream emitted only `commentary` / `partial_answer`
+    /// items with zero `final_answer` text and zero tool calls.
+    #[serde(default)]
+    pub commentary_only: bool,
+    /// Optional `incomplete_details.reason` (e.g. `"interrupted"`, `"content_filter"`, `"max_output_tokens"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -904,7 +927,7 @@ impl ProviderConfig {
     pub fn local_hermes() -> Self {
         Self {
             id: "local_hermes".to_string(),
-            name: "Local Hermes Runtime".to_string(),
+            name: "Local Fabushi Runtime".to_string(),
             api_mode: ApiMode::LocalHermes,
             base_url: "local://hermes".to_string(),
             default_model: "hermes-local-v1".to_string(),
@@ -1749,6 +1772,7 @@ impl ProviderRouter {
             || env.get("ANTHROPIC_API_KEY").is_some()
             || env.get("DEEPSEEK_API_KEY").is_some()
             || env.get("OPENROUTER_API_KEY").is_some()
+            || env.get("FABUSHI_PROVIDER").is_some()
             || env.get("HERMES_PROVIDER").is_some();
 
         if let Some(trimmed) = env.get("ANTHROPIC_API_KEY") {
@@ -1871,18 +1895,21 @@ impl ProviderRouter {
         }
 
         if let Some(trimmed) = env
-            .get("HERMES_API_KEY")
+            .get("FABUSHI_API_KEY")
+            .or_else(|| env.get("HERMES_API_KEY"))
             .or_else(|| env.get("DACHENG_AI_TOKEN"))
         {
             let base = env
-                .get("HERMES_BASE_URL")
+                .get("FABUSHI_BASE_URL")
+                .or_else(|| env.get("HERMES_BASE_URL"))
                 .unwrap_or_else(|| "https://ai.ombhrum.com/codex-deepseek/v1".to_string());
             let model = env
-                .get("HERMES_MODEL")
+                .get("FABUSHI_MODEL")
+                .or_else(|| env.get("HERMES_MODEL"))
                 .unwrap_or_else(|| "deepseek-chat".to_string());
             let mut cfg = ProviderConfig::openai_compatible(
                 "hermes_cloud",
-                "Hermes Cloud",
+                "Fabushi Cloud",
                 base.clone(),
                 model.clone(),
                 trimmed,
@@ -1954,7 +1981,10 @@ impl ProviderRouter {
             let _ = self.refresh_discovered_subscriptions_in_home(home, codex_home_override);
         }
 
-        if !active_set && env.get("HERMES_PROVIDER").is_none() {
+        if !active_set
+            && env.get("FABUSHI_PROVIDER").is_none()
+            && env.get("HERMES_PROVIDER").is_none()
+        {
             if let Some(best) = self.find_best_available_subscription() {
                 if let Ok(cfg) = self.activate_subscription(&best, None) {
                     tracing::info!(
@@ -1966,12 +1996,20 @@ impl ProviderRouter {
             }
         }
 
-        if let Some(explicit_provider) = env.get("HERMES_PROVIDER") {
-            let model_override = env.get("HERMES_MODEL");
+        if let Some(explicit_provider) = env
+            .get("FABUSHI_PROVIDER")
+            .or_else(|| env.get("HERMES_PROVIDER"))
+        {
+            let model_override = env
+                .get("FABUSHI_MODEL")
+                .or_else(|| env.get("HERMES_MODEL"));
             let _ = self.set_active(&explicit_provider, model_override.as_deref());
         }
 
-        if let Some(mode_raw) = env.get("HERMES_API_MODE") {
+        if let Some(mode_raw) = env
+            .get("FABUSHI_API_MODE")
+            .or_else(|| env.get("HERMES_API_MODE"))
+        {
             if let Some(mode) = ApiMode::parse(&mode_raw) {
                 let _ = self.set_api_mode_for_active(mode);
             }
@@ -2728,7 +2766,9 @@ impl ProviderRouter {
         }
 
         let offline = is_offline_test_mode()
-            || (is_running_in_rust_test_harness() && !env_truthy("HERMES_FORCE_LIVE_HEALTH_CHECK"));
+            || (is_running_in_rust_test_harness()
+                && !(env_truthy("FABUSHI_FORCE_LIVE_HEALTH_CHECK")
+                    || env_truthy("HERMES_FORCE_LIVE_HEALTH_CHECK")));
 
         // 1. Google Vertex AI: verify OAuth2 ADC token refresh (catches invalid_grant immediately!)
         if cfg.api_mode == ApiMode::GoogleVertex
@@ -5004,6 +5044,7 @@ impl ProviderRouter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .offline_rule_bot_allowed
+            || env_truthy("FABUSHI_ALLOW_LOCAL_RULE_BOT")
             || env_truthy("HERMES_ALLOW_LOCAL_RULE_BOT");
         if cfg.api_mode == ApiMode::LocalHermes {
             let has_sub = self.has_active_subscription()
@@ -5444,6 +5485,9 @@ impl ProviderRouter {
             provider_id: cfg.id.clone(),
             model: wire_req.model,
             api_mode: ApiMode::GoogleVertex,
+            end_turn: None,
+            commentary_only: false,
+            incomplete_reason: None,
         })
     }
 }
@@ -5550,7 +5594,7 @@ fn is_running_in_rust_test_harness() -> bool {
 }
 
 fn is_offline_test_mode() -> bool {
-    if env_truthy("HERMES_FORCE_LIVE_PROVIDERS") {
+    if env_truthy("FABUSHI_FORCE_LIVE_PROVIDERS") || env_truthy("HERMES_FORCE_LIVE_PROVIDERS") {
         return false;
     }
     env_truthy("GPUI_OFFLINE_TEST") || is_running_in_rust_test_harness()
@@ -5560,6 +5604,7 @@ fn should_allow_local_rule_bot(cfg_test: bool) -> bool {
     cfg_test
         || is_running_in_rust_test_harness()
         || env_truthy("GPUI_OFFLINE_TEST")
+        || env_truthy("FABUSHI_ALLOW_LOCAL_RULE_BOT")
         || env_truthy("HERMES_ALLOW_LOCAL_RULE_BOT")
 }
 
@@ -7003,11 +7048,17 @@ pub fn build_codex_responses_payload(req: &ProviderRequest) -> Value {
             }
             ProviderMessageRole::Assistant => {
                 if !msg.content.is_empty() {
-                    input_items.push(json!({
+                    let mut item = json!({
                         "type": "message",
                         "role": "assistant",
                         "content": msg.content,
-                    }));
+                    });
+                    if let Some(ref phase) = msg.phase {
+                        if !phase.trim().is_empty() {
+                            item["phase"] = Value::String(phase.clone());
+                        }
+                    }
+                    input_items.push(item);
                 }
                 for (idx, tc) in msg.tool_calls.iter().enumerate() {
                     let call_id = if tc.id.trim().is_empty() {
@@ -7659,6 +7710,9 @@ async fn execute_chat_completions(
         provider_id: cfg.id.clone(),
         model: wire_req.model.clone(),
         api_mode: ApiMode::ChatCompletions,
+        end_turn: None,
+        commentary_only: false,
+        incomplete_reason: None,
     })
 }
 
@@ -8075,6 +8129,9 @@ pub fn parse_chat_completions_json(
         provider_id: provider_id.to_string(),
         model: model.to_string(),
         api_mode: ApiMode::ChatCompletions,
+        end_turn: None,
+        commentary_only: false,
+        incomplete_reason: None,
     })
 }
 
@@ -8288,9 +8345,16 @@ struct CodexSseParserState {
     commentary_buffers: HashMap<String, String>,
     emitted_commentary_ids: Vec<String>,
     commentary_texts: Vec<String>,
+    has_final_answer_text: bool,
+    end_turn: Option<bool>,
+    incomplete_reason: Option<String>,
     usage: TokenUsage,
     saw_sse_data: bool,
     saw_output_text_delta: bool,
+}
+
+fn is_interim_codex_phase(phase: &str) -> bool {
+    phase.eq_ignore_ascii_case("commentary") || phase.eq_ignore_ascii_case("partial_answer")
 }
 
 impl CodexSseParserState {
@@ -8312,7 +8376,7 @@ impl CodexSseParserState {
         self.message_phases
             .get(item_id)
             .or(self.active_message_phase.as_ref())
-            .is_some_and(|p| p.eq_ignore_ascii_case("commentary"))
+            .is_some_and(|p| is_interim_codex_phase(p))
     }
 
     fn into_provider_response(
@@ -8327,6 +8391,10 @@ impl CodexSseParserState {
                 self.commentary_texts.push(buf);
             }
         }
+        let commentary_only = self.tool_calls.is_empty()
+            && !self.has_final_answer_text
+            && self.acc_content.trim().is_empty()
+            && !self.commentary_texts.is_empty();
         if self.acc_content.is_empty() && !self.commentary_texts.is_empty() {
             self.acc_content = self.commentary_texts.join("\n\n");
         }
@@ -8334,6 +8402,7 @@ impl CodexSseParserState {
         if self.acc_content.is_empty()
             && self.acc_reasoning.is_empty()
             && self.tool_calls.is_empty()
+            && self.incomplete_reason.is_none()
         {
             return Err(ProviderError::Protocol(
                 "Codex Responses stream ended with empty output".to_string(),
@@ -8341,10 +8410,12 @@ impl CodexSseParserState {
         }
 
         self.usage.finalize_total();
-        let finish_reason = if self.tool_calls.is_empty() {
-            "stop"
-        } else {
+        let finish_reason = if !self.tool_calls.is_empty() {
             "tool_calls"
+        } else if let Some(ref reason) = self.incomplete_reason {
+            reason.as_str()
+        } else {
+            "stop"
         };
 
         Ok(ProviderResponse {
@@ -8356,6 +8427,9 @@ impl CodexSseParserState {
             provider_id: provider_id.to_string(),
             model: model.to_string(),
             api_mode: ApiMode::CodexResponses,
+            end_turn: self.end_turn,
+            commentary_only,
+            incomplete_reason: self.incomplete_reason,
         })
     }
 }
@@ -8376,6 +8450,20 @@ fn extract_codex_message_item_text(item: &Value) -> String {
         }
     }
     out
+}
+
+fn extract_codex_incomplete_reason(val: &Value) -> Option<String> {
+    let resp = val.get("response").unwrap_or(val);
+    resp.get("incomplete_details")
+        .and_then(|d| d.get("reason"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            val.get("incomplete_details")
+                .and_then(|d| d.get("reason"))
+                .and_then(Value::as_str)
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn process_codex_responses_sse_line(
@@ -8436,11 +8524,38 @@ fn process_codex_responses_sse_line(
         })
         == Some("failed");
 
-    if matches!(
-        ev_type,
-        "response.failed" | "error" | "response.incomplete"
-    ) || status_failed
-    {
+    if ev_type == "response.incomplete" {
+        let reason = extract_codex_incomplete_reason(&val);
+        let recoverable = reason.as_deref().is_some_and(|r| {
+            r.eq_ignore_ascii_case("interrupted")
+                || r.eq_ignore_ascii_case("content_filter")
+                || r.eq_ignore_ascii_case("max_output_tokens")
+        });
+        if recoverable {
+            let r = reason.unwrap_or_else(|| "interrupted".to_string());
+            if r.eq_ignore_ascii_case("interrupted") || r.eq_ignore_ascii_case("content_filter") {
+                state.end_turn = Some(false);
+            }
+            state.incomplete_reason = Some(r);
+            let resp = val.get("response").unwrap_or(&val);
+            if let Some(u) = resp.get("usage") {
+                state.usage.input_tokens =
+                    u.get("input_tokens").and_then(Value::as_u64).unwrap_or(state.usage.input_tokens);
+                state.usage.output_tokens =
+                    u.get("output_tokens").and_then(Value::as_u64).unwrap_or(state.usage.output_tokens);
+                state.usage.total_tokens =
+                    u.get("total_tokens").and_then(Value::as_u64).unwrap_or(state.usage.total_tokens);
+            }
+            return Ok(events);
+        }
+        let msg = extract_upstream_error_message(&val).unwrap_or_else(|| match reason {
+            Some(r) => format!("Codex Responses response.incomplete ({r})"),
+            None => "Codex Responses response.incomplete".to_string(),
+        });
+        return Err(ProviderError::Protocol(msg));
+    }
+
+    if matches!(ev_type, "response.failed" | "error") || status_failed {
         let msg = extract_upstream_error_message(&val).unwrap_or_else(|| {
             if ev_type.is_empty() {
                 "Codex Responses request failed".to_string()
@@ -8472,6 +8587,7 @@ fn process_codex_responses_sse_line(
                         });
                     } else {
                         state.saw_output_text_delta = true;
+                        state.has_final_answer_text = true;
                         state.acc_content.push_str(delta);
                         events.push(ProviderStreamEvent::TextDelta(delta.to_string()));
                     }
@@ -8492,6 +8608,7 @@ fn process_codex_responses_sse_line(
                             });
                         }
                     } else if !state.saw_output_text_delta && state.acc_content.is_empty() {
+                        state.has_final_answer_text = true;
                         state.acc_content.push_str(text);
                         events.push(ProviderStreamEvent::TextDelta(text.to_string()));
                     }
@@ -8686,8 +8803,7 @@ fn process_codex_responses_sse_line(
                             .and_then(Value::as_str)
                             .map(str::trim)
                             .filter(|s| !s.is_empty());
-                        let is_commentary = item_phase
-                            .is_some_and(|p| p.eq_ignore_ascii_case("commentary"))
+                        let is_commentary = item_phase.is_some_and(is_interim_codex_phase)
                             || state.is_commentary_item(&item_id);
                         if is_commentary {
                             let text = state
@@ -8700,11 +8816,15 @@ fn process_codex_responses_sse_line(
                             {
                                 state.emitted_commentary_ids.push(item_id.clone());
                                 state.commentary_texts.push(text.clone());
-                                events.push(ProviderStreamEvent::CommentaryDone { item_id: item_id.clone(), text });
+                                events.push(ProviderStreamEvent::CommentaryDone {
+                                    item_id: item_id.clone(),
+                                    text,
+                                });
                             }
                         } else if !state.saw_output_text_delta && state.acc_content.is_empty() {
                             let text = extract_codex_message_item_text(item);
                             if !text.is_empty() {
+                                state.has_final_answer_text = true;
                                 state.acc_content.push_str(&text);
                                 events.push(ProviderStreamEvent::TextDelta(text));
                             }
@@ -8720,6 +8840,13 @@ fn process_codex_responses_sse_line(
         }
         "response.completed" | "response.done" => {
             let resp = val.get("response").unwrap_or(&val);
+            if let Some(et) = resp
+                .get("end_turn")
+                .and_then(Value::as_bool)
+                .or_else(|| val.get("end_turn").and_then(Value::as_bool))
+            {
+                state.end_turn = Some(et);
+            }
             if let Some(u) = resp.get("usage") {
                 state.usage.input_tokens =
                     u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
@@ -8778,7 +8905,7 @@ fn process_codex_responses_sse_line(
                             let is_commentary = item
                                 .get("phase")
                                 .and_then(Value::as_str)
-                                .is_some_and(|p| p.eq_ignore_ascii_case("commentary"))
+                                .is_some_and(is_interim_codex_phase)
                                 || state.is_commentary_item(&item_id);
                             if is_commentary {
                                 if !state.emitted_commentary_ids.contains(&item_id) {
@@ -8799,6 +8926,7 @@ fn process_codex_responses_sse_line(
                             } else if !state.saw_output_text_delta && state.acc_content.is_empty() {
                                 let text = extract_codex_message_item_text(item);
                                 if !text.is_empty() {
+                                    state.has_final_answer_text = true;
                                     state.acc_content.push_str(&text);
                                     events.push(ProviderStreamEvent::TextDelta(text));
                                 }
@@ -8847,14 +8975,43 @@ pub fn parse_codex_responses_json(
     }
 
     let mut content = String::new();
+    let mut commentary_texts = Vec::new();
+    let mut has_final_answer_text = false;
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
+    let mut end_turn = root
+        .get("end_turn")
+        .and_then(Value::as_bool)
+        .or_else(|| val.get("end_turn").and_then(Value::as_bool));
+    let incomplete_reason = if root.get("status").and_then(Value::as_str) == Some("incomplete") {
+        let r = extract_codex_incomplete_reason(&val);
+        if r.as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("interrupted") || s.eq_ignore_ascii_case("content_filter"))
+        {
+            end_turn = Some(false);
+        }
+        r
+    } else {
+        None
+    };
 
     if let Some(items) = root.get("output").and_then(Value::as_array) {
         for item in items {
             match item.get("type").and_then(Value::as_str) {
                 Some("message") => {
-                    content.push_str(&extract_codex_message_item_text(item));
+                    let text = extract_codex_message_item_text(item);
+                    let is_commentary = item
+                        .get("phase")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_interim_codex_phase);
+                    if is_commentary {
+                        if !text.trim().is_empty() {
+                            commentary_texts.push(text);
+                        }
+                    } else if !text.is_empty() {
+                        has_final_answer_text = true;
+                        content.push_str(&text);
+                    }
                 }
                 Some("reasoning") => {
                     if let Some(summary) = item.get("summary").and_then(Value::as_array) {
@@ -8902,11 +9059,23 @@ pub fn parse_codex_responses_json(
 
     if content.is_empty() {
         if let Some(out_text) = root.get("output_text").and_then(Value::as_str) {
-            content.push_str(out_text);
+            if !out_text.is_empty() {
+                has_final_answer_text = true;
+                content.push_str(out_text);
+            }
         }
     }
+    let commentary_only =
+        tool_calls.is_empty() && !has_final_answer_text && content.trim().is_empty() && !commentary_texts.is_empty();
+    if content.is_empty() && !commentary_texts.is_empty() {
+        content = commentary_texts.join("\n\n");
+    }
 
-    if content.is_empty() && reasoning.is_empty() && tool_calls.is_empty() {
+    if content.is_empty()
+        && reasoning.is_empty()
+        && tool_calls.is_empty()
+        && incomplete_reason.is_none()
+    {
         return Err(ProviderError::Protocol(
             "Codex Responses JSON contained empty output".to_string(),
         ));
@@ -8927,10 +9096,12 @@ pub fn parse_codex_responses_json(
     }
     usage.finalize_total();
 
-    let finish_reason = if tool_calls.is_empty() {
-        "stop"
-    } else {
+    let finish_reason = if !tool_calls.is_empty() {
         "tool_calls"
+    } else if let Some(ref reason) = incomplete_reason {
+        reason.as_str()
+    } else {
+        "stop"
     };
 
     Ok(ProviderResponse {
@@ -8942,6 +9113,9 @@ pub fn parse_codex_responses_json(
         provider_id: provider_id.to_string(),
         model: model.to_string(),
         api_mode: ApiMode::CodexResponses,
+        end_turn,
+        commentary_only,
+        incomplete_reason,
     })
 }
 
@@ -9081,6 +9255,9 @@ async fn execute_anthropic_messages(
         provider_id: cfg.id.clone(),
         model: wire_req.model.clone(),
         api_mode: ApiMode::AnthropicMessages,
+        end_turn: None,
+        commentary_only: false,
+        incomplete_reason: None,
     })
 }
 
@@ -9348,6 +9525,9 @@ pub fn parse_anthropic_messages_json(
         provider_id: provider_id.to_string(),
         model: model.to_string(),
         api_mode: ApiMode::AnthropicMessages,
+        end_turn: None,
+        commentary_only: false,
+        incomplete_reason: None,
     })
 }
 
@@ -9435,6 +9615,9 @@ fn unified_to_provider_response(
         provider_id: parsed.provider_id,
         model: parsed.model,
         api_mode,
+        end_turn: None,
+        commentary_only: false,
+        incomplete_reason: None,
     }
 }
 
@@ -9671,6 +9854,9 @@ async fn execute_gemini_generate_content(
         provider_id: cfg.id.clone(),
         model: wire_req.model,
         api_mode: ApiMode::GeminiGenerateContent,
+        end_turn: None,
+        commentary_only: false,
+        incomplete_reason: None,
     })
 }
 
@@ -10188,7 +10374,7 @@ async fn execute_local_hermes_with_policy(
             "未检测到可用的大模型推理凭证。请检查本机 ~/.codex/auth.json、Magpie 网关 (http://127.0.0.1:3425) 或配置 OPENAI_API_KEY / ANTHROPIC_API_KEY / DEEPSEEK_API_KEY / OPENROUTER_API_KEY 后重试。".to_string(),
         ));
     }
-    let bot_name = extract_meta_str(&request.metadata, "bot_name").unwrap_or("Hermes");
+    let bot_name = extract_meta_str(&request.metadata, "bot_name").unwrap_or("Fabushi");
     let soul_persona = extract_meta_str(&request.metadata, "soul_persona")
         .unwrap_or("Helpful, concise, tool-capable autonomous assistant");
     let memory_snapshot = extract_meta_str(&request.metadata, "memory_snapshot").unwrap_or("");
@@ -10207,7 +10393,7 @@ async fn execute_local_hermes_with_policy(
 
     let reasoning_trace = if request.thinking_budget_tokens.unwrap_or(0) > 0 {
         let trace = format!(
-            "[{bot_name}] Evaluating {} messages with {} available tools in LocalHermes runtime.",
+            "[{bot_name}] Evaluating {} messages with {} available tools in LocalFabushi runtime.",
             request.messages.len(),
             request.tools.len()
         );
@@ -10388,7 +10574,7 @@ async fn execute_local_hermes_with_policy(
                 "No skills are currently indexed in this workspace. Use `/skills` or `/learn` to create one.".to_string()
             }
         } else {
-            format!("Indexed Hermes skills:\n{skills_index}")
+            format!("Indexed Fabushi skills:\n{skills_index}")
         }
     } else if history_is_cjk {
         format!(
@@ -10496,6 +10682,9 @@ fn build_local_response(
         provider_id: provider_id.to_string(),
         model: model.to_string(),
         api_mode: ApiMode::LocalHermes,
+        end_turn: None,
+        commentary_only: false,
+        incomplete_reason: None,
     }
 }
 
@@ -11138,6 +11327,7 @@ mod tests {
                     reasoning: None,
                     cache_control: None,
                     images: Vec::new(),
+                    phase: None,
                 },
                 ProviderChatMessage::user("List files"),
                 ProviderChatMessage::assistant_with_tools(

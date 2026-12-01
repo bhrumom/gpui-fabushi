@@ -1316,35 +1316,37 @@ fn render_app_detail_page(
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(180.0))
+                        .min_w(px(220.0))
                         .flex()
                         .items_center()
                         .gap(px(14.0))
-                        .child(render_app_logo_tile(&app, 48.0))
+                        .child(render_app_logo_tile(&app, 48.0).flex_shrink_0())
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .flex()
                                 .flex_col()
-                                .gap(px(3.0))
+                                .gap(px(4.0))
                                 .child(
                                     div()
                                         .w_full()
-                                        .min_w(px(0.0))
                                         .flex()
                                         .flex_wrap()
                                         .items_center()
                                         .gap(px(8.0))
                                         .child(
                                             div()
-                                                .min_w(px(0.0))
+                                                .flex_shrink_0()
+                                                .max_w_full()
+                                                .whitespace_nowrap()
+                                                .truncate()
                                                 .text_size(px(20.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(ob.text_primary())
                                                 .child(app_name.clone()),
                                         )
-                                        .child(status_pill),
+                                        .child(div().flex_shrink_0().child(status_pill)),
                                 )
                                 .child(
                                     div()
@@ -1356,7 +1358,7 @@ fn render_app_detail_page(
                                 ),
                         ),
                 )
-                .child(header_actions),
+                .child(div().flex_shrink_0().child(header_actions)),
         );
 
     // Setup / Connection Card tailored to Connector, Plugin, Published Connector, or Custom Server

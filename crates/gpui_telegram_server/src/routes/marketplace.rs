@@ -93,10 +93,99 @@ fn tool_risk_for_name(name: &str) -> ToolRiskLevel {
     }
 }
 
+/// Attempts to refresh an expiring GitHub App user token (`ghu_*`) in place using its stored
+/// `refresh_token` (`ghr_*`). Works both with confidential OAuth web apps (`client_secret` set)
+/// and public GitHub App Device Flow clients (no `client_secret`).
+async fn try_refresh_github_token_in_place(
+    client: &reqwest::Client,
+    hydrated: &mut HydratedMarketplaceConnection,
+) -> bool {
+    let Some(refresh_tok) = hydrated
+        .secret
+        .refresh_token
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return false;
+    };
+    let (client_id, _) = resolve_github_app_config();
+    let client_secret = resolve_github_client_secret().unwrap_or_default();
+    let token_url = non_empty_env("GITHUB_OAUTH_TOKEN_URL")
+        .unwrap_or_else(|| GITHUB_ACCESS_TOKEN_URL.to_string());
+    match refresh_github_user_token_at(client, &token_url, &client_id, &client_secret, &refresh_tok)
+        .await
+    {
+        Ok(refreshed) => {
+            hydrated.secret.credential = refreshed.access_token;
+            if let Some(new_rt) = refreshed.refresh_token.filter(|s| !s.trim().is_empty()) {
+                hydrated.secret.refresh_token = Some(new_rt);
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Refreshes a user's GitHub App token, persists the rotated access/refresh tokens to SQLite,
+/// and updates live `McpRegistry` metadata without requiring manual user intervention.
+async fn try_refresh_github_connection_and_persist(
+    client: &reqwest::Client,
+    db: &Arc<ServerDatabase>,
+    mcp_registry: &Arc<RwLock<McpRegistry>>,
+    user_id: gpui_telegram_core::types::UserId,
+    hydrated: &mut HydratedMarketplaceConnection,
+) -> bool {
+    if !try_refresh_github_token_in_place(client, hydrated).await {
+        return false;
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    let server_id = hydrated
+        .dto
+        .mcp_server_id
+        .clone()
+        .unwrap_or_else(|| mcp_server_id_for_user_app(user_id.0, &hydrated.dto.app_id));
+    if let Ok(dto) = db.upsert_marketplace_user_connection(
+        user_id,
+        &hydrated.dto.app_id,
+        &hydrated.dto.kind,
+        &hydrated.dto.name,
+        "connected",
+        hydrated.dto.account_label.as_deref(),
+        hydrated.dto.endpoint.as_deref(),
+        &hydrated.dto.transport,
+        Some(&server_id),
+        &hydrated.secret,
+        &hydrated.dto.metadata,
+        &hydrated.dto.discovered_tools,
+        None,
+        Some(now_ms),
+    ) {
+        hydrated.dto = dto;
+        sync_mcp_servers_db_row(db, user_id.0, &hydrated.dto, &server_id);
+        register_live_connection_in_mcp_registry_with_db(
+            mcp_registry,
+            Some(Arc::clone(db)),
+            hydrated,
+        );
+    }
+    true
+}
+
 /// Registers real executable `McpToolHandler`s into `mcp_registry` for a verified connection so
 /// both `/api/v1/mcp/call` and every Fabushi Bot's `mcp_list_tools`/`mcp_call` invoke live APIs.
 pub fn register_live_connection_in_mcp_registry(
     mcp_registry: &Arc<RwLock<McpRegistry>>,
+    conn: &HydratedMarketplaceConnection,
+) {
+    register_live_connection_in_mcp_registry_with_db(mcp_registry, None, conn);
+}
+
+/// Same as [`register_live_connection_in_mcp_registry`], plus dynamic DB credential lookup and
+/// automatic GitHub 401 refresh + single retry so live MCP tool handlers never get stuck with
+/// stale credentials after a token refresh.
+pub fn register_live_connection_in_mcp_registry_with_db(
+    mcp_registry: &Arc<RwLock<McpRegistry>>,
+    db_opt: Option<Arc<ServerDatabase>>,
     conn: &HydratedMarketplaceConnection,
 ) {
     let server_id = conn
@@ -175,36 +264,108 @@ pub fn register_live_connection_in_mcp_registry(
 
         if is_native {
             let cid = connector_id.clone();
-            let cred = credential.clone();
-            let meta = metadata.clone();
+            let fallback_cred = credential.clone();
+            let fallback_meta = metadata.clone();
             let tname = tool.name.clone();
+            let owner_uid = gpui_telegram_core::types::UserId(conn.user_id);
+            let app_id = conn.dto.app_id.clone();
+            let db_for_call = db_opt.clone();
+            let reg_for_call = Arc::clone(mcp_registry);
             let handler: McpToolHandler = Arc::new(move |args: Value| {
                 let cid = cid.clone();
-                let cred = cred.clone();
-                let meta = meta.clone();
+                let fallback_cred = fallback_cred.clone();
+                let fallback_meta = fallback_meta.clone();
                 let tname = tname.clone();
+                let app_id = app_id.clone();
+                let db_for_call = db_for_call.clone();
+                let reg_for_call = Arc::clone(&reg_for_call);
                 run_async_blocking(async move {
                     let client = build_http_client();
-                    execute_native_connector_tool(&client, &cid, &cred, &meta, &tname, &args)
+                    let mut live_hydrated = db_for_call.as_ref().and_then(|db| {
+                        db.get_marketplace_user_connection_with_secret(owner_uid, &app_id)
+                            .ok()
+                            .flatten()
+                    });
+                    let (cred, meta) = match &live_hydrated {
+                        Some(h) => (h.secret.credential.clone(), h.dto.metadata.clone()),
+                        None => (fallback_cred, fallback_meta),
+                    };
+                    match execute_native_connector_tool(&client, &cid, &cred, &meta, &tname, &args)
                         .await
-                        .map_err(|e| redact_secrets(&e.to_string()))
+                    {
+                        Ok(val) => Ok(val),
+                        Err(openbot_runtime::OpenBotRuntimeError::Unauthorized(_))
+                            if cid == "github" =>
+                        {
+                            if let (Some(db), Some(h)) = (&db_for_call, &mut live_hydrated) {
+                                if try_refresh_github_connection_and_persist(
+                                    &client,
+                                    db,
+                                    &reg_for_call,
+                                    owner_uid,
+                                    h,
+                                )
+                                .await
+                                {
+                                    return execute_native_connector_tool(
+                                        &client,
+                                        &cid,
+                                        &h.secret.credential,
+                                        &h.dto.metadata,
+                                        &tname,
+                                        &args,
+                                    )
+                                    .await
+                                    .map_err(|e| redact_secrets(&e.to_string()));
+                                }
+                            }
+                            Err(
+                                "GitHub API HTTP 401: Bad credentials. Reconnect or click Refresh in Marketplace > Apps > GitHub."
+                                    .to_string(),
+                            )
+                        }
+                        Err(e) => Err(redact_secrets(&e.to_string())),
+                    }
                 })
             });
             reg.register_with_handler(def, handler);
         } else if conn.dto.transport.eq_ignore_ascii_case("http")
             && (endpoint.starts_with("http://") || endpoint.starts_with("https://"))
         {
-            let ep = endpoint.clone();
+            let fallback_ep = endpoint.clone();
             let sname = server_name.clone();
-            let hdrs = headers.clone();
+            let fallback_hdrs = headers.clone();
             let tname = tool.name.clone();
+            let owner_uid = gpui_telegram_core::types::UserId(conn.user_id);
+            let app_id = conn.dto.app_id.clone();
+            let db_for_call = db_opt.clone();
             let handler: McpToolHandler = Arc::new(move |args: Value| {
-                let ep = ep.clone();
+                let fallback_ep = fallback_ep.clone();
                 let sname = sname.clone();
-                let hdrs = hdrs.clone();
+                let fallback_hdrs = fallback_hdrs.clone();
                 let tname = tname.clone();
+                let app_id = app_id.clone();
+                let db_for_call = db_for_call.clone();
                 run_async_blocking(async move {
                     let client = build_http_client();
+                    let (ep, hdrs) = match db_for_call.as_ref().and_then(|db| {
+                        db.get_marketplace_user_connection_with_secret(owner_uid, &app_id)
+                            .ok()
+                            .flatten()
+                    }) {
+                        Some(h) => (
+                            h.dto.endpoint.unwrap_or(fallback_ep),
+                            h.secret
+                                .headers
+                                .into_iter()
+                                .map(|kv| McpKeyValue {
+                                    key: kv.key,
+                                    value: kv.value,
+                                })
+                                .collect(),
+                        ),
+                        None => (fallback_ep, fallback_hdrs),
+                    };
                     let args_obj = if args.is_object() { args } else { json!({}) };
                     call_http_mcp_endpoint_jsonrpc(
                         &client,
@@ -291,7 +452,7 @@ where
 
 /// Restores all persisted `status == "connected"` marketplace connections into `mcp_registry` on boot.
 pub fn hydrate_marketplace_connections_into_mcp_registry(
-    db: &ServerDatabase,
+    db: &Arc<ServerDatabase>,
     mcp_registry: &Arc<RwLock<McpRegistry>>,
 ) -> usize {
     let Ok(rows) = db.list_all_active_marketplace_connections_with_secrets() else {
@@ -299,7 +460,7 @@ pub fn hydrate_marketplace_connections_into_mcp_registry(
     };
     let count = rows.len();
     for conn in &rows {
-        register_live_connection_in_mcp_registry(mcp_registry, conn);
+        register_live_connection_in_mcp_registry_with_db(mcp_registry, Some(Arc::clone(db)), conn);
     }
     count
 }
@@ -590,13 +751,26 @@ pub async fn marketplace_connections_connect(
                 }
             };
 
+        let existing_refresh_token = state
+            .db
+            .get_marketplace_user_connection_with_secret(auth.user_id, app_id)
+            .ok()
+            .flatten()
+            .and_then(|prev| prev.secret.refresh_token)
+            .filter(|s| !s.trim().is_empty());
+        let effective_refresh_token = req
+            .refresh_token
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or(existing_refresh_token);
+
         let secret = StoredConnectorSecret {
             credential: req.credential.clone().unwrap_or_default(),
             headers: Vec::new(),
             env: Vec::new(),
             command: None,
             args: Vec::new(),
-            refresh_token: None,
+            refresh_token: effective_refresh_token,
         };
         let transport = if is_local_vault_cli { "stdio" } else { "http" };
         let dto = match state.db.upsert_marketplace_user_connection(
@@ -623,8 +797,9 @@ pub async fn marketplace_connections_connect(
             .increment_marketplace_app_installs(app_id)
             .unwrap_or(0);
         sync_mcp_servers_db_row(&state.db, auth.user_id.0, &dto, &server_id);
-        register_live_connection_in_mcp_registry(
+        register_live_connection_in_mcp_registry_with_db(
             &state.mcp_registry,
+            Some(Arc::clone(&state.db)),
             &HydratedMarketplaceConnection {
                 user_id: auth.user_id.0,
                 dto: dto.clone(),
@@ -638,12 +813,13 @@ pub async fn marketplace_connections_connect(
                 install_count,
                 requires_oauth: false,
                 www_authenticate: None,
+                local_access_token: None,
             }),
         )
             .into_response();
     }
 
-    // Branch B: Upstream OpenBot MCP Plugin, User-Published Connector, or Custom STDIO/HTTP MCP Server
+    // Branch B: Upstream Fabushi MCP Plugin, User-Published Connector, or Custom STDIO/HTTP MCP Server
     let effective_transport = req
         .transport
         .as_deref()
@@ -791,6 +967,13 @@ pub async fn marketplace_connections_connect(
         }
     }
 
+    let existing_mcp_refresh = state
+        .db
+        .get_marketplace_user_connection_with_secret(auth.user_id, app_id)
+        .ok()
+        .flatten()
+        .and_then(|prev| prev.secret.refresh_token)
+        .filter(|s| !s.trim().is_empty());
     let secret = StoredConnectorSecret {
         credential: req.credential.clone().unwrap_or_default(),
         headers,
@@ -804,7 +987,11 @@ pub async fn marketplace_connections_connect(
         } else {
             listing.as_ref().map(|l| l.args.clone()).unwrap_or_default()
         },
-        refresh_token: None,
+        refresh_token: req
+            .refresh_token
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or(existing_mcp_refresh),
     };
 
     let account_label = req
@@ -835,8 +1022,9 @@ pub async fn marketplace_connections_connect(
 
     let install_count = if status == "connected" {
         sync_mcp_servers_db_row(&state.db, auth.user_id.0, &dto, &server_id);
-        register_live_connection_in_mcp_registry(
+        register_live_connection_in_mcp_registry_with_db(
             &state.mcp_registry,
+            Some(Arc::clone(&state.db)),
             &HydratedMarketplaceConnection {
                 user_id: auth.user_id.0,
                 dto: dto.clone(),
@@ -858,6 +1046,7 @@ pub async fn marketplace_connections_connect(
             install_count,
             requires_oauth,
             www_authenticate,
+            local_access_token: None,
         }),
     )
         .into_response()
@@ -903,35 +1092,15 @@ pub async fn marketplace_connection_probe(
         )
         .await;
         if verify_res.is_err() && connector_id == "github" {
-            if let (Some(refresh_tok), Some(client_secret)) = (
-                hydrated.secret.refresh_token.clone().filter(|s| !s.trim().is_empty()),
-                resolve_github_client_secret(),
-            ) {
-                let (client_id, _) = resolve_github_app_config();
-                let token_url = non_empty_env("GITHUB_OAUTH_TOKEN_URL")
-                    .unwrap_or_else(|| GITHUB_ACCESS_TOKEN_URL.to_string());
-                if let Ok(refreshed) = refresh_github_user_token_at(
+            if try_refresh_github_token_in_place(&client, &mut hydrated).await {
+                verify_res = verify_native_connector(
                     &client,
-                    &token_url,
-                    &client_id,
-                    &client_secret,
-                    &refresh_tok,
+                    &connector_id,
+                    hydrated.dto.account_label.as_deref().unwrap_or(""),
+                    Some(hydrated.secret.credential.as_str()),
+                    &hydrated.dto.metadata,
                 )
-                .await
-                {
-                    hydrated.secret.credential = refreshed.access_token;
-                    if let Some(new_rt) = refreshed.refresh_token {
-                        hydrated.secret.refresh_token = Some(new_rt);
-                    }
-                    verify_res = verify_native_connector(
-                        &client,
-                        &connector_id,
-                        hydrated.dto.account_label.as_deref().unwrap_or(""),
-                        Some(hydrated.secret.credential.as_str()),
-                        &hydrated.dto.metadata,
-                    )
-                    .await;
-                }
+                .await;
             }
         }
         match verify_res {
@@ -956,9 +1125,13 @@ pub async fn marketplace_connection_probe(
                     Ok(d) => d,
                     Err(err) => return map_telegram_err(err),
                 };
+                let synced_local_token = (connector_id == "github"
+                    && !hydrated.secret.credential.trim().is_empty())
+                .then(|| hydrated.secret.credential.clone());
                 sync_mcp_servers_db_row(&state.db, auth.user_id.0, &dto, &server_id);
-                register_live_connection_in_mcp_registry(
+                register_live_connection_in_mcp_registry_with_db(
                     &state.mcp_registry,
+                    Some(Arc::clone(&state.db)),
                     &HydratedMarketplaceConnection {
                         user_id: auth.user_id.0,
                         dto: dto.clone(),
@@ -978,6 +1151,7 @@ pub async fn marketplace_connection_probe(
                             .unwrap_or(0),
                         requires_oauth: false,
                         www_authenticate: None,
+                        local_access_token: synced_local_token,
                     }),
                 )
                     .into_response();
@@ -1000,6 +1174,7 @@ pub async fn marketplace_connection_probe(
                 install_count: 0,
                 requires_oauth: false,
                 www_authenticate: None,
+                local_access_token: None,
             }),
         )
             .into_response();
@@ -1050,8 +1225,9 @@ pub async fn marketplace_connection_probe(
         Err(err) => return map_telegram_err(err),
     };
     sync_mcp_servers_db_row(&state.db, auth.user_id.0, &dto, &server_id);
-    register_live_connection_in_mcp_registry(
+    register_live_connection_in_mcp_registry_with_db(
         &state.mcp_registry,
+        Some(Arc::clone(&state.db)),
         &HydratedMarketplaceConnection {
             user_id: auth.user_id.0,
             dto: dto.clone(),
@@ -1072,13 +1248,15 @@ pub async fn marketplace_connection_probe(
                 .unwrap_or(0),
             requires_oauth: probe.status == "needs_sign_in",
             www_authenticate: probe.www_authenticate,
+            local_access_token: None,
         }),
     )
         .into_response()
 }
 
 /// `POST /api/v1/marketplace/connections/{app_id}/call` — executes a real live tool call against
-/// the connected native API or Streamable HTTP MCP server.
+/// the connected native API or Streamable HTTP MCP server, automatically refreshing expiring
+/// GitHub App `ghu_*` tokens once on HTTP 401.
 pub async fn marketplace_connection_call(
     auth: AuthBearer,
     State(state): State<Arc<AppState>>,
@@ -1095,7 +1273,7 @@ pub async fn marketplace_connection_call(
             );
         }
     };
-    let Some(hydrated) = (match state
+    let Some(mut hydrated) = (match state
         .db
         .get_marketplace_user_connection_with_secret(auth.user_id, &app_id)
     {
@@ -1113,7 +1291,7 @@ pub async fn marketplace_connection_call(
             .get("connector_id")
             .cloned()
             .unwrap_or_else(|| app_id.strip_prefix("connector:").unwrap_or(&app_id).to_string());
-        execute_native_connector_tool(
+        match execute_native_connector_tool(
             &client,
             &connector_id,
             &hydrated.secret.credential,
@@ -1122,7 +1300,32 @@ pub async fn marketplace_connection_call(
             &req.arguments,
         )
         .await
-        .map_err(|e| redact_secrets(&e.to_string()))
+        {
+            Ok(val) => Ok(val),
+            Err(openbot_runtime::OpenBotRuntimeError::Unauthorized(_))
+                if connector_id == "github"
+                    && try_refresh_github_connection_and_persist(
+                        &client,
+                        &state.db,
+                        &state.mcp_registry,
+                        auth.user_id,
+                        &mut hydrated,
+                    )
+                    .await =>
+            {
+                execute_native_connector_tool(
+                    &client,
+                    &connector_id,
+                    &hydrated.secret.credential,
+                    &hydrated.dto.metadata,
+                    &req.tool_name,
+                    &req.arguments,
+                )
+                .await
+                .map_err(|e| redact_secrets(&e.to_string()))
+            }
+            Err(e) => Err(redact_secrets(&e.to_string())),
+        }
     } else if hydrated.dto.transport.eq_ignore_ascii_case("http") {
         let ep = hydrated.dto.endpoint.as_deref().unwrap_or("");
         let kv_headers: Vec<McpKeyValue> = hydrated
@@ -1909,8 +2112,9 @@ pub async fn marketplace_connector_oauth_start(
                                             &dto,
                                             &server_id,
                                         );
-                                        register_live_connection_in_mcp_registry(
+                                        register_live_connection_in_mcp_registry_with_db(
                                             &bg_state.mcp_registry,
+                                            Some(Arc::clone(&bg_state.db)),
                                             &HydratedMarketplaceConnection {
                                                 user_id: bg_user_id.0,
                                                 dto: dto.clone(),
@@ -2142,8 +2346,9 @@ pub async fn marketplace_github_oauth_callback(
         .increment_marketplace_app_installs(app_id)
         .unwrap_or(0);
     sync_mcp_servers_db_row(&state.db, attempt.user_id.0, &dto, &server_id);
-    register_live_connection_in_mcp_registry(
+    register_live_connection_in_mcp_registry_with_db(
         &state.mcp_registry,
+        Some(Arc::clone(&state.db)),
         &HydratedMarketplaceConnection {
             user_id: attempt.user_id.0,
             dto: dto.clone(),
@@ -2410,8 +2615,9 @@ pub async fn marketplace_slack_oauth_callback(
         .increment_marketplace_app_installs(app_id)
         .unwrap_or(0);
     sync_mcp_servers_db_row(&state.db, attempt.user_id.0, &dto, &server_id);
-    register_live_connection_in_mcp_registry(
+    register_live_connection_in_mcp_registry_with_db(
         &state.mcp_registry,
+        Some(Arc::clone(&state.db)),
         &HydratedMarketplaceConnection {
             user_id: attempt.user_id.0,
             dto: dto.clone(),
@@ -2646,8 +2852,9 @@ pub async fn marketplace_discord_oauth_callback(
         .increment_marketplace_app_installs(app_id)
         .unwrap_or(0);
     sync_mcp_servers_db_row(&state.db, attempt.user_id.0, &dto, &server_id);
-    register_live_connection_in_mcp_registry(
+    register_live_connection_in_mcp_registry_with_db(
         &state.mcp_registry,
+        Some(Arc::clone(&state.db)),
         &HydratedMarketplaceConnection {
             user_id: attempt.user_id.0,
             dto: dto.clone(),

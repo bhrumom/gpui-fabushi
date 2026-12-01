@@ -684,7 +684,7 @@ async fn handle_identity(State(state): State<TeamApiState>) -> Response {
         StatusCode::OK,
         Json(json!({
             "serverId": state.server_id,
-            "serverName": "OpenBot Local Host",
+            "serverName": "Fabushi Local Host",
             "appVersion": state.app_version,
             "protocol": {
                 "minimum": TEAM_PROTOCOL_V1,
@@ -1578,7 +1578,7 @@ impl JoinedServerClient {
         match team_protocol_update_direction(local, expanded.protocol) {
             Some(TeamProtocolUpdateDirection::ClientUpdateRequired) => Err(
                 OpenBotRuntimeError::Validation(
-                    "client_update_required: remote host requires a newer OpenBot client protocol."
+                    "client_update_required: remote host requires a newer Fabushi client protocol."
                         .to_string(),
                 ),
             ),

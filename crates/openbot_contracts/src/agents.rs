@@ -177,7 +177,7 @@ pub enum BusyMessageMode {
 pub const DEFAULT_BUSY_MESSAGE_MODE: BusyMessageMode = BusyMessageMode::Steer;
 
 pub const OPENBOT_COMMIT_TRAILER: &str =
-    "Co-authored-by: OpenBot <335604065+openbotgit[bot]@users.noreply.github.com>";
+    "Co-authored-by: Fabushi <noreply@fabushi.ai>";
 pub const DEFAULT_PLAN_START_AFTER_MS: u64 = 10_000;
 pub const MIN_PLAN_START_AFTER_MS: u64 = 5_000;
 pub const MAX_PLAN_START_AFTER_MS: u64 = 2_147_483_647;
@@ -1208,7 +1208,7 @@ pub struct AgentWelcomeInput {
 
 /// Exact setup message builder (`packages/contracts/src/agent-welcome.ts:L6-L27`).
 pub fn agent_welcome_message(input: &AgentWelcomeInput) -> String {
-    let intro_1 = "OpenBot sent this setup message when the user created you. The user does not see it. Your profile is your role.";
+    let intro_1 = "Fabushi sent this setup message when the user created you. The user does not see it. Your profile is your role.";
     let intro_2 = format!(
         "Write in {}, unless your profile description is in another language; then write in that language.",
         input.language

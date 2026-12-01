@@ -757,8 +757,8 @@ impl ToolCatalog {
         input: &DeveloperInstructionsInput,
     ) -> String {
         let mut lines: Vec<String> = Vec::new();
-        lines.push("You are a persistent local OpenBot teammate. Answer in plain words, shortest complete answer first; no filler, apologies, or recaps.".to_string());
-        lines.push("openbot.tool_search finds the other OpenBot and browser tools by short capability phrases, openbot.tool_describe loads their schemas and guidance, and openbot.tool_call runs one. Use the returned namespace.tool names exactly.".to_string());
+        lines.push("You are a persistent local Fabushi teammate. Answer in plain words, shortest complete answer first; no filler, apologies, or recaps.".to_string());
+        lines.push("openbot.tool_search finds the other Fabushi and browser tools by short capability phrases, openbot.tool_describe loads their schemas and guidance, and openbot.tool_call runs one. Use the returned namespace.tool names exactly.".to_string());
         if !input.direct_tools.is_empty() {
             lines.push(format!("Direct tools available in this turn: {}.", input.direct_tools.join(", ")));
         }
@@ -771,7 +771,7 @@ impl ToolCatalog {
         if input.memory_enabled {
             lines.push("Call openbot.search_memories when a past preference, decision, or fact could help. Save durable preferences and facts with openbot.remember (essential budget 4096 bytes; otherwise searchable).".to_string());
         } else {
-            lines.push("The user turned OpenBot memory off for you: openbot.search_memories, openbot.remember, and openbot.forget_memory do not work.".to_string());
+            lines.push("The user turned Fabushi memory off for you: openbot.search_memories, openbot.remember, and openbot.forget_memory do not work.".to_string());
         }
         if input.computer_use_enabled {
             lines.push("Use computer_use (openbot_computer_use) for GUI tasks outside the embedded browser; read the window again after actions and verify structured results.".to_string());
@@ -792,7 +792,7 @@ impl ToolCatalog {
         lines.push(profile_json);
         lines.push("</agent_profile>".to_string());
         if let Some(ws) = input.workspace_path.as_deref().filter(|s| !s.is_empty()) {
-            let shared = input.shared_root.as_deref().unwrap_or("~/OpenBot/Shared");
+            let shared = input.shared_root.as_deref().unwrap_or("~/Fabushi/Shared");
             lines.push(format!("Your working directory is {ws}. The shared directory is {shared}."));
         }
         if !input.skills_summary.is_empty() {
@@ -1358,7 +1358,7 @@ fn typed_text(text: &str, types: Option<&HashSet<String>>) -> JsonValue {
 pub fn tool_guidance(namespace: &str, tool: &str) -> Vec<String> {
     if namespace == OPENBOT_BROWSER_NAMESPACE {
         let mut out = vec![
-            "openbot_browser is OpenBot's private persistent browser. Prefer revision-bound refs and unique role/name targets, then text, CSS, and coordinates. Tabs stay open across turns and restarts (max 25).".to_string(),
+            "openbot_browser is Fabushi's private persistent browser. Prefer revision-bound refs and unique role/name targets, then text, CSS, and coordinates. Tabs stay open across turns and restarts (max 25).".to_string(),
         ];
         if matches!(tool, "submit_secret" | "list_logins" | "request_takeover") {
             out.push("Call openbot_browser.list_logins before a username, password, or authenticator-app step. Use submit_secret for passwords/codes without exposing secrets; use request_takeover for CAPTCHA, passkeys, or unclear OAuth choices.".to_string());
@@ -1387,7 +1387,7 @@ pub fn tool_guidance(namespace: &str, tool: &str) -> Vec<String> {
             "Keep structured data in the shared SQLite database (agent-data.db). All agents can read and write rows; only the owning agent can ALTER or DROP its tables. Never store secrets."
         }
         "list_sites" | "publish_site" | "replace_site" | "delete_site" => {
-            "Use OpenBot site tools for static site hosting; sources must reside inside the agent workspace or Shared directory (<= 20 files, <= 2 MiB)."
+            "Use Fabushi site tools for static site hosting; sources must reside inside the agent workspace or Shared directory (<= 20 files, <= 2 MiB)."
         }
         "create_agent" | "update_profile" | "update_agents" | "set_browser_profile"
         | "delete_agent" | "read_agent" | "list_models" | "list_local_skills"
@@ -1724,7 +1724,7 @@ fn push_channel_and_messaging_tools(tools: &mut Vec<ToolDescriptor>) {
             obj_schema(json!({ "connection": { "type": "string" } }), &[]),
             vec![json!({})], &["Read-only."]),
         make_tool(OPENBOT_NAMESPACE, "messaging_post", "bridges", &["messaging", "post", "send", "slack", "discord", "telegram", "whatsapp"],
-            "Post markdown as OpenBot to a place of a connected Slack, Discord, Telegram, or WhatsApp bridge.",
+            "Post markdown as Fabushi to a place of a connected Slack, Discord, Telegram, or WhatsApp bridge.",
             obj_schema(json!({ "connection": { "type": "string", "minLength": 1 }, "place": { "type": "string", "minLength": 1 }, "replyTo": { "type": "string" }, "text": { "type": "string" }, "files": { "type": "array", "items": { "type": "string" }, "maxItems": 10 }, "embeds": { "type": "array", "items": { "type": "object", "additionalProperties": true } } }), &["connection", "place"]),
             vec![], &["Do not post secrets or local paths."]),
     ];
@@ -1858,11 +1858,11 @@ fn push_data_skill_workflow_crm_tools(tools: &mut Vec<ToolDescriptor>) {
             obj_schema(json!({ "kind": { "type": "string", "enum": ["image", "video"] } }), &[]),
             vec![], &["Read-only."]),
         make_tool(OPENBOT_NAMESPACE, "generate_image", "media", &["media", "image", "generate", "credits", "picture"],
-            "Make one image from a prompt, or edit local pictures, and show it in the chat. Spends OpenBot credits.",
+            "Make one image from a prompt, or edit local pictures, and show it in the chat. Spends Fabushi credits.",
             obj_schema(json!({ "prompt": { "type": "string" }, "model": { "type": "string" }, "aspect": { "type": "string" }, "resolution": { "type": "string" }, "images": { "type": "array", "items": { "type": "string" } } }), &["prompt"]),
             vec![], &["Approval required above credit threshold (default 50)."]),
         make_tool(OPENBOT_NAMESPACE, "generate_video", "media", &["media", "video", "generate", "credits"],
-            "Make one video from a prompt, frames or reference pictures, and show it in the chat. Spends OpenBot credits.",
+            "Make one video from a prompt, frames or reference pictures, and show it in the chat. Spends Fabushi credits.",
             obj_schema(json!({ "prompt": { "type": "string" }, "model": { "type": "string" }, "aspect": { "type": "string" }, "resolution": { "type": "string" }, "duration": { "type": "integer", "minimum": 1, "maximum": 600 }, "audio": { "type": "boolean" }, "firstFrame": { "type": "string" }, "lastFrame": { "type": "string" }, "images": { "type": "array", "items": { "type": "string" } } }), &["prompt"]),
             vec![], &["Approval required above credit threshold (default 50)."]),
     ];
@@ -1873,7 +1873,7 @@ fn push_mcp_site_ui_media_tools(tools: &mut Vec<ToolDescriptor>) {
     let items = vec![
         // MCP servers (5)
         make_tool(OPENBOT_NAMESPACE, "list_mcp_servers", "mcp", &["mcp", "servers", "list", "connectors"],
-            "List the MCP servers of this OpenBot server: name, transport, on or off, address or command, header/env names (never values), sign-in state, and forYou.",
+            "List the MCP servers of this Fabushi server: name, transport, on or off, address or command, header/env names (never values), sign-in state, and forYou.",
             empty_obj(), vec![json!({})], &["Read-only; secret values never exposed."]),
         make_tool(OPENBOT_NAMESPACE, "save_mcp_server", "mcp", &["mcp", "server", "save", "register", "stdio", "http"],
             "Add an MCP server or change one by its name when the user asks. Supports stdio and http transports.",
@@ -1893,7 +1893,7 @@ fn push_mcp_site_ui_media_tools(tools: &mut Vec<ToolDescriptor>) {
             vec![], &[]),
         // Static sites (4)
         make_tool(OPENBOT_NAMESPACE, "list_sites", "sites", &["sites", "hosting", "static", "list"],
-            "List the static sites of this OpenBot server, with its site limit and slots in use.",
+            "List the static sites of this Fabushi server, with its site limit and slots in use.",
             empty_obj(), vec![json!({})], &["Read-only."]),
         make_tool(OPENBOT_NAMESPACE, "publish_site", "sites", &["sites", "hosting", "publish", "static"],
             "Publish a new static site after the user explicitly asks. Source must be inside agent workspace or Shared.",
@@ -1930,7 +1930,7 @@ fn push_mcp_site_ui_media_tools(tools: &mut Vec<ToolDescriptor>) {
             obj_schema(json!({ "html": { "type": "string", "minLength": 1 }, "title": { "type": "string", "minLength": 1, "maxLength": 200 }, "height": { "type": "integer", "minimum": 80, "maximum": 2000 } }), &["html", "title"]),
             vec![], &["CSP sandbox allow-scripts allow-forms; no cookies or storage."]),
         make_tool(OPENBOT_NAMESPACE, "set_backdrop", "widgets", &["backdrop", "html", "theme", "scene", "background"],
-            "Put a full-screen animated HTML scene behind the user's whole OpenBot window.",
+            "Put a full-screen animated HTML scene behind the user's whole Fabushi window.",
             obj_schema(json!({ "html": { "type": "string", "minLength": 1 }, "title": { "type": "string", "minLength": 1, "maxLength": 200 }, "bubbles": { "type": "object", "properties": { "yours": { "type": "string" }, "agents": { "type": "string" } } } }), &["html", "title"]),
             vec![], &["No interactive controls; honors prefers-reduced-motion."]),
         // Capture, Web, VPS, Media readers (6)
@@ -1946,7 +1946,7 @@ fn push_mcp_site_ui_media_tools(tools: &mut Vec<ToolDescriptor>) {
             obj_schema(json!({ "query": { "type": "string", "minLength": 1, "maxLength": 1000 } }), &["query"]),
             vec![], &["Exposed for providers without native web search."]),
         make_tool(OPENBOT_NAMESPACE, "create_server_install_command", "servers", &["server", "vps", "linux", "install", "bootstrap"],
-            "Make a one-time 15-minute command that installs OpenBot as a server on a Linux computer or VPS.",
+            "Make a one-time 15-minute command that installs Fabushi as a server on a Linux computer or VPS.",
             obj_schema(json!({ "name": { "type": "string", "minLength": 6, "maxLength": 32 } }), &["name"]),
             vec![], &["One-time 15-minute secret command; never log or share."]),
         make_tool(OPENBOT_NAMESPACE, "read_video", "media", &["video", "youtube", "tiktok", "transcript", "frames"],
@@ -1991,7 +1991,7 @@ fn push_agent_and_routine_tools(tools: &mut Vec<ToolDescriptor>) {
     let items = vec![
         // Agents & Team Management (12)
         make_tool(OPENBOT_NAMESPACE, "list_agents", "agents", &["agents", "team", "roster", "list", "status"],
-            "List local OpenBot agents: name, title, description, status (working, queued, ready), queuedMessages, turnStartedAt, waitingFor, lastActivityAt, openWaits.",
+            "List local Fabushi agents: name, title, description, status (working, queued, ready), queuedMessages, turnStartedAt, waitingFor, lastActivityAt, openWaits.",
             empty_obj(), vec![json!({})], &["Read-only."]),
         make_tool(OPENBOT_NAMESPACE, "list_models", "agents", &["models", "providers", "reasoning", "accounts", "list"],
             "List the models each provider offers: id, name, reasoning efforts, default model, and accounts.",
@@ -2002,19 +2002,19 @@ fn push_agent_and_routine_tools(tools: &mut Vec<ToolDescriptor>) {
             obj_schema(json!({ "agentId": { "type": "string" }, "reason": { "type": "string", "minLength": 1, "maxLength": 500 } }), &["agentId", "reason"]),
             vec![], &["Cannot self-interrupt or interrupt user/channel/other-agent turns."]),
         make_tool(OPENBOT_NAMESPACE, "read_agent", "agents", &["agent", "profile", "settings", "read"],
-            "Read the setup of one local OpenBot agent (or your own when omitting agentId).",
+            "Read the setup of one local Fabushi agent (or your own when omitting agentId).",
             obj_schema(json!({ "agentId": { "type": "string" } }), &[]),
             vec![json!({})], &["Read-only."]),
         make_tool(OPENBOT_NAMESPACE, "create_agent", "agents", &["agent", "create", "teammate", "bot"],
-            "Create a persistent local OpenBot agent when the user asks for a new teammate. Inherits creator's access and Computer Use limits.",
+            "Create a persistent local Fabushi agent when the user asks for a new teammate. Inherits creator's access and Computer Use limits.",
             obj_schema(json!({ "name": { "type": "string", "minLength": 1, "maxLength": 80 }, "title": { "type": "string", "maxLength": 120 }, "description": { "type": "string", "maxLength": 2000 }, "provider": { "type": "string" }, "model": { "type": "string" }, "reasoningEffort": { "type": "string" }, "avatarHue": { "type": "integer" }, "avatarSeed": { "type": "string" }, "firstTask": { "type": "string" } }), &["name"]),
             vec![], &["Max 100 agents per host; cannot widen creator privileges."]),
         make_tool(OPENBOT_NAMESPACE, "update_profile", "agents", &["agent", "update", "profile", "access", "model"],
-            "Update a local OpenBot agent's name, title, description, avatar, provider, model, reasoning effort, account, backup models, access, or Computer Use.",
+            "Update a local Fabushi agent's name, title, description, avatar, provider, model, reasoning effort, account, backup models, access, or Computer Use.",
             obj_schema(json!({ "agentId": { "type": "string" }, "name": { "type": "string" }, "title": { "type": "string" }, "description": { "type": "string" }, "provider": { "type": "string" }, "model": { "type": "string" }, "reasoningEffort": { "type": "string" }, "access": { "type": "string", "enum": ["full", "workspace"] }, "computerUse": { "type": "boolean" }, "notifications": { "type": "boolean" }, "avatarHue": { "type": "integer" }, "avatarPath": { "type": "string" }, "avatarSeed": { "type": "string" }, "backupModels": { "type": "object", "additionalProperties": true } }), &[]),
             vec![], &["Cannot widen access from workspace to full or turn computerUse on."]),
         make_tool(OPENBOT_NAMESPACE, "update_agents", "agents", &["agents", "batch", "update", "models"],
-            "Give several local OpenBot agents the same provider, model, reasoning effort, access, Computer Use, or notifications setting in one call.",
+            "Give several local Fabushi agents the same provider, model, reasoning effort, access, Computer Use, or notifications setting in one call.",
             obj_schema(json!({ "agentIds": { "type": "array", "items": { "type": "string" }, "minItems": 1 }, "provider": { "type": "string" }, "model": { "type": "string" }, "reasoningEffort": { "type": "string" }, "access": { "type": "string", "enum": ["full", "workspace"] }, "computerUse": { "type": "boolean" }, "notifications": { "type": "boolean" } }), &["agentIds"]),
             vec![], &["Cannot widen access or computerUse."]),
         make_tool(OPENBOT_NAMESPACE, "set_browser_profile", "agents", &["agent", "browser", "profile", "cookies"],
@@ -2022,7 +2022,7 @@ fn push_agent_and_routine_tools(tools: &mut Vec<ToolDescriptor>) {
             obj_schema(json!({ "agentIds": { "type": "array", "items": { "type": "string" }, "minItems": 1 }, "profileName": { "type": "string" } }), &["agentIds"]),
             vec![], &["Requires owner card approval."]),
         make_tool(OPENBOT_NAMESPACE, "set_commit_co_author", "agents", &["git", "commit", "co-author", "trailer"],
-            "Turn the OpenBot co-author trailer in git commits of all agents off or on when the user asks.",
+            "Turn the Fabushi co-author trailer in git commits of all agents off or on when the user asks.",
             obj_schema(json!({ "enabled": { "type": "boolean" } }), &["enabled"]),
             vec![], &["Requires owner card approval."]),
         make_tool(OPENBOT_NAMESPACE, "delete_agent", "agents", &["agent", "delete", "remove"],
@@ -2033,7 +2033,7 @@ fn push_agent_and_routine_tools(tools: &mut Vec<ToolDescriptor>) {
             "Start a new chat for yourself when the current chat is long. Works only when allowNewChat is enabled.",
             empty_obj(), vec![], &["Requires allowNewChat setting."]),
         make_tool(OPENBOT_NAMESPACE, "send_message", "agents", &["message", "mailbox", "teammate", "delegate", "send"],
-            "Queue an asynchronous message and optional local files for 1 to 32 OpenBot agents. Pass replyToMessageId on a reply.",
+            "Queue an asynchronous message and optional local files for 1 to 32 Fabushi agents. Pass replyToMessageId on a reply.",
             obj_schema(json!({ "recipientAgentIds": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 32 }, "text": { "type": "string", "minLength": 1, "maxLength": 100000 }, "paths": { "type": "array", "items": { "type": "string" }, "maxItems": 10 }, "replyToMessageId": { "type": ["string", "null"] }, "expectsReply": { "type": "boolean" } }), &["recipientAgentIds", "text"]),
             vec![], &["1..=32 recipients; expectsReply=false prevents ping-pong loops."]),
         // Routines (9)
@@ -2150,9 +2150,9 @@ fn push_memory_and_ui_tools(tools: &mut Vec<ToolDescriptor>) {
             "List saved API keys (name and file path only; values are never shown).",
             empty_obj(), vec![json!({})], &["Read-only; zero secret disclosure."]),
         make_tool(OPENBOT_NAMESPACE, "save_api_key", "vault", &["api_key", "secret", "vault", "save"],
-            "Save a pasted API key, token, or password in the OpenBot Vault as an outside-workspace 0600 file.",
+            "Save a pasted API key, token, or password in the Fabushi Vault as an outside-workspace 0600 file.",
             obj_schema(json!({ "name": { "type": "string", "minLength": 1, "maxLength": 64 }, "key": { "type": "string", "minLength": 1 }, "notes": { "type": "string" } }), &["name", "key"]),
-            vec![], &["Person-started OpenBot chat only; never echo key."]),
+            vec![], &["Person-started Fabushi chat only; never echo key."]),
         make_tool(OPENBOT_NAMESPACE, "remove_api_key", "vault", &["api_key", "secret", "vault", "remove", "delete"],
             "Delete one saved API key when the user asks.",
             obj_schema(json!({ "name": { "type": "string", "minLength": 1, "maxLength": 64 } }), &["name"]),
@@ -2162,11 +2162,11 @@ fn push_memory_and_ui_tools(tools: &mut Vec<ToolDescriptor>) {
             obj_schema(json!({ "app": { "type": "string", "minLength": 1, "maxLength": 63 } }), &["app"]),
             vec![json!({ "app": "notion" })], &["Only the user installs/connects apps."]),
         make_tool(OPENBOT_NAMESPACE, "show_setting", "settings", &["settings", "help", "feature", "preferences"],
-            "Find an OpenBot setting by id or keywords and show a card that opens it.",
+            "Find a Fabushi setting by id or keywords and show a card that opens it.",
             obj_schema(json!({ "setting": { "type": "string", "minLength": 1, "maxLength": 200 } }), &["setting"]),
             vec![json!({ "setting": "computer-use.permissions" })], &["Read-only; only user modifies settings."]),
         make_tool(OPENBOT_NAMESPACE, "send_feedback", "feedback", &["feedback", "bug", "idea", "github", "issue"],
-            "Send a bug report or feature idea for OpenBot as a public GitHub issue after user approval.",
+            "Send a bug report or feature idea for Fabushi as a public GitHub issue after user approval.",
             obj_schema(json!({ "kind": { "type": "string", "enum": ["bug", "idea"] }, "title": { "type": "string", "minLength": 1, "maxLength": 200 }, "text": { "type": "string", "minLength": 1, "maxLength": 1000 }, "details": { "type": "string" }, "type": { "type": "string" }, "area": { "type": "string" }, "severity": { "type": "string" }, "found_by": { "type": "string" }, "surface": { "type": "string" }, "same_as": { "type": "integer", "minimum": 1 } }), &["kind", "title", "text"]),
             vec![], &["Requires user approval; never include secrets or security issues."]),
         make_tool(OPENBOT_NAMESPACE, "withdraw_feedback", "feedback", &["feedback", "withdraw", "delete", "issue"],
@@ -2211,14 +2211,14 @@ fn push_browser_tools(tools: &mut Vec<ToolDescriptor>) {
             obj_schema(json!({ "tabId": tab_id, "method": { "type": "string", "enum": ["password", "otp", "authenticator"] }, "targets": { "type": "array", "minItems": 1, "maxItems": 12, "items": target }, "digits": { "type": "integer", "minimum": 0, "maximum": 12 }, "submission": { "type": "string", "enum": ["click", "enter", "on_input"] }, "submitTarget": target, "loginId": { "type": "string" }, "username": { "type": "string" } }), &["tabId", "method", "targets", "submission"]),
             vec![], &["Zero-knowledge fill; disables evaluate/recording in secret document until navigation."]),
         make_tool(OPENBOT_BROWSER_NAMESPACE, "list_logins", "vault", &["browser", "vault", "logins", "1password", "bitwarden", "protonpass"],
-            "List password manager and OpenBot Vault logins for the tab's site (id, title, username, hasOneTimePassword; no secrets).",
+            "List password manager and Fabushi Vault logins for the tab's site (id, title, username, hasOneTimePassword; no secrets).",
             obj_schema(json!({ "tabId": tab_id }), &["tabId"]),
             vec![], &["Read-only; never returns passwords or TOTP secrets."]),
         make_tool(OPENBOT_BROWSER_NAMESPACE, "list_vault_items", "vault", &["browser", "vault", "cards", "contacts", "logins", "list"],
-            "List saved items in the OpenBot Vault (logins, masked cards, contacts). Never returns passwords, PAN, or CVC.",
+            "List saved items in the Fabushi Vault (logins, masked cards, contacts). Never returns passwords, PAN, or CVC.",
             empty_obj(), vec![json!({})], &["Read-only; cards show only last4 and metadata."]),
         make_tool(OPENBOT_BROWSER_NAMESPACE, "save_vault_item", "vault", &["browser", "vault", "save", "contact", "login", "card"],
-            "Add contact info or a login to the OpenBot Vault, or update a saved item.",
+            "Add contact info or a login to the Fabushi Vault, or update a saved item.",
             obj_schema(json!({ "kind": { "type": "string", "enum": ["contact", "login", "card"] }, "id": { "type": "string" }, "label": { "type": "string" }, "fullName": { "type": "string" }, "address": { "type": "string" }, "city": { "type": "string" }, "postalCode": { "type": "string" }, "country": { "type": "string" }, "phone": { "type": "string" }, "email": { "type": "string" }, "website": { "type": "string" }, "username": { "type": "string" }, "password": { "type": "string" }, "twoStepKey": { "type": "string" }, "nameOnCard": { "type": "string" }, "expMonth": { "type": "integer" }, "expYear": { "type": "integer" }, "billingContactId": { "type": ["string", "null"] } }), &["kind"]),
             vec![], &["Encrypted at rest with ChaCha20Poly1305; never echo secrets."]),
         make_tool(OPENBOT_BROWSER_NAMESPACE, "request_vault_item", "vault", &["browser", "vault", "request", "card", "login", "contact"],
@@ -2226,7 +2226,7 @@ fn push_browser_tools(tools: &mut Vec<ToolDescriptor>) {
             obj_schema(json!({ "kind": { "type": "string", "enum": ["contact", "login", "card"] }, "title": { "type": "string", "minLength": 1 }, "label": { "type": "string" }, "website": { "type": "string" }, "username": { "type": "string" }, "nameOnCard": { "type": "string" } }), &["kind", "title"]),
             vec![], &["Owner/admin only; secrets never shown to agent."]),
         make_tool(OPENBOT_BROWSER_NAMESPACE, "delete_vault_item", "vault", &["browser", "vault", "delete"],
-            "Delete a login, card, or contact from the OpenBot Vault by id.",
+            "Delete a login, card, or contact from the Fabushi Vault by id.",
             obj_schema(json!({ "id": { "type": "string", "minLength": 1 } }), &["id"]),
             vec![], &["Irreversible."]),
         make_tool(OPENBOT_BROWSER_NAMESPACE, "fill_card", "vault", &["browser", "vault", "card", "payment", "checkout", "fill"],

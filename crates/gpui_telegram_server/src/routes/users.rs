@@ -402,7 +402,7 @@ pub async fn contacts_add_or_upsert(
             (Some(p), Some(sp)) if p != sp => format!("{}\n{}", p, sp),
             (Some(p), _) => p.clone(),
             (_, Some(sp)) => sp.clone(),
-            (None, None) => format!("{} — Hermes AI assistant (@{})", full_title, db_un),
+            (None, None) => format!("{} — Fabushi AI assistant (@{})", full_title, db_un),
         })
     } else {
         persona.clone().or_else(|| bot_prompt.clone())
@@ -529,7 +529,7 @@ pub async fn contacts_add_or_upsert(
                             .map(|m| format!(" (model: {})", m))
                             .unwrap_or_default();
                         format!(
-                            "Hello! I'm {} (@{}){}, your Hermes AI assistant.{} Ask me anything, run /help for slash commands, or use the quick actions below.",
+                            "Hello! I'm {} (@{}){}, your Fabushi AI assistant.{} Ask me anything, run /help for slash commands, or use the quick actions below.",
                             full_title, db_un, model_note, focus
                         )
                     });

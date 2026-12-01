@@ -9,6 +9,7 @@
 pub mod browser_session;
 pub mod commands;
 pub mod context;
+pub mod continuation;
 pub mod memory;
 pub mod progress;
 pub mod providers;
@@ -133,7 +134,7 @@ impl Default for HermesEngineConfig {
             workspace_root,
             data_dir: None,
             default_model: "hermes-local-v1".to_string(),
-            max_iterations: 30,
+            max_iterations: 200,
             default_preset: ToolsetPreset::Full,
             default_approval_mode: ApprovalMode::Prompt,
             context_compression: CompressionConfig::default(),
@@ -1026,7 +1027,7 @@ impl HermesStateBridge for ToolContextBridge {
                     let name = args
                         .get("name")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("Hermes Scheduled Task")
+                        .unwrap_or("Fabushi Scheduled Task")
                         .to_string();
                     let schedule = args
                         .get("schedule")
@@ -2629,7 +2630,7 @@ impl CommandHost for EngineCommandHost<'_> {
                 .collect::<Vec<_>>()
                 .join(", ");
             return Ok(format!(
-                "Hermes 30d Insights:\nSessions: {} (active {})\nMessages: {} (avg {:.1}/sess)\nTokens: {}\nCost: ${:.4}\nTop models: {}\nTop tools: {}",
+                "Fabushi 30d Insights:\nSessions: {} (active {})\nMessages: {} (avg {:.1}/sess)\nTokens: {}\nCost: ${:.4}\nTop models: {}\nTop tools: {}",
                 ins.session_count,
                 ins.active_session_count,
                 ins.message_count,
@@ -2681,7 +2682,7 @@ impl CommandHost for EngineCommandHost<'_> {
         let queue_len = self.engine.queues().list(&self.session_id).len();
 
         Ok(format!(
-            "Hermes Status:\n- Session: `{}` (msgs={})\n- Provider/Model: `{}` / `{}` (api_mode=`{}`)\n- Workspace: {}\n- Active Tools: {}\n- Approval Mode: `{}`\n- Modes: voice={}, verbose={}, reasoning={}, debug={}, yolo={}\n- Heartbeat: enabled={} (every {}s) | Queued messages: {}",
+            "Fabushi Status:\n- Session: `{}` (msgs={})\n- Provider/Model: `{}` / `{}` (api_mode=`{}`)\n- Workspace: {}\n- Active Tools: {}\n- Approval Mode: `{}`\n- Modes: voice={}, verbose={}, reasoning={}, debug={}, yolo={}\n- Heartbeat: enabled={} (every {}s) | Queued messages: {}",
             self.session_id,
             sess.map(|s| s.message_count).unwrap_or(0),
             provider_id,
@@ -3001,7 +3002,7 @@ impl CommandHost for EngineCommandHost<'_> {
             }
             "create" => {
                 let name = if args.is_empty() {
-                    "Hermes Board".to_string()
+                    "Fabushi Board".to_string()
                 } else {
                     args.join(" ")
                 };
@@ -6185,7 +6186,7 @@ impl HermesEngine {
         let max_iters = req
             .max_iterations
             .unwrap_or(self.inner.config.max_iterations)
-            .clamp(1, 64);
+            .clamp(1, 512);
 
         let mut total_usage = TokenUsage::default();
         let mut collected_buttons: Vec<Vec<InlineActionButton>> = Vec::new();
@@ -6194,7 +6195,10 @@ impl HermesEngine {
         let mut combined_reasoning: Option<String> = None;
         let mut iterations_executed = 0usize;
         let mut guardrails = ToolGuardrailTracker::default();
+        let mut continuation_guard = continuation::AutonomousContinuationGuard::default();
         let mut empty_recovery_attempted = false;
+        let mut turn_awaits_user = false;
+        let mut turn_touched_plan = false;
         let mut grace_synthesis_reason: Option<&'static str> = None;
         let mut shown_narrations: HashSet<String> = HashSet::new();
         let mut commentary_seq = 0usize;
@@ -6347,11 +6351,12 @@ impl HermesEngine {
 
             total_usage.accumulate(&resp.usage);
             let mut iter_actual_context_tokens: Option<u64> = None;
-            if !providers::is_synthetic_local_rule_usage(
+            let is_synthetic_local = providers::is_synthetic_local_rule_usage(
                 &resp.provider_id,
                 &resp.model,
                 Some(resp.api_mode),
-            ) {
+            );
+            if !is_synthetic_local {
                 let recorded_input_tokens = if resp.api_mode == providers::ApiMode::AnthropicMessages {
                     resp.usage
                         .input_tokens
@@ -6407,9 +6412,12 @@ impl HermesEngine {
             }
 
             if resp.tool_calls.is_empty() {
-                // Empty-Response Continuation Recovery: if tools ran previously in this turn and
-                // the model returned empty text with zero tool calls, issue ONE recovery nudge.
+                // 1. Empty-Response Continuation Recovery: if tools ran previously in this turn and
+                // the model returned empty text with zero tool calls (and no protocol-level continuation),
+                // issue ONE recovery nudge.
                 if resp.content.trim().is_empty()
+                    && resp.end_turn != Some(false)
+                    && resp.incomplete_reason.is_none()
                     && iter > 1
                     && tool_calls_count > 0
                     && !empty_recovery_attempted
@@ -6421,6 +6429,82 @@ impl HermesEngine {
                     }
                     grace_synthesis_reason = Some("empty_response_after_tools");
                     break;
+                }
+
+                // 2. Codex + OpenBot Autonomous Continuation Guard:
+                // Keep driving when Codex signals `end_turn: false`, `commentary_only`, or recoverable
+                // `response.incomplete`, OR when this turn's `todo_write` / `plan_create` checklist still
+                // has unfinished steps, OR when the model prematurely stopped by announcing next steps
+                // / asking "shall I continue?" instead of finishing the requested work.
+                if iter < max_iters && !cancel_flag.load(Ordering::SeqCst) && !is_synthetic_local {
+                    let open_plan_steps: Vec<String> = if turn_touched_plan {
+                        self.inner
+                            .todos
+                            .lock()
+                            .ok()
+                            .map(|store| {
+                                let mut open = Vec::new();
+                                if let Some(items) = store.by_session.get(session_id) {
+                                    for item in items {
+                                        match item.status {
+                                            tools_file::TodoStatus::Pending => {
+                                                open.push(format!("[pending] {}", item.content));
+                                            }
+                                            tools_file::TodoStatus::InProgress => {
+                                                open.push(format!("[in_progress] {}", item.content));
+                                            }
+                                            tools_file::TodoStatus::Completed
+                                            | tools_file::TodoStatus::Cancelled => {}
+                                        }
+                                    }
+                                }
+                                open
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+
+                    let decision = continuation_guard.evaluate(&continuation::ContinuationInput {
+                        answer: &resp.content,
+                        end_turn: resp.end_turn,
+                        commentary_only: resp.commentary_only,
+                        incomplete_reason: resp.incomplete_reason.as_deref(),
+                        open_plan_steps: &open_plan_steps,
+                        tool_calls_count,
+                        turn_awaits_user,
+                        allow_heuristic_guard: true,
+                    });
+
+                    if let continuation::ContinuationDecision::Continue {
+                        kind: _,
+                        nudge_prompt,
+                        promote_to_commentary,
+                    } = decision
+                    {
+                        let trimmed = resp.content.trim();
+                        if promote_to_commentary
+                            && !trimmed.is_empty()
+                            && iter_commentaries.is_empty()
+                            && is_meaningful_narration(trimmed, &mut shown_narrations)
+                        {
+                            commentary_seq += 1;
+                            let c_ev = HermesEvent::Commentary {
+                                item_id: format!("{turn_id}:cont:{commentary_seq}"),
+                                text: trimmed.to_string(),
+                            };
+                            recorded.push(c_ev.clone());
+                            let _ = tx.send(c_ev).await;
+                        }
+                        if !trimmed.is_empty() {
+                            let mut asst_msg = ProviderChatMessage::assistant(resp.content.clone())
+                                .with_phase("commentary");
+                            asst_msg.reasoning = resp.reasoning.clone();
+                            llm_messages.push(asst_msg);
+                        }
+                        llm_messages.push(ProviderChatMessage::user(nudge_prompt));
+                        continue;
+                    }
                 }
 
                 final_response_text = resp.content.clone();
@@ -6507,22 +6591,50 @@ impl HermesEngine {
                 token_count: estimate_tokens(&resp.content) as i64,
                 created_at: None,
             });
-            llm_messages.push(ProviderChatMessage::assistant_with_tools(
+            let mut asst_with_tools = ProviderChatMessage::assistant_with_tools(
                 resp.content.clone(),
                 normalized_calls.clone(),
                 resp.reasoning.clone(),
-            ));
+            );
+            if !resp.content.trim().is_empty() {
+                asst_with_tools.phase = Some("commentary".to_string());
+            }
+            llm_messages.push(asst_with_tools);
 
-            // Execute each requested tool with JSON repair, non-fatal error envelope, and stall/cycle guardrails.
+            // Execute requested tools with JSON repair, Codex-style parallel execution for adjacent
+            // read-only tool batches, middle-truncation, non-fatal error envelope, and guardrails.
             let mut short_circuit_after_batch = false;
             let mut suspended_spec: Option<TurnSuspendSpec> = None;
-            for tc in &normalized_calls {
+            let mut call_idx = 0usize;
+            while call_idx < normalized_calls.len() {
                 if cancel_flag.load(Ordering::SeqCst) {
                     break;
                 }
-                tool_calls_count += 1;
 
+                // Determine whether we have an adjacent batch of >= 2 parallel-safe read-only calls.
+                let can_batch_parallel = !short_circuit_after_batch
+                    && continuation::is_parallel_safe_tool(
+                        &normalized_calls[call_idx].name,
+                        &active_specs,
+                    );
+                let mut batch_end = call_idx + 1;
+                if can_batch_parallel {
+                    while batch_end < normalized_calls.len()
+                        && continuation::is_parallel_safe_tool(
+                            &normalized_calls[batch_end].name,
+                            &active_specs,
+                        )
+                    {
+                        batch_end += 1;
+                    }
+                }
+
+                // Execute either a parallel read-only batch (len >= 2) or a single tool call,
+                // collecting `(idx, start_args_val, result, canonical_args)` in exact call order.
+                let mut executed_slice: Vec<(usize, Value, HermesToolResult, String)> = Vec::new();
                 if short_circuit_after_batch {
+                    let tc = &normalized_calls[call_idx];
+                    tool_calls_count += 1;
                     let skip_reason = if suspended_spec.is_some() {
                         "Tool execution skipped: turn entered Active Sleep (`sleep_and_watch`) and will resume upon wakeup."
                     } else {
@@ -6546,187 +6658,273 @@ impl HermesEngine {
                         tc.name.clone(),
                         skipped_msg,
                     ));
+                    call_idx += 1;
                     continue;
-                }
-
-                let repaired = repair_tool_call_arguments(&tc.arguments);
-                let start_args_val = match &repaired {
-                    Ok(v) => v.clone(),
-                    Err(_) => Value::String(tc.arguments.clone()),
-                };
-
-                let start_ev = HermesEvent::ToolStart {
-                    tool_call_id: tc.id.clone(),
-                    tool_name: tc.name.clone(),
-                    arguments: start_args_val.clone(),
-                };
-                recorded.push(start_ev.clone());
-                let _ = tx.send(start_ev).await;
-
-                let (result, canonical_args) = match repaired {
-                    Ok(args_val) if args_val.is_object() => {
-                        let canonical = canonicalize_json(&args_val);
-                        let call = HermesToolCall {
-                            id: tc.id.clone(),
-                            name: tc.name.clone(),
-                            arguments: args_val,
+                } else if batch_end - call_idx >= 2 {
+                    // Emit ToolStart for all calls in the parallel read-only batch first.
+                    let mut join_set = tokio::task::JoinSet::new();
+                    for idx in call_idx..batch_end {
+                        let tc = &normalized_calls[idx];
+                        tool_calls_count += 1;
+                        let repaired = repair_tool_call_arguments(&tc.arguments);
+                        let start_args_val = match &repaired {
+                            Ok(v) => v.clone(),
+                            Err(_) => Value::String(tc.arguments.clone()),
                         };
-                        let res = HermesToolExecutor::execute_call(&call, &tool_ctx).await;
-                        (res, canonical)
-                    }
-                    Ok(non_obj) => {
-                        let canonical = canonicalize_json(&non_obj);
-                        let res = HermesToolResult::err(
-                            &tc.name,
-                            "Tool arguments must be a JSON object.",
-                        )
-                        .with_call_id(tc.id.clone());
-                        (res, canonical)
-                    }
-                    Err(parse_err) => {
-                        let res = HermesToolResult::err(
-                            &tc.name,
-                            format!("Invalid tool arguments JSON: {parse_err}"),
-                        )
-                        .with_call_id(tc.id.clone());
-                        (res, tc.arguments.trim().to_string())
-                    }
-                };
+                        let start_ev = HermesEvent::ToolStart {
+                            tool_call_id: tc.id.clone(),
+                            tool_name: tc.name.clone(),
+                            arguments: start_args_val.clone(),
+                        };
+                        recorded.push(start_ev.clone());
+                        let _ = tx.send(start_ev).await;
 
-                let mut output_for_model = if result.success {
-                    result.output.clone()
+                        let tc_id = tc.id.clone();
+                        let tc_name = tc.name.clone();
+                        let tc_raw_args = tc.arguments.clone();
+                        let ctx_clone = tool_ctx.clone();
+                        join_set.spawn(async move {
+                            let (res, canonical) = match repaired {
+                                Ok(args_val) if args_val.is_object() => {
+                                    let canonical = canonicalize_json(&args_val);
+                                    let call = HermesToolCall {
+                                        id: tc_id,
+                                        name: tc_name,
+                                        arguments: args_val,
+                                    };
+                                    let res = HermesToolExecutor::execute_call(&call, &ctx_clone).await;
+                                    (res, canonical)
+                                }
+                                Ok(non_obj) => {
+                                    let canonical = canonicalize_json(&non_obj);
+                                    let res = HermesToolResult::err(
+                                        &tc_name,
+                                        "Tool arguments must be a JSON object.",
+                                    )
+                                    .with_call_id(tc_id);
+                                    (res, canonical)
+                                }
+                                Err(parse_err) => {
+                                    let res = HermesToolResult::err(
+                                        &tc_name,
+                                        format!("Invalid tool arguments JSON: {parse_err}"),
+                                    )
+                                    .with_call_id(tc_id);
+                                    (res, tc_raw_args.trim().to_string())
+                                }
+                            };
+                            (idx, start_args_val, res, canonical)
+                        });
+                    }
+                    while let Some(joined) = join_set.join_next().await {
+                        if let Ok(item) = joined {
+                            executed_slice.push(item);
+                        }
+                    }
+                    executed_slice.sort_by_key(|(idx, _, _, _)| *idx);
                 } else {
-                    build_non_fatal_tool_error_envelope(&tc.name, &result.output)
-                };
-
-                if let Ok(sec) = self.inner.security.read() {
-                    let scan = sec.scan_output(&output_for_model);
-                    if scan.flagged {
-                        let summary = scan
-                            .findings
-                            .iter()
-                            .map(|f| format!("{} ({})", f.description, f.rule_id))
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        output_for_model = format!(
-                            "[Security notice: untrusted tool output flagged potential injection: {}]\n{}",
-                            summary,
-                            scan.sanitized_text
-                        );
-                    }
-                }
-
-                // Evaluate stall streaks, period 2..=4 cycles, and >= 512 char duplicate output stubs.
-                let guardrail_eval = guardrails.record_and_evaluate(
-                    &tc.id,
-                    &tc.name,
-                    &canonical_args,
-                    &output_for_model,
-                );
-                if let Some(stub) = guardrail_eval.stubbed_output {
-                    output_for_model = stub;
-                }
-                for warn in guardrail_eval.warning_messages {
-                    if !output_for_model.is_empty() {
-                        output_for_model.push('\n');
-                    }
-                    output_for_model.push_str(&warn);
-                }
-                if guardrail_eval.short_circuit {
-                    grace_synthesis_reason = Some("guardrail_short_circuit");
-                    short_circuit_after_batch = true;
-                }
-
-                // Surface approval prompt / inline buttons when a tool requested confirmation
-                if !result.inline_buttons.is_empty() {
-                    let apr_ev_opt = if let Ok(sec) = self.inner.security.read() {
-                        sec.approvals
-                            .pending
-                            .iter()
-                            .rev()
-                            .find(|p| p.session_id == session_id)
-                            .map(|pending| HermesEvent::ApprovalRequired {
-                                approval_id: pending.id.clone(),
-                                session_id: pending.session_id.clone(),
-                                tool_name: pending.tool_name.clone(),
-                                command: pending.command.clone(),
-                                risk_level: pending.risk_level.clone(),
-                                reason: pending.reason.clone(),
-                                buttons: result.inline_buttons.clone(),
-                            })
-                    } else {
-                        None
+                    let idx = call_idx;
+                    let tc = &normalized_calls[idx];
+                    tool_calls_count += 1;
+                    let repaired = repair_tool_call_arguments(&tc.arguments);
+                    let start_args_val = match &repaired {
+                        Ok(v) => v.clone(),
+                        Err(_) => Value::String(tc.arguments.clone()),
                     };
-                    if let Some(apr_ev) = apr_ev_opt {
-                        recorded.push(apr_ev.clone());
-                        let _ = tx.send(apr_ev).await;
-                    }
 
-                    let row: Vec<InlineActionButton> = result
-                        .inline_buttons
-                        .iter()
-                        .map(|b| InlineActionButton {
-                            text: b.label.clone(),
-                            callback_data: b.callback_data.clone(),
-                            url: None,
-                        })
-                        .collect();
-                    collected_buttons.push(row.clone());
-                    let btn_ev = HermesEvent::InlineButtons { rows: vec![row] };
-                    recorded.push(btn_ev.clone());
-                    let _ = tx.send(btn_ev).await;
+                    let start_ev = HermesEvent::ToolStart {
+                        tool_call_id: tc.id.clone(),
+                        tool_name: tc.name.clone(),
+                        arguments: start_args_val.clone(),
+                    };
+                    recorded.push(start_ev.clone());
+                    let _ = tx.send(start_ev).await;
+
+                    let (result, canonical_args) = match repaired {
+                        Ok(args_val) if args_val.is_object() => {
+                            let canonical = canonicalize_json(&args_val);
+                            let call = HermesToolCall {
+                                id: tc.id.clone(),
+                                name: tc.name.clone(),
+                                arguments: args_val,
+                            };
+                            let res = HermesToolExecutor::execute_call(&call, &tool_ctx).await;
+                            (res, canonical)
+                        }
+                        Ok(non_obj) => {
+                            let canonical = canonicalize_json(&non_obj);
+                            let res = HermesToolResult::err(
+                                &tc.name,
+                                "Tool arguments must be a JSON object.",
+                            )
+                            .with_call_id(tc.id.clone());
+                            (res, canonical)
+                        }
+                        Err(parse_err) => {
+                            let res = HermesToolResult::err(
+                                &tc.name,
+                                format!("Invalid tool arguments JSON: {parse_err}"),
+                            )
+                            .with_call_id(tc.id.clone());
+                            (res, tc.arguments.trim().to_string())
+                        }
+                    };
+                    executed_slice.push((idx, start_args_val, result, canonical_args));
                 }
 
-                if result.success {
-                    if let Some((plan_title, plan_steps)) = parse_plan_steps_from_tool_result(
+                for (idx, start_args_val, result, canonical_args) in executed_slice {
+                    let tc = &normalized_calls[idx];
+                    if continuation::is_user_wait_tool(&tc.name) {
+                        turn_awaits_user = true;
+                    }
+                    if matches!(tc.name.as_str(), "todo_write" | "plan_create") && result.success {
+                        turn_touched_plan = true;
+                    }
+
+                    let mut output_for_model = if result.success {
+                        result.output.clone()
+                    } else {
+                        build_non_fatal_tool_error_envelope(&tc.name, &result.output)
+                    };
+
+                    if let Ok(sec) = self.inner.security.read() {
+                        let scan = sec.scan_output(&output_for_model);
+                        if scan.flagged {
+                            let summary = scan
+                                .findings
+                                .iter()
+                                .map(|f| format!("{} ({})", f.description, f.rule_id))
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            output_for_model = format!(
+                                "[Security notice: untrusted tool output flagged potential injection: {}]\n{}",
+                                summary,
+                                scan.sanitized_text
+                            );
+                        }
+                    }
+
+                    // Evaluate stall streaks, period 2..=4 cycles, and >= 512 char duplicate output stubs.
+                    let guardrail_eval = guardrails.record_and_evaluate(
+                        &tc.id,
                         &tc.name,
-                        &start_args_val,
-                        result.structured.as_ref(),
-                    ) {
-                        let plan_ev = HermesEvent::PlanUpdated {
-                            title: plan_title,
-                            steps: plan_steps,
+                        &canonical_args,
+                        &output_for_model,
+                    );
+                    if let Some(stub) = guardrail_eval.stubbed_output {
+                        output_for_model = stub;
+                    }
+                    // Apply Codex-style head+tail middle truncation for oversized tool outputs so
+                    // huge DOM dumps or logs preserve both opening context and tail error lines.
+                    output_for_model = continuation::truncate_tool_output_middle(
+                        &output_for_model,
+                        continuation::MAX_TOOL_OUTPUT_CHARS,
+                    );
+                    for warn in guardrail_eval.warning_messages {
+                        if !output_for_model.is_empty() {
+                            output_for_model.push('\n');
+                        }
+                        output_for_model.push_str(&warn);
+                    }
+                    if guardrail_eval.short_circuit {
+                        grace_synthesis_reason = Some("guardrail_short_circuit");
+                        short_circuit_after_batch = true;
+                    }
+
+                    // Surface approval prompt / inline buttons when a tool requested confirmation
+                    if !result.inline_buttons.is_empty() {
+                        turn_awaits_user = true;
+                        let apr_ev_opt = if let Ok(sec) = self.inner.security.read() {
+                            sec.approvals
+                                .pending
+                                .iter()
+                                .rev()
+                                .find(|p| p.session_id == session_id)
+                                .map(|pending| HermesEvent::ApprovalRequired {
+                                    approval_id: pending.id.clone(),
+                                    session_id: pending.session_id.clone(),
+                                    tool_name: pending.tool_name.clone(),
+                                    command: pending.command.clone(),
+                                    risk_level: pending.risk_level.clone(),
+                                    reason: pending.reason.clone(),
+                                    buttons: result.inline_buttons.clone(),
+                                })
+                        } else {
+                            None
                         };
-                        recorded.push(plan_ev.clone());
-                        let _ = tx.send(plan_ev).await;
+                        if let Some(apr_ev) = apr_ev_opt {
+                            recorded.push(apr_ev.clone());
+                            let _ = tx.send(apr_ev).await;
+                        }
+
+                        let row: Vec<InlineActionButton> = result
+                            .inline_buttons
+                            .iter()
+                            .map(|b| InlineActionButton {
+                                text: b.label.clone(),
+                                callback_data: b.callback_data.clone(),
+                                url: None,
+                            })
+                            .collect();
+                        collected_buttons.push(row.clone());
+                        let btn_ev = HermesEvent::InlineButtons { rows: vec![row] };
+                        recorded.push(btn_ev.clone());
+                        let _ = tx.send(btn_ev).await;
+                    }
+
+                    if result.success {
+                        if let Some((plan_title, plan_steps)) = parse_plan_steps_from_tool_result(
+                            &tc.name,
+                            &start_args_val,
+                            result.structured.as_ref(),
+                        ) {
+                            let plan_ev = HermesEvent::PlanUpdated {
+                                title: plan_title,
+                                steps: plan_steps,
+                            };
+                            recorded.push(plan_ev.clone());
+                            let _ = tx.send(plan_ev).await;
+                        }
+                    }
+
+                    let res_ev = HermesEvent::ToolResult {
+                        tool_call_id: tc.id.clone(),
+                        tool_name: tc.name.clone(),
+                        success: result.success,
+                        output: result.output.clone(),
+                        duration_ms: result.duration_ms,
+                        inline_buttons: result.inline_buttons.clone(),
+                        ui_actions: result.ui_actions.clone(),
+                    };
+                    recorded.push(res_ev.clone());
+                    let _ = tx.send(res_ev).await;
+
+                    let _ = self.inner.store.append_message(AppendMessageRequest {
+                        id: None,
+                        session_id: session_id.to_string(),
+                        role: "tool".into(),
+                        content: output_for_model.clone(),
+                        reasoning: None,
+                        tool_calls_json: None,
+                        tool_call_id: Some(tc.id.clone()),
+                        tool_name: Some(tc.name.clone()),
+                        token_count: estimate_tokens(&output_for_model) as i64,
+                        created_at: None,
+                    });
+
+                    llm_messages.push(ProviderChatMessage::tool_result(
+                        tc.id.clone(),
+                        tc.name.clone(),
+                        output_for_model,
+                    ));
+
+                    if let Some(spec) = result.suspend_turn {
+                        suspended_spec = Some(spec);
+                        short_circuit_after_batch = true;
                     }
                 }
 
-                let res_ev = HermesEvent::ToolResult {
-                    tool_call_id: tc.id.clone(),
-                    tool_name: tc.name.clone(),
-                    success: result.success,
-                    output: result.output.clone(),
-                    duration_ms: result.duration_ms,
-                    inline_buttons: result.inline_buttons.clone(),
-                    ui_actions: result.ui_actions.clone(),
-                };
-                recorded.push(res_ev.clone());
-                let _ = tx.send(res_ev).await;
-
-                let _ = self.inner.store.append_message(AppendMessageRequest {
-                    id: None,
-                    session_id: session_id.to_string(),
-                    role: "tool".into(),
-                    content: output_for_model.clone(),
-                    reasoning: None,
-                    tool_calls_json: None,
-                    tool_call_id: Some(tc.id.clone()),
-                    tool_name: Some(tc.name.clone()),
-                    token_count: estimate_tokens(&output_for_model) as i64,
-                    created_at: None,
-                });
-
-                llm_messages.push(ProviderChatMessage::tool_result(
-                    tc.id.clone(),
-                    tc.name.clone(),
-                    output_for_model,
-                ));
-
-                if let Some(spec) = result.suspend_turn {
-                    suspended_spec = Some(spec);
-                    short_circuit_after_batch = true;
-                }
+                call_idx = batch_end;
             }
 
             if let Some(spec) = suspended_spec {
@@ -7307,7 +7505,7 @@ impl HermesEngine {
             .map(ToString::to_string)
             .or_else(|| {
                 let s = soul.name.trim();
-                (!s.is_empty() && s != "Hermes").then(|| s.to_string())
+                (!s.is_empty() && s != "Hermes" && s != "Fabushi").then(|| s.to_string())
             })
             .or_else(|| {
                 bot_id
@@ -7315,7 +7513,7 @@ impl HermesEngine {
                     .filter(|s| !s.is_empty() && !s.chars().all(|c| c.is_ascii_digit()))
                     .map(ToString::to_string)
             })
-            .unwrap_or_else(|| "Hermes".to_string());
+            .unwrap_or_else(|| "Fabushi".to_string());
 
         json!({
             "bot_name": bot_name,
@@ -7901,6 +8099,7 @@ fn records_to_provider_messages(
                 name: None,
                 cache_control: None,
                 images: Vec::new(),
+                phase: None,
             }),
             "user" => out.push(ProviderChatMessage::user(content)),
             "tool" => out.push(ProviderChatMessage::tool_result(
@@ -7932,7 +8131,7 @@ fn records_to_provider_messages(
     out
 }
 
-const GRACE_SYNTHESIS_NOTICE: &str = "[System Notice] Tool iteration budget reached. Do NOT call any more tools; synthesize a thorough, accurate final response summarizing everything accomplished and observed so far.";
+const GRACE_SYNTHESIS_NOTICE: &str = "[System Notice] Tool iteration budget reached (safety step ceiling). Do NOT call any more tools; clearly state that the turn paused at the automatic step ceiling, summarize everything verified and accomplished so far, and state the exact next step so execution can resume cleanly without repeating work.";
 const EMPTY_RESPONSE_RECOVERY_NUDGE: &str = "You just completed tool execution above; now provide a clear, complete final response based on the results.";
 
 fn is_placeholder_default_model(model: &str) -> bool {
@@ -8271,9 +8470,9 @@ impl ToolGuardrailTracker {
             0
         };
 
-        if streak >= 5 {
+        if streak >= 8 {
             eval.warning_messages.push(
-                "[Guardrail Warning: Identical tool call repeated 5 times with identical results. Stopping tool loop and synthesizing final response.]"
+                "[Guardrail Warning: Identical tool call repeated 8 times with identical results. Stopping tool loop and synthesizing final response.]"
                     .to_string(),
             );
             eval.short_circuit = true;
@@ -8287,22 +8486,21 @@ impl ToolGuardrailTracker {
             );
         }
 
-        if streak == 3 {
-            eval.warning_messages.push(
-                "[Guardrail Warning: You called this exact tool with identical arguments and got the same result 3 times. Change approach or finish your answer.]"
-                    .to_string(),
-            );
+        if streak == 3 || streak == 5 {
+            eval.warning_messages.push(format!(
+                "[Guardrail Warning: You called this exact tool with identical arguments and got the same result {streak} times. Change approach, try an alternative selector/tool, or verify via `browser_health`.]"
+            ));
         }
 
         if let Some((period, repeats)) = detect_multi_tool_cycle(&self.history) {
-            if repeats >= 3 {
+            if repeats >= 5 {
                 eval.warning_messages.push(format!(
                     "[Guardrail Warning: Detected a repeating {period}-step tool call cycle ({repeats} repetitions). Stopping runaway loop and synthesizing final response.]"
                 ));
                 eval.short_circuit = true;
-            } else {
+            } else if repeats == 2 || repeats == 3 {
                 eval.warning_messages.push(format!(
-                    "[Guardrail Warning: Detected a repeating {period}-step tool call cycle ({repeats} repetitions). Break the cycle by changing approach or finishing your answer.]"
+                    "[Guardrail Warning: Detected a repeating {period}-step tool call cycle ({repeats} repetitions). Break the cycle by changing approach, trying an alternative tool, or finishing your answer.]"
                 ));
             }
         }
@@ -8650,7 +8848,7 @@ mod tests {
 
     #[test]
     fn test_repair_tool_call_arguments_quirks_and_canonical_json() {
-        assert_eq!(HermesEngineConfig::default().max_iterations, 30);
+        assert_eq!(HermesEngineConfig::default().max_iterations, 200);
 
         assert_eq!(repair_tool_call_arguments("").unwrap(), json!({}));
         assert_eq!(repair_tool_call_arguments("   \n\t ").unwrap(), json!({}));
@@ -8698,14 +8896,23 @@ mod tests {
             .iter()
             .any(|w| w.contains("got the same result 3 times")));
 
-        // Call 4 & 5: streak >= 5 short-circuits cleanly
-        let _ = tracker.record_and_evaluate("c_4", "read_file", r#"{"path":"a.txt"}"#, &big_output);
-        let e5 = tracker.record_and_evaluate("c_5", "read_file", r#"{"path":"a.txt"}"#, &big_output);
-        assert!(e5.short_circuit);
+        // Call 4..=7: warns at 5, does not prematurely kill before 8
+        for idx in 4..=7 {
+            let e = tracker.record_and_evaluate(
+                &format!("c_{idx}"),
+                "read_file",
+                r#"{"path":"a.txt"}"#,
+                &big_output,
+            );
+            assert!(!e.short_circuit);
+        }
+        // Call 8: streak >= 8 short-circuits cleanly
+        let e8 = tracker.record_and_evaluate("c_8", "read_file", r#"{"path":"a.txt"}"#, &big_output);
+        assert!(e8.short_circuit);
 
-        // Separate tracker: period-2 repeating cycle (A, B, A, B, A, B)
+        // Separate tracker: period-2 repeating cycle (A, B) repeated 5 times
         let mut cycle_tracker = ToolGuardrailTracker::default();
-        for i in 1..=3 {
+        for i in 1..=5 {
             let ea = cycle_tracker.record_and_evaluate(&format!("a{i}"), "tool_a", "{}", "out_a");
             assert!(!ea.short_circuit);
             let eb = cycle_tracker.record_and_evaluate(&format!("b{i}"), "tool_b", "{}", "out_b");
@@ -8717,8 +8924,8 @@ mod tests {
                     "expected cycle warning at 2nd repetition"
                 );
                 assert!(!eb.short_circuit);
-            } else if i == 3 {
-                assert!(eb.short_circuit, "expected clean loop break on 3rd repetition");
+            } else if i == 5 {
+                assert!(eb.short_circuit, "expected clean loop break on 5th repetition");
             }
         }
     }
@@ -8877,7 +9084,10 @@ mod tests {
             openai_tool_call_response(vec![("r3", "read_file", "{\"path\":\"big.txt\"}")]),
             openai_tool_call_response(vec![("r4", "read_file", "{\"path\":\"big.txt\"}")]),
             openai_tool_call_response(vec![("r5", "read_file", "{\"path\":\"big.txt\"}")]),
-            // Short-circuits immediately after 5th call into Grace Synthesis (`tools: []`)
+            openai_tool_call_response(vec![("r6", "read_file", "{\"path\":\"big.txt\"}")]),
+            openai_tool_call_response(vec![("r7", "read_file", "{\"path\":\"big.txt\"}")]),
+            openai_tool_call_response(vec![("r8", "read_file", "{\"path\":\"big.txt\"}")]),
+            // Short-circuits immediately after 8th identical call into Grace Synthesis (`tools: []`)
             openai_text_response("Halted runaway read loop and summarized file."),
         ])
         .await;
@@ -8901,11 +9111,11 @@ mod tests {
             res.response_text,
             "Halted runaway read loop and summarized file."
         );
-        assert_eq!(res.tool_calls.len(), 5);
+        assert_eq!(res.tool_calls.len(), 8);
 
         let reqs = captured.lock().unwrap();
-        assert_eq!(reqs.len(), 6, "5 tool iterations + 1 grace synthesis call");
-        assert!(!reqs[5]["tools"]
+        assert_eq!(reqs.len(), 9, "8 tool iterations + 1 grace synthesis call");
+        assert!(!reqs[8]["tools"]
             .as_array()
             .is_some_and(|arr| !arr.is_empty()));
 
@@ -8914,7 +9124,7 @@ mod tests {
             .get_messages(&res.session_id, None)
             .expect("messages persisted");
         let tool_msgs: Vec<_> = stored.iter().filter(|m| m.role == "tool").collect();
-        assert_eq!(tool_msgs.len(), 5);
+        assert_eq!(tool_msgs.len(), 8);
         assert!(tool_msgs[1].content.contains("Duplicate output stub"));
         assert!(tool_msgs[1].content.contains("`r1`"));
         assert!(tool_msgs[2]
@@ -9410,4 +9620,157 @@ mod tests {
 
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn test_codex_end_turn_false_and_commentary_only_auto_continue() {
+        let (_dir, engine) = test_engine();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let srv = tokio::spawn(async move {
+            let responses = vec![
+                // Iter 1: commentary-only with end_turn=false (must auto-continue, NOT finish!)
+                concat!(
+                    "event: response.output_item.added\n",
+                    "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_c1\",\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"commentary\"}}\n\n",
+                    "event: response.output_text.delta\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_c1\",\"delta\":\"正在检查后台编辑器状态\"}\n\n",
+                    "event: response.output_item.done\n",
+                    "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_c1\",\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[{\"type\":\"output_text\",\"text\":\"正在检查后台编辑器状态\"}]}}\n\n",
+                    "event: response.completed\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"end_turn\":false,\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                ),
+                // Iter 2: executes tool call
+                concat!(
+                    "event: response.output_item.done\n",
+                    "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"call_id\":\"call_codex_1\",\"type\":\"function_call\",\"name\":\"think\",\"arguments\":\"{\\\"thought\\\":\\\"verifying editor state\\\"}\"}}\n\n",
+                    "event: response.completed\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r2\",\"status\":\"completed\",\"end_turn\":false,\"output\":[],\"usage\":{\"input_tokens\":12,\"output_tokens\":6,\"total_tokens\":18}}}\n\n"
+                ),
+                // Iter 3: real final_answer with end_turn=true
+                concat!(
+                    "event: response.output_item.added\n",
+                    "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_f1\",\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\"}}\n\n",
+                    "event: response.output_text.delta\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_f1\",\"delta\":\"已完成图文排版、上传封面并验证发表成功。\"}\n\n",
+                    "event: response.completed\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r3\",\"status\":\"completed\",\"end_turn\":true,\"output\":[],\"usage\":{\"input_tokens\":15,\"output_tokens\":10,\"total_tokens\":25}}}\n\n"
+                ),
+            ];
+            for body in responses {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 16384];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+            }
+        });
+
+        let mut codex = providers::ProviderConfig::openai_compatible(
+            "mock_codex_cont",
+            "Mock Codex",
+            format!("http://{addr}/codex"),
+            "gpt-5.4",
+            "k",
+        );
+        codex.api_mode = ApiMode::CodexResponses;
+        engine.providers().register_provider(codex);
+        let _ = engine
+            .providers()
+            .set_active("mock_codex_cont", Some("gpt-5.4"));
+        engine.providers().set_allow_local_fallback(false);
+
+        let res = engine
+            .run_turn(HermesTurnRequest::new("请帮我排版并发表公众号文章").with_session("s_codex_cont"))
+            .await
+            .expect("codex continuation turn ok");
+        let _ = srv.await;
+
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(res.tool_calls.len(), 1);
+        assert_eq!(res.response_text, "已完成图文排版、上传封面并验证发表成功。");
+    }
+
+    #[tokio::test]
+    async fn test_zh_premature_stop_and_open_todo_auto_continue_plus_parallel_read_batch() {
+        let (dir, engine) = test_engine();
+        std::fs::write(dir.path().join("alpha.txt"), "ALPHA_CONTENT").unwrap();
+        std::fs::write(dir.path().join("beta.txt"), "BETA_CONTENT").unwrap();
+
+        let (addr, captured, server) = spawn_mock_openai_server(vec![
+            // Iter 1: parallel read-only tool batch (two read_file calls) + todo_write with pending step
+            openai_tool_call_response(vec![
+                ("rf1", "read_file", "{\"path\":\"alpha.txt\"}"),
+                ("rf2", "read_file", "{\"path\":\"beta.txt\"}"),
+                (
+                    "td1",
+                    "todo_write",
+                    "{\"todos\":[{\"id\":\"1\",\"content\":\"Read files\",\"status\":\"completed\"},{\"id\":\"2\",\"content\":\"Verify final publish\",\"status\":\"in_progress\"}]}",
+                ),
+            ]),
+            // Iter 2: premature Chinese stop (exact image.png pattern) while step 2 is still in_progress!
+            openai_text_response(
+                "已核对公众号后台当前账号为「莲华藏世界」，并点击了「文章」入口，但还没确认编辑器是否打开。下一步可直接用现有图文排版、上传封面并发表，不必重新生成。",
+            ),
+            // Iter 3: after automatic continuation nudge, completes todo_write
+            openai_tool_call_response(vec![(
+                "td2",
+                "todo_write",
+                "{\"todos\":[{\"id\":\"1\",\"content\":\"Read files\",\"status\":\"completed\"},{\"id\":\"2\",\"content\":\"Verify final publish\",\"status\":\"completed\"}]}",
+            )]),
+            // Iter 4: genuine final verified answer
+            openai_text_response("全部完成：已读取 alpha.txt 和 beta.txt，编辑器已确认打开并完成排版发表。"),
+        ])
+        .await;
+
+        engine.providers().register_provider(providers::ProviderConfig::openai_compatible(
+            "mock_openai_cont",
+            "Mock OpenAI",
+            format!("http://{addr}/v1"),
+            "mock-gpt",
+            "k",
+        ));
+        let _ = engine
+            .providers()
+            .set_active("mock_openai_cont", Some("mock-gpt"));
+        engine.providers().set_allow_local_fallback(false);
+
+        let res = engine
+            .run_turn(HermesTurnRequest::new("帮我读取文件并完成排版发表").with_session("s_zh_cont"))
+            .await
+            .expect("auto-continuation turn ok");
+        let _ = server.await;
+
+        assert_eq!(
+            res.response_text,
+            "全部完成：已读取 alpha.txt 和 beta.txt，编辑器已确认打开并完成排版发表。"
+        );
+        assert_eq!(res.tool_calls.len(), 4);
+        assert_eq!(res.tool_calls[0].tool_name, "read_file");
+        assert_eq!(res.tool_calls[1].tool_name, "read_file");
+        assert!(res.tool_calls[0].output.contains("ALPHA_CONTENT"));
+        assert!(res.tool_calls[1].output.contains("BETA_CONTENT"));
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 4, "must auto-continue after premature Chinese stop");
+        let iter3_msgs = reqs[2]["messages"].as_array().unwrap();
+        assert!(
+            iter3_msgs.iter().any(|m| {
+                m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("[System Continuation]"))
+            }),
+            "expected internal continuation nudge before iteration 3"
+        );
+    }
 }
+

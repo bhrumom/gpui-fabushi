@@ -3193,7 +3193,7 @@ impl AppShell {
                     avatar_initials: peer.avatar_initials.clone(),
                     avatar_color: peer.avatar_color_rgb,
                     last_message: peer.subtitle.clone(),
-                    timestamp: "OpenBot".to_string(),
+                    timestamp: "Fabushi".to_string(),
                     unread_count: peer.unread_count,
                     is_muted: false,
                     is_pinned: false,
@@ -3225,7 +3225,7 @@ impl AppShell {
                     avatar_initials: peer.avatar_initials.clone(),
                     avatar_color: peer.avatar_color_rgb,
                     last_message: peer.subtitle.clone(),
-                    timestamp: "OpenBot".to_string(),
+                    timestamp: "Fabushi".to_string(),
                     unread_count: peer.unread_count,
                     is_muted: false,
                     is_pinned: false,
@@ -3265,7 +3265,7 @@ impl AppShell {
                         peer.display_name.clone(),
                         true,
                     ),
-                    Some("OpenBot".to_string()),
+                    Some("Fabushi".to_string()),
                 ));
             }
             comp.set_mention_candidates_with_roles(merged);

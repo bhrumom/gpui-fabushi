@@ -247,6 +247,10 @@ pub struct ConnectMarketplaceAppRequest {
     pub account_label: Option<String>,
     #[serde(default)]
     pub credential: Option<String>,
+    /// Optional OAuth refresh token (e.g. GitHub App `ghr_*` from Device Flow) persisted encrypted
+    /// on the server so expiring `ghu_*` tokens refresh automatically on 401.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
     #[serde(default)]
     pub auth_values: BTreeMap<String, String>,
     #[serde(default)]
@@ -283,6 +287,10 @@ pub struct ConnectMarketplaceAppResponse {
     pub requires_oauth: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub www_authenticate: Option<String>,
+    /// Ephemeral refreshed access token returned strictly to the authenticated owner (e.g. on
+    /// `connector:github` probe/refresh) so desktop local MCP & CLI auth files stay in sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_access_token: Option<String>,
 }
 
 /// Request body for `POST /api/v1/marketplace/connections/{app_id}/call`.

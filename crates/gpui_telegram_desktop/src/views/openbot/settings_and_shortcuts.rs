@@ -490,7 +490,7 @@ impl Default for ServerSettingsState {
     fn default() -> Self {
         Self {
             active_section: ServerSettingsSection::General,
-            server_name: "Local OpenBot Server".to_string(),
+            server_name: "Local Fabushi Server".to_string(),
             host_key_fingerprint: "ed25519:openbot-local".to_string(),
             discover_ollama: true,
             discover_lm_studio: true,
@@ -1067,7 +1067,7 @@ pub fn render_app_settings_modal(state: &AppSettingsState, palette: &OpenBotPale
         AppSettingsTab::MobileConnect => content
             .child(render_setting_row("Paired Mobile Devices", "QR code pairing & encrypted remote relay", format!("{} device(s)", state.mobile_paired_devices), palette)),
         AppSettingsTab::AppBehavior => content
-            .child(render_setting_row("Launch at Login", "Start OpenBot workspace automatically", if state.launch_at_login { "On".into() } else { "Off".into() }, palette))
+            .child(render_setting_row("Launch at Login", "Start Fabushi workspace automatically", if state.launch_at_login { "On".into() } else { "Off".into() }, palette))
             .child(render_setting_row("Quit Guard", "Prompt before closing while agents are working", if state.quit_guard_enabled { "Protected".into() } else { "Off".into() }, palette))
             .child(render_setting_row("Keep Awake", "Prevent system sleep during active agent runs", if state.keep_awake { "On".into() } else { "Off".into() }, palette)),
         AppSettingsTab::DynamicIsland => content

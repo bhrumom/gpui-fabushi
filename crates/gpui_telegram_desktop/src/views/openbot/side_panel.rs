@@ -267,8 +267,8 @@ impl Default for SideBrowserPaneState {
     fn default() -> Self {
         let initial = SideBrowserTab {
             id: "tab-1".to_string(),
-            title: "OpenBot Browser".to_string(),
-            url: "https://openbot.local".to_string(),
+            title: "Fabushi Browser".to_string(),
+            url: "https://fabushi.local".to_string(),
             group_label: None,
             loading: false,
         };

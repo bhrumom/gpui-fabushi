@@ -1158,7 +1158,7 @@ async fn fetch_json_with_ua(
 ) -> Option<serde_json::Value> {
     let mut req = http
         .get(url)
-        .header(reqwest::header::USER_AGENT, "OpenBot-runtime-installer");
+        .header(reqwest::header::USER_AGENT, "Fabushi-runtime-installer");
     if let Some(acc) = extra_accept {
         req = req.header(reqwest::header::ACCEPT, acc);
     }
@@ -1309,7 +1309,7 @@ pub async fn resolve_latest_runtime_spec(
             let dist = entry.get("distribution")?.as_str()?.trim_end_matches('/');
             let resp = http
                 .get(format!("{dist}/stable"))
-                .header(reqwest::header::USER_AGENT, "OpenBot-runtime-installer")
+                .header(reqwest::header::USER_AGENT, "Fabushi-runtime-installer")
                 .send()
                 .await
                 .ok()?;
@@ -1532,7 +1532,7 @@ where
     let http = magpie_gateway::build_proxy_aware_http_client(Some(Duration::from_secs(20)), None);
     let mut resp = http
         .get(&spec.download_url)
-        .header(reqwest::header::USER_AGENT, "Fabushi-OpenBot-Runtime/2.0")
+        .header(reqwest::header::USER_AGENT, "Fabushi-Runtime/2.0")
         .send()
         .await
         .map_err(|e| format!("Download request failed for {}: {e}", spec.provider_id))?;

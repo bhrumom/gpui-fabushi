@@ -694,6 +694,11 @@ impl MarketplaceHubState {
             }
             if let Some(rec) = self.connected_record(app_id) {
                 for (k, v) in &rec.metadata {
+                    let is_empty_repos = (k == "github_repos_json" && (v.trim().is_empty() || v.trim() == "[]"))
+                        || (k == "github_repo_count" && v.trim() == "0");
+                    if is_empty_repos && merged.get(k).is_some_and(|sv| !sv.trim().is_empty() && sv.trim() != "[]" && sv.trim() != "0") {
+                        continue;
+                    }
                     merged.insert(k.clone(), v.clone());
                 }
             }

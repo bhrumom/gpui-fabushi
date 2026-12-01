@@ -745,7 +745,7 @@ mod tests {
                 "hermes_ai",
                 BotAutonomyMode::Reactive,
                 &["agent", "ai"],
-                "Hermes autonomous agent architect",
+                "Fabushi autonomous agent architect",
             ),
             mk_bot(
                 "b:910099",

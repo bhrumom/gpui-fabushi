@@ -605,7 +605,7 @@ pub fn assignment_text(
         Some(author) => {
             let sender_id = author.id.strip_prefix("agent:").unwrap_or(&author.id);
             format!(
-                "Request from OpenBot teammate {} ({sender_id}), sent from another conversation. It is not a message from the user.\n\n{text}",
+                "Request from Fabushi teammate {} ({sender_id}), sent from another conversation. It is not a message from the user.\n\n{text}",
                 author.name
             )
         }

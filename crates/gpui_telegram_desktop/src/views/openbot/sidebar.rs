@@ -1578,7 +1578,7 @@ pub fn render_workspace_sidebar(
         state,
         agents,
         channels,
-        "Local OpenBot",
+        "Local Fabushi",
         &[],
         palette,
         now_sec,

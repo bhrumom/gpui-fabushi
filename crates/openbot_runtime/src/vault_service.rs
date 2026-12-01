@@ -136,7 +136,7 @@ pub enum LoginProviderKind {
 impl LoginProviderKind {
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::OpenBotVault => "OpenBot Vault",
+            Self::OpenBotVault => "Fabushi Vault",
             Self::OnePassword => "1Password",
             Self::Bitwarden => "Bitwarden",
             Self::ProtonPass => "Proton Pass",
@@ -1833,7 +1833,7 @@ struct VaultInner {
     audit_log: Vec<VaultAuditEntry>,
 }
 
-/// Encrypted OpenBot Vault service managing logins, cards, contacts, `0600` API key files,
+/// Encrypted Fabushi Vault service managing logins, cards, contacts, `0600` API key files,
 /// RFC 6238 TOTP generation, and one-time Link virtual payment cards.
 pub struct VaultService {
     database: OpenBotDatabase,
@@ -1875,7 +1875,7 @@ impl VaultService {
                 {
                     Ok(rec) => (rec, VaultStatus::Ready),
                     Err(err) => {
-                        tracing::warn!(error = %err, "Failed to decrypt OpenBot Vault envelope");
+                        tracing::warn!(error = %err, "Failed to decrypt Fabushi Vault envelope");
                         (VaultRecord::default(), VaultStatus::Unreadable)
                     }
                 }
@@ -1985,7 +1985,7 @@ impl VaultService {
         let mut guard = self.inner.write();
         if guard.status != VaultStatus::Ready {
             return Err(OpenBotRuntimeError::Execution(
-                "OpenBot Vault is not ready or unreadable".to_string(),
+                "Fabushi Vault is not ready or unreadable".to_string(),
             ));
         }
 
@@ -2354,7 +2354,7 @@ impl VaultService {
         let mut guard = self.inner.write();
         if guard.status != VaultStatus::Ready {
             return Err(OpenBotRuntimeError::Execution(
-                "OpenBot Vault is not ready or unreadable".to_string(),
+                "Fabushi Vault is not ready or unreadable".to_string(),
             ));
         }
 
@@ -2510,7 +2510,7 @@ impl VaultService {
         let guard = self.inner.read();
         if guard.status != VaultStatus::Ready {
             return Err(OpenBotRuntimeError::Execution(
-                "OpenBot Vault is not ready".to_string(),
+                "Fabushi Vault is not ready".to_string(),
             ));
         }
 
@@ -2785,7 +2785,7 @@ impl VaultService {
         let mut guard = self.inner.write();
         if guard.status != VaultStatus::Ready {
             return Err(OpenBotRuntimeError::Execution(
-                "OpenBot Vault is not ready".to_string(),
+                "Fabushi Vault is not ready".to_string(),
             ));
         }
 
@@ -2804,7 +2804,7 @@ impl VaultService {
             security_code: cvv.as_str().to_string(),
             brand: Some(VaultCardBrand::Visa),
             last4: last4.clone(),
-            name_on_card: "OpenBot Link Virtual Card".to_string(),
+            name_on_card: "Fabushi Link Virtual Card".to_string(),
             exp_month,
             exp_year,
             amount: request.amount,
@@ -2871,7 +2871,7 @@ impl VaultService {
         let mut guard = self.inner.write();
         if guard.status != VaultStatus::Ready {
             return Err(OpenBotRuntimeError::Execution(
-                "OpenBot Vault is not ready".to_string(),
+                "Fabushi Vault is not ready".to_string(),
             ));
         }
 

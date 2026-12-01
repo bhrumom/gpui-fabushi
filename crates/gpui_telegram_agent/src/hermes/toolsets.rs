@@ -220,9 +220,9 @@ pub enum ToolsetPreset {
 impl ToolsetPreset {
     pub fn from_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
-            "hermes-cli" | "cli" => Some(Self::HermesCli),
-            "hermes-telegram" | "telegram" => Some(Self::HermesTelegram),
-            "hermes-acp" | "acp" => Some(Self::HermesAcp),
+            "fabushi-cli" | "hermes-cli" | "cli" => Some(Self::HermesCli),
+            "fabushi-telegram" | "hermes-telegram" | "telegram" => Some(Self::HermesTelegram),
+            "fabushi-acp" | "hermes-acp" | "acp" => Some(Self::HermesAcp),
             "minimal" => Some(Self::Minimal),
             "safe" => Some(Self::Safe),
             "full" | "all" => Some(Self::Full),
@@ -1146,7 +1146,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "toolset_disable",
             ToolsetId::Core,
-            "Disable a Hermes toolset by name.",
+            "Disable a Fabushi toolset by name.",
             json!({
                 "type": "object",
                 "properties": {

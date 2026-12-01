@@ -748,7 +748,7 @@ impl ServerEntry {
     pub fn local_default() -> Self {
         Self {
             id: "local".to_string(),
-            name: "Local OpenBot".to_string(),
+            name: "Local Fabushi".to_string(),
             is_local: true,
             hidden: false,
             muted: false,

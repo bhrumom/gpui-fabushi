@@ -121,7 +121,7 @@ pub fn format_top_level_help(schema: &CliSchemaExport) -> String {
     );
     let _ = writeln!(
         out,
-        "  export-schema [--format cli|openapi|mcp|hermes]  Export Quad-Export Action Bus schema"
+        "  export-schema [--format cli|openapi|mcp|fabushi] Export Quad-Export Action Bus schema (alias: hermes)"
     );
     let _ = writeln!(
         out,

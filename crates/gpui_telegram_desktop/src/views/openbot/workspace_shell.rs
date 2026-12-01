@@ -384,7 +384,7 @@ impl OpenBotWorkspaceShell {
             agents: Vec::new(),
             channels: Vec::new(),
             usage_rings: Vec::new(),
-            conversation: ConversationViewState::new("", "OpenBot", "openbot"),
+            conversation: ConversationViewState::new("", "Fabushi", "fabushi"),
             agent_steps: AgentStepsState::default(),
             trace_waterfall: TraceWaterfallState::default(),
             subagent_dock: SubagentDockState::default(),

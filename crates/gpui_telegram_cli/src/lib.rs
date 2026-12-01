@@ -129,7 +129,7 @@ pub async fn execute_command_outcome(
                 ExportFormat::Hermes => {
                     let exported = HermesToolExporter::export_tools(registry);
                     serde_json::to_value(exported).map_err(|e| {
-                        CliError::Execution(format!("Failed to serialize Hermes schema: {e}"))
+                        CliError::Execution(format!("Failed to serialize Fabushi schema: {e}"))
                     })?
                 }
             };

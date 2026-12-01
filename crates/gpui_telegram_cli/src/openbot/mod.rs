@@ -682,17 +682,17 @@ pub fn parse_avatar_hue(raw: &str) -> Result<AvatarHue, CliError> {
 
 fn openbot_help_text(subcommand: Option<&str>, action: Option<&str>) -> String {
     let target = match (subcommand, action) {
-        (Some(s), Some(a)) if s != "help" => format!("openbot {s} {a}"),
-        (Some(s), None) if s != "help" => format!("openbot {s}"),
-        _ => "openbot".to_string(),
+        (Some(s), Some(a)) if s != "help" => format!("fabushi {s} {a}"),
+        (Some(s), None) if s != "help" => format!("fabushi {s}"),
+        _ => "fabushi".to_string(),
     };
     format!(
-        "Usage: gpui-telegram-cli {target} [flags] [--data-dir <dir>] [--json]\n\
+        "Usage: fabushi {target} [flags] [--data-dir <dir>] [--json]\n\
          \n\
          Subcommands:\n\
            avatar-eval   Evaluate Bloub/Plush avatar profiles, geometry, motion, clusters & images\n\
-           theme-eval    Evaluate OpenBot dark/light/custom palettes, OKLab chat colors & backdrops\n\
-           ui-probe      Run any of the 15 headless OpenBot GPUI UI & dual-surface probes\n\
+           theme-eval    Evaluate Fabushi dark/light/custom palettes, OKLab chat colors & backdrops\n\
+           ui-probe      Run any of the 15 headless Fabushi GPUI UI & dual-surface probes\n\
            agent         Manage agents (create|list|get|update|delete|duplicate|generate-profile|export|import)\n\
            chat          1:1 chat, queue, branching, side-question, reactions, pins, DMs & mailbox\n\
            channel       Multi-bot group channels (create|list|get|update|archive|restore|delete|post|assign|transfer|reply|result|stop|cancel|continue|reassign|history-packet)\n\

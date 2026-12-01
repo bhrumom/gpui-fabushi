@@ -606,7 +606,7 @@ pub fn build_companion_bot_welcome_text_and_keyboard(
         }
         lines.push("你可以点击下方按钮直接启动小程序，也可以直接向我提问或发送 `/app`、`/help`！".to_string());
     } else {
-        lines.push("我已接入 Hermes AI 大脑，随时可以与你自然语言对话，也可以发送 `/help` 查看指令。".to_string());
+        lines.push("我已接入 Fabushi AI 大脑，随时可以与你自然语言对话，也可以发送 `/help` 查看指令。".to_string());
     }
 
     let mut rows: Vec<Vec<InlineKeyboardButton>> = Vec::new();

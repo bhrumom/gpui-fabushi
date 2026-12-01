@@ -70,7 +70,7 @@ impl NavDestination {
             Self::OrcaIde => tr_str(lang_id, "Orca IDE", "Orca IDE"),
             Self::SavedMessages => tr_str(lang_id, "收藏夹", "Saved Messages"),
             Self::Settings => tr_str(lang_id, "设置", "Settings"),
-            Self::OpenBot => tr_str(lang_id, "OpenBot", "OpenBot"),
+            Self::OpenBot => tr_str(lang_id, "法布施工作台", "Fabushi"),
         }
     }
 }

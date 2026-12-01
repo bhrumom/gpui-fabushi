@@ -2885,20 +2885,16 @@ impl McpGateway {
         params: JsonValue,
     ) -> Result<JsonValue, (OpenBotRuntimeError, Option<String>)> {
         let mut headers = server.headers.clone();
-        let has_auth_header = headers
-            .iter()
-            .any(|p| p.key.eq_ignore_ascii_case("authorization"));
-        if !has_auth_header {
-            if let Some(token) = self.oauth_access_token_fresh(&server.id).await {
-                headers.push(McpKeyValue {
-                    key: "Authorization".to_string(),
-                    value: if token.to_ascii_lowercase().starts_with("bearer ") {
-                        token
-                    } else {
-                        format!("Bearer {token}")
-                    },
-                });
-            }
+        if let Some(token) = self.oauth_access_token_fresh(&server.id).await {
+            headers.retain(|p| !p.key.eq_ignore_ascii_case("authorization"));
+            headers.push(McpKeyValue {
+                key: "Authorization".to_string(),
+                value: if token.to_ascii_lowercase().starts_with("bearer ") {
+                    token
+                } else {
+                    format!("Bearer {token}")
+                },
+            });
         }
         call_http_mcp_endpoint_jsonrpc(
             &self.http_client,
@@ -3092,12 +3088,22 @@ pub async fn call_http_mcp_endpoint_jsonrpc(
     }
 
     // Step 2: Execute the actual JSON-RPC method (`tools/list` or `tools/call`).
+    // If an upstream Streamable HTTP MCP server drops or expires `Mcp-Session-Id` (HTTP 404/410),
+    // transparently retry once without the stale session header (Codex SessionExpiryTransport parity).
     let req_body = frame_jsonrpc_request(2, method, params);
-    let resp = build_post(session_id.as_deref())
+    let mut resp = build_post(session_id.as_deref())
         .json(&req_body)
         .send()
         .await
         .map_err(|e| (OpenBotRuntimeError::Http(e.to_string()), None))?;
+
+    if matches!(resp.status().as_u16(), 404 | 410) && session_id.is_some() {
+        resp = build_post(None)
+            .json(&req_body)
+            .send()
+            .await
+            .map_err(|e| (OpenBotRuntimeError::Http(e.to_string()), None))?;
+    }
 
     let status = resp.status();
     let www_auth = resp

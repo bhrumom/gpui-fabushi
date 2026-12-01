@@ -393,7 +393,7 @@ fn authorize_hermes_session_access_uid(
         return Err(err_resp(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "Caller is not authorized to access this private Hermes session",
+            "Caller is not authorized to access this private Fabushi session",
         ));
     }
     Ok(())
@@ -4215,7 +4215,7 @@ pub async fn hermes_session_get(
             return err_resp(
                 StatusCode::NOT_FOUND,
                 "session_not_found",
-                "Hermes session not found",
+                "Fabushi session not found",
             )
         }
         Err(e) => return map_telegram_err(e),
@@ -4349,7 +4349,7 @@ pub async fn hermes_session_branch(
             return err_resp(
                 StatusCode::NOT_FOUND,
                 "session_not_found",
-                "Hermes session not found",
+                "Fabushi session not found",
             )
         }
         Err(e) => return map_telegram_err(e),
@@ -4390,7 +4390,7 @@ pub async fn hermes_session_compress(
             return err_resp(
                 StatusCode::NOT_FOUND,
                 "session_not_found",
-                "Hermes session not found",
+                "Fabushi session not found",
             )
         }
         Err(e) => return map_telegram_err(e),
@@ -4431,7 +4431,7 @@ pub async fn hermes_session_undo(
             return err_resp(
                 StatusCode::NOT_FOUND,
                 "session_not_found",
-                "Hermes session not found",
+                "Fabushi session not found",
             )
         }
         Err(e) => return map_telegram_err(e),
@@ -4462,7 +4462,7 @@ pub async fn hermes_session_export(
             return err_resp(
                 StatusCode::NOT_FOUND,
                 "session_not_found",
-                "Hermes session not found",
+                "Fabushi session not found",
             )
         }
         Err(e) => return map_telegram_err(e),
@@ -4482,7 +4482,7 @@ pub async fn hermes_session_export(
                 return err_resp(
                     StatusCode::NOT_FOUND,
                     "session_not_found",
-                    "Hermes session not found",
+                    "Fabushi session not found",
                 )
             }
             Err(e) => return map_telegram_err(e),
@@ -4492,7 +4492,7 @@ pub async fn hermes_session_export(
             .get_messages(&session_id, None)
             .unwrap_or_default();
         let mut md = format!(
-            "# Hermes Session {}\n\n- Model: `{}`\n- Messages: {}\n\n",
+            "# Fabushi Session {}\n\n- Model: `{}`\n- Messages: {}\n\n",
             sess.title.as_deref().unwrap_or(&sess.id),
             sess.model,
             msgs.len()
@@ -5396,7 +5396,7 @@ pub async fn hermes_toolsets_put(
         return err_resp(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "Admin privileges required to modify global Hermes toolsets",
+            "Admin privileges required to modify global Fabushi toolsets",
         );
     }
     let engine = resolve_hermes_for_bot(&state, bot_id_u64);
@@ -7444,7 +7444,7 @@ pub async fn hermes_rollback_post(
             return err_resp(
                 StatusCode::NOT_FOUND,
                 "session_not_found",
-                "Hermes session not found",
+                "Fabushi session not found",
             );
         }
         Err(e) => return map_telegram_err(e),
@@ -8186,7 +8186,7 @@ pub async fn openai_chat_completions(
                 }
                 let err_chunk = json!({
                     "error": {
-                        "message": "Hermes stream terminated unexpectedly without completion",
+                        "message": "Fabushi stream terminated unexpectedly without completion",
                         "type": "upstream_error",
                     }
                 });

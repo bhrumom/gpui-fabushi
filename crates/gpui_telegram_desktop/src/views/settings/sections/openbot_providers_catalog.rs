@@ -239,9 +239,9 @@ pub const OPENBOT_BUILTIN_PROVIDERS: &[OpenBotBuiltInProviderDef] = &[
     },
     OpenBotBuiltInProviderDef {
         id: "hermes",
-        display_name: "Hermes",
+        display_name: "Fabushi Local",
         icon_key: "ollama",
-        cli_name: "Hermes Local",
+        cli_name: "Fabushi Local",
         requires_download: false,
         supports_oauth_accounts: false,
         supports_api_key: false,
@@ -249,8 +249,8 @@ pub const OPENBOT_BUILTIN_PROVIDERS: &[OpenBotBuiltInProviderDef] = &[
         default_api_base_url: None,
         default_api_mode: "local_hermes",
         key_console_url: None,
-        description_zh: "内置本地 Hermes 回退推理引擎",
-        description_en: "Built-in local Hermes fallback runtime",
+        description_zh: "内置本地 Fabushi 回退推理引擎",
+        description_en: "Built-in local Fabushi fallback runtime",
         default_models: &["fabushi-local"],
     },
     OpenBotBuiltInProviderDef {

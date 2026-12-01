@@ -1293,7 +1293,7 @@ impl MarketplacePageState {
                 id: format!("connector:{}", conn.connector_id),
                 tab: MarketplaceTab::Apps,
                 name: conn.name.clone(),
-                author: "OpenBot".into(),
+                author: "Fabushi".into(),
                 summary: conn.tagline.clone(),
                 category: conn.category.clone(),
                 verified: true,
@@ -1307,7 +1307,7 @@ impl MarketplacePageState {
                 tab: MarketplaceTab::Apps,
                 name: plug.name.clone(),
                 author: if plug.creator_name.is_empty() {
-                    "OpenBot".into()
+                    "Fabushi".into()
                 } else {
                     plug.creator_name.clone()
                 },
@@ -1324,7 +1324,7 @@ impl MarketplacePageState {
                 tab: MarketplaceTab::Agents,
                 name: agent.name.clone(),
                 author: if agent.creator_name.is_empty() {
-                    "OpenBot".into()
+                    "Fabushi".into()
                 } else {
                     agent.creator_name.clone()
                 },
@@ -1341,7 +1341,7 @@ impl MarketplacePageState {
                 tab: MarketplaceTab::Skills,
                 name: skill.name.clone(),
                 author: if skill.creator_name.is_empty() {
-                    "OpenBot".into()
+                    "Fabushi".into()
                 } else {
                     skill.creator_name.clone()
                 },

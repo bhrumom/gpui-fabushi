@@ -1,5 +1,64 @@
 [
   {
+    "version": "2.1.19",
+    "date": "2026-12-01",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.19",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "深度吸收 OpenAI Codex 与 OpenBot 的自主执行架构，全面升级 Fabushi Agent Harness（`AutonomousContinuationGuard`）：自动识别 Codex Responses 协议中的 `end_turn: false`、`phase: commentary / partial_answer` 及可恢复 `response.incomplete`（`interrupted` / `content_filter` / `max_output_tokens`），结合任务清单未完成步骤与中英文双语「半途停下 / 询问是否继续」防早停守卫，自动将阶段性汇报降级为进度播报并驱动助手无缝继续，直到真正完成或需要人工接管（扫码/2FA/登录/授权）。",
+            "新增 Codex 风格只读工具并行批执行（相邻 ≥2 个只读工具并发调度并按原序汇总结果）与头尾保留中间截断器（`truncate_tool_output_middle`，保留前 55% + 后 40% 并标注省略字符与行数），同时将单回合步数上限从 30 提升至 200（最高支持 512）并放宽循环守卫阈值，显著提升长链路编码与浏览器自动化任务的端到端完成率。",
+            "补齐 1Password（`onepassword_list_items`）、Bitwarden（`bitwarden_search_items`，自动脱敏密码与 TOTP）与 Proton Pass（`protonpass_list_items`）三个 Vault CLI 连接器工具实现，并为所有 Vault CLI 调用增加退出状态校验。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "全项目统一品牌命名为「法布施 / Fabushi」：同步更新桌面端导航栏、工作台标题、灵动岛、故障恢复页、设置项、内置本地回退引擎（`Fabushi Local`）、Bot 欢迎语与系统指令、市场目录作者与技能说明、工具目录描述及 CLI 子命令/环境变量别名（`fabushi` / `FABUSHI_*`，完全向下兼容现有数据文件与旧别名）。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复 GitHub 等市场连接器在 UI 显示已连接但机器人查询仓库为空或报 401 不可用的问题：修复 `fetch_github_repositories_from_base` 与 `github_list_repos` 静默吞掉 HTTP 401 的缺陷、支持无 `client_secret` 的 GitHub Device Flow 自动刷新令牌、服务端与桌面端 MCP 处理器改为每次调用动态读取最新凭据并支持 401 自动刷新重试，并将刷新后的令牌即时回写到本地 `openbot-github` 凭据及 `0600` `gh`/`git` CLI 配置文件。",
+            "加固全系列连接器与 HTTP MCP 稳定性：修复本地与云端连接器元数据合并时旧空数据覆盖已授权仓库列表的问题；为 Streamable HTTP MCP 增加 404/410 会话过期单次重试与新鲜 OAuth Token 请求头优先覆盖；为 Slack / Discord / Telegram / X / WhatsApp 补齐 HTTP 401 与业务错误识别。",
+            "修复市场应用详情页头部标题在窄宽布局下逐字竖排折行（如 `G/i/t/H/u/b`）及副标题被截断的排版问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Overhauled the Fabushi Agent Harness with Codex and OpenBot autonomous execution primitives (`AutonomousContinuationGuard`): honors Codex Responses `end_turn: false`, `phase: commentary / partial_answer`, and recoverable `response.incomplete` (`interrupted` / `content_filter` / `max_output_tokens`) alongside open checklist tracking and bilingual EN/ZH premature-stop detection, promoting mid-task status updates to commentary and continuing automatically until genuine completion or human takeover (QR/2FA/login/approval).",
+            "Added Codex-style parallel read-only tool batch execution (concurrent `JoinSet` dispatch preserving original call order) and head+tail middle-truncation (`truncate_tool_output_middle`, preserving ~55% head and ~40% tail with omitted char/line markers), while raising default turn step ceiling from 30 to 200 (clamp up to 512) and tuning loop guardrails for long multi-step workflows.",
+            "Implemented the `onepassword_list_items`, `bitwarden_search_items` (with password/TOTP redaction), and `protonpass_list_items` Vault CLI connector tools with strict exit-status verification across all Vault CLI actions."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Unified product branding to Fabushi (法布施) across the desktop navigation rail, workspace headers, Dynamic Island, Recovery Mode, settings, built-in fallback provider (`Fabushi Local`), bot greetings and prompts, Marketplace catalog author/skill copy, tool catalog prose, and CLI/env aliases (`fabushi`, `FABUSHI_*`) while maintaining full backwards compatibility."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed GitHub and Marketplace connectors showing connected in UI while bots received empty repo lists or 401 errors: propagated HTTP 401 `Unauthorized` in `fetch_github_repositories_from_base` and `github_list_repos`, enabled client-secret-free GitHub Device Flow refresh, switched server and desktop MCP handlers to dynamic per-call credential lookup with automatic 401 refresh-and-retry, and synced refreshed tokens back to local `openbot-github` credentials and `0600` `gh`/`git` CLI auth files.",
+            "Hardened connector and HTTP MCP reliability: prevented empty local metadata from overwriting synced GitHub repository lists, added Streamable HTTP MCP 404/410 expired-session retry and fresh OAuth `Authorization` precedence, and enforced HTTP 401 / auth-error detection across Slack, Discord, Telegram, X, and WhatsApp connectors.",
+            "Fixed the Marketplace app detail header layout bug where titles like `GitHub` wrapped vertically letter-by-letter and clipped subtitles."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.18",
     "date": "2026-12-01",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.18",
@@ -68,8 +127,8 @@
           "items": [
             "完整引入对标 OpenBot 的桌面端上下文可视化与压缩体验：在输入框右侧新增圆形径向进度环（四级状态色：静默 / 正常 / 预警 / 危险，以及压缩中旋转琥珀弧），点击即可展开锚定在输入框上方的上下文详情弹层。",
             "上下文弹层支持 80% 自动压缩阈值刻度线、中英文紧凑 Token 计数（如 `3.1万 / 47.5万 个 token`）、可展开的 7 类上下文占用明细（系统提示词、记忆文件、工具、技能与子助手、工具调用与结果、消息、其他与剩余空间）、上次压缩前后对比，以及一键 `立即压缩` 和 `新对话` 重置操作。",
-            "新增压缩进行中状态条（`ComposerCompactionNotice`，采用 OpenBot 指数进度曲线 `0.95 * (1 - exp(-2.5 * elapsed / expected))`，超时自动切换 `M:SS` 计时，完成后绿色保持 2 秒并支持失败手动关闭）与会话时间线内嵌压缩标记胶囊（`ContextCompactionMarker`，展示 `上下文已压缩 · X → Y 个 token`）。",
-            "升级 Hermes 引擎上下文核算与自动压缩机制：按主流模型家族精准匹配真实上下文窗口（GPT-6.x / GPT-5 / Codex / GPT-4.1 / Claude 200K-1M / Gemini 1M-2M / DeepSeek / Qwen / Kimi / Grok 等），改用单次迭代权威上下文占用而非整轮累计 Token，支持 80% 回合前与工具循环中自动压缩（LLM 摘要 + 确定性降级回退）、连续低效/失败防循环保护及缓存过期前压缩判定。"
+            "新增压缩进行中状态条（`ComposerCompactionNotice`，采用 Fabushi 指数进度曲线 `0.95 * (1 - exp(-2.5 * elapsed / expected))`，超时自动切换 `M:SS` 计时，完成后绿色保持 2 秒并支持失败手动关闭）与会话时间线内嵌压缩标记胶囊（`ContextCompactionMarker`，展示 `上下文已压缩 · X → Y 个 token`）。",
+            "升级 Fabushi 引擎上下文核算与自动压缩机制：按主流模型家族精准匹配真实上下文窗口（GPT-6.x / GPT-5 / Codex / GPT-4.1 / Claude 200K-1M / Gemini 1M-2M / DeepSeek / Qwen / Kimi / Grok 等），改用单次迭代权威上下文占用而非整轮累计 Token，支持 80% 回合前与工具循环中自动压缩（LLM 摘要 + 确定性降级回退）、连续低效/失败防循环保护及缓存过期前压缩判定。"
           ]
         }
       ]
@@ -82,8 +141,8 @@
           "items": [
             "Introduced an OpenBot-aligned context utilization and compaction experience in the desktop composer: a circular radial progress ring with 4-tier visual severity (`quiet` / `normal` / `warning` / `danger`) plus an animated amber arc while compacting, opening an anchored context popover directly above the composer.",
             "The context popover renders an 80% auto-compaction threshold tick mark, locale-aware compact token counts (e.g. `31K of 475K tokens`), a collapsible 7-category occupancy breakdown (system prompt, memory files, tools, skills & subagents, tool calls & results, messages, other, and free space), last-compaction delta, and one-click `Compact now` and `New chat` actions.",
-            "Added the composer compaction status notice (`ComposerCompactionNotice`) powered by OpenBot's exponential progress curve (`0.95 * (1 - exp(-2.5 * elapsed / expected))`) with slow-mode `M:SS` fallback, a 2-second green completion hold, dismissible error recovery, and centered inline timeline compaction markers (`ContextCompactionMarker`).",
-            "Upgraded Hermes context accounting and auto-compaction: accurate model context window resolution across modern model families, authoritative single-iteration context occupancy tracking (replacing cumulative turn totals), pre-turn and mid-turn 80% auto-compaction with LLM summarization and deterministic fallback, anti-loop pause guards, and cache-expiry compaction eligibility."
+            "Added the composer compaction status notice (`ComposerCompactionNotice`) powered by Fabushi's exponential progress curve (`0.95 * (1 - exp(-2.5 * elapsed / expected))`) with slow-mode `M:SS` fallback, a 2-second green completion hold, dismissible error recovery, and centered inline timeline compaction markers (`ContextCompactionMarker`).",
+            "Upgraded Fabushi context accounting and auto-compaction: accurate model context window resolution across modern model families, authoritative single-iteration context occupancy tracking (replacing cumulative turn totals), pre-turn and mid-turn 80% auto-compaction with LLM summarization and deterministic fallback, anti-loop pause guards, and cache-expiry compaction eligibility."
           ]
         }
       ]
@@ -120,8 +179,8 @@
           "type": "added",
           "items": [
             "Modeled on OpenBot's `McpGateway` and `GitHubConnectorService`, added a live shared `McpRegistry` bridge between Desktop Marketplace connectors/MCP servers and in-process `FabushiBotHost` bots: automatically syncs local `openbot.db` and server-verified connections on startup and after every connect/probe/disconnect without requiring users to open the Marketplace tab first.",
-            "Expanded the native GitHub connector from 5 basic tools to 16 full read/edit/branch/PR tools (`github_get_user`, `github_list_repos`, `github_get_repo`, `github_get_file_contents`, `github_list_branches`, `github_create_branch`, `github_create_or_update_file`, `github_list_commits`, `github_get_commit`, `github_list_pull_requests`, `github_get_pull_request`, `github_create_pull_request`, `github_list_issues`, `github_create_issue`, `github_add_comment`, `github_search_code`), merging GitHub App installation repositories with `/user/repos` metadata and OpenBot-style 401/403/404 (`Choose repositories`) and SAML SSO hints.",
-            "Added OpenBot-style `0600` GitHub CLI auth synchronization (`gpui_telegram_core::shell_env`), writing `tools/github/token` and `gh/hosts.yml` and injecting only `GH_CONFIG_DIR` and `GIT_CONFIG_*` credential helper configuration into terminal/coding-agent environments without ever exposing raw tokens in environment variables."
+            "Expanded the native GitHub connector from 5 basic tools to 16 full read/edit/branch/PR tools (`github_get_user`, `github_list_repos`, `github_get_repo`, `github_get_file_contents`, `github_list_branches`, `github_create_branch`, `github_create_or_update_file`, `github_list_commits`, `github_get_commit`, `github_list_pull_requests`, `github_get_pull_request`, `github_create_pull_request`, `github_list_issues`, `github_create_issue`, `github_add_comment`, `github_search_code`), merging GitHub App installation repositories with `/user/repos` metadata and Fabushi-style 401/403/404 (`Choose repositories`) and SAML SSO hints.",
+            "Added Fabushi-style `0600` GitHub CLI auth synchronization (`gpui_telegram_core::shell_env`), writing `tools/github/token` and `gh/hosts.yml` and injecting only `GH_CONFIG_DIR` and `GIT_CONFIG_*` credential helper configuration into terminal/coding-agent environments without ever exposing raw tokens in environment variables."
           ]
         },
         {
@@ -386,7 +445,7 @@
           "items": [
             "全面对齐 OpenBot 阶段性进度汇报体验：AI 助手在执行长耗时任务前会先发一条简短自然语言气泡说明理解到的目标、第一步检查动作及预计耗时，并在关键发现、阶段节点、长时间操作与收尾确认时分段发送独立进度气泡，彻底告别“闷头干活不说话”。",
             "新增对话流内联可折叠任务清单卡片（`任务 done/total`）：当助手调用 `todo_write` / `plan_create` 拆分多步任务时，实时展示进度环、进行中状态、已完成勾选与删除线，并原地更新进度、支持折叠/展开。",
-            "新增交互式「追踪」（`TraceWaterfallDialog`）执行甘特图弹窗：回答气泡下方展示 OpenBot 风格摘要脚注（如 `25 个步骤  1 个失败  5 分 34 秒 >`），点击即可打开全功能追踪弹窗，查看耗时/费用/Token/缓存输入/LLM 调用/工具调用/错误 7 项指标、折叠根助手总览条、搜索过滤步骤（⌘F）、`最慢` 耗时标记、失败错误详情展开，以及 `1x/2x/5x/10x` 播放回放控制。"
+            "新增交互式「追踪」（`TraceWaterfallDialog`）执行甘特图弹窗：回答气泡下方展示 Fabushi 风格摘要脚注（如 `25 个步骤  1 个失败  5 分 34 秒 >`），点击即可打开全功能追踪弹窗，查看耗时/费用/Token/缓存输入/LLM 调用/工具调用/错误 7 项指标、折叠根助手总览条、搜索过滤步骤（⌘F）、`最慢` 耗时标记、失败错误详情展开，以及 `1x/2x/5x/10x` 播放回放控制。"
           ]
         },
         {
@@ -407,7 +466,7 @@
           "items": [
             "Aligned staged progress updates with OpenBot: bots now send a short natural-language opening bubble before long tool runs (stating what was understood, the first check, and expected duration) and post concise milestone updates as independent chat bubbles instead of working silently until the end.",
             "Added inline collapsible Task Checklist cards (`Tasks done/total`): calling `todo_write` or `plan_create` renders and updates a live progress checklist in-place with a radial progress ring, active step indicator, completed checkmarks with strikethrough, and collapse toggle.",
-            "Added an interactive Trace Waterfall modal (`TraceWaterfallDialog`): completed bot replies display an OpenBot-style footer (`N steps · M failed · Xm Ys >`) that opens a full interactive Gantt waterfall with 7 summary metrics (Duration, Cost, Tokens, Cached Input, LLM Calls, Tool Calls, Errors), collapsible root overview track, live step search (`Cmd+F`), `Slowest` span badge, expandable error details, and `1x/2x/5x/10x` replay playback."
+            "Added an interactive Trace Waterfall modal (`TraceWaterfallDialog`): completed bot replies display an Fabushi-style footer (`N steps · M failed · Xm Ys >`) that opens a full interactive Gantt waterfall with 7 summary metrics (Duration, Cost, Tokens, Cached Input, LLM Calls, Tool Calls, Errors), collapsible root overview track, live step search (`Cmd+F`), `Slowest` span badge, expandable error details, and `1x/2x/5x/10x` replay playback."
           ]
         },
         {
@@ -712,7 +771,7 @@
         {
           "type": "changed",
           "items": [
-            "Upgraded the macOS `.dmg` installer to a clean OpenBot-style drag-to-Applications popup window: opening `Fabushi-2.1.1-macos-arm64.dmg` presents a toolbar-free Finder window with custom 1x/2x Retina Fabushi artwork, a curved drag-guidance arrow, custom volume icon (`.VolumeIcon.icns`), hidden `.app` extension, and only `Fabushi` + `Applications` icons—fully compatible with both macOS 15 Sequoia and macOS 26 Tahoe.",
+            "Upgraded the macOS `.dmg` installer to a clean Fabushi-style drag-to-Applications popup window: opening `Fabushi-2.1.1-macos-arm64.dmg` presents a toolbar-free Finder window with custom 1x/2x Retina Fabushi artwork, a curved drag-guidance arrow, custom volume icon (`.VolumeIcon.icns`), hidden `.app` extension, and only `Fabushi` + `Applications` icons—fully compatible with both macOS 15 Sequoia and macOS 26 Tahoe.",
             "Renamed standalone CLI release binaries to `fabushi-cli-v2.1.1-*` so desktop users never mistake the raw CLI binary for the macOS `.dmg` installer."
           ]
         },
@@ -910,7 +969,7 @@
         {
           "type": "changed",
           "items": [
-            "1:1 OpenBot Usage page UI & UX alignment: refined the top-right host resource meter (`CPU` / `Memory` 15px icons + rings with hover tooltip and 5s live polling so it is unmistakably distinct from AI plan quotas), fixed 30-day X-axis horizontal overflow and provider/Y-axis collisions, rebuilt `Totals` as a 4×2 grid without CJK truncation, added metric-aware sorting & share percentages to `Breakdown` (`Models` / `Agents` / `Dates` / `Skills`), and added OpenBot empty/loading states plus exact bilingual `About these estimates` copy."
+            "1:1 Fabushi Usage page UI & UX alignment: refined the top-right host resource meter (`CPU` / `Memory` 15px icons + rings with hover tooltip and 5s live polling so it is unmistakably distinct from AI plan quotas), fixed 30-day X-axis horizontal overflow and provider/Y-axis collisions, rebuilt `Totals` as a 4×2 grid without CJK truncation, added metric-aware sorting & share percentages to `Breakdown` (`Models` / `Agents` / `Dates` / `Skills`), and added OpenBot empty/loading states plus exact bilingual `About these estimates` copy."
           ]
         }
       ]
@@ -934,7 +993,7 @@
         {
           "type": "fixed",
           "items": [
-            "修复点击消息「回复」按钮无反应的问题：补齐会话舞台 `pending_reply` 到输入框 `begin_reply` 的实时同步链路；点击回复后立即在输入框上方弹出 OpenBot 风格回复预览条并自动聚焦输入框，支持按 `Esc` 或点击 `×` 取消，发送时自动携带引用消息并将回复上下文注入本地助手对话。"
+            "修复点击消息「回复」按钮无反应的问题：补齐会话舞台 `pending_reply` 到输入框 `begin_reply` 的实时同步链路；点击回复后立即在输入框上方弹出 Fabushi 风格回复预览条并自动聚焦输入框，支持按 `Esc` 或点击 `×` 取消，发送时自动携带引用消息并将回复上下文注入本地助手对话。"
           ]
         }
       ]
@@ -953,7 +1012,7 @@
         {
           "type": "fixed",
           "items": [
-            "Fixed unresponsive message Reply button: wired `ConversationStage::pending_reply` into `CanonicalComposer::begin_reply` with immediate composer focus, OpenBot-styled reply preview banner above the input (`Esc` or `×` to dismiss), `reply_to` + `quote_text` attachment on send, and quoted reply context injection for local Fabushi assistant turns."
+            "Fixed unresponsive message Reply button: wired `ConversationStage::pending_reply` into `CanonicalComposer::begin_reply` with immediate composer focus, Fabushi-styled reply preview banner above the input (`Esc` or `×` to dismiss), `reply_to` + `quote_text` attachment on send, and quoted reply context injection for local Fabushi assistant turns."
           ]
         }
       ]
@@ -1000,7 +1059,7 @@
         {
           "type": "added",
           "items": [
-            "全面对齐 OpenBot 服务商发现与运行时更新体系：支持读取 macOS 登录 Shell 完整 `$PATH`、Homebrew/nvm/pnpm/bun/volta/mise 与 OpenBot 托管运行时目录，自动发现本机已安装的 ChatGPT（Codex）、Claude Code（含 macOS Keychain 凭据、`~/.claude.json`、`settings.json` 与 `claude auth status` 回退）与 OpenCode（检测到运行时即显示「在这台电脑上可用」），并在服务商列表与详情页实时检查上游新版本（展示「有可用更新」与「全部更新」以及「运行时」版本/更新/重启卡片）。",
+            "全面对齐 OpenBot 服务商发现与运行时更新体系：支持读取 macOS 登录 Shell 完整 `$PATH`、Homebrew/nvm/pnpm/bun/volta/mise 与 Fabushi 托管运行时目录，自动发现本机已安装的 ChatGPT（Codex）、Claude Code（含 macOS Keychain 凭据、`~/.claude.json`、`settings.json` 与 `claude auth status` 回退）与 OpenCode（检测到运行时即显示「在这台电脑上可用」），并在服务商列表与详情页实时检查上游新版本（展示「有可用更新」与「全部更新」以及「运行时」版本/更新/重启卡片）。",
             "新增独立多账号隔离槽位管理（支持最多 20 个账号）：在 ChatGPT / Claude / Grok / Antigravity 详情页点击「+ 添加账号」时自动分配独立隔离目录（`a<16hex>`），不再覆盖默认账号凭据；新增登录中实时进度提示、取消登录与隔离账号「移除」按钮，同时支持只读复用本机 OpenBot 多账号配置。"
           ]
         },
@@ -1217,7 +1276,7 @@
         {
           "type": "added",
           "items": [
-            "1:1 对齐 OpenBot 极简无框「用量」仪表盘设计：采用纯净画布扁平排版、顶部单行工具栏（含实时 CPU/内存环形指示器与「机器」悬浮详情弹窗，点击「磁盘 ›」直达文件库存储页）、紧凑三下拉筛选器（全部助手 / 费用·Token / 7天·30天·90天·1年）与矢量刷新按钮。",
+            "1:1 对齐 Fabushi 极简无框「用量」仪表盘设计：采用纯净画布扁平排版、顶部单行工具栏（含实时 CPU/内存环形指示器与「机器」悬浮详情弹窗，点击「磁盘 ›」直达文件库存储页）、紧凑三下拉筛选器（全部助手 / 费用·Token / 7天·30天·90天·1年）与矢量刷新按钮。",
             "升级圆角顶堆叠柱状图与交互式悬停浮窗（支持每日/每周/每月自动分桶与本地时区对齐）、5 列 × 2 行无边框「合计」指标网格、以及含技能「占比」列的扁平「明细」表格。"
           ]
         },
@@ -1225,7 +1284,7 @@
           "type": "fixed",
           "items": [
             "彻底修复用量面板与左侧实时配额圆环数据不一致及假数据问题：服务端与客户端全面过滤离线规则兜底（local_hermes / hermes-local-v1）及零费用假本地记录，不再把估算文本长度混入真实 API 用量。",
-            "修复本地多助手场景漏统计真实 ChatGPT/Codex/Claude 用量的问题：扫描所有运行中助手引擎及磁盘上的每助手 hermes_state.db 数据库，正确将 codex_oauth 归并为 ChatGPT 并按 OpenBot 最新模型定价表补算等效 API 费用（含 gpt-6.1-sol / gpt-6-luna / gemini-4-carbon / claude-sonnet-5-5 等）。",
+            "修复本地多助手场景漏统计真实 ChatGPT/Codex/Claude 用量的问题：扫描所有运行中助手引擎及磁盘上的每助手 hermes_state.db 数据库，正确将 codex_oauth 归并为 ChatGPT 并按 Fabushi 最新模型定价表补算等效 API 费用（含 gpt-6.1-sol / gpt-6-luna / gemini-4-carbon / claude-sonnet-5-5 等）。",
             "修复 Anthropic 缓存输入 token 口径扣减异常、会话消息计数误将工具调用计入用户消息、服务端 90 天上限截断无法查看 1 年数据及管理员视图跨用户串数据等问题。",
             "修复左侧配额悬浮卡片半透明透字问题、清除误覆盖在用量页右下角的空白 Browser Dock 占位浮窗，并对齐 macOS 内存与十进制磁盘空间统计口径。"
           ]
@@ -1238,7 +1297,7 @@
         {
           "type": "added",
           "items": [
-            "1:1 OpenBot Usage dashboard redesign: flat breathable canvas layout, streamlined header with live CPU/Memory mini-rings and floating Machine popover (with clickable Disk row opening Library storage), compact Agent / Metric / Period dropdowns, and crisp vector icons.",
+            "1:1 Fabushi Usage dashboard redesign: flat breathable canvas layout, streamlined header with live CPU/Memory mini-rings and floating Machine popover (with clickable Disk row opening Library storage), compact Agent / Metric / Period dropdowns, and crisp vector icons.",
             "Upgraded rounded-top stacked bar chart with interactive bucket hover tooltips, local-timezone calendar bucketing, borderless 5-column Totals grid, and flat Breakdown tables (including Skills Share column)."
           ]
         },
@@ -1412,7 +1471,7 @@
         {
           "type": "changed",
           "items": [
-            "重构所有原生连接器与 MCP 插件详情页：移除未连接状态下的冗长手动令牌输入框和重复错误横幅，统一为 OpenBot 风格的顶部「连接」主按钮与「● 已连接」绿点状态徽章；Token 回退入口优雅收纳于连接向导底部可展开抽屉中。"
+            "重构所有原生连接器与 MCP 插件详情页：移除未连接状态下的冗长手动令牌输入框和重复错误横幅，统一为 Fabushi 风格的顶部「连接」主按钮与「● 已连接」绿点状态徽章；Token 回退入口优雅收纳于连接向导底部可展开抽屉中。"
           ]
         },
         {
@@ -1430,7 +1489,7 @@
         {
           "type": "added",
           "items": [
-            "Full 1:1 OpenBot real browser-redirect connector experience: clicking \"+ Connect\" in the Marketplace now launches centered OpenBot wizard dialogs and redirects directly to official provider sign-in instead of manual token paste forms.",
+            "Full 1:1 OpenBot real browser-redirect connector experience: clicking \"+ Connect\" in the Marketplace now launches centered Fabushi wizard dialogs and redirects directly to official provider sign-in instead of manual token paste forms.",
             "Authentic GitHub OAuth 2.0 Device Flow activation: automatically opens github.com/login/device, displays the 8-character code tiles with one-click copy, dual-logo bridge, (1)-(2) stepper, background polling, and the 1:1 OpenBot Account (@login) + Repositories (\"Choose repositories ↗\") connected panel.",
             "Upgraded all 228 OAuth MCP plugins to full OAuth 2.1 (RFC 9728 PRM, RFC 8414 §3 path-bearing issuer discovery for Atlassian/Stripe, RFC 8707 resource indicator, RFC 7591 DCR + CIMD /oauth/mcp-client.json, 127.0.0.1:28417/mcp-auth loopback listener, transparent refresh token rotation, cancellation, and manual callback paste).",
             "Added server OAuth broker routes for Slack & Discord browser OAuth redirects/callbacks, Telegram deep-link pairing, local CLI probing & Proton Pass browser login for password vaults, and zero-key X Assistant setup — making all 266 Marketplace connectors genuinely listed and usable."
@@ -1462,7 +1521,7 @@
         {
           "type": "added",
           "items": [
-            "1:1 对齐 OpenBot 工作流画布（Workflows Studio）。新增 25 枚 Lucide 矢量图标、顶部凹角工作流标签页（支持关闭其他/右侧标签）、5 套开箱即用工作流模板与空白画布、未命名工作流默认值、框选与多节点同步拖拽、子图复制粘贴（保留内部连线）、节点步骤名行内编辑与可点击小地图平移。",
+            "1:1 对齐 Fabushi 工作流画布（Workflows Studio）。新增 25 枚 Lucide 矢量图标、顶部凹角工作流标签页（支持关闭其他/右侧标签）、5 套开箱即用工作流模板与空白画布、未命名工作流默认值、框选与多节点同步拖拽、子图复制粘贴（保留内部连线）、节点步骤名行内编辑与可点击小地图平移。",
             "全链路严格多账号隔离（账号隔离）。服务端、客户端、凭证保险库与桌面端均按 (server_url, user_id) 独立沙箱存储，支持「添加账号」与多账号一键切换，且每个账号拥有独立的 WKWebView 浏览器/小程序 Cookie 隔间与系统钥匙串条目。"
           ]
         },
@@ -1475,7 +1534,7 @@
         {
           "type": "fixed",
           "items": [
-            "修复切换账号或登出重登后残留上一账号聊天缓存、媒体文件、WebSocket 帧、ACP 任务、MCP 服务、Hermes 记忆/看板与 Orca Bot 数据的问题。",
+            "修复切换账号或登出重登后残留上一账号聊天缓存、媒体文件、WebSocket 帧、ACP 任务、MCP 服务、Fabushi 记忆/看板与 Orca Bot 数据的问题。",
             "修复社区工作区离线回退模式（force_local）在账号存储绑定时的状态保留，确保本地社区引导与端到端测试稳定通过。"
           ]
         }
@@ -1487,7 +1546,7 @@
         {
           "type": "added",
           "items": [
-            "1:1 OpenBot Workflows Studio parity. Added 25 embedded Lucide workflow SVG icons, topbar concave workflow tabs (with Close Others / Close to Right), 5 starter templates plus blank canvas, marquee box-select and synchronized multi-node drag, subgraph copy/paste preserving internal edges, inline stepName editing, and click-to-pan minimap.",
+            "1:1 Fabushi Workflows Studio parity. Added 25 embedded Lucide workflow SVG icons, topbar concave workflow tabs (with Close Others / Close to Right), 5 starter templates plus blank canvas, marquee box-select and synchronized multi-node drag, subgraph copy/paste preserving internal edges, inline stepName editing, and click-to-pan minimap.",
             "Strict end-to-end multi-account isolation across server, client, credential vault, and desktop. Each (server_url, user_id) lives in its own isolated storage sandbox with Add Account and instant Switch Account support, per-account WKWebView browser/Mini App cookie partitions, and scoped OS keyring vault entries."
           ]
         },
@@ -1500,7 +1559,7 @@
         {
           "type": "fixed",
           "items": [
-            "Fixed cross-account leakage of cached chats, disk media blobs, stale WebSocket frames, ACP tasks, MCP servers, Hermes Studio memory/kanban/skills, and Orca bots/IDE/webhooks when switching accounts or logging out.",
+            "Fixed cross-account leakage of cached chats, disk media blobs, stale WebSocket frames, ACP tasks, MCP servers, Fabushi Studio memory/kanban/skills, and Orca bots/IDE/webhooks when switching accounts or logging out.",
             "Preserved Community offline force_local state across account storage binding so local community bootstrap and CI tests stay green."
           ]
         }
@@ -1517,9 +1576,9 @@
         {
           "type": "added",
           "items": [
-            "全面对齐 OpenBot「用量」页面。展示真实本机 CPU/内存/磁盘资源监控、助手筛选、费用与非缓存 Token 切换、7/30/90 天与 1 年堆叠柱状图、8 项合计指标，以及按模型/助手/日期/技能分类的明细列表。",
+            "全面对齐 Fabushi「用量」页面。展示真实本机 CPU/内存/磁盘资源监控、助手筛选、费用与非缓存 Token 切换、7/30/90 天与 1 年堆叠柱状图、8 项合计指标，以及按模型/助手/日期/技能分类的明细列表。",
             "左侧边栏接入真实上游配额双圆环（外环每周剩余、内环 5 小时剩余）与配速刻度，支持 ChatGPT/Codex、Claude、Kimi 与 OpenCode Go，悬停展示 4 列配额明细与重置倒计时。",
-            "全面对齐 OpenBot「服务商」与「自定义服务商」设计。内置 17 个服务商按品牌单行归组，支持 13 款 CLI 运行时一键下载/更新/删除、模型可见性开关，所有 API Key 与本地 Ollama/LM Studio 端点统一归入「自定义服务商」并支持实时拉取 /models。"
+            "全面对齐 Fabushi「服务商」与「自定义服务商」设计。内置 17 个服务商按品牌单行归组，支持 13 款 CLI 运行时一键下载/更新/删除、模型可见性开关，所有 API Key 与本地 Ollama/LM Studio 端点统一归入「自定义服务商」并支持实时拉取 /models。"
           ]
         },
         {
@@ -1542,9 +1601,9 @@
         {
           "type": "added",
           "items": [
-            "1:1 OpenBot Usage page with real host CPU/Memory/Disk monitoring, agent filter, Cost vs. non-cached Token toggle, 7d/30d/90d/1y stacked bar chart, 8-tile Totals KPIs, and Models/Agents/Dates/Skills breakdown tables.",
+            "1:1 Fabushi Usage page with real host CPU/Memory/Disk monitoring, agent filter, Cost vs. non-cached Token toggle, 7d/30d/90d/1y stacked bar chart, 8-tile Totals KPIs, and Models/Agents/Dates/Skills breakdown tables.",
             "Live left-sidebar dual quota rings (outer Weekly remaining, inner 5-hour remaining) with pace tick markers and 4-column reset countdown popover for ChatGPT/Codex, Claude, Kimi, and OpenCode Go.",
-            "Redesigned 1:1 OpenBot Providers and Custom Providers pages: 17 built-in providers grouped one row per vendor, downloadable CLI runtimes with progress/SHA-256 verification/removal, per-model visibility switches, and Custom Provider API-key / Ollama / LM Studio presets with live /models discovery."
+            "Redesigned 1:1 Fabushi Providers and Custom Providers pages: 17 built-in providers grouped one row per vendor, downloadable CLI runtimes with progress/SHA-256 verification/removal, per-model visibility switches, and Custom Provider API-key / Ollama / LM Studio presets with live /models discovery."
           ]
         },
         {
@@ -1572,7 +1631,7 @@
         {
           "type": "added",
           "items": [
-            "更新重启后自动展示 OpenBot 风格「新功能」弹窗。展示版本升级跨度、分类更新说明、注意事项与完整更新日志链接，并支持从帮助菜单和设置页随时重新打开。",
+            "更新重启后自动展示 Fabushi 风格「新功能」弹窗。展示版本升级跨度、分类更新说明、注意事项与完整更新日志链接，并支持从帮助菜单和设置页随时重新打开。",
             "macOS 与 Windows 动态系统代理和应用内代理全链路支持。自动识别 Clash、Surge、V2Ray 等系统 HTTP/HTTPS/SOCKS5h 代理并热切换生效，同时绕过回环地址以保护本机服务。"
           ]
         },
@@ -1596,7 +1655,7 @@
         {
           "type": "added",
           "items": [
-            "OpenBot-style What's New dialog appears automatically after updating and restarting. Shows your version jump, categorized highlights, notices, and a full changelog link, and can be reopened anytime from the Help menu or Settings.",
+            "Fabushi-style What's New dialog appears automatically after updating and restarting. Shows your version jump, categorized highlights, notices, and a full changelog link, and can be reopened anytime from the Help menu or Settings.",
             "Dynamic macOS and Windows system proxy plus in-app proxy support end to end. Automatically reads HTTP, HTTPS, and SOCKS5h system proxy settings with hot reload while bypassing loopback addresses for local services."
           ]
         },
@@ -1680,7 +1739,7 @@
         {
           "type": "added",
           "items": [
-            "服务端 SQLite 真实上架 266 个 OpenBot 连接器、29 个助手与 40 个技能，支持团队自定义 STDIO 与 Streamable HTTP MCP 实时发布上架。",
+            "服务端 SQLite 真实上架 266 个 Fabushi 连接器、29 个助手与 40 个技能，支持团队自定义 STDIO 与 Streamable HTTP MCP 实时发布上架。",
             "9 大原生连接器与完整 MCP / OAuth 2.0 PKCE 协议栈。连接前发起真实上游校验，验证通过后加密落盘并实时共享给所有 Bot 执行。"
           ]
         },
@@ -1704,7 +1763,7 @@
         {
           "type": "added",
           "items": [
-            "Live server SQLite catalog publishing for 266 OpenBot connectors, 29 agents, and 40 skills, plus custom STDIO and Streamable HTTP MCP connector publishing.",
+            "Live server SQLite catalog publishing for 266 Fabushi connectors, 29 agents, and 40 skills, plus custom STDIO and Streamable HTTP MCP connector publishing.",
             "Real upstream verification and OAuth 2.0 PKCE across 9 native connectors and MCP servers, encrypted at rest and shared directly with all bot instances."
           ]
         },
@@ -1733,7 +1792,7 @@
         {
           "type": "added",
           "items": [
-            "左下角导航栏新增 OpenBot 风格「市场」一级入口，内置 266 个连接器应用、29 个助手与 40 个技能目录。"
+            "左下角导航栏新增 Fabushi 风格「市场」一级入口，内置 266 个连接器应用、29 个助手与 40 个技能目录。"
           ]
         },
         {
@@ -1750,7 +1809,7 @@
         {
           "type": "added",
           "items": [
-            "Added the OpenBot Marketplace entry to the bottom-left utility rail with 266 connector apps, 29 agents, and 40 skills."
+            "Added the Fabushi Marketplace entry to the bottom-left utility rail with 266 connector apps, 29 agents, and 40 skills."
           ]
         },
         {
@@ -1772,7 +1831,7 @@
         {
           "type": "changed",
           "items": [
-            "1:1 对齐 OpenBot 助手头像悬停反馈、工作中实时动画与情绪生命周期状态表现。"
+            "1:1 对齐 Fabushi 助手头像悬停反馈、工作中实时动画与情绪生命周期状态表现。"
           ]
         }
       ]
@@ -1799,7 +1858,7 @@
         {
           "type": "changed",
           "items": [
-            "重构设置中心为 OpenBot 精简 10 项一级导航与极简单色分组卡片，消除冗余二级分类与双重标题栏。"
+            "重构设置中心为 Fabushi 精简 10 项一级导航与极简单色分组卡片，消除冗余二级分类与双重标题栏。"
           ]
         }
       ]
@@ -1810,7 +1869,7 @@
         {
           "type": "changed",
           "items": [
-            "Redesigned Settings to match OpenBot's concise 10-tab navigation and monochrome grouped card layout."
+            "Redesigned Settings to match Fabushi's concise 10-tab navigation and monochrome grouped card layout."
           ]
         }
       ]
@@ -1826,7 +1885,7 @@
         {
           "type": "added",
           "items": [
-            "新增左侧导航栏一级工作流入口与可交互 OpenBot 工作流画布，支持 SQLite 持久化。",
+            "新增左侧导航栏一级工作流入口与可交互 Fabushi 工作流画布，支持 SQLite 持久化。",
             "新对话标签页支持关闭按钮、鼠标中键关闭与右键菜单批量删除。"
           ]
         },

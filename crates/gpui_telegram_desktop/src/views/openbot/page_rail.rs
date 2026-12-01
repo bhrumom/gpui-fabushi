@@ -854,7 +854,7 @@ pub fn render_rail_help_menu(palette: &OpenBotPalette) -> Div {
 
     let items = [
         ("shortcuts", "Keyboard shortcuts", "Cmd+/"),
-        ("docs", "OpenBot docs", ""),
+        ("docs", "Fabushi docs", ""),
         ("diagnostics", "Export diagnostics", ""),
     ];
 

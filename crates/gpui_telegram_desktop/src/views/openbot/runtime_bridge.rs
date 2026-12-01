@@ -179,7 +179,7 @@ impl TelegramBidirectionalProjection {
             } else if !agent.title.trim().is_empty() {
                 agent.title.clone()
             } else {
-                "OpenBot Agent".to_string()
+                "Fabushi Agent".to_string()
             };
             let handle = sanitize_mention_handle(&agent.name, &agent.id);
             let dialog_id = synthetic_telegram_peer_id("openbot-agent", &agent.id);
@@ -233,7 +233,7 @@ impl TelegramBidirectionalProjection {
                 .map(|m| format!("{}: {}", m.author_name, m.text))
                 .unwrap_or_else(|| {
                     format!(
-                        "OpenBot Channel · {} agents",
+                        "Fabushi Channel · {} agents",
                         ch.draft.members.len()
                     )
                 });

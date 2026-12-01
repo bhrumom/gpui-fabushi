@@ -667,7 +667,7 @@ impl DrainScheduler {
             }
             self.mailbox.recover_as_interrupted(
                 did,
-                "OpenBot restarted before this delivery reached a confirmed terminal state.",
+                "Fabushi restarted before this delivery reached a confirmed terminal state.",
             )?;
             report.recovered_deliveries += 1;
             let agent_threads = self.thread_store.agent_threads();

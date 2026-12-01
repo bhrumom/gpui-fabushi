@@ -881,7 +881,7 @@ fn build_live_voice_sdp_answer(session_id: &str, voice_label: &str, offer_sdp: &
     let mut lines = vec![
         "v=0".to_string(),
         format!("o=openbot-live {} 2 IN IP4 127.0.0.1", Utc::now().timestamp()),
-        format!("s=OpenBot Live Voice ({session_id})"),
+        format!("s=Fabushi Live Voice ({session_id})"),
         "t=0 0".to_string(),
         "m=audio 9 UDP/TLS/RTP/SAVPF 111".to_string(),
         "c=IN IP4 0.0.0.0".to_string(),

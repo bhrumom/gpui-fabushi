@@ -1011,14 +1011,14 @@ pub async fn execute_native_connector_tool(
             let base = api_base(metadata, "https://api.telegram.org");
             let resp = http.get(format!("{base}/bot{credential}/getMe")).send().await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
+            parse_native_api_json("Telegram", resp, true).await
         }
         ("telegram", "telegram_get_updates") => {
             let base = api_base(metadata, "https://api.telegram.org");
             let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(20).clamp(1, 100);
             let resp = http.get(format!("{base}/bot{credential}/getUpdates?limit={limit}")).send().await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
+            parse_native_api_json("Telegram", resp, true).await
         }
         ("telegram", "telegram_send_message") => {
             let base = api_base(metadata, "https://api.telegram.org");
@@ -1030,7 +1030,7 @@ pub async fn execute_native_connector_tool(
                 .send()
                 .await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
+            parse_native_api_json("Telegram", resp, true).await
         }
         ("telegram", "telegram_get_chat") => {
             let base = api_base(metadata, "https://api.telegram.org");
@@ -1041,7 +1041,7 @@ pub async fn execute_native_connector_tool(
                 .send()
                 .await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
+            parse_native_api_json("Telegram", resp, true).await
         }
         ("slack", "slack_list_channels") => {
             let base = api_base(metadata, "https://slack.com/api");
@@ -1052,7 +1052,7 @@ pub async fn execute_native_connector_tool(
                 .send()
                 .await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
+            parse_native_api_json("Slack", resp, true).await
         }
         ("slack", "slack_read_history") => {
             let base = api_base(metadata, "https://slack.com/api");
@@ -1064,7 +1064,7 @@ pub async fn execute_native_connector_tool(
                 .send()
                 .await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
+            parse_native_api_json("Slack", resp, true).await
         }
         ("slack", "slack_post_message") => {
             let base = api_base(metadata, "https://slack.com/api");
@@ -1081,7 +1081,7 @@ pub async fn execute_native_connector_tool(
                 .send()
                 .await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
+            parse_native_api_json("Slack", resp, true).await
         }
         ("slack", "slack_list_users") => {
             let base = api_base(metadata, "https://slack.com/api");
@@ -1092,72 +1092,87 @@ pub async fn execute_native_connector_tool(
                 .send()
                 .await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
+            parse_native_api_json("Slack", resp, true).await
         }
         ("discord", "discord_list_guilds") => {
             let base = api_base(metadata, "https://discord.com/api/v10");
-            let auth = if credential.starts_with("Bot ") { credential.to_string() } else { format!("Bot {credential}") };
+            let auth = format_discord_auth_header(credential, metadata);
             let resp = http.get(format!("{base}/users/@me/guilds")).header("Authorization", auth).send().await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
+            parse_native_api_json("Discord", resp, false).await
         }
         ("discord", "discord_list_channels") => {
             let base = api_base(metadata, "https://discord.com/api/v10");
             let gid = args.get("guild_id").and_then(JsonValue::as_str).ok_or_else(|| OpenBotRuntimeError::Validation("guild_id is required".into()))?;
-            let auth = if credential.starts_with("Bot ") { credential.to_string() } else { format!("Bot {credential}") };
+            let auth = format_discord_auth_header(credential, metadata);
             let resp = http.get(format!("{base}/guilds/{gid}/channels")).header("Authorization", auth).send().await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
+            parse_native_api_json("Discord", resp, false).await
         }
         ("discord", "discord_read_messages") => {
             let base = api_base(metadata, "https://discord.com/api/v10");
             let ch = args.get("channel_id").and_then(JsonValue::as_str).ok_or_else(|| OpenBotRuntimeError::Validation("channel_id is required".into()))?;
             let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(20).clamp(1, 100);
-            let auth = if credential.starts_with("Bot ") { credential.to_string() } else { format!("Bot {credential}") };
+            let auth = format_discord_auth_header(credential, metadata);
             let resp = http.get(format!("{base}/channels/{ch}/messages?limit={limit}")).header("Authorization", auth).send().await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
+            parse_native_api_json("Discord", resp, false).await
         }
         ("discord", "discord_send_message") => {
             let base = api_base(metadata, "https://discord.com/api/v10");
             let ch = args.get("channel_id").and_then(JsonValue::as_str).ok_or_else(|| OpenBotRuntimeError::Validation("channel_id is required".into()))?;
             let content = args.get("content").and_then(JsonValue::as_str).ok_or_else(|| OpenBotRuntimeError::Validation("content is required".into()))?;
-            let auth = if credential.starts_with("Bot ") { credential.to_string() } else { format!("Bot {credential}") };
+            let auth = format_discord_auth_header(credential, metadata);
             let resp = http.post(format!("{base}/channels/{ch}/messages")).header("Authorization", auth).json(&json!({ "content": content })).send().await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
+            parse_native_api_json("Discord", resp, false).await
         }
         ("github", gh_tool) => {
             execute_github_connector_tool(http, credential, metadata, gh_tool, args).await
         }
         ("x", "x_search_recent_posts") => {
+            if credential.trim().is_empty() {
+                return Err(OpenBotRuntimeError::Unauthorized(
+                    "X API Bearer token is not configured (connector is in browser/assistant mode). Add an X API Bearer token in Marketplace > Apps > X, or use browser tools to inspect X.".into(),
+                ));
+            }
             let base = api_base(metadata, "https://api.x.com/2");
             let q = args.get("query").and_then(JsonValue::as_str).ok_or_else(|| OpenBotRuntimeError::Validation("query is required".into()))?;
             let max_r = args.get("max_results").and_then(JsonValue::as_u64).unwrap_or(10).clamp(10, 100);
             let resp = http.get(format!("{base}/tweets/search/recent")).query(&[("query", q), ("max_results", &max_r.to_string())]).bearer_auth(credential).send().await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
+            parse_native_api_json("X", resp, false).await
         }
         ("x", "x_get_user") => {
+            if credential.trim().is_empty() {
+                return Err(OpenBotRuntimeError::Unauthorized(
+                    "X API Bearer token is not configured (connector is in browser/assistant mode). Add an X API Bearer token in Marketplace > Apps > X, or use browser tools to inspect X.".into(),
+                ));
+            }
             let base = api_base(metadata, "https://api.x.com/2");
             let uname = args.get("username").and_then(JsonValue::as_str).ok_or_else(|| OpenBotRuntimeError::Validation("username is required".into()))?.trim_start_matches('@');
             let resp = http.get(format!("{base}/users/by/username/{uname}")).bearer_auth(credential).send().await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
+            parse_native_api_json("X", resp, false).await
         }
         ("x", "x_get_post") => {
+            if credential.trim().is_empty() {
+                return Err(OpenBotRuntimeError::Unauthorized(
+                    "X API Bearer token is not configured (connector is in browser/assistant mode). Add an X API Bearer token in Marketplace > Apps > X, or use browser tools to inspect X.".into(),
+                ));
+            }
             let base = api_base(metadata, "https://api.x.com/2");
             let id = args.get("id").and_then(JsonValue::as_str).ok_or_else(|| OpenBotRuntimeError::Validation("id is required".into()))?;
             let resp = http.get(format!("{base}/tweets/{id}")).bearer_auth(credential).send().await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
+            parse_native_api_json("X", resp, false).await
         }
         ("whatsapp", "whatsapp_get_profile") => {
             let base = api_base(metadata, "https://graph.facebook.com/v21.0");
             let pid = metadata.get("phone_number_id").map(String::as_str).unwrap_or("");
             let resp = http.get(format!("{base}/{pid}?fields=display_phone_number,verified_name")).bearer_auth(credential).send().await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
+            parse_native_api_json("WhatsApp", resp, false).await
         }
         ("whatsapp", "whatsapp_send_text") => {
             let base = api_base(metadata, "https://graph.facebook.com/v21.0");
@@ -1171,7 +1186,7 @@ pub async fn execute_native_connector_tool(
                 "text": { "body": body }
             })).send().await
                 .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
-            resp.json::<JsonValue>().await.map_err(|e| OpenBotRuntimeError::Http(e.to_string()))
+            parse_native_api_json("WhatsApp", resp, false).await
         }
         ("onepassword", "onepassword_list_vaults") => {
             let tok = credential.to_string();
@@ -1180,6 +1195,34 @@ pub async fn execute_native_connector_tool(
                 if !tok.is_empty() { cmd.env("OP_SERVICE_ACCOUNT_TOKEN", tok); }
                 let out = cmd.args(["vault", "list", "--format=json"]).output()
                     .map_err(|e| OpenBotRuntimeError::Execution(format!("op CLI failed: {e}")))?;
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(OpenBotRuntimeError::Unauthorized(redact_secrets(
+                        if err.is_empty() { "1Password CLI returned non-zero status" } else { &err },
+                    )));
+                }
+                let txt = String::from_utf8_lossy(&out.stdout);
+                serde_json::from_str::<JsonValue>(&txt).map_err(|e| OpenBotRuntimeError::Execution(e.to_string()))
+            }).await.map_err(|e| OpenBotRuntimeError::Execution(e.to_string()))?
+        }
+        ("onepassword", "onepassword_list_items") => {
+            let tok = credential.to_string();
+            let vault = args.get("vault").and_then(JsonValue::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            tokio::task::spawn_blocking(move || {
+                let mut cmd = resolved_cli_command("op");
+                if !tok.is_empty() { cmd.env("OP_SERVICE_ACCOUNT_TOKEN", tok); }
+                cmd.args(["item", "list", "--format=json"]);
+                if let Some(v) = vault {
+                    cmd.args(["--vault", &v]);
+                }
+                let out = cmd.output()
+                    .map_err(|e| OpenBotRuntimeError::Execution(format!("op CLI failed: {e}")))?;
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(OpenBotRuntimeError::Unauthorized(redact_secrets(
+                        if err.is_empty() { "1Password CLI returned non-zero status" } else { &err },
+                    )));
+                }
                 let txt = String::from_utf8_lossy(&out.stdout);
                 serde_json::from_str::<JsonValue>(&txt).map_err(|e| OpenBotRuntimeError::Execution(e.to_string()))
             }).await.map_err(|e| OpenBotRuntimeError::Execution(e.to_string()))?
@@ -1191,14 +1234,81 @@ pub async fn execute_native_connector_tool(
                 if !tok.is_empty() { cmd.env("BW_SESSION", tok); }
                 let out = cmd.arg("status").output()
                     .map_err(|e| OpenBotRuntimeError::Execution(format!("bw CLI failed: {e}")))?;
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(OpenBotRuntimeError::Execution(redact_secrets(
+                        if err.is_empty() { "Bitwarden CLI returned non-zero status" } else { &err },
+                    )));
+                }
                 let txt = String::from_utf8_lossy(&out.stdout);
                 serde_json::from_str::<JsonValue>(&txt).map_err(|e| OpenBotRuntimeError::Execution(e.to_string()))
+            }).await.map_err(|e| OpenBotRuntimeError::Execution(e.to_string()))?
+        }
+        ("bitwarden", "bitwarden_search_items") => {
+            let tok = credential.to_string();
+            let query = args.get("search").or_else(|| args.get("query")).and_then(JsonValue::as_str).map(str::trim).unwrap_or("").to_string();
+            tokio::task::spawn_blocking(move || {
+                let mut cmd = resolved_cli_command("bw");
+                if !tok.is_empty() { cmd.env("BW_SESSION", tok); }
+                cmd.args(["list", "items"]);
+                if !query.is_empty() {
+                    cmd.args(["--search", &query]);
+                }
+                let out = cmd.output()
+                    .map_err(|e| OpenBotRuntimeError::Execution(format!("bw CLI failed: {e}")))?;
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(OpenBotRuntimeError::Unauthorized(redact_secrets(
+                        if err.is_empty() { "Bitwarden CLI returned non-zero status (vault may be locked)" } else { &err },
+                    )));
+                }
+                let txt = String::from_utf8_lossy(&out.stdout);
+                let mut items: JsonValue = serde_json::from_str(&txt)
+                    .map_err(|e| OpenBotRuntimeError::Execution(e.to_string()))?;
+                // Redact raw passwords/secrets from search results (return safe item metadata only).
+                if let Some(arr) = items.as_array_mut() {
+                    for item in arr {
+                        if let Some(obj) = item.as_object_mut() {
+                            if let Some(login) = obj.get_mut("login").and_then(JsonValue::as_object_mut) {
+                                login.remove("password");
+                                login.remove("totp");
+                            }
+                            obj.remove("fields");
+                        }
+                    }
+                }
+                Ok(items)
             }).await.map_err(|e| OpenBotRuntimeError::Execution(e.to_string()))?
         }
         ("protonpass", "protonpass_list_vaults") => {
             tokio::task::spawn_blocking(move || {
                 let out = resolved_cli_command("pass-cli").args(["vault", "list"]).output()
                     .map_err(|e| OpenBotRuntimeError::Execution(format!("pass-cli failed: {e}")))?;
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(OpenBotRuntimeError::Unauthorized(redact_secrets(
+                        if err.is_empty() { "Proton Pass CLI returned non-zero status" } else { &err },
+                    )));
+                }
+                Ok(json!({ "stdout": String::from_utf8_lossy(&out.stdout).trim() }))
+            }).await.map_err(|e| OpenBotRuntimeError::Execution(e.to_string()))?
+        }
+        ("protonpass", "protonpass_list_items") => {
+            let vault = args.get("vault").and_then(JsonValue::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            tokio::task::spawn_blocking(move || {
+                let mut cmd = resolved_cli_command("pass-cli");
+                cmd.args(["item", "list"]);
+                if let Some(v) = vault {
+                    cmd.args(["--vault", &v]);
+                }
+                let out = cmd.output()
+                    .map_err(|e| OpenBotRuntimeError::Execution(format!("pass-cli failed: {e}")))?;
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(OpenBotRuntimeError::Unauthorized(redact_secrets(
+                        if err.is_empty() { "Proton Pass CLI returned non-zero status" } else { &err },
+                    )));
+                }
                 Ok(json!({ "stdout": String::from_utf8_lossy(&out.stdout).trim() }))
             }).await.map_err(|e| OpenBotRuntimeError::Execution(e.to_string()))?
         }
@@ -1206,6 +1316,81 @@ pub async fn execute_native_connector_tool(
             "Unknown native connector tool '{tool_name}' for connector '{connector_id}'."
         ))),
     }
+}
+
+fn format_discord_auth_header(credential: &str, metadata: &BTreeMap<String, String>) -> String {
+    let trimmed = credential.trim();
+    if trimmed.starts_with("Bot ") || trimmed.starts_with("Bearer ") {
+        trimmed.to_string()
+    } else if metadata
+        .get("auth_type")
+        .is_some_and(|v| v.eq_ignore_ascii_case("bearer"))
+    {
+        format!("Bearer {trimmed}")
+    } else {
+        format!("Bot {trimmed}")
+    }
+}
+
+async fn parse_native_api_json(
+    service_name: &str,
+    resp: reqwest::Response,
+    check_ok_field: bool,
+) -> RuntimeResult<JsonValue> {
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| OpenBotRuntimeError::Http(redact_secrets(&e.to_string())))?;
+    let val: JsonValue = serde_json::from_str(&text)
+        .unwrap_or_else(|_| json!({ "raw": redact_secrets(&text) }));
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        let msg = val
+            .get("message")
+            .or_else(|| val.get("description"))
+            .or_else(|| val.get("error"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("Unauthorized");
+        return Err(OpenBotRuntimeError::Unauthorized(format!(
+            "{service_name} API HTTP 401: {}. Reconnect {service_name} in Marketplace > Apps.",
+            redact_secrets(msg)
+        )));
+    }
+    if !status.is_success() {
+        let msg = val
+            .get("message")
+            .or_else(|| val.get("description"))
+            .or_else(|| val.get("error").and_then(|e| e.get("message").or(Some(e))))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("API request failed");
+        return Err(OpenBotRuntimeError::Execution(format!(
+            "{service_name} API HTTP {}: {}",
+            status.as_u16(),
+            redact_secrets(msg)
+        )));
+    }
+    if check_ok_field && val.get("ok").and_then(JsonValue::as_bool) == Some(false) {
+        let err_code = val
+            .get("error")
+            .or_else(|| val.get("description"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("unknown_error");
+        let lower = err_code.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "invalid_auth" | "token_revoked" | "token_expired" | "not_authed" | "account_inactive"
+        ) || lower.contains("unauthorized")
+        {
+            return Err(OpenBotRuntimeError::Unauthorized(format!(
+                "{service_name} rejected token ({err_code}). Reconnect {service_name} in Marketplace > Apps."
+            )));
+        }
+        return Err(OpenBotRuntimeError::Execution(format!(
+            "{service_name} API error: {}",
+            redact_secrets(err_code)
+        )));
+    }
+    Ok(val)
 }
 
 fn encode_github_path_segment(segment: &str) -> String {
@@ -1397,12 +1582,17 @@ async fn execute_github_connector_tool(
                 }
             }
 
+            if let Err(OpenBotRuntimeError::Unauthorized(msg)) = &inst_res {
+                return Err(OpenBotRuntimeError::Unauthorized(msg.clone()));
+            }
             if inst_repos.is_empty() && meta_by_name.is_empty() {
+                if let Some(OpenBotRuntimeError::Unauthorized(msg)) = &user_repos_err {
+                    return Err(OpenBotRuntimeError::Unauthorized(msg.clone()));
+                }
+                if let Err(err) = inst_res {
+                    return Err(err);
+                }
                 if let Some(err) = user_repos_err {
-                    if inst_res.is_err() {
-                        return Err(err);
-                    }
-                } else if let Err(err) = inst_res {
                     return Err(err);
                 }
             }
@@ -1467,11 +1657,17 @@ async fn execute_github_connector_tool(
             }
             let total = merged.len();
             merged.truncate(per_page);
-            Ok(json!({
+            let mut result = json!({
                 "total": total,
                 "returned": merged.len(),
                 "repositories": merged,
-            }))
+            });
+            if total == 0 {
+                result["hint"] = json!(
+                    "No repositories were returned for this GitHub token. Ask the user to grant repository access in Marketplace > Apps > GitHub > Choose repositories, then click Refresh."
+                );
+            }
+            Ok(result)
         }
         "github_get_repo" => {
             let (owner, repo, full) = require_gh_owner_repo(args)?;
@@ -2400,21 +2596,24 @@ pub async fn refresh_github_user_token_at(
     let cid = client_id.trim();
     let csec = client_secret.trim();
     let rt = refresh_token.trim();
-    if cid.is_empty() || csec.is_empty() || rt.is_empty() {
+    if cid.is_empty() || rt.is_empty() {
         return Err(OpenBotRuntimeError::Validation(
-            "GitHub token refresh requires client_id, client_secret, and refresh_token.".to_string(),
+            "GitHub token refresh requires client_id and refresh_token.".to_string(),
         ));
+    }
+    let mut params: Vec<(&str, &str)> = vec![
+        ("client_id", cid),
+        ("grant_type", "refresh_token"),
+        ("refresh_token", rt),
+    ];
+    if !csec.is_empty() {
+        params.push(("client_secret", csec));
     }
     let resp = http
         .post(access_token_url)
         .header("Accept", "application/json")
         .header("User-Agent", "Fabushi")
-        .form(&[
-            ("client_id", cid),
-            ("client_secret", csec),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", rt),
-        ])
+        .form(&params)
         .send()
         .await
         .map_err(|e| {
@@ -2690,16 +2889,34 @@ pub async fn fetch_github_repositories_from_base(
 
     // 1. Paginate GitHub App user installations (personal account + every installed organization).
     for page in 1..=MAX_INSTALLATION_PAGES {
-        let Ok(resp) = http
+        let resp = match http
             .get(format!("{base}/user/installations?per_page={PER_PAGE}&page={page}"))
             .bearer_auth(token)
             .header("User-Agent", "Fabushi")
             .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
             .send()
             .await
-        else {
-            break;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if page == 1 && token.starts_with("ghu_") {
+                    return Err(OpenBotRuntimeError::Http(redact_secrets(&e.to_string())));
+                }
+                break;
+            }
         };
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(parse_github_response(resp, None)
+                .await
+                .err()
+                .unwrap_or_else(|| {
+                    OpenBotRuntimeError::Unauthorized(
+                        "GitHub API HTTP 401: Bad credentials. Reconnect GitHub in Marketplace > Apps > GitHub."
+                            .to_string(),
+                    )
+                }));
+        }
         if !resp.status().is_success() {
             break;
         }
@@ -2745,11 +2962,23 @@ pub async fn fetch_github_repositories_from_base(
                 .bearer_auth(token)
                 .header("User-Agent", "Fabushi")
                 .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
                 .send()
                 .await
             else {
                 break;
             };
+            if r2.status() == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(parse_github_response(r2, None)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| {
+                        OpenBotRuntimeError::Unauthorized(
+                            "GitHub API HTTP 401: Bad credentials. Reconnect GitHub in Marketplace > Apps > GitHub."
+                                .to_string(),
+                        )
+                    }));
+            }
             if !r2.status().is_success() {
                 break;
             }
@@ -2801,11 +3030,23 @@ pub async fn fetch_github_repositories_from_base(
                 .bearer_auth(token)
                 .header("User-Agent", "Fabushi")
                 .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
                 .send()
                 .await
             else {
                 break;
             };
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(parse_github_response(resp, None)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| {
+                        OpenBotRuntimeError::Unauthorized(
+                            "GitHub API HTTP 401: Bad credentials. Reconnect GitHub in Marketplace > Apps > GitHub."
+                                .to_string(),
+                        )
+                    }));
+            }
             if !resp.status().is_success() {
                 break;
             }
@@ -3667,4 +3908,103 @@ mod openbot_connector_redirect_tests {
         .expect("github_create_pull_request");
         assert_eq!(pr_val["number"], 42);
     }
+
+    #[tokio::test]
+    async fn github_list_repos_propagates_401_unauthorized_instead_of_empty_list() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = r#"{"message":"Bad credentials"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let http = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. fetch_github_repositories_from_base MUST return Unauthorized (never Ok(vec![]))
+        let fetch_err = fetch_github_repositories_from_base(&http, &base, "ghu_expired_token")
+            .await
+            .expect_err("401 must propagate as Unauthorized");
+        assert!(
+            matches!(fetch_err, OpenBotRuntimeError::Unauthorized(_)),
+            "expected Unauthorized, got: {fetch_err:?}"
+        );
+
+        // 2. github_list_repos MUST return Unauthorized so desktop falls back / server refreshes
+        let mut meta = BTreeMap::new();
+        meta.insert("api_base_url".to_string(), base);
+        let tool_err = execute_native_connector_tool(
+            &http,
+            "github",
+            "ghu_expired_token",
+            &meta,
+            "github_list_repos",
+            &json!({}),
+        )
+        .await
+        .expect_err("github_list_repos must return Err(Unauthorized) on 401");
+        assert!(
+            matches!(tool_err, OpenBotRuntimeError::Unauthorized(_)),
+            "expected Unauthorized, got: {tool_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_device_flow_token_refresh_works_without_client_secret() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                assert!(req_str.contains("grant_type=refresh_token"));
+                assert!(req_str.contains("refresh_token=ghr_test_refresh"));
+                assert!(!req_str.contains("client_secret="));
+                let body = r#"{"access_token":"ghu_fresh_token","refresh_token":"ghr_next_refresh","expires_in":28800,"token_type":"bearer"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let http = reqwest::Client::new();
+        let refreshed = refresh_github_user_token_at(
+            &http,
+            &format!("http://{addr}/login/oauth/access_token"),
+            "Iv23liTestClient",
+            "",
+            "ghr_test_refresh",
+        )
+        .await
+        .expect("public GitHub App refresh must succeed without client_secret");
+        assert_eq!(refreshed.access_token, "ghu_fresh_token");
+        assert_eq!(refreshed.refresh_token.as_deref(), Some("ghr_next_refresh"));
+    }
 }
+

@@ -1,0 +1,119 @@
+# Self-hosted production stack: gpui_telegram_server + coturn (WebRTC TURN) + Caddy (HTTPS/WSS)
+# Optional MiniApp server runs under profile "miniapp":
+#   docker compose --profile miniapp up -d
+
+services:
+  gpui-telegram-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gpui-telegram-server:local
+    restart: unless-stopped
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${SERVER_PORT:-8080}:8080"
+    volumes:
+      - gpui_data:/data
+    networks:
+      - gpui_net
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8080"
+      DATABASE_URL: "sqlite:///data/gpui_telegram.db"
+      MEDIA_STORAGE_PATH: "/data/media"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-https://connect.ombhrum.com}"
+      WEBAUTHN_RP_ID: "${WEBAUTHN_RP_ID:-connect.ombhrum.com}"
+      WEBAUTHN_ORIGIN: "${WEBAUTHN_ORIGIN:-https://connect.ombhrum.com}"
+      STUN_URLS: "${STUN_URLS:-stun:turn.example.com:3478}"
+      TURN_URLS: "${TURN_URLS:-turn:turn.example.com:3478?transport=udp,turns:turn.example.com:5349}"
+      TURN_SECRET: "${TURN_SECRET:-REPLACE_WITH_OPENSSL_RAND_HEX_32}"
+      GPUI_EXPOSE_DEBUG_OTP: "${GPUI_EXPOSE_DEBUG_OTP:-false}"
+      SSRF_ALLOW_PRIVATE_NETS: "${SSRF_ALLOW_PRIVATE_NETS:-false}"
+      LOG_FORMAT: "${LOG_FORMAT:-json}"
+      RUST_LOG: "${RUST_LOG:-info}"
+      RATE_LIMIT_RPS: "${RATE_LIMIT_RPS:-100}"
+      RATE_LIMIT_BURST: "${RATE_LIMIT_BURST:-200}"
+      MAX_UPLOAD_BYTES: "${MAX_UPLOAD_BYTES:-52428800}"
+      DEFAULT_AGENT_MODEL: "${DEFAULT_AGENT_MODEL:-deepseek-flash}"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/ready >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  fabushi-miniapp-server:
+    profiles:
+      - miniapp
+    image: gpui-telegram-server:local
+    restart: unless-stopped
+    entrypoint: ["/usr/local/bin/fabushi_miniapp_server"]
+    depends_on:
+      gpui-telegram-server:
+        condition: service_healthy
+    volumes:
+      - gpui_data:/data
+    networks:
+      - gpui_net
+    environment:
+      FABUSHI_MINIAPP_LISTEN: "0.0.0.0:18090"
+      FABUSHI_MINIAPP_DB: "/data/fabushi_miniapp.db"
+      IM_SERVER_URL: "http://gpui-telegram-server:8080"
+      FABUSHI_BOT_TOKEN: "${FABUSHI_BOT_TOKEN:-}"
+      FABUSHI_BOT_TOKEN_FILE: "${FABUSHI_BOT_TOKEN_FILE:-/data/fabushi_bot.token}"
+      FABUSHI_BOT_USERNAME: "${FABUSHI_BOT_USERNAME:-fabushi_bot}"
+      FABUSHI_MINIAPP_SHORT_NAME: "${FABUSHI_MINIAPP_SHORT_NAME:-fabushi}"
+      RUST_LOG: "${RUST_LOG:-info}"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18090/health >/dev/null"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  coturn:
+    image: coturn/coturn:4.6-alpine
+    restart: unless-stopped
+    networks:
+      - gpui_net
+    volumes:
+      - ./deploy/turnserver.conf:/etc/coturn/turnserver.conf:ro
+    command:
+      - "-c"
+      - "/etc/coturn/turnserver.conf"
+      - "--static-auth-secret=${TURN_SECRET:-REPLACE_WITH_OPENSSL_RAND_HEX_32}"
+      - "--realm=${TURN_REALM:-turn.example.com}"
+    ports:
+      - "3478:3478/udp"
+      - "3478:3478/tcp"
+      - "5349:5349/tcp"
+      - "49152-49252:49152-49252/udp"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      gpui-telegram-server:
+        condition: service_healthy
+    networks:
+      - gpui_net
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    environment:
+      PUBLIC_DOMAIN: "${PUBLIC_DOMAIN:-localhost}"
+      MINIAPP_DOMAIN: "${MINIAPP_DOMAIN:-miniapps.localhost}"
+      ACME_EMAIL: "${ACME_EMAIL:-ops@example.com}"
+
+volumes:
+  gpui_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  gpui_net:
+    driver: bridge

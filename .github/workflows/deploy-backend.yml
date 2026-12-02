@@ -284,6 +284,18 @@ jobs:
                   order.append(k)
               merged[k] = v
 
+          safe_defaults = {
+              "PUBLIC_BASE_URL": "https://connect.ombhrum.com",
+              "GPUI_EXPOSE_DEBUG_OTP": "false",
+              "SSRF_ALLOW_PRIVATE_NETS": "false",
+              "LOG_FORMAT": "json",
+          }
+          for k, v in safe_defaults.items():
+              if not merged.get(k, "").strip():
+                  if k not in merged:
+                      order.append(k)
+                  merged[k] = v
+
           tmp = target + ".tmp"
           with open(tmp, "w", encoding="utf-8") as out:
               for k in order:
@@ -291,8 +303,14 @@ jobs:
           os.chmod(tmp, 0o600)
           os.replace(tmp, target)
 
-          # Report presence of OAuth connector env keys (names only, never values)
+          # Report presence of connector and hardened runtime env keys (names only, never values)
           for check_key in (
+              "PUBLIC_BASE_URL",
+              "TURN_URLS",
+              "TURN_SECRET",
+              "GPUI_EXPOSE_DEBUG_OTP",
+              "SSRF_ALLOW_PRIVATE_NETS",
+              "LOG_FORMAT",
               "MCP_PUBLIC_BASE_URL",
               "MCP_CLIENT_METADATA_URL",
               "FABUSHI_GITHUB_CLIENT_ID",
@@ -322,8 +340,10 @@ jobs:
           fi
 
           for i in \$(seq 1 15); do
-            if curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1; then
-              echo "Backend health check passed on attempt \${i}"
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1 && curl -fsS http://127.0.0.1:8080/ready >/dev/null 2>&1; then
+              echo "Backend health and readiness checks passed on attempt \${i}"
+              curl -fsS http://127.0.0.1:8080/ready
+              echo ""
               curl -fsS http://127.0.0.1:8080/api/v1/status
               echo ""
               curl -fsS http://127.0.0.1:8080/oauth/mcp-client.json
@@ -349,9 +369,11 @@ jobs:
               echo "::error::Public backend did not report expected version $expected_version"
               exit 1
             fi
+            curl -fsS --max-time 10 https://connect.ombhrum.com/ready |
+              jq -e '.status == "ready"' >/dev/null
             curl -fsS --max-time 10 https://connect.ombhrum.com/oauth/mcp-client.json |
               jq -e '.client_name == "Fabushi"' >/dev/null
-            echo "Verified public backend version $expected_version"
+            echo "Verified public backend version $expected_version and /ready status"
           fi
 
       - name: Configure SSH Credentials from GitHub Secrets
@@ -481,6 +503,18 @@ jobs:
                   order.append(k)
               merged[k] = v
 
+          safe_defaults = {
+              "PUBLIC_BASE_URL": "https://connect.ombhrum.com",
+              "GPUI_EXPOSE_DEBUG_OTP": "false",
+              "SSRF_ALLOW_PRIVATE_NETS": "false",
+              "LOG_FORMAT": "json",
+          }
+          for k, v in safe_defaults.items():
+              if not merged.get(k, "").strip():
+                  if k not in merged:
+                      order.append(k)
+                  merged[k] = v
+
           if merged:
               tmp = target + ".tmp"
               with open(tmp, "w", encoding="utf-8") as out:
@@ -488,6 +522,17 @@ jobs:
                       out.write(f"{k}={merged[k]}\n")
               os.chmod(tmp, 0o600)
               os.replace(tmp, target)
+
+          for check_key in (
+              "PUBLIC_BASE_URL",
+              "TURN_URLS",
+              "TURN_SECRET",
+              "GPUI_EXPOSE_DEBUG_OTP",
+              "SSRF_ALLOW_PRIVATE_NETS",
+              "LOG_FORMAT",
+          ):
+              state = "SET" if merged.get(check_key, "").strip() else "UNSET"
+              print(f"[env-check] {check_key}={state}")
           PYEOF
           rm -f /tmp/gpui_backend.env.upload /tmp/gpui_ai_backend.env.upload /tmp/gpui_oauth_secrets.env.upload
 
@@ -504,8 +549,10 @@ jobs:
           fi
 
           for i in \$(seq 1 15); do
-            if curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1; then
-              echo "Backend health check passed on attempt \${i}"
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1 && curl -fsS http://127.0.0.1:8080/ready >/dev/null 2>&1; then
+              echo "Backend health and readiness checks passed on attempt \${i}"
+              curl -fsS http://127.0.0.1:8080/ready
+              echo ""
               curl -fsS http://127.0.0.1:8080/api/v1/status
               echo ""
               curl -fsS http://127.0.0.1:8080/oauth/mcp-client.json

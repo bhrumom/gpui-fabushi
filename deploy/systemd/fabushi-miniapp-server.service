@@ -1,0 +1,41 @@
+[Unit]
+Description=Fabushi Self-Hosted MiniApp Server
+Documentation=file:///opt/fabushi/gpui-server/docs/DEPLOY_SELF_HOSTED.md
+After=network-online.target gpui-telegram-server.service
+Wants=network-online.target gpui-telegram-server.service
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/fabushi/gpui-server
+EnvironmentFile=/opt/fabushi/gpui-server/.env
+Environment=FABUSHI_MINIAPP_LISTEN=127.0.0.1:18090
+Environment=FABUSHI_MINIAPP_DB=/opt/fabushi/data/fabushi_miniapp.db
+Environment=IM_SERVER_URL=http://127.0.0.1:8080
+Environment=FABUSHI_BOT_TOKEN_FILE=/opt/fabushi/data/fabushi_bot.token
+Environment=RUST_LOG=info
+ExecStart=/opt/fabushi/gpui-server/target/release/fabushi_miniapp_server
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+LimitNOFILE=65536
+
+# Systemd sandboxing & least-privilege hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/opt/fabushi/data /opt/fabushi/logs /opt/fabushi/gpui-server/data
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=fabushi-miniapp-server
+
+[Install]
+WantedBy=multi-user.target

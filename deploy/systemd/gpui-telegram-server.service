@@ -1,0 +1,42 @@
+[Unit]
+Description=GPUI Telegram Self-Hosted IM & Bot API Server
+Documentation=file:///opt/fabushi/gpui-server/docs/DEPLOY_SELF_HOSTED.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/fabushi/gpui-server
+EnvironmentFile=/opt/fabushi/gpui-server/.env
+Environment=HOST=0.0.0.0
+Environment=PORT=8080
+Environment=GPUI_EXPOSE_DEBUG_OTP=false
+Environment=SSRF_ALLOW_PRIVATE_NETS=false
+Environment=LOG_FORMAT=json
+Environment=RUST_LOG=info
+ExecStart=/opt/fabushi/gpui-server/target/release/gpui_telegram_server
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+LimitNOFILE=65536
+
+# Systemd sandboxing & least-privilege hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/opt/fabushi/data /opt/fabushi/logs /opt/fabushi/gpui-server/data
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=gpui-telegram-server
+
+[Install]
+WantedBy=multi-user.target

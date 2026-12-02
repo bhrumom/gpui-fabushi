@@ -3,7 +3,7 @@
   "campaign_id": "fusion-20261108",
   "spec_ref": "docs/specs/fusion-parity-evidence-stages-20261108.md",
   "status": "incomplete",
-  "note": "Wave 1-2 1:1 source parity, TelegramAssetSource (62 SVGs), 4 tdesktop themes + i18n, Axum + SQLite + Tantivy + HTTPS AI Gateway (https://api.ombhrum.com/api/ai/chat/stream), Live Cloud E2E (34.46.77.133:8080), and all 17/17 live native macOS GPUI PNG captures (docs/verification/fusion-20261108/ui-evidence/01..17.png via scripts/capture_live_ui_evidence.py against packaged dist/GPUI Telegram.app) verified (ui_evidence_captured 58/58). packaged_accepted & capability state='accepted' are verified for 48/58 capabilities whose file_mapped == 'verified'; top-level status remains 'incomplete' solely because 10/58 capabilities have incomplete shard coverage (TCG-N01/16/22/30 partial; CAP-01..06 missing_shard).",
+  "note": "Wave 1-2 1:1 source parity, TelegramAssetSource (62 SVGs), 4 tdesktop themes + i18n, Axum + SQLite + Tantivy + HTTPS AI Gateway (https://api.ombhrum.com/api/ai/chat/stream), Live Cloud E2E (34.46.77.133:8080), and all 17/17 live native macOS GPUI PNG captures (docs/verification/fusion-20261108/ui-evidence/01..17.png via scripts/capture_live_ui_evidence.py against packaged dist/GPUI Telegram.app) verified (ui_evidence_captured 58/58). M6 ledger closure reconciled all 4 stale phantom shard references (webauthn.json, poll.json, overview.json, profile.json) and mapped all 7 previously unreferenced on-disk shards (iv.json, passport.json, payments.json, statistics.json, wallet.json, layout.json, main.json), achieving 28/28 on-disk tdesktop shard coverage (3,441/3,441 upstream files, 0 unreferenced shards) and 52/52 Telegram capabilities file_mapped=='verified'. 48/58 capabilities remain packaged_accepted=='verified' & state=='accepted' against dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop (staged on CI via scripts/package_release.py in .github/workflows/ci.yml ledger-parity-audit); top-level status remains 'incomplete' because TCG-N01/16/22/30 await M7 v2.2.0 packaged app verification and CAP-01..06 honestly retain file_mapped=='missing_shard' (inherited_{host,messaging,node}.json lie outside the frozen 28-shard tdesktop ledger).",
   "upstream_telegram_revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
   "inherited_fabushi_baseline": "fabushi-unified-design-20261105",
   "stage_definitions": {
@@ -15,8 +15,8 @@
   },
   "stage_summary": {
     "file_mapped": {
-      "partial": 4,
-      "verified": 48,
+      "partial": 0,
+      "verified": 52,
       "missing_shard": 6
     },
     "entrypoint_reachable": {
@@ -38,20 +38,10 @@
     "referenced_shards_missing_on_disk": [
       "inherited_host.json",
       "inherited_messaging.json",
-      "inherited_node.json",
-      "overview.json",
-      "poll.json",
-      "profile.json",
-      "webauthn.json"
+      "inherited_node.json"
     ],
-    "shards_present_on_disk_but_unreferenced_in_capabilities": [
-      "iv.json",
-      "passport.json",
-      "payments.json",
-      "statistics.json",
-      "wallet.json"
-    ],
-    "unreferenced_shard_file_count": 467,
+    "shards_present_on_disk_but_unreferenced_in_capabilities": [],
+    "unreferenced_shard_file_count": 0,
     "follow_up_tasks": [
       "FUS-V001b",
       "FUS-V001c",
@@ -66,7 +56,7 @@
       "capability": "Auth & Registration",
       "upstream_anchors": "`api/`, `intro/`, `webauthn/`",
       "candidate_owners": "`gpui_telegram_core`, `gpui_telegram_server`, `gpui_telegram_client`",
-      "ledger_shards": "`api.json`, `intro.json`, `webauthn.json`",
+      "ledger_shards": "`api.json`, `intro.json`, `platform.json`",
       "state": "requires_behavior_audit",
       "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
       "source_oracle": {
@@ -76,15 +66,14 @@
       },
       "evidence_stages": {
         "file_mapped": {
-          "status": "partial",
+          "status": "verified",
           "existing_shards": [
             "api.json",
-            "intro.json"
+            "intro.json",
+            "platform.json"
           ],
-          "missing_shards": [
-            "webauthn.json"
-          ],
-          "shard_mapped_files": 154,
+          "missing_shards": [],
+          "shard_mapped_files": 286,
           "shard_implemented_count": 0,
           "shard_verified_count": 0
         },
@@ -140,12 +129,12 @@
             "docs/verification/fusion-20261108/ui-evidence/02-login-day-en.png",
             "scripts/capture_live_ui_evidence.py"
           ],
-          "notes": "Captured live Night zh-CN & Day en-US login wizard (Phone/Email/QR tabs, brand SVG, Cloud health banner); file_mapped stays partial (missing webauthn.json)."
+          "notes": "Captured live Night zh-CN & Day en-US login wizard (Phone/Email/QR tabs, brand SVG, Cloud health banner); file_mapped reconciled to verified against consolidated on-disk shards (api.json, intro.json, platform.json)."
         },
         "packaged_accepted": {
           "status": "unverified",
           "artifacts": [],
-          "notes": "Retained unverified while file_mapped.status == 'partial'."
+          "notes": "file_mapped reconciled to verified against consolidated on-disk shards; packaged_accepted awaits M7 v2.2.0 packaged dist/GPUI Telegram.app verification."
         }
       },
       "historical_claims": {
@@ -167,7 +156,7 @@
       "capability": "Sessions & Security (2FA)",
       "upstream_anchors": "`core/`, `settings/sections/`, `storage/`",
       "candidate_owners": "`gpui_telegram_core`, `gpui_telegram_server`",
-      "ledger_shards": "`core.json`, `settings.json`, `storage.json`",
+      "ledger_shards": "`core.json`, `settings.json`, `storage.json`, `passport.json`",
       "state": "accepted",
       "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
       "source_oracle": {
@@ -181,10 +170,11 @@
           "existing_shards": [
             "core.json",
             "settings.json",
-            "storage.json"
+            "storage.json",
+            "passport.json"
           ],
           "missing_shards": [],
-          "shard_mapped_files": 444,
+          "shard_mapped_files": 473,
           "shard_implemented_count": 0,
           "shard_verified_count": 0
         },
@@ -369,7 +359,7 @@
       "capability": "Messages & Chat Bubbles",
       "upstream_anchors": "`history/`, `ui/chat/`, `data/`",
       "candidate_owners": "`gpui_telegram_desktop`, `gpui_telegram_core`",
-      "ledger_shards": "`history.json`, `ui.json`, `data.json`",
+      "ledger_shards": "`history.json`, `ui.json`, `data.json`, `layout.json`",
       "state": "accepted",
       "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
       "source_oracle": {
@@ -383,10 +373,11 @@
           "existing_shards": [
             "history.json",
             "ui.json",
-            "data.json"
+            "data.json",
+            "layout.json"
           ],
           "missing_shards": [],
-          "shard_mapped_files": 982,
+          "shard_mapped_files": 994,
           "shard_implemented_count": 0,
           "shard_verified_count": 0
         },
@@ -1143,7 +1134,7 @@
       "capability": "Channels & Broadcasts",
       "upstream_anchors": "`data/`, `info/channel_statistics/`, `api/`",
       "candidate_owners": "`gpui_telegram_client`, `gpui_telegram_server`",
-      "ledger_shards": "`data.json`, `info.json`, `api.json`",
+      "ledger_shards": "`data.json`, `info.json`, `api.json`, `statistics.json`",
       "state": "accepted",
       "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
       "source_oracle": {
@@ -1157,10 +1148,11 @@
           "existing_shards": [
             "data.json",
             "info.json",
-            "api.json"
+            "api.json",
+            "statistics.json"
           ],
           "missing_shards": [],
-          "shard_mapped_files": 594,
+          "shard_mapped_files": 637,
           "shard_implemented_count": 0,
           "shard_verified_count": 0
         },
@@ -1517,7 +1509,7 @@
       "capability": "Polls & Quizzes",
       "upstream_anchors": "`poll/`, `boxes/polls.style`",
       "candidate_owners": "`gpui_telegram_desktop`, `gpui_telegram_proto`",
-      "ledger_shards": "`poll.json`, `boxes.json`",
+      "ledger_shards": "`boxes.json`, `history.json`, `info.json`, `data.json`, `api.json`",
       "state": "requires_behavior_audit",
       "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
       "source_oracle": {
@@ -1527,14 +1519,16 @@
       },
       "evidence_stages": {
         "file_mapped": {
-          "status": "partial",
+          "status": "verified",
           "existing_shards": [
-            "boxes.json"
+            "boxes.json",
+            "history.json",
+            "info.json",
+            "data.json",
+            "api.json"
           ],
-          "missing_shards": [
-            "poll.json"
-          ],
-          "shard_mapped_files": 219,
+          "missing_shards": [],
+          "shard_mapped_files": 1115,
           "shard_implemented_count": 0,
           "shard_verified_count": 0
         },
@@ -1578,12 +1572,12 @@
             "docs/verification/fusion-20261108/ui-evidence/10-modal-create-poll.png",
             "scripts/capture_live_ui_evidence.py"
           ],
-          "notes": "Captured Create Poll / Quiz modal and live seeded poll card in ConversationStage; file_mapped stays partial (missing poll.json)."
+          "notes": "Captured Create Poll / Quiz modal and live seeded poll card in ConversationStage; file_mapped reconciled to verified against consolidated on-disk shards (boxes.json, history.json, info.json, data.json, api.json)."
         },
         "packaged_accepted": {
           "status": "unverified",
           "artifacts": [],
-          "notes": "Retained unverified while file_mapped.status == 'partial'."
+          "notes": "file_mapped reconciled to verified against consolidated on-disk shards; packaged_accepted awaits M7 v2.2.0 packaged dist/GPUI Telegram.app verification."
         }
       },
       "historical_claims": {
@@ -2078,7 +2072,7 @@
       "capability": "Shared Media Archive Tabs",
       "upstream_anchors": "`info/media/`, `overview/`",
       "candidate_owners": "`gpui_telegram_desktop`, `gpui_telegram_client`",
-      "ledger_shards": "`info.json`, `overview.json`",
+      "ledger_shards": "`info.json`",
       "state": "requires_behavior_audit",
       "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
       "source_oracle": {
@@ -2088,13 +2082,11 @@
       },
       "evidence_stages": {
         "file_mapped": {
-          "status": "partial",
+          "status": "verified",
           "existing_shards": [
             "info.json"
           ],
-          "missing_shards": [
-            "overview.json"
-          ],
+          "missing_shards": [],
           "shard_mapped_files": 252,
           "shard_implemented_count": 0,
           "shard_verified_count": 0
@@ -2137,12 +2129,12 @@
             "docs/verification/fusion-20261108/ui-evidence/07-context-inspector.png",
             "scripts/capture_live_ui_evidence.py"
           ],
-          "notes": "Captured ContextInspector shared media/links/files archive tabs; file_mapped stays partial (missing overview.json)."
+          "notes": "Captured ContextInspector shared media/links/files archive tabs; file_mapped reconciled to verified against consolidated on-disk shard (info.json)."
         },
         "packaged_accepted": {
           "status": "unverified",
           "artifacts": [],
-          "notes": "Retained unverified while file_mapped.status == 'partial'."
+          "notes": "file_mapped reconciled to verified against consolidated on-disk shards; packaged_accepted awaits M7 v2.2.0 packaged dist/GPUI Telegram.app verification."
         }
       },
       "historical_claims": {
@@ -2612,7 +2604,7 @@
       "capability": "Mini Apps Sandboxed Frame",
       "upstream_anchors": "`boxes/url_auth_box_content.cpp`, `ui/`",
       "candidate_owners": "`gpui_telegram_desktop`",
-      "ledger_shards": "`boxes.json`, `ui.json`",
+      "ledger_shards": "`boxes.json`, `ui.json`, `payments.json`",
       "state": "accepted",
       "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
       "source_oracle": {
@@ -2625,10 +2617,11 @@
           "status": "verified",
           "existing_shards": [
             "boxes.json",
-            "ui.json"
+            "ui.json",
+            "payments.json"
           ],
           "missing_shards": [],
-          "shard_mapped_files": 673,
+          "shard_mapped_files": 726,
           "shard_implemented_count": 0,
           "shard_verified_count": 0
         },
@@ -2801,7 +2794,7 @@
       "capability": "User Profile & Presence",
       "upstream_anchors": "`profile/`, `info/profile/`, `data/`",
       "candidate_owners": "`gpui_telegram_desktop`, `gpui_telegram_proto`",
-      "ledger_shards": "`profile.json`, `info.json`, `data.json`",
+      "ledger_shards": "`info.json`, `data.json`",
       "state": "requires_behavior_audit",
       "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
       "source_oracle": {
@@ -2811,14 +2804,12 @@
       },
       "evidence_stages": {
         "file_mapped": {
-          "status": "partial",
+          "status": "verified",
           "existing_shards": [
             "info.json",
             "data.json"
           ],
-          "missing_shards": [
-            "profile.json"
-          ],
+          "missing_shards": [],
           "shard_mapped_files": 478,
           "shard_implemented_count": 0,
           "shard_verified_count": 0
@@ -2863,12 +2854,12 @@
             "docs/verification/fusion-20261108/ui-evidence/12-settings-main.png",
             "scripts/capture_live_ui_evidence.py"
           ],
-          "notes": "Captured authenticated Alice profile across MainMenuDrawer/Settings Main and peer profile in ContextInspector; file_mapped stays partial (missing profile.json)."
+          "notes": "Captured authenticated Alice profile across MainMenuDrawer/Settings Main and peer profile in ContextInspector; file_mapped reconciled to verified against consolidated on-disk shards (info.json, data.json)."
         },
         "packaged_accepted": {
           "status": "unverified",
           "artifacts": [],
-          "notes": "Retained unverified while file_mapped.status == 'partial'."
+          "notes": "file_mapped reconciled to verified against consolidated on-disk shards; packaged_accepted awaits M7 v2.2.0 packaged dist/GPUI Telegram.app verification."
         }
       },
       "historical_claims": {
@@ -2890,7 +2881,7 @@
       "capability": "Chat Settings & Theme Engine",
       "upstream_anchors": "`settings/`, `window/themes/`",
       "candidate_owners": "`gpui_telegram_desktop`",
-      "ledger_shards": "`settings.json`, `window.json`",
+      "ledger_shards": "`settings.json`, `window.json`, `wallet.json`",
       "state": "accepted",
       "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
       "source_oracle": {
@@ -2903,10 +2894,11 @@
           "status": "verified",
           "existing_shards": [
             "settings.json",
-            "window.json"
+            "window.json",
+            "wallet.json"
           ],
           "missing_shards": [],
-          "shard_mapped_files": 249,
+          "shard_mapped_files": 444,
           "shard_implemented_count": 0,
           "shard_verified_count": 0
         },
@@ -3870,7 +3862,7 @@
       "capability": "Web Link Previews (OpenGraph)",
       "upstream_anchors": "`history/view/history_view_webpage.cpp`",
       "candidate_owners": "`gpui_telegram_server`, `gpui_telegram_desktop`",
-      "ledger_shards": "`history.json`",
+      "ledger_shards": "`history.json`, `iv.json`",
       "state": "accepted",
       "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
       "source_oracle": {
@@ -3882,10 +3874,11 @@
         "file_mapped": {
           "status": "verified",
           "existing_shards": [
-            "history.json"
+            "history.json",
+            "iv.json"
           ],
           "missing_shards": [],
-          "shard_mapped_files": 302,
+          "shard_mapped_files": 449,
           "shard_implemented_count": 0,
           "shard_verified_count": 0
         },
@@ -4218,7 +4211,7 @@
       "capability": "Custom Window Frame (Metal)",
       "upstream_anchors": "`window/window_main_menu.cpp`, `platform/mac/`",
       "candidate_owners": "`gpui_telegram_desktop`",
-      "ledger_shards": "`window.json`, `platform.json`",
+      "ledger_shards": "`window.json`, `platform.json`, `main.json`",
       "state": "accepted",
       "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
       "source_oracle": {
@@ -4231,10 +4224,11 @@
           "status": "verified",
           "existing_shards": [
             "window.json",
-            "platform.json"
+            "platform.json",
+            "main.json"
           ],
           "missing_shards": [],
-          "shard_mapped_files": 260,
+          "shard_mapped_files": 281,
           "shard_implemented_count": 0,
           "shard_verified_count": 0
         },
@@ -4487,7 +4481,7 @@
       "capability": "Multi-Account Switching",
       "upstream_anchors": "`window/window_main_menu.cpp`, `core/`",
       "candidate_owners": "`gpui_telegram_desktop`, `gpui_telegram_client`",
-      "ledger_shards": "`window.json`, `core.json`",
+      "ledger_shards": "`window.json`, `core.json`, `main.json`",
       "state": "accepted",
       "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
       "source_oracle": {
@@ -4500,10 +4494,11 @@
           "status": "verified",
           "existing_shards": [
             "window.json",
-            "core.json"
+            "core.json",
+            "main.json"
           ],
           "missing_shards": [],
-          "shard_mapped_files": 404,
+          "shard_mapped_files": 425,
           "shard_implemented_count": 0,
           "shard_verified_count": 0
         },

@@ -1,0 +1,60 @@
+# Caddy v2 reverse proxy for self-hosted gpui_telegram_server and sandboxed MiniApps.
+# Automatic HTTPS/TLS termination and transparent WebSocket upgrades (/api/v1/ws, /api/v1/bots/ws).
+
+{
+    email {$ACME_EMAIL:ops@example.com}
+}
+
+{$PUBLIC_DOMAIN:localhost} {
+    encode zstd gzip
+
+    request_body {
+        max_size 55MB
+    }
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        X-Frame-Options "DENY"
+        -Server
+    }
+
+    # Restrict Prometheus scrape endpoint to loopback/private networks by default.
+    @external_metrics {
+        path /metrics
+        not remote_ip private_ranges
+    }
+    respond @external_metrics 403
+
+    reverse_proxy gpui-telegram-server:8080 {
+        flush_interval -1
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-Host {host}
+        header_up X-Real-IP {remote_host}
+    }
+}
+
+{$MINIAPP_DOMAIN:miniapps.localhost} {
+    encode zstd gzip
+
+    request_body {
+        max_size 55MB
+    }
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+        Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=()"
+        Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' https: wss:; frame-ancestors 'self' https://{$PUBLIC_DOMAIN:localhost}; base-uri 'self'; form-action 'self'"
+        -Server
+    }
+
+    reverse_proxy fabushi-miniapp-server:18090 {
+        flush_interval -1
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-Host {host}
+        header_up X-Real-IP {remote_host}
+    }
+}

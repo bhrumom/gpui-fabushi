@@ -1477,9 +1477,9 @@ impl AppShell {
                     0,
                 )
             };
-        let local_id = self.bot_browser.next_local_msg_id;
-        self.bot_browser.next_local_msg_id = self.bot_browser.next_local_msg_id.wrapping_add(1);
-        let ts = format_authoritative_timestamp(Some(chrono::Utc::now().timestamp_millis()));
+        let local_id = self.bot_browser.next_ephemeral_local_msg_id();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let ts = format_authoritative_timestamp(Some(now_ms));
         let model = MessageItemModel {
             id: local_id,
             sender_id,
@@ -1498,14 +1498,19 @@ impl AppShell {
             bot_keyboard: None,
             is_pinned: false,
         };
-        self.stage.update(cx, |st, st_cx| {
-            if st.active_chat_id == Some(chat_id) {
-                st.add_message(model);
-            } else {
-                st.chat_histories.entry(chat_id).or_default().push(model);
-            }
+        let fallback_anchor = self.fallback_cached_remote_anchor(chat_id);
+        let (anchor, created_ms) = self.stage.update(cx, |st, st_cx| {
+            let anchor_pair = st.record_local_message_anchor_if_absent(
+                chat_id,
+                local_id,
+                fallback_anchor,
+                now_ms,
+            );
+            st.insert_local_main_chat_message(chat_id, model.clone());
             st_cx.notify();
+            anchor_pair
         });
+        self.persist_local_chat_message_record(chat_id, &model, anchor, created_ms);
     }
 
     /// Inserts an OpenBot context-reset divider and advances the group's context watermark so
@@ -1539,9 +1544,9 @@ impl AppShell {
         } else {
             "New conversation · Context cleared above".to_string()
         };
-        let local_id = self.bot_browser.next_local_msg_id;
-        self.bot_browser.next_local_msg_id = self.bot_browser.next_local_msg_id.wrapping_add(1);
-        let ts = format_authoritative_timestamp(Some(chrono::Utc::now().timestamp_millis()));
+        let local_id = self.bot_browser.next_ephemeral_local_msg_id();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let ts = format_authoritative_timestamp(Some(now_ms));
         let marker = MessageItemModel {
             id: local_id,
             sender_id: 0,
@@ -1560,14 +1565,19 @@ impl AppShell {
             bot_keyboard: None,
             is_pinned: false,
         };
-        self.stage.update(cx, |st, st_cx| {
-            if st.active_chat_id == Some(chat_id) {
-                st.add_message(marker);
-            } else {
-                st.chat_histories.entry(chat_id).or_default().push(marker);
-            }
+        let fallback_anchor = self.fallback_cached_remote_anchor(chat_id);
+        let (anchor, created_ms) = self.stage.update(cx, |st, st_cx| {
+            let anchor_pair = st.record_local_message_anchor_if_absent(
+                chat_id,
+                local_id,
+                fallback_anchor,
+                now_ms,
+            );
+            st.insert_local_main_chat_message(chat_id, marker.clone());
             st_cx.notify();
+            anchor_pair
         });
+        self.persist_local_chat_message_record(chat_id, &marker, anchor, created_ms);
     }
 
     /// Registers a recoverable paused/failed group task in `ChannelStoppedTasks` above the composer.
@@ -2682,6 +2692,7 @@ impl AppShell {
                                         if server_id > 0 {
                                             shell.stage.update(cx, |st, st_cx| {
                                                 let mut changed = false;
+                                                let mut remapped = false;
                                                 if st.active_chat_id == Some(chat_id)
                                                     && reconcile_stage_message_list(
                                                         &mut st.messages,
@@ -2694,21 +2705,33 @@ impl AppShell {
                                                     st.row_height_cache
                                                         .rebuild_prefix_sums(&st.messages);
                                                     changed = true;
+                                                    remapped = true;
                                                 }
                                                 if let Some(hist) =
                                                     st.chat_histories.get_mut(&chat_id)
                                                 {
-                                                    reconcile_stage_message_list(
+                                                    if reconcile_stage_message_list(
                                                         hist,
                                                         comm_nonce,
                                                         server_id,
                                                         DeliveryStatus::Read,
-                                                    );
+                                                    ) && !remapped
+                                                    {
+                                                        st.remap_message_id(comm_nonce, server_id);
+                                                    }
                                                 }
                                                 if changed {
                                                     st_cx.notify();
                                                 }
                                             });
+                                            shell
+                                                .client
+                                                .local_store
+                                                .remap_local_message_anchor(
+                                                    chat_id,
+                                                    comm_nonce,
+                                                    server_id,
+                                                );
                                         }
                                         cx.notify();
                                     });
@@ -2901,6 +2924,7 @@ impl AppShell {
                                                 if server_id > 0 {
                                                     shell.stage.update(cx, |st, st_cx| {
                                                         let mut changed = false;
+                                                        let mut remapped = false;
                                                         if st.active_chat_id == Some(chat_id)
                                                             && reconcile_stage_message_list(
                                                                 &mut st.messages,
@@ -2913,21 +2937,35 @@ impl AppShell {
                                                             st.row_height_cache
                                                                 .rebuild_prefix_sums(&st.messages);
                                                             changed = true;
+                                                            remapped = true;
                                                         }
                                                         if let Some(hist) =
                                                             st.chat_histories.get_mut(&chat_id)
                                                         {
-                                                            reconcile_stage_message_list(
+                                                            if reconcile_stage_message_list(
                                                                 hist,
                                                                 nonce,
                                                                 server_id,
                                                                 DeliveryStatus::Read,
-                                                            );
+                                                            ) && !remapped
+                                                            {
+                                                                st.remap_message_id(
+                                                                    nonce, server_id,
+                                                                );
+                                                            }
                                                         }
                                                         if changed {
                                                             st_cx.notify();
                                                         }
                                                     });
+                                                    shell
+                                                        .client
+                                                        .local_store
+                                                        .remap_local_message_anchor(
+                                                            chat_id,
+                                                            nonce,
+                                                            server_id,
+                                                        );
                                                 }
                                             });
                                         }

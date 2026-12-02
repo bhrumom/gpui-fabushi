@@ -410,12 +410,16 @@ pub fn resolve_dialog_preview_priority(
 
     if let Some(ref ga) = meta.grok_avatar {
         let st = ga.execution_state.trim().to_ascii_lowercase();
-        if !st.is_empty() && st != "idle" {
-            let label = match st.as_str() {
-                "tool" | "working" | "coding" => tr_str(lang_id, "正在执行工具…", "Running tools…"),
-                "writing" => tr_str(lang_id, "正在组织回复…", "Writing reply…"),
-                _ => tr_str(lang_id, "正在思考…", "Thinking…"),
-            };
+        let active_label = match st.as_str() {
+            "tool" | "working" | "coding" => Some(tr_str(lang_id, "正在执行工具…", "Running tools…")),
+            "writing" => Some(tr_str(lang_id, "正在组织回复…", "Writing reply…")),
+            "thinking" | "searching" | "running" | "browsing" | "reading" | "editing"
+            | "delegating" | "reviewing" | "connecting" => {
+                Some(tr_str(lang_id, "正在思考…", "Thinking…"))
+            }
+            _ => None,
+        };
+        if let Some(label) = active_label {
             return DialogPreviewPriority::LiveActivity(label.to_string());
         }
     }
@@ -1107,7 +1111,22 @@ pub(crate) fn render_dialog_avatar_with_interactive_options(
         let is_agent_running = item.typing_indicator.is_some()
             || meta.grok_avatar.as_ref().is_some_and(|g| {
                 let s = g.execution_state.trim().to_ascii_lowercase();
-                !s.is_empty() && s != "idle" && s != "blocked" && s != "awaiting_approval"
+                matches!(
+                    s.as_str(),
+                    "working"
+                        | "thinking"
+                        | "tool"
+                        | "coding"
+                        | "writing"
+                        | "searching"
+                        | "running"
+                        | "browsing"
+                        | "reading"
+                        | "editing"
+                        | "delegating"
+                        | "reviewing"
+                        | "connecting"
+                )
             });
         if (item.is_online || is_agent_running) && !meta.is_saved_messages {
             let dot_px = (avatar_size_px * 0.24).clamp(8.5, 11.5);

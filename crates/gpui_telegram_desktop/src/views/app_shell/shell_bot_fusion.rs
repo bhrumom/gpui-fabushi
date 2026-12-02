@@ -6763,8 +6763,10 @@ impl AppShell {
             }
             OpenBotInspectorAction::DeleteChatHistory => {
                 if let Some(cid) = active_chat {
+                    self.clear_persisted_local_messages_for_chat(cid);
                     self.stage.update(cx, |st, scx| {
                         st.messages.clear();
+                        st.chat_histories.insert(cid, Vec::new());
                         st.pinned_message = None;
                         st.row_height_cache.rebuild_prefix_sums(&st.messages);
                         scx.notify();

@@ -891,23 +891,33 @@ impl AppShell {
             ModalActionOutcome::ConfirmDeleteMessages { message_ids, revoke_for_everyone } => {
                 if let (Some(cid), Some(fence)) = (active_chat, self.capture_client_fence()) {
                     self.stage.update(cx, |st, _| st.delete_messages_by_ids(&message_ids));
-                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                        for mid in message_ids {
-                            if !fence.preflight_ui(&weak, app).await {
-                                break;
+                    self.client
+                        .local_store
+                        .delete_local_chat_messages(cid, &message_ids);
+                    let remote_ids: Vec<u64> = message_ids
+                        .into_iter()
+                        .filter(|&mid| mid < crate::views::BOT_ASSIST_LOCAL_MSG_ID_BASE)
+                        .collect();
+                    if !remote_ids.is_empty() {
+                        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                            for mid in remote_ids {
+                                if !fence.preflight_ui(&weak, app).await {
+                                    break;
+                                }
+                                let _ = fence
+                                    .client
+                                    .delete_message_with_token(
+                                        &fence.token,
+                                        fence.client_epoch,
+                                        cid as i64,
+                                        mid as i64,
+                                        revoke_for_everyone,
+                                    )
+                                    .await;
                             }
-                            let _ = fence
-                                .client
-                                .delete_message_with_token(
-                                    &fence.token,
-                                    fence.client_epoch,
-                                    cid as i64,
-                                    mid as i64,
-                                    revoke_for_everyone,
-                                )
-                                .await;
-                        }
-                    }).detach();
+                        })
+                        .detach();
+                    }
                 }
             }
             ModalActionOutcome::ConfirmPinMessage { message_id, .. } => {
@@ -1003,6 +1013,7 @@ impl AppShell {
                 if let Some(cid) = active_chat {
                     let fence = self.capture_client_fence();
                     let lang = self.active_lang_id();
+                    self.clear_persisted_local_messages_for_chat(cid);
                     self.sidebar.update(cx, |sb, sb_cx| {
                         sb.clear_history(cid);
                         sb_cx.notify();

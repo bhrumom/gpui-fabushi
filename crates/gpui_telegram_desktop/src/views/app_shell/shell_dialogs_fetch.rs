@@ -9,9 +9,9 @@ use gpui_telegram_client::net::http_client::AddContactHttpRequest;
 use crate::i18n::tr_str;
 use crate::views::app_shell::shell_actions::map_stage_media_to_gallery;
 use crate::views::app_shell::shell_truth::{
-    apply_fenced_chat_list_response, apply_fenced_history_response_preserving,
-    build_cached_history_models, derive_initials, overlay_rich_message_metadata,
-    SessionRequestFence,
+    apply_authoritative_chat_history_with_locals, apply_fenced_chat_list_response,
+    apply_fenced_history_response_preserving_with_locals, build_cached_history_models,
+    derive_initials, overlay_rich_message_metadata, SessionRequestFence,
 };
 use crate::views::boxes::modal_types::ModalDialogKind;
 use crate::views::chat_sidebar::{
@@ -880,7 +880,10 @@ impl AppShell {
                     Some(d.id) != active_chat_id
                         && !self.session_sync.prefetched_history_chats.contains(&d.id)
                         && !st.loaded_history_chats.contains(&d.id)
-                        && st.chat_histories.get(&d.id).map_or(true, |h| h.is_empty())
+                        && st
+                            .chat_histories
+                            .get(&d.id)
+                            .map_or(true, |h| h.iter().all(|m| m.is_local_only()))
                         && self
                             .client
                             .local_store
@@ -968,25 +971,47 @@ impl AppShell {
                                 &peer_init,
                                 peer_color,
                             );
+                            let raw_locals = shell.client.local_store.get_local_chat_messages(cid);
+                            let (persisted_locals, persisted_anchors) =
+                                crate::views::app_shell::shell_truth::decode_persisted_local_chat_messages(
+                                    &raw_locals,
+                                );
+                            if !persisted_locals.is_empty() {
+                                shell
+                                    .bot_browser
+                                    .register_hydrated_local_messages(cid, &persisted_locals);
+                            }
                             shell.stage.update(cx, |st, st_cx| {
+                                for &(mid, anchor_id, created_ms) in &persisted_anchors {
+                                    st.local_message_anchors
+                                        .entry(mid)
+                                        .or_insert((anchor_id, created_ms));
+                                }
                                 let should_seed = st
                                     .chat_histories
                                     .get(&cid)
-                                    .map_or(true, |h| h.is_empty());
-                                if st.active_chat_id == Some(cid) {
-                                    if st.messages.is_empty() {
-                                        st.messages = models.clone();
-                                        st.chat_histories.insert(cid, models);
-                                        st.loaded_history_chats.insert(cid);
-                                        st.is_loading_history = false;
-                                        st.row_height_cache.rebuild_prefix_sums(&st.messages);
+                                    .map_or(true, |h| h.iter().all(|m| m.is_local_only()));
+                                if st.is_viewing_main_chat(cid) {
+                                    if st.messages.iter().all(|m| m.is_local_only()) {
+                                        apply_authoritative_chat_history_with_locals(
+                                            st,
+                                            cid,
+                                            models,
+                                            &HashSet::new(),
+                                            &persisted_locals,
+                                        );
                                         st.scroll_to_bottom();
                                         st_cx.notify();
                                         active_updated = true;
                                     }
                                 } else if should_seed {
-                                    st.chat_histories.insert(cid, models);
-                                    st.loaded_history_chats.insert(cid);
+                                    apply_authoritative_chat_history_with_locals(
+                                        st,
+                                        cid,
+                                        models,
+                                        &HashSet::new(),
+                                        &persisted_locals,
+                                    );
                                 }
                             });
                         }
@@ -1121,9 +1146,24 @@ impl AppShell {
                             .local_store
                             .read_outbox_max_id(gpui_telegram_core::types::ChatId(chat_id as i64))
                             .and_then(|m| u64::try_from(m.0).ok());
+                        let raw_locals = shell.client.local_store.get_local_chat_messages(chat_id);
+                        let (persisted_locals, persisted_anchors) =
+                            crate::views::app_shell::shell_truth::decode_persisted_local_chat_messages(
+                                &raw_locals,
+                            );
+                        if !persisted_locals.is_empty() {
+                            shell
+                                .bot_browser
+                                .register_hydrated_local_messages(chat_id, &persisted_locals);
+                        }
                         let ok = shell.sidebar.update(cx, |sb, sb_cx| {
                             shell.stage.update(sb_cx, |st, st_cx| {
-                                let res = apply_fenced_history_response_preserving(
+                                for &(mid, anchor_id, created_ms) in &persisted_anchors {
+                                    st.local_message_anchors
+                                        .entry(mid)
+                                        .or_insert((anchor_id, created_ms));
+                                }
+                                let res = apply_fenced_history_response_preserving_with_locals(
                                     &fence,
                                     shell.is_authenticated,
                                     shell.session_sync.auth_generation,
@@ -1135,6 +1175,7 @@ impl AppShell {
                                     chat_id,
                                     visible_msgs,
                                     &protected_ids,
+                                    &persisted_locals,
                                 );
                                 if res {
                                     for (mid, exp) in exp_pairs {
@@ -1173,7 +1214,8 @@ impl AppShell {
                                     st_cx.notify();
                                 } else if st.active_chat_id != Some(chat_id) {
                                     // User switched rapidly to another chat within the same valid session:
-                                    // retain the completed fetch in background `chat_histories` for 0ms return.
+                                    // retain the completed fetch in background `chat_histories` for 0ms return
+                                    // WITHOUT wiping strictly-local error cards, browser takeover cards, or notices.
                                     if let Some(dlg) = sb.dialogs.iter().find(|d| d.id == chat_id) {
                                         let mut models = build_cached_history_models(
                                             &msgs_for_bg,
@@ -1201,8 +1243,13 @@ impl AppShell {
                                                 st.message_meta.insert(mid, meta);
                                             }
                                         }
-                                        st.chat_histories.insert(chat_id, models);
-                                        st.loaded_history_chats.insert(chat_id);
+                                        apply_authoritative_chat_history_with_locals(
+                                            st,
+                                            chat_id,
+                                            models,
+                                            &protected_ids,
+                                            &persisted_locals,
+                                        );
                                     }
                                 }
                                 res

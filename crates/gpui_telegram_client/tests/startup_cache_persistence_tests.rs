@@ -187,3 +187,124 @@ fn config_session_in_dir_round_trip_and_server_url_matching() {
     ClientConfig::clear_session_in_dir(dir.path());
     assert!(ClientConfig::load_session_in_dir(dir.path()).is_none());
 }
+
+#[test]
+fn sqlite_persists_local_chat_messages_anchors_pruning_and_account_isolation() {
+    use gpui_telegram_client::cache::PersistedLocalChatMessage;
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+
+    {
+        let store = LocalStore::open_with_dir(dir.path()).expect("open store #1");
+        store.bind_account_scope("https://api.fabushi.example", 42);
+
+        // Insert a local error card anchored to optimistic nonce 9999 and a browser card anchored to remote msg 20.
+        store.upsert_local_chat_message(PersistedLocalChatMessage {
+            chat_id: 101,
+            local_msg_id: 9_000_000_001,
+            anchor_remote_msg_id: 9999,
+            created_at_ms: 1_730_000_001_000,
+            updated_at_ms: 1_730_000_001_000,
+            payload_json: r#"{"id":9000000001,"kind":"error_v1"}"#.to_string(),
+        });
+        store.upsert_local_chat_message(PersistedLocalChatMessage {
+            chat_id: 101,
+            local_msg_id: 9_000_000_002,
+            anchor_remote_msg_id: 20,
+            created_at_ms: 1_730_000_002_000,
+            updated_at_ms: 1_730_000_002_000,
+            payload_json: r#"{"id":9000000002,"kind":"browser_v1"}"#.to_string(),
+        });
+
+        // In-place update with anchor=0 must preserve original non-zero anchor and created_at_ms.
+        store.upsert_local_chat_message(PersistedLocalChatMessage {
+            chat_id: 101,
+            local_msg_id: 9_000_000_002,
+            anchor_remote_msg_id: 0,
+            created_at_ms: 9_999_999_999_999,
+            updated_at_ms: 1_730_000_005_000,
+            payload_json: r#"{"id":9000000002,"kind":"browser_completed"}"#.to_string(),
+        });
+
+        // Remap optimistic nonce 9999 -> confirmed server message ID 15.
+        store.remap_local_message_anchor(101, 9999, 15);
+
+        // Seed 210 local cards in chat 202 to verify per-chat 200 cap pruning.
+        for i in 1..=210u64 {
+            store.upsert_local_chat_message(PersistedLocalChatMessage {
+                chat_id: 202,
+                local_msg_id: 9_000_001_000 + i,
+                anchor_remote_msg_id: i,
+                created_at_ms: 1_730_000_000_000 + (i as i64) * 100,
+                updated_at_ms: 1_730_000_000_000 + (i as i64) * 100,
+                payload_json: format!(r#"{{"seq":{i}}}"#),
+            });
+        }
+
+        // Seed chat 303 and explicitly clear it.
+        store.upsert_local_chat_message(PersistedLocalChatMessage {
+            chat_id: 303,
+            local_msg_id: 9_000_009_001,
+            anchor_remote_msg_id: 1,
+            created_at_ms: 1_730_000_001_000,
+            updated_at_ms: 1_730_000_001_000,
+            payload_json: r#"{"kind":"to_clear"}"#.to_string(),
+        });
+        store.clear_local_chat_messages(303);
+    }
+
+    // Reopen from disk and verify full durability.
+    let reopened = LocalStore::open_with_dir(dir.path()).expect("open store #2");
+    assert!(reopened.has_any_cached_data());
+
+    let chat_101 = reopened.get_local_chat_messages(101);
+    assert_eq!(chat_101.len(), 2);
+    assert_eq!(chat_101[0].local_msg_id, 9_000_000_001);
+    assert_eq!(
+        chat_101[0].anchor_remote_msg_id, 15,
+        "optimistic nonce anchor must have been remapped to server ID 15 in SQLite"
+    );
+    assert_eq!(chat_101[1].local_msg_id, 9_000_000_002);
+    assert_eq!(
+        chat_101[1].anchor_remote_msg_id, 20,
+        "in-place update with anchor=0 must preserve original anchor"
+    );
+    assert_eq!(
+        chat_101[1].created_at_ms, 1_730_000_002_000,
+        "in-place update must preserve original created_at_ms"
+    );
+    assert_eq!(
+        chat_101[1].payload_json,
+        r#"{"id":9000000002,"kind":"browser_completed"}"#
+    );
+
+    let chat_202 = reopened.get_local_chat_messages(202);
+    assert_eq!(chat_202.len(), 200, "per-chat local message cap must be 200");
+    assert_eq!(
+        chat_202.first().map(|m| m.local_msg_id),
+        Some(9_000_001_011),
+        "oldest 10 local messages should be pruned"
+    );
+    assert_eq!(
+        chat_202.last().map(|m| m.local_msg_id),
+        Some(9_000_001_210)
+    );
+    assert_eq!(reopened.max_local_chat_message_id(), Some(9_000_001_210));
+    assert!(reopened.get_local_chat_messages(303).is_empty());
+
+    // Delete a single local card and verify persistence.
+    reopened.delete_local_chat_messages(101, &[9_000_000_001]);
+    let after_del = LocalStore::open_with_dir(dir.path()).expect("open store #3");
+    let chat_101_after = after_del.get_local_chat_messages(101);
+    assert_eq!(chat_101_after.len(), 1);
+    assert_eq!(chat_101_after[0].local_msg_id, 9_000_000_002);
+
+    // Account switch MUST wipe all local chat messages to prevent cross-account leaks.
+    after_del.bind_account_scope("https://api.fabushi.example", 99);
+    assert!(after_del.list_all_local_chat_messages().is_empty());
+    assert_eq!(after_del.max_local_chat_message_id(), None);
+
+    let after_switch = LocalStore::open_with_dir(dir.path()).expect("open store #4");
+    assert!(after_switch.list_all_local_chat_messages().is_empty());
+}
+

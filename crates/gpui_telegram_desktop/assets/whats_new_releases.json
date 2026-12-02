@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.1.25",
+    "date": "2026-12-02",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.25",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复聊天内的浏览器接管/扫码/验证码/连接器重连卡片与 AI 报错框过一段时间或重开应用后会消失的根本问题：客户端 SQLite 新增带账号隔离与单会话上限的 `local_chat_messages` 持久化表，并在冷启动水合、切换会话与服务端历史同步时按原远端消息锚点时间序无损合并，同时支持乐观消息 nonce 锚点自动重映射与防 ID 碰撞递增。",
+            "修复切换会话期间后台历史拉取返回直接整表覆盖 `chat_histories` 导致未激活会话内报错框与浏览器卡片被静默清空的竞态缺陷，以及查看支线（Side Thread）时主会话历史刷新错写或丢卡的问题。",
+            "修复同会话多次浏览器接管复用单一 `card_id` 导致历史浏览器卡片被新任务或常规截图帧原地覆写的问题（已完成或跨重启的卡片自动保留并分配新序号），同时修复侧边栏在任务失败态（`failed`）下错误显示「正在思考…」而非真实报错摘要的问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fundamentally fixed inline browser takeover/QR/captcha/connector cards and AI error cards disappearing after switching chats, reconnecting, or reopening the app: added account-scoped SQLite persistence (`local_chat_messages`) with chronological remote-anchor reconciliation across cold-start hydration, chat switching, and authoritative server history reloads, including optimistic nonce anchor remapping and collision-free local ID allocation.",
+            "Fixed an in-session race where background history responses for inactive chats directly overwrote `chat_histories` and wiped local error/browser cards, as well as side-thread isolation guards so main-chat reloads neither drop main-chat cards nor clobber active side threads.",
+            "Fixed repeated browser takeovers in the same chat/session overwriting earlier browser cards in place (terminal and prior-session hydrated cards are now preserved while new takeovers allocate distinct card IDs, and routine non-takeover frames no longer mutate completed cards), and fixed sidebar rows displaying \"Thinking…\" instead of the actual error preview when `execution_state` is `failed`."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.24",
     "date": "2026-12-02",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.24",

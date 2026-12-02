@@ -1,6 +1,7 @@
 use crate::cache::sqlite_cache::{
     sort_public_catalog_items, sort_user_creation_states, sort_user_creations,
-    CachedChatHistorySnapshot, CachedMediaEntry, SqliteClientCache, META_CREATIONS_LAST_REVISION,
+    CachedChatHistorySnapshot, CachedMediaEntry, PersistedLocalChatMessage, SqliteClientCache,
+    META_CREATIONS_LAST_REVISION,
 };
 use crate::net::hermes_client::{HermesRichChatDto, HermesRichMessageDto};
 use crate::net::http_client::{ChatSummary, HistoricalMessage};
@@ -21,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const MAX_CACHED_HISTORY_MESSAGES_PER_CHAT: usize = 100;
+const MAX_LOCAL_CHAT_MESSAGES_PER_CHAT: usize = 200;
 const META_KEY_LAST_ACTIVE_CHAT_ID: &str = "last_active_chat_id";
 const META_KEY_USER_DISPLAY_NAME: &str = "cached_user_display_name";
 
@@ -48,6 +50,7 @@ struct LocalCacheState {
     cached_dialog_summaries: Vec<ChatSummary>,
     cached_rich_chats: HashMap<u64, HermesRichChatDto>,
     cached_chat_histories: HashMap<u64, CachedChatHistorySnapshot>,
+    local_chat_messages: HashMap<u64, Vec<PersistedLocalChatMessage>>,
     cached_contacts: Vec<ContactDto>,
     last_active_chat_id: Option<u64>,
     cached_user_display_name: Option<String>,
@@ -108,6 +111,7 @@ impl LocalStore {
         let cached_dialog_summaries = db.load_cached_dialog_summaries().unwrap_or_default();
         let cached_rich_chats = db.load_cached_rich_chats().unwrap_or_default();
         let cached_chat_histories = db.load_cached_chat_histories().unwrap_or_default();
+        let local_chat_messages = db.load_local_chat_messages().unwrap_or_default();
         let cached_contacts = db.load_cached_contacts().unwrap_or_default();
         let last_active_chat_id = db
             .load_meta_value(META_KEY_LAST_ACTIVE_CHAT_ID)
@@ -140,6 +144,7 @@ impl LocalStore {
             cached_dialog_summaries,
             cached_rich_chats,
             cached_chat_histories,
+            local_chat_messages,
             cached_contacts,
             last_active_chat_id,
             cached_user_display_name,
@@ -193,6 +198,7 @@ impl LocalStore {
             || !g.cached_dialog_summaries.is_empty()
             || !g.cached_rich_chats.is_empty()
             || !g.cached_chat_histories.is_empty()
+            || !g.local_chat_messages.is_empty()
             || !g.cached_contacts.is_empty()
             || g.last_active_chat_id.is_some()
             || g.cached_user_display_name.is_some()
@@ -229,6 +235,7 @@ impl LocalStore {
                         || !guard.cached_dialog_summaries.is_empty()
                         || !guard.cached_rich_chats.is_empty()
                         || !guard.cached_chat_histories.is_empty()
+                        || !guard.local_chat_messages.is_empty()
                         || !guard.cached_contacts.is_empty()
                         || guard.last_active_chat_id.is_some()
                         || guard.cached_user_display_name.is_some()
@@ -287,6 +294,7 @@ impl LocalStore {
             guard.cached_dialog_summaries.clear();
             guard.cached_rich_chats.clear();
             guard.cached_chat_histories.clear();
+            guard.local_chat_messages.clear();
             guard.cached_contacts.clear();
             guard.last_active_chat_id = None;
             guard.cached_user_display_name = None;
@@ -439,6 +447,7 @@ impl LocalStore {
             guard.message_reactions.retain(|&(cid, _), _| cid != chat_id);
             if let Some(cid) = cid_u64 {
                 guard.cached_chat_histories.remove(&cid);
+                guard.local_chat_messages.remove(&cid);
             }
             guard
                 .messages
@@ -455,6 +464,7 @@ impl LocalStore {
             db.clear_chat_reactions(chat_id);
             if let Some(cid) = cid_u64 {
                 db.delete_cached_chat_history(cid);
+                db.clear_local_chat_messages(cid);
             }
         }
     }
@@ -1293,6 +1303,162 @@ impl LocalStore {
 
     pub fn list_cached_chat_histories(&self) -> HashMap<u64, CachedChatHistorySnapshot> {
         self.state.read().cached_chat_histories.clone()
+    }
+
+    pub fn upsert_local_chat_message(&self, mut entry: PersistedLocalChatMessage) {
+        if entry.chat_id == 0 || entry.local_msg_id == 0 || entry.payload_json.is_empty() {
+            return;
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if entry.created_at_ms <= 0 {
+            entry.created_at_ms = now_ms;
+        }
+        if entry.updated_at_ms <= 0 {
+            entry.updated_at_ms = now_ms;
+        }
+        let chat_id = entry.chat_id;
+        let (final_entry, pruned_ids) = {
+            let mut guard = self.state.write();
+            let list = guard.local_chat_messages.entry(chat_id).or_default();
+            if let Some(existing) = list
+                .iter_mut()
+                .find(|m| m.local_msg_id == entry.local_msg_id)
+            {
+                if existing.created_at_ms > 0 {
+                    entry.created_at_ms = existing.created_at_ms;
+                }
+                if existing.anchor_remote_msg_id > 0 {
+                    entry.anchor_remote_msg_id = existing.anchor_remote_msg_id;
+                }
+                *existing = entry.clone();
+                (entry, Vec::new())
+            } else {
+                list.push(entry.clone());
+                list.sort_by_key(|m| (m.created_at_ms, m.local_msg_id));
+                let mut pruned = Vec::new();
+                if list.len() > MAX_LOCAL_CHAT_MESSAGES_PER_CHAT {
+                    let drop_n = list.len() - MAX_LOCAL_CHAT_MESSAGES_PER_CHAT;
+                    for old in list.drain(0..drop_n) {
+                        pruned.push(old.local_msg_id);
+                    }
+                }
+                (entry, pruned)
+            }
+        };
+        if let Some(db) = &self.sqlite {
+            db.upsert_local_chat_message(&final_entry);
+            if !pruned_ids.is_empty() {
+                db.delete_local_chat_messages_by_ids(chat_id, &pruned_ids);
+            }
+        }
+    }
+
+    pub fn get_local_chat_messages(&self, chat_id: u64) -> Vec<PersistedLocalChatMessage> {
+        self.state
+            .read()
+            .local_chat_messages
+            .get(&chat_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn list_all_local_chat_messages(&self) -> HashMap<u64, Vec<PersistedLocalChatMessage>> {
+        self.state.read().local_chat_messages.clone()
+    }
+
+    pub fn max_local_chat_message_id(&self) -> Option<u64> {
+        self.state
+            .read()
+            .local_chat_messages
+            .values()
+            .flat_map(|v| v.iter().map(|m| m.local_msg_id))
+            .max()
+    }
+
+    pub fn delete_local_chat_message(&self, chat_id: u64, local_msg_id: u64) {
+        if chat_id == 0 || local_msg_id == 0 {
+            return;
+        }
+        {
+            let mut guard = self.state.write();
+            if let Some(list) = guard.local_chat_messages.get_mut(&chat_id) {
+                list.retain(|m| m.local_msg_id != local_msg_id);
+                if list.is_empty() {
+                    guard.local_chat_messages.remove(&chat_id);
+                }
+            }
+        }
+        if let Some(db) = &self.sqlite {
+            db.delete_local_chat_message(chat_id, local_msg_id);
+        }
+    }
+
+    pub fn delete_local_chat_messages(&self, chat_id: u64, local_msg_ids: &[u64]) {
+        if chat_id == 0 || local_msg_ids.is_empty() {
+            return;
+        }
+        let changed = {
+            let mut guard = self.state.write();
+            if let Some(list) = guard.local_chat_messages.get_mut(&chat_id) {
+                let before = list.len();
+                list.retain(|m| !local_msg_ids.contains(&m.local_msg_id));
+                let empty = list.is_empty();
+                let diff = list.len() != before;
+                if empty {
+                    guard.local_chat_messages.remove(&chat_id);
+                }
+                diff
+            } else {
+                false
+            }
+        };
+        if changed {
+            if let Some(db) = &self.sqlite {
+                db.delete_local_chat_messages_by_ids(chat_id, local_msg_ids);
+            }
+        }
+    }
+
+    pub fn clear_local_chat_messages(&self, chat_id: u64) {
+        if chat_id == 0 {
+            return;
+        }
+        self.state.write().local_chat_messages.remove(&chat_id);
+        if let Some(db) = &self.sqlite {
+            db.clear_local_chat_messages(chat_id);
+        }
+    }
+
+    pub fn remap_local_message_anchor(
+        &self,
+        chat_id: u64,
+        old_remote_id: u64,
+        new_remote_id: u64,
+    ) {
+        if chat_id == 0 || old_remote_id == 0 || new_remote_id == 0 || old_remote_id == new_remote_id
+        {
+            return;
+        }
+        let changed = {
+            let mut guard = self.state.write();
+            if let Some(list) = guard.local_chat_messages.get_mut(&chat_id) {
+                let mut any = false;
+                for m in list.iter_mut() {
+                    if m.anchor_remote_msg_id == old_remote_id {
+                        m.anchor_remote_msg_id = new_remote_id;
+                        any = true;
+                    }
+                }
+                any
+            } else {
+                false
+            }
+        };
+        if changed {
+            if let Some(db) = &self.sqlite {
+                db.remap_local_message_anchor(chat_id, old_remote_id, new_remote_id);
+            }
+        }
     }
 
     pub fn replace_cached_contacts(&self, contacts: &[ContactDto]) {

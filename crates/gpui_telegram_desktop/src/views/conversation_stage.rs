@@ -771,6 +771,14 @@ pub struct ConversationStage {
     pub message_ttl_seconds: u32,
     pub ttl_submenu_open: bool,
     pub chat_histories: std::collections::HashMap<u64, Vec<MessageItemModel>>,
+    /// Chronological anchor metadata for strictly-local timeline messages (error cards,
+    /// browser takeover / QR / captcha / vault / connector assist cards, plan cards,
+    /// compaction markers, local dividers): `local_msg_id -> (anchor_remote_msg_id, created_at_ms)`.
+    pub local_message_anchors: std::collections::HashMap<u64, (u64, i64)>,
+    /// `BrowserLivePreview` card IDs hydrated from SQLite from a previous app session.
+    /// Kept visually intact, but never reused/overwritten by new live browser sessions
+    /// that happen to share the deterministic `local_chat_{chat}_bot_{bot}` `session_id`.
+    pub hydrated_stale_browser_card_ids: std::collections::HashSet<String>,
     pub chat_pinned_messages: std::collections::HashMap<u64, Option<String>>,
     pub chat_pinned_entries: std::collections::HashMap<u64, Vec<PinnedBannerEntry>>,
     pub message_expirations: std::collections::HashMap<u64, i64>,
@@ -1031,6 +1039,8 @@ impl ConversationStage {
             message_ttl_seconds: 0,
             ttl_submenu_open: false,
             chat_histories: std::collections::HashMap::new(),
+            local_message_anchors: std::collections::HashMap::new(),
+            hydrated_stale_browser_card_ids: std::collections::HashSet::new(),
             chat_pinned_messages: std::collections::HashMap::new(),
             chat_pinned_entries: std::collections::HashMap::new(),
             message_expirations: std::collections::HashMap::new(),
@@ -2047,7 +2057,7 @@ impl ConversationStage {
             bot_keyboard: None,
             is_pinned: false,
         };
-        if self.active_chat_id == Some(chat_id) {
+        if self.is_viewing_main_chat(chat_id) {
             if !preserve_collapsed(&mut self.messages, &mut plan) {
                 self.add_message(make_model(plan.clone()));
             } else {
@@ -2215,36 +2225,310 @@ impl ConversationStage {
         }
     }
 
+    /// Returns true when the stage is currently displaying `chat_id`'s main transcript
+    /// (as opposed to another chat, a side thread, or an unsent draft side chat).
+    pub fn is_viewing_main_chat(&self, chat_id: u64) -> bool {
+        self.active_chat_id == Some(chat_id)
+            && self.active_thread_id.is_none()
+            && !self.draft_side_chat
+    }
+
+    /// Returns the last non-local remote message ID currently known for `chat_id` (`0` if none).
+    pub fn current_anchor_remote_msg_id(&self, chat_id: u64) -> u64 {
+        let list: &[MessageItemModel] = if self.is_viewing_main_chat(chat_id) {
+            &self.messages
+        } else if let Some(hist) = self.chat_histories.get(&chat_id) {
+            hist.as_slice()
+        } else {
+            &[]
+        };
+        list.iter()
+            .rev()
+            .find(|m| !m.is_local_only())
+            .map(|m| m.id)
+            .unwrap_or(0)
+    }
+
+    /// Records `(anchor_remote_msg_id, created_at_ms)` for `local_msg_id` if absent (or upgrades a
+    /// zero anchor if `fallback_anchor > 0` when first inserting), returning the active anchor.
+    pub fn record_local_message_anchor_if_absent(
+        &mut self,
+        chat_id: u64,
+        local_msg_id: u64,
+        fallback_anchor: u64,
+        created_at_ms: i64,
+    ) -> (u64, i64) {
+        if let Some(&existing) = self.local_message_anchors.get(&local_msg_id) {
+            return existing;
+        }
+        let anchor = {
+            let live = self.current_anchor_remote_msg_id(chat_id);
+            if live > 0 { live } else { fallback_anchor }
+        };
+        self.local_message_anchors
+            .insert(local_msg_id, (anchor, created_at_ms));
+        (anchor, created_at_ms)
+    }
+
+    /// Inserts a strictly-local main-chat message into `chat_histories[chat_id]` and (when viewing
+    /// that chat's main timeline) into `self.messages` without leaking into unrelated side threads.
+    pub fn insert_local_main_chat_message(&mut self, chat_id: u64, model: MessageItemModel) {
+        if self.is_viewing_main_chat(chat_id) {
+            self.add_message(model);
+        } else {
+            let hist = self.chat_histories.entry(chat_id).or_default();
+            if let Some(existing) = hist.iter_mut().find(|m| m.id == model.id) {
+                *existing = model;
+            } else {
+                hist.push(model);
+            }
+        }
+    }
+
+    /// Finds a message by `msg_id` in `chat_id` (preferring live `self.messages` when viewing main chat).
+    pub fn find_message_in_chat(&self, chat_id: u64, msg_id: u64) -> Option<MessageItemModel> {
+        if self.is_viewing_main_chat(chat_id) {
+            if let Some(m) = self.messages.iter().find(|m| m.id == msg_id) {
+                return Some(m.clone());
+            }
+        }
+        self.chat_histories
+            .get(&chat_id)
+            .and_then(|list| list.iter().find(|m| m.id == msg_id))
+            .cloned()
+    }
+
+    /// Finds a `LocalBotAssistCard` message by `card_id`, returning `(chat_id, MessageItemModel)`.
+    pub fn find_bot_assist_card_message(
+        &self,
+        chat_id_opt: Option<u64>,
+        card_id: &str,
+    ) -> Option<(u64, MessageItemModel)> {
+        let matches_card = |m: &MessageItemModel| {
+            matches!(
+                &m.content,
+                MessageContent::LocalBotAssistCard(c) if c.card_id() == card_id
+            )
+        };
+        if let Some(cid) = chat_id_opt {
+            if self.is_viewing_main_chat(cid) {
+                if let Some(m) = self.messages.iter().find(|m| matches_card(m)) {
+                    return Some((cid, m.clone()));
+                }
+            }
+            if let Some(m) = self
+                .chat_histories
+                .get(&cid)
+                .and_then(|list| list.iter().find(|m| matches_card(m)))
+            {
+                return Some((cid, m.clone()));
+            }
+        }
+        if let Some(active_cid) = self.active_chat_id {
+            if self.active_thread_id.is_none() && !self.draft_side_chat {
+                if let Some(m) = self.messages.iter().find(|m| matches_card(m)) {
+                    return Some((active_cid, m.clone()));
+                }
+            }
+        }
+        for (&cid, list) in &self.chat_histories {
+            if let Some(m) = list.iter().find(|m| matches_card(m)) {
+                return Some((cid, m.clone()));
+            }
+        }
+        None
+    }
+
+    /// Returns all `(chat_id, MessageItemModel)` `ConnectorAction` cards matching `app_id`.
+    pub fn find_connector_card_messages_for_app(&self, app_id: &str) -> Vec<(u64, MessageItemModel)> {
+        let stripped = app_id.trim().strip_prefix("connector:").unwrap_or(app_id.trim());
+        let matches_app = |m: &MessageItemModel| {
+            matches!(
+                &m.content,
+                MessageContent::LocalBotAssistCard(card)
+                    if matches!(
+                        &card.payload,
+                        bot_browser::AssistCardPayload::ConnectorAction {
+                            app_id: ca,
+                            connector_id: cid,
+                            ..
+                        } if ca.eq_ignore_ascii_case(app_id)
+                            || ca.eq_ignore_ascii_case(&format!("connector:{stripped}"))
+                            || cid.eq_ignore_ascii_case(stripped)
+                    )
+            )
+        };
+        let mut seen: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        if let Some(active_cid) = self.active_chat_id {
+            if self.active_thread_id.is_none() && !self.draft_side_chat {
+                for m in &self.messages {
+                    if matches_app(m) && seen.insert((active_cid, m.id)) {
+                        out.push((active_cid, m.clone()));
+                    }
+                }
+            }
+        }
+        for (&cid, list) in &self.chat_histories {
+            for m in list {
+                if matches_app(m) && seen.insert((cid, m.id)) {
+                    out.push((cid, m.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Marks `BrowserLivePreview` cards loaded from disk at startup so subsequent live browser
+    /// turns in the new process allocate fresh `#N` card IDs instead of overwriting prior-run cards.
+    pub fn mark_hydrated_browser_cards(&mut self, models: &[MessageItemModel]) {
+        for m in models {
+            if let MessageContent::LocalBotAssistCard(card) = &m.content {
+                if let bot_browser::AssistCardPayload::BrowserLivePreview { card_id, .. } =
+                    &card.payload
+                {
+                    self.hydrated_stale_browser_card_ids.insert(card_id.clone());
+                }
+            }
+        }
+    }
+
+    /// Finds the `card_id` of an active (non-terminal: `AwaitingUser` or `TimedOutResumable`)
+    /// `BrowserLivePreview` card in `chat_id` for `session_id` created in the current process, if any.
+    pub fn find_active_browser_live_card_id(&self, chat_id: u64, session_id: &str) -> Option<String> {
+        let base_id = format!("browser_live_{session_id}");
+        let prefix = format!("{base_id}#");
+        let is_active_for_session = |m: &MessageItemModel| -> Option<String> {
+            let MessageContent::LocalBotAssistCard(card) = &m.content else {
+                return None;
+            };
+            let bot_browser::AssistCardPayload::BrowserLivePreview {
+                card_id,
+                session_id: sid,
+                status,
+                ..
+            } = &card.payload
+            else {
+                return None;
+            };
+            if self.hydrated_stale_browser_card_ids.contains(card_id) {
+                return None;
+            }
+            let belongs = sid == session_id || card_id == &base_id || card_id.starts_with(&prefix);
+            let is_active = matches!(
+                status,
+                bot_browser::AssistCardStatus::AwaitingUser
+                    | bot_browser::AssistCardStatus::TimedOutResumable
+            );
+            (belongs && is_active).then(|| card_id.clone())
+        };
+        if self.is_viewing_main_chat(chat_id) {
+            if let Some(cid) = self.messages.iter().rev().find_map(is_active_for_session) {
+                return Some(cid);
+            }
+        }
+        self.chat_histories
+            .get(&chat_id)
+            .and_then(|list| list.iter().rev().find_map(is_active_for_session))
+    }
+
+    /// Returns the `card_id` to use for a new/active browser takeover card in `chat_id` for `session_id`.
+    /// - Reuses any currently active (non-terminal) card for `session_id`.
+    /// - Uses `browser_live_{session_id}` when no previous card with that ID exists.
+    /// - Allocates a fresh `browser_live_{session_id}#N` when previous takeover card(s) are already
+    ///   terminal (`Completed` / `Cancelled` / `Denied` / `Expired`) so historical browser boxes
+    ///   are never overwritten in-place.
+    pub fn next_browser_live_card_id_for_session(&self, chat_id: u64, session_id: &str) -> String {
+        if let Some(active_id) = self.find_active_browser_live_card_id(chat_id, session_id) {
+            return active_id;
+        }
+        let base_id = format!("browser_live_{session_id}");
+        if !self.has_bot_assist_card_in_chat(chat_id, &base_id) {
+            return base_id;
+        }
+        let mut seq = 2u32;
+        loop {
+            let candidate = format!("{base_id}#{seq}");
+            if !self.has_bot_assist_card_in_chat(chat_id, &candidate) {
+                return candidate;
+            }
+            seq = seq.saturating_add(1);
+        }
+    }
+
     /// Inserts or updates an inline OpenBot `ContextCompactionMarker` row in `chat_id`'s transcript.
+    /// Returns the assigned/updated strictly-local message ID so callers can persist it.
     pub fn upsert_context_compaction_marker(
         &mut self,
         chat_id: u64,
         marker: crate::views::openbot::ContextCompactionMarkerModel,
         timestamp: &str,
-    ) {
+    ) -> u64 {
+        let existing_id = {
+            let find_id = |list: &[MessageItemModel]| {
+                list.iter().rev().find_map(|m| {
+                    matches!(
+                        &m.content,
+                        MessageContent::ContextCompactionMarker(prev)
+                            if prev.compaction_id == marker.compaction_id
+                    )
+                    .then_some(m.id)
+                })
+            };
+            if self.is_viewing_main_chat(chat_id) {
+                find_id(&self.messages)
+                    .or_else(|| self.chat_histories.get(&chat_id).and_then(|h| find_id(h)))
+            } else {
+                self.chat_histories.get(&chat_id).and_then(|h| find_id(h))
+            }
+        };
+
+        let target_id = existing_id.unwrap_or_else(|| {
+            let max_in_active = self
+                .messages
+                .iter()
+                .map(|m| m.id)
+                .filter(|&id| id >= BOT_ASSIST_LOCAL_MSG_ID_BASE)
+                .max();
+            let max_in_hist = self
+                .chat_histories
+                .values()
+                .flat_map(|v| v.iter().map(|m| m.id))
+                .filter(|&id| id >= BOT_ASSIST_LOCAL_MSG_ID_BASE)
+                .max();
+            let max_in_anchors = self
+                .local_message_anchors
+                .keys()
+                .copied()
+                .filter(|&id| id >= BOT_ASSIST_LOCAL_MSG_ID_BASE)
+                .max();
+            max_in_active
+                .into_iter()
+                .chain(max_in_hist)
+                .chain(max_in_anchors)
+                .max()
+                .map(|m| m.saturating_add(1))
+                .unwrap_or(BOT_ASSIST_LOCAL_MSG_ID_BASE + 50_000)
+        });
+
         let update_list = |list: &mut Vec<MessageItemModel>| {
             if let Some(existing) = list.iter_mut().rev().find(|m| {
-                matches!(
-                    &m.content,
-                    MessageContent::ContextCompactionMarker(prev)
-                        if prev.compaction_id == marker.compaction_id
-                )
+                m.id == target_id
+                    || matches!(
+                        &m.content,
+                        MessageContent::ContextCompactionMarker(prev)
+                            if prev.compaction_id == marker.compaction_id
+                    )
             }) {
+                existing.id = target_id;
                 existing.content = MessageContent::ContextCompactionMarker(marker.clone());
                 if !timestamp.trim().is_empty() {
                     existing.timestamp = timestamp.to_string();
                 }
                 return;
             }
-            let next_local_id = list
-                .iter()
-                .map(|m| m.id)
-                .filter(|&id| id >= BOT_ASSIST_LOCAL_MSG_ID_BASE)
-                .max()
-                .map(|m| m.saturating_add(1))
-                .unwrap_or(BOT_ASSIST_LOCAL_MSG_ID_BASE + 50_000);
             list.push(MessageItemModel {
-                id: next_local_id,
+                id: target_id,
                 sender_id: 0,
                 sender_name: "System".to_string(),
                 avatar_initials: "SY".to_string(),
@@ -2260,7 +2544,7 @@ impl ConversationStage {
             });
         };
 
-        if self.active_chat_id == Some(chat_id) {
+        if self.is_viewing_main_chat(chat_id) {
             let was_at_bottom = self.is_anchored_to_bottom || self.is_at_bottom();
             update_list(&mut self.messages);
             self.row_height_cache.rebuild_prefix_sums(&self.messages);
@@ -2268,14 +2552,15 @@ impl ConversationStage {
                 self.scroll_to_bottom();
             }
         }
-        if let Some(hist) = self.chat_histories.get_mut(&chat_id) {
-            update_list(hist);
-        }
+        let hist = self.chat_histories.entry(chat_id).or_default();
+        update_list(hist);
+        target_id
     }
 
     /// Removes a provisional inline compaction marker by `compaction_id` (e.g. when a manual
     /// compaction request is declined because the conversation is already short).
-    pub fn remove_context_compaction_marker(&mut self, chat_id: u64, compaction_id: &str) {
+    /// Returns the removed local message IDs so callers can remove them from persistence.
+    pub fn remove_context_compaction_marker(&mut self, chat_id: u64, compaction_id: &str) -> Vec<u64> {
         let matches_id = |m: &MessageItemModel| {
             matches!(
                 &m.content,
@@ -2283,7 +2568,13 @@ impl ConversationStage {
                     if marker.compaction_id == compaction_id
             )
         };
-        if self.active_chat_id == Some(chat_id) {
+        let mut removed_ids: Vec<u64> = Vec::new();
+        if self.is_viewing_main_chat(chat_id) {
+            for m in &self.messages {
+                if matches_id(m) && !removed_ids.contains(&m.id) {
+                    removed_ids.push(m.id);
+                }
+            }
             let before = self.messages.len();
             self.messages.retain(|m| !matches_id(m));
             if self.messages.len() != before {
@@ -2291,8 +2582,17 @@ impl ConversationStage {
             }
         }
         if let Some(hist) = self.chat_histories.get_mut(&chat_id) {
+            for m in hist.iter() {
+                if matches_id(m) && !removed_ids.contains(&m.id) {
+                    removed_ids.push(m.id);
+                }
+            }
             hist.retain(|m| !matches_id(m));
         }
+        for id in &removed_ids {
+            self.local_message_anchors.remove(id);
+        }
+        removed_ids
     }
 
     /// Starts a lightweight 120ms animation ticker while context compaction is running
@@ -2544,6 +2844,8 @@ impl ConversationStage {
         self.dismiss_toast_banner();
         self.active_fabushi_bot = None;
         self.chat_histories.clear();
+        self.local_message_anchors.clear();
+        self.hydrated_stale_browser_card_ids.clear();
         self.chat_pinned_messages.clear();
         self.chat_pinned_entries.clear();
         self.message_expirations.clear();

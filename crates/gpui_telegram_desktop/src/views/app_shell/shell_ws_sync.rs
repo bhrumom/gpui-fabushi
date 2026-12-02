@@ -522,20 +522,29 @@ impl AppShell {
         }
         self.stage.update(cx, |st, st_cx| {
             let mut changed = false;
+            let mut remapped = false;
             if st.active_chat_id == Some(chat_id)
                 && reconcile_stage_message_list(&mut st.messages, local_id, server_id, min_status)
             {
                 st.remap_message_id(local_id, server_id);
                 st.row_height_cache.rebuild_prefix_sums(&st.messages);
                 changed = true;
+                remapped = true;
             }
             if let Some(history) = st.chat_histories.get_mut(&chat_id) {
-                reconcile_stage_message_list(history, local_id, server_id, min_status);
+                if reconcile_stage_message_list(history, local_id, server_id, min_status)
+                    && !remapped
+                {
+                    st.remap_message_id(local_id, server_id);
+                }
             }
             if changed {
                 st_cx.notify();
             }
         });
+        self.client
+            .local_store
+            .remap_local_message_anchor(chat_id, local_id, server_id);
         self.sidebar.update(cx, |sb, sb_cx| {
             if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == chat_id) {
                 d.delivery_status = if matches!(min_status, DeliveryStatus::Read) {

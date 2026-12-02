@@ -157,10 +157,12 @@ pub use shell_theme::{
     tdesktop_mode_to_app_theme, toggle_desktop_theme_mode, ShellThemeTargets,
 };
 pub use shell_truth::{
-    apply_authoritative_chat_history, apply_authoritative_chat_list,
-    apply_fenced_chat_list_response, apply_fenced_history_response,
-    apply_fenced_history_response_preserving, format_authoritative_timestamp,
-    historical_message_to_model, peer_subtitle_for_dialog, reset_account_conversation_views,
+    apply_authoritative_chat_history, apply_authoritative_chat_history_with_locals,
+    apply_authoritative_chat_list, apply_fenced_chat_list_response,
+    apply_fenced_history_response, apply_fenced_history_response_preserving,
+    apply_fenced_history_response_preserving_with_locals, collect_unique_local_only_messages,
+    format_authoritative_timestamp, historical_message_to_model, peer_subtitle_for_dialog,
+    reconcile_remote_and_local_messages, reset_account_conversation_views,
     select_authoritative_dialog, try_consume_composer_for_send, validate_selected_send_target,
     SessionRequestFence, VerifiedSendTarget,
 };

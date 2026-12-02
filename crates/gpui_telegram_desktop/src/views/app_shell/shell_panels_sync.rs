@@ -2189,6 +2189,7 @@ impl AppShell {
             self.clear_ime_if_miniapp_unoccluded(cx);
         }
 
+        self.clear_persisted_local_messages_for_chat(cid);
         self.stage.update(cx, |st, _| {
             st.chat_histories.remove(&cid);
             st.chat_pinned_messages.remove(&cid);
@@ -2406,6 +2407,7 @@ impl AppShell {
             }
             SidebarContextAction::ClearHistory(id) => {
                 let fence = self.capture_client_fence();
+                self.clear_persisted_local_messages_for_chat(id);
                 self.stage.update(cx, |st, st_cx| {
                     st.chat_histories.insert(id, Vec::new());
                     if st.active_chat_id == Some(id) {

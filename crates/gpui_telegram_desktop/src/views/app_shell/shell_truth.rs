@@ -1791,28 +1791,201 @@ pub fn apply_fenced_history_response(
     )
 }
 
+/// Decodes persisted SQLite `PersistedLocalChatMessage` records into strictly-local
+/// `MessageItemModel`s plus their `(local_msg_id, anchor_remote_msg_id, created_at_ms)` anchors.
+pub fn decode_persisted_local_chat_messages(
+    entries: &[gpui_telegram_client::cache::PersistedLocalChatMessage],
+) -> (Vec<MessageItemModel>, Vec<(u64, u64, i64)>) {
+    let mut models = Vec::with_capacity(entries.len());
+    let mut anchors = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if let Ok(model) = serde_json::from_str::<MessageItemModel>(&entry.payload_json) {
+            if model.is_local_only() {
+                anchors.push((model.id, entry.anchor_remote_msg_id, entry.created_at_ms));
+                models.push(model);
+            }
+        }
+    }
+    (models, anchors)
+}
+
+fn local_semantic_dedup_key(msg: &MessageItemModel) -> Option<String> {
+    match &msg.content {
+        MessageContent::LocalBotAssistCard(card) => Some(format!("card:{}", card.card_id())),
+        MessageContent::AgentPlanCard(plan) => Some(format!("plan:{}", plan.plan_id)),
+        MessageContent::ContextCompactionMarker(marker) => {
+            Some(format!("compaction:{}", marker.compaction_id))
+        }
+        _ => None,
+    }
+}
+
+/// Deduplicates strictly-local messages across prioritized sources (e.g., active stage ->
+/// background `chat_histories` -> SQLite-persisted local store), preferring the first
+/// (freshest) occurrence of each `id` or semantic card key (`card_id` / `plan_id` / `compaction_id`).
+pub fn collect_unique_local_only_messages<'a>(
+    sources: impl IntoIterator<Item = &'a [MessageItemModel]>,
+) -> Vec<MessageItemModel> {
+    let mut seen_ids: HashSet<u64> = HashSet::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut out: Vec<MessageItemModel> = Vec::new();
+    for list in sources {
+        for m in list {
+            if !m.is_local_only() {
+                continue;
+            }
+            if seen_ids.contains(&m.id) {
+                continue;
+            }
+            if let Some(key) = local_semantic_dedup_key(m) {
+                if seen_keys.contains(&key) {
+                    continue;
+                }
+                seen_keys.insert(key);
+            }
+            seen_ids.insert(m.id);
+            out.push(m.clone());
+        }
+    }
+    out
+}
+
+/// Reconciles authoritative `server_models`, unsent `sending_messages`, and strictly-local
+/// `local_only_messages` into a single chronological transcript using `local_message_anchors`
+/// (`local_msg_id -> (anchor_remote_msg_id, created_at_ms)`).
+///
+/// - Anchored local messages stay immediately after their anchored remote message (or in the
+///   corresponding gap if that remote message was deleted), preserving `(created_at_ms, id)` order.
+/// - Unanchored local messages (e.g., synthetic local inserts without anchor metadata) are
+///   appended after remote messages in their original relative order.
+pub fn reconcile_remote_and_local_messages(
+    server_models: Vec<MessageItemModel>,
+    sending_messages: Vec<MessageItemModel>,
+    local_only_messages: Vec<MessageItemModel>,
+    local_message_anchors: &HashMap<u64, (u64, i64)>,
+) -> Vec<MessageItemModel> {
+    let server_ids: HashSet<u64> = server_models.iter().map(|m| m.id).collect();
+    let mut dedup_sending: Vec<MessageItemModel> = Vec::new();
+    let mut sending_ids: HashSet<u64> = HashSet::new();
+    for s in sending_messages {
+        if !server_ids.contains(&s.id) && sending_ids.insert(s.id) {
+            dedup_sending.push(s);
+        }
+    }
+
+    let mut anchored: Vec<(u64, i64, usize, MessageItemModel)> = Vec::new();
+    let mut unanchored: Vec<MessageItemModel> = Vec::new();
+    for (idx, m) in local_only_messages.into_iter().enumerate() {
+        if server_ids.contains(&m.id) || sending_ids.contains(&m.id) {
+            continue;
+        }
+        if let Some(&(anchor_id, created_at_ms)) = local_message_anchors.get(&m.id) {
+            anchored.push((anchor_id, created_at_ms, idx, m));
+        } else {
+            unanchored.push(m);
+        }
+    }
+    anchored.sort_by_key(|(anchor_id, created_at_ms, idx, m)| {
+        (*anchor_id, *created_at_ms, m.id, *idx)
+    });
+
+    let mut placed = vec![false; anchored.len()];
+    let mut reconciled =
+        Vec::with_capacity(server_models.len() + dedup_sending.len() + anchored.len() + unanchored.len());
+
+    // 1. Anchored local items that precede the oldest server message in this window
+    //    (only when `anchor_id > 0`, meaning the card was anchored to a specific earlier remote
+    //    message; `anchor_id == 0` means no remote history was loaded yet when created, so it
+    //    belongs in the trailing chronological section rather than buried above `first_server`).
+    if let Some(first_server) = server_models.first() {
+        for (i, (anchor_id, _, _, m)) in anchored.iter().enumerate() {
+            if !placed[i]
+                && *anchor_id > 0
+                && !sending_ids.contains(anchor_id)
+                && *anchor_id < first_server.id
+            {
+                reconciled.push(m.clone());
+                placed[i] = true;
+            }
+        }
+    }
+
+    // 2. Interleave server messages with local items anchored to them (or to a deleted message
+    //    falling strictly between `cur.id` and `next.id`).
+    for (s_idx, s_msg) in server_models.iter().enumerate() {
+        let cur_id = s_msg.id;
+        let next_id_opt = server_models.get(s_idx + 1).map(|m| m.id);
+        reconciled.push(s_msg.clone());
+        for (i, (anchor_id, _, _, m)) in anchored.iter().enumerate() {
+            if placed[i] || sending_ids.contains(anchor_id) {
+                continue;
+            }
+            let exact = *anchor_id == cur_id;
+            let in_deleted_gap = next_id_opt.is_some_and(|next_id| {
+                *anchor_id > cur_id && *anchor_id < next_id
+            });
+            if exact || in_deleted_gap {
+                reconciled.push(m.clone());
+                placed[i] = true;
+            }
+        }
+    }
+
+    // 3. Re-append unsent local `Sending` drafts, along with any local cards anchored to their nonce.
+    for sending in dedup_sending {
+        let sid = sending.id;
+        reconciled.push(sending);
+        for (i, (anchor_id, _, _, m)) in anchored.iter().enumerate() {
+            if !placed[i] && *anchor_id == sid {
+                reconciled.push(m.clone());
+                placed[i] = true;
+            }
+        }
+    }
+
+    // 4. Append any remaining anchored local messages (e.g., anchored after the newest server msg)
+    //    and then any unanchored local messages in their existing relative order.
+    for (i, (_, _, _, m)) in anchored.into_iter().enumerate() {
+        if !placed[i] {
+            reconciled.push(m);
+        }
+    }
+    reconciled.extend(unanchored);
+
+    reconciled
+}
+
 /// Applies authoritative server-fetched chat history for `chat_id`, updating remote messages
-/// normally while preserving existing strictly-local `MessageContent::LocalBotAssistCard` items
-/// (and unsent `DeliveryStatus::Sending` drafts) in chronological order after remote messages.
-pub fn apply_authoritative_chat_history(
+/// normally while preserving existing strictly-local items (both in-memory and optionally
+/// SQLite-persisted) and unsent `DeliveryStatus::Sending` drafts in chronological order.
+pub fn apply_authoritative_chat_history_with_locals(
     stage: &mut ConversationStage,
     chat_id: u64,
     mut server_models: Vec<MessageItemModel>,
     protected_reaction_msg_ids: &HashSet<u64>,
+    persisted_locals: &[MessageItemModel],
 ) {
-    let existing_refs: Vec<MessageItemModel> = if stage.active_chat_id == Some(chat_id) {
+    let viewing_main = stage.is_viewing_main_chat(chat_id);
+    let active_snapshot: Vec<MessageItemModel> = if viewing_main {
         stage.messages.clone()
     } else {
-        stage
-            .chat_histories
-            .get(&chat_id)
-            .cloned()
-            .unwrap_or_default()
+        Vec::new()
+    };
+    let hist_snapshot: Vec<MessageItemModel> = stage
+        .chat_histories
+        .get(&chat_id)
+        .cloned()
+        .unwrap_or_default();
+
+    let primary_existing: &[MessageItemModel] = if viewing_main && !active_snapshot.is_empty() {
+        &active_snapshot
+    } else {
+        &hist_snapshot
     };
 
     let mut existing_by_id: HashMap<u64, &MessageItemModel> =
-        HashMap::with_capacity(existing_refs.len());
-    for prev in &existing_refs {
+        HashMap::with_capacity(primary_existing.len());
+    for prev in primary_existing {
         existing_by_id.insert(prev.id, prev);
     }
 
@@ -1825,28 +1998,54 @@ pub fn apply_authoritative_chat_history(
         }
     }
 
-    let mut reconciled = server_models;
-    for prev in &existing_refs {
+    let mut sending_messages: Vec<MessageItemModel> = Vec::new();
+    for prev in active_snapshot.iter().chain(hist_snapshot.iter()) {
         if !prev.is_local_only()
             && prev.delivery_status == DeliveryStatus::Sending
-            && !reconciled.iter().any(|m| m.id == prev.id)
+            && !sending_messages.iter().any(|m| m.id == prev.id)
         {
-            reconciled.push(prev.clone());
-        }
-    }
-    for prev in &existing_refs {
-        if prev.is_local_only() && !reconciled.iter().any(|m| m.id == prev.id) {
-            reconciled.push(prev.clone());
+            sending_messages.push(prev.clone());
         }
     }
 
+    let local_only_messages = collect_unique_local_only_messages([
+        active_snapshot.as_slice(),
+        hist_snapshot.as_slice(),
+        persisted_locals,
+    ]);
+
+    let reconciled = reconcile_remote_and_local_messages(
+        server_models,
+        sending_messages,
+        local_only_messages,
+        &stage.local_message_anchors,
+    );
+
     stage.loaded_history_chats.insert(chat_id);
-    if stage.active_chat_id == Some(chat_id) {
+    if viewing_main {
         stage.is_loading_history = false;
         stage.messages = reconciled.clone();
         stage.row_height_cache.rebuild_prefix_sums(&stage.messages);
     }
     stage.chat_histories.insert(chat_id, reconciled);
+}
+
+/// Applies authoritative server-fetched chat history for `chat_id`, updating remote messages
+/// normally while preserving existing strictly-local `MessageContent::LocalBotAssistCard` items
+/// (and unsent `DeliveryStatus::Sending` drafts) in chronological order.
+pub fn apply_authoritative_chat_history(
+    stage: &mut ConversationStage,
+    chat_id: u64,
+    server_models: Vec<MessageItemModel>,
+    protected_reaction_msg_ids: &HashSet<u64>,
+) {
+    apply_authoritative_chat_history_with_locals(
+        stage,
+        chat_id,
+        server_models,
+        protected_reaction_msg_ids,
+        &[],
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1862,6 +2061,37 @@ pub fn apply_fenced_history_response_preserving(
     chat_id: u64,
     messages: Vec<HistoricalMessage>,
     protected_reaction_msg_ids: &std::collections::HashSet<u64>,
+) -> bool {
+    apply_fenced_history_response_preserving_with_locals(
+        fence,
+        is_authenticated,
+        current_auth_gen,
+        current_history_req_gen,
+        current_token,
+        current_user_id,
+        sidebar,
+        stage,
+        chat_id,
+        messages,
+        protected_reaction_msg_ids,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_fenced_history_response_preserving_with_locals(
+    fence: &SessionRequestFence,
+    is_authenticated: bool,
+    current_auth_gen: u64,
+    current_history_req_gen: u64,
+    current_token: Option<&str>,
+    current_user_id: Option<u64>,
+    sidebar: &ChatSidebar,
+    stage: &mut ConversationStage,
+    chat_id: u64,
+    messages: Vec<HistoricalMessage>,
+    protected_reaction_msg_ids: &std::collections::HashSet<u64>,
+    persisted_locals: &[MessageItemModel],
 ) -> bool {
     if !fence.matches(
         is_authenticated,
@@ -1933,7 +2163,7 @@ pub fn apply_fenced_history_response_preserving(
         .collect();
     models = group_album_messages(models, &stage.message_meta);
 
-    let existing_refs: Vec<MessageItemModel> = if stage.active_chat_id == Some(chat_id) {
+    let existing_refs: Vec<MessageItemModel> = if stage.is_viewing_main_chat(chat_id) {
         stage.messages.clone()
     } else {
         stage
@@ -1951,9 +2181,15 @@ pub fn apply_fenced_history_response_preserving(
         }
     }
 
-    let should_scroll_to_bottom = stage.active_chat_id == Some(chat_id)
+    let should_scroll_to_bottom = stage.is_viewing_main_chat(chat_id)
         && (stage.messages.is_empty() || stage.is_anchored_to_bottom || stage.is_at_bottom());
-    apply_authoritative_chat_history(stage, chat_id, models, &effective_protected);
+    apply_authoritative_chat_history_with_locals(
+        stage,
+        chat_id,
+        models,
+        &effective_protected,
+        persisted_locals,
+    );
     if should_scroll_to_bottom {
         stage.scroll_to_bottom();
     }

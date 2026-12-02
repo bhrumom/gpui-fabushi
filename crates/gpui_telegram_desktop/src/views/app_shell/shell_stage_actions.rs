@@ -1424,6 +1424,15 @@ impl AppShell {
         let self_uid = self.session_sync.user_id.unwrap_or(0);
         let lang_for_sync = self.active_lang_id().to_string();
         let mut cached_history_snap = self.client.local_store.get_cached_chat_history(chat_id);
+        let raw_local_entries = self.client.local_store.get_local_chat_messages(chat_id);
+        let (persisted_locals, persisted_anchors) =
+            crate::views::app_shell::shell_truth::decode_persisted_local_chat_messages(
+                &raw_local_entries,
+            );
+        if !persisted_locals.is_empty() {
+            self.bot_browser
+                .register_hydrated_local_messages(chat_id, &persisted_locals);
+        }
         if let Some(ref mut snap) = cached_history_snap {
             if !snap.messages.is_empty() {
                 let raw = std::mem::take(&mut snap.messages);
@@ -1447,23 +1456,80 @@ impl AppShell {
                 .map(|d| (d.is_muted, d.is_pinned, d.peer_name.clone(), d.avatar_initials.clone(), d.avatar_color));
             self.stage.update(sb_cx, |st, st_cx| {
                 let had_stage_focus = st.search_open || st.active_bot_card_field.is_some();
-                // Hydrate persisted SQLite history into `chat_histories` BEFORE `set_chat` so
-                // previously visited or prefetched chats paint with full messages on Frame 0.
-                if st.chat_histories.get(&chat_id).map_or(true, |h| h.is_empty()) {
-                    if let (Some(snap), Some((_, _, peer_name, peer_init, peer_color))) =
-                        (&cached_history_snap, &dlg_info)
+                for &(mid, anchor_id, created_ms) in &persisted_anchors {
+                    st.local_message_anchors
+                        .entry(mid)
+                        .or_insert((anchor_id, created_ms));
+                }
+                // Hydrate persisted SQLite history + local-only cards into `chat_histories` BEFORE
+                // `set_chat` so previously visited or prefetched chats paint with full messages &
+                // error/browser boxes on Frame 0.
+                let existing_hist = st.chat_histories.get(&chat_id).cloned().unwrap_or_default();
+                let has_remote_in_mem = existing_hist.iter().any(|m| !m.is_local_only());
+                if !has_remote_in_mem {
+                    let remote_models = if let (
+                        Some(snap),
+                        Some((_, _, peer_name, peer_init, peer_color)),
+                    ) = (&cached_history_snap, &dlg_info)
                     {
                         if !snap.messages.is_empty() {
-                            let models = build_cached_history_models(
+                            build_cached_history_models(
                                 &snap.messages,
                                 &snap.rich_messages,
                                 self_uid,
                                 peer_name,
                                 peer_init,
                                 *peer_color,
-                            );
-                            st.chat_histories.insert(chat_id, models);
+                            )
+                        } else {
+                            Vec::new()
                         }
+                    } else {
+                        Vec::new()
+                    };
+                    if !remote_models.is_empty() || !persisted_locals.is_empty() {
+                        let merged_locals =
+                            crate::views::app_shell::shell_truth::collect_unique_local_only_messages([
+                                existing_hist.as_slice(),
+                                persisted_locals.as_slice(),
+                            ]);
+                        let reconciled =
+                            crate::views::app_shell::shell_truth::reconcile_remote_and_local_messages(
+                                remote_models,
+                                Vec::new(),
+                                merged_locals,
+                                &st.local_message_anchors,
+                            );
+                        st.chat_histories.insert(chat_id, reconciled);
+                    }
+                } else if !persisted_locals.is_empty() {
+                    let missing_any = persisted_locals
+                        .iter()
+                        .any(|pm| !existing_hist.iter().any(|em| em.id == pm.id));
+                    if missing_any {
+                        let remote_part: Vec<_> = existing_hist
+                            .iter()
+                            .filter(|m| !m.is_local_only() && m.delivery_status != crate::views::stage::cards::DeliveryStatus::Sending)
+                            .cloned()
+                            .collect();
+                        let sending_part: Vec<_> = existing_hist
+                            .iter()
+                            .filter(|m| !m.is_local_only() && m.delivery_status == crate::views::stage::cards::DeliveryStatus::Sending)
+                            .cloned()
+                            .collect();
+                        let merged_locals =
+                            crate::views::app_shell::shell_truth::collect_unique_local_only_messages([
+                                existing_hist.as_slice(),
+                                persisted_locals.as_slice(),
+                            ]);
+                        let reconciled =
+                            crate::views::app_shell::shell_truth::reconcile_remote_and_local_messages(
+                                remote_part,
+                                sending_part,
+                                merged_locals,
+                                &st.local_message_anchors,
+                            );
+                        st.chat_histories.insert(chat_id, reconciled);
                     }
                 }
                 self.inspector.update(st_cx, |insp, insp_cx| {

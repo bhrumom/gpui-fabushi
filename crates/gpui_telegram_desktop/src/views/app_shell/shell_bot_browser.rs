@@ -311,6 +311,48 @@ impl ShellBotBrowserState {
         self.next_local_msg_id = self.next_local_msg_id.saturating_add(1);
         assigned
     }
+
+    /// Ensures future local message IDs never collide with already-persisted local IDs loaded
+    /// from SQLite across app restarts.
+    pub fn ensure_next_local_msg_id_above(&mut self, existing_id: u64) {
+        if existing_id >= BOT_ASSIST_LOCAL_MSG_ID_BASE {
+            let next_min = existing_id.saturating_add(1);
+            if self.next_local_msg_id < next_min {
+                self.next_local_msg_id = next_min;
+            }
+        }
+    }
+
+    /// Registers hydrated local messages from SQLite so card lookups and subsequent ID allocations
+    /// are collision-free across restarts.
+    pub fn register_hydrated_local_messages(&mut self, chat_id: u64, models: &[MessageItemModel]) {
+        for m in models {
+            self.ensure_next_local_msg_id_above(m.id);
+            match &m.content {
+                MessageContent::LocalBotAssistCard(card) => {
+                    self.card_locations
+                        .entry(card.card_id().to_string())
+                        .or_insert((chat_id, m.id));
+                }
+                MessageContent::AgentPlanCard(plan) => {
+                    self.card_locations
+                        .entry(plan.plan_id.clone())
+                        .or_insert((chat_id, m.id));
+                }
+                MessageContent::ContextCompactionMarker(marker) => {
+                    self.card_locations
+                        .entry(format!("compaction:{}", marker.compaction_id))
+                        .or_insert((chat_id, m.id));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Removes tracked card locations belonging to `chat_id` (e.g., on explicit history clear/delete).
+    pub fn clear_card_locations_for_chat(&mut self, chat_id: u64) {
+        self.card_locations.retain(|_, (cid, _)| *cid != chat_id);
+    }
 }
 
 /// Strictly-local vault command parsed from outgoing composer input before network/stage dispatch.
@@ -4691,7 +4733,6 @@ impl AppShell {
             let mut active_text_stream_nonce: Option<u64> = None;
             let mut active_text_stream_start_ms: Option<u64> = None;
             let mut active_text_accumulated = String::new();
-            let mut plan_card_nonce: Option<u64> = None;
             let mut turn_id_for_plan = format!("turn-{}", client.next_client_nonce());
             let mut turn_finished = false;
             let mut turn_entered_sleep = false;
@@ -4755,6 +4796,7 @@ impl AppShell {
                                 if server_id > 0 {
                                     shell.stage.update(cx, |st, st_cx| {
                                         let mut changed = false;
+                                        let mut remapped = false;
                                         if st.active_chat_id == Some(chat_id)
                                             && reconcile_stage_message_list(
                                                 &mut st.messages,
@@ -4766,19 +4808,27 @@ impl AppShell {
                                             st.remap_message_id(nonce, server_id);
                                             st.row_height_cache.rebuild_prefix_sums(&st.messages);
                                             changed = true;
+                                            remapped = true;
                                         }
                                         if let Some(hist) = st.chat_histories.get_mut(&chat_id) {
-                                            reconcile_stage_message_list(
+                                            if reconcile_stage_message_list(
                                                 hist,
                                                 nonce,
                                                 server_id,
                                                 DeliveryStatus::Read,
-                                            );
+                                            ) && !remapped
+                                            {
+                                                st.remap_message_id(nonce, server_id);
+                                            }
                                         }
                                         if changed {
                                             st_cx.notify();
                                         }
                                     });
+                                    shell
+                                        .client
+                                        .local_store
+                                        .remap_local_message_anchor(chat_id, nonce, server_id);
                                 }
                                 cx.notify();
                             });
@@ -4868,19 +4918,29 @@ impl AppShell {
                             if !fence.is_valid(shell) {
                                 return;
                             }
-                            let updated_vm = shell.stage.update(cx, |st, st_cx| {
+                            let (updated_vm, marker_local_id) = shell.stage.update(cx, |st, st_cx| {
                                 st.apply_compaction_snapshot_for_chat(chat_id, &compaction);
-                                st.upsert_context_compaction_marker(chat_id, marker.clone(), &ts);
+                                let mid = st.upsert_context_compaction_marker(
+                                    chat_id,
+                                    marker.clone(),
+                                    &ts,
+                                );
                                 if is_running && st.active_chat_id == Some(chat_id) {
                                     st.start_compaction_ticker(st_cx);
                                 }
-                                if st.active_chat_id == Some(chat_id) {
+                                let vm = if st.active_chat_id == Some(chat_id) {
                                     st_cx.notify();
                                     st.context_usage.clone()
                                 } else {
                                     None
-                                }
+                                };
+                                (vm, mid)
                             });
+                            shell.persist_local_chat_message_from_stage(
+                                chat_id,
+                                marker_local_id,
+                                cx,
+                            );
                             if let Some(vm) = updated_vm {
                                 let pop_open = shell.stage.read(cx).context_popover_open;
                                 shell.composer.update(cx, |c, ccx| {
@@ -5150,9 +5210,6 @@ impl AppShell {
                         if steps.is_empty() {
                             continue;
                         }
-                        let card_nonce = *plan_card_nonce.get_or_insert_with(|| {
-                            (client.next_client_nonce() & (i64::MAX as u64)).max(1)
-                        });
                         let mapped_steps: Vec<AgentPlanStepItem> = steps
                             .into_iter()
                             .map(|s| AgentPlanStepItem {
@@ -5184,10 +5241,13 @@ impl AppShell {
                             if !fence.is_valid(shell) {
                                 return;
                             }
+                            let card_local_id = shell
+                                .bot_browser
+                                .allocate_local_msg_id(&plan_model.plan_id, chat_id);
                             shell.stage.update(cx, |st, st_cx| {
                                 st.upsert_agent_plan_card(
                                     chat_id,
-                                    card_nonce,
+                                    card_local_id,
                                     sender_uid,
                                     &name,
                                     &init,
@@ -5197,6 +5257,11 @@ impl AppShell {
                                 );
                                 st_cx.notify();
                             });
+                            shell.persist_local_chat_message_from_stage(
+                                chat_id,
+                                card_local_id,
+                                cx,
+                            );
                         });
                     }
                     Ok(HermesEvent::ToolStart {
@@ -6088,17 +6153,18 @@ impl AppShell {
             crate::views::openbot::ContextCompactionMarkerModel::from_snapshot(&running_snap);
         let ts = format_authoritative_timestamp(Some(started_ms_i64));
 
-        let updated_vm = self.stage.update(cx, |st, st_cx| {
+        let (updated_vm, running_marker_id) = self.stage.update(cx, |st, st_cx| {
             st.context_popover_open = false;
             st.set_context_manual_error_for_chat(chat_id, None);
             st.apply_compaction_snapshot_for_chat(chat_id, &running_snap);
-            st.upsert_context_compaction_marker(chat_id, running_marker, &ts);
+            let mid = st.upsert_context_compaction_marker(chat_id, running_marker, &ts);
             if st.active_chat_id == Some(chat_id) {
                 st.start_compaction_ticker(st_cx);
             }
             st_cx.notify();
-            st.context_usage.clone()
+            (st.context_usage.clone(), mid)
         });
+        self.persist_local_chat_message_from_stage(chat_id, running_marker_id, cx);
         self.composer.update(cx, |c, ccx| {
             c.set_context_usage(updated_vm, false);
             c.start_compaction_animation(ccx);
@@ -6167,20 +6233,22 @@ impl AppShell {
                             });
                         final_marker.compaction_id = provisional_id.clone();
 
-                        let is_active = shell.stage.update(cx, |st, st_cx| {
+                        let (is_active, final_marker_id) = shell.stage.update(cx, |st, st_cx| {
                             st.set_context_usage_for_chat(chat_id, Some(vm.clone()));
-                            st.upsert_context_compaction_marker(
+                            let mid = st.upsert_context_compaction_marker(
                                 chat_id,
                                 final_marker,
                                 &finish_ts,
                             );
-                            if st.active_chat_id == Some(chat_id) {
+                            let active = if st.active_chat_id == Some(chat_id) {
                                 st_cx.notify();
                                 true
                             } else {
                                 false
-                            }
+                            };
+                            (active, mid)
                         });
+                        shell.persist_local_chat_message_from_stage(chat_id, final_marker_id, cx);
                         if is_active {
                             let pop_open = shell.stage.read(cx).context_popover_open;
                             shell.composer.update(cx, |c, ccx| {
@@ -6196,8 +6264,9 @@ impl AppShell {
                             || lower.contains("nothing to compact")
                             || lower.contains("too few");
                         if too_short {
-                            shell.stage.update(cx, |st, st_cx| {
-                                st.remove_context_compaction_marker(chat_id, &provisional_id);
+                            let removed_ids = shell.stage.update(cx, |st, st_cx| {
+                                let ids =
+                                    st.remove_context_compaction_marker(chat_id, &provisional_id);
                                 if let Some(u) = st.context_usage_by_chat.get_mut(&chat_id) {
                                     u.compacting = false;
                                     u.compaction_status = None;
@@ -6214,7 +6283,14 @@ impl AppShell {
                                     st.context_popover_open = true;
                                 }
                                 st_cx.notify();
+                                ids
                             });
+                            if !removed_ids.is_empty() {
+                                shell
+                                    .client
+                                    .local_store
+                                    .delete_local_chat_messages(chat_id, &removed_ids);
+                            }
                             shell.refresh_chat_context_usage(chat_id, cx);
                             let friendly = tr_str(
                                 &lang_bg,
@@ -6244,20 +6320,27 @@ impl AppShell {
                                 crate::views::openbot::ContextCompactionMarkerModel::from_snapshot(
                                     &failed_snap,
                                 );
-                            let updated_vm = shell.stage.update(cx, |st, st_cx| {
-                                st.apply_compaction_snapshot_for_chat(chat_id, &failed_snap);
-                                st.upsert_context_compaction_marker(
-                                    chat_id,
-                                    fail_marker,
-                                    &finish_ts,
-                                );
-                                if st.active_chat_id == Some(chat_id) {
-                                    st_cx.notify();
-                                    st.context_usage.clone()
-                                } else {
-                                    None
-                                }
-                            });
+                            let (updated_vm, fail_marker_id) =
+                                shell.stage.update(cx, |st, st_cx| {
+                                    st.apply_compaction_snapshot_for_chat(chat_id, &failed_snap);
+                                    let mid = st.upsert_context_compaction_marker(
+                                        chat_id,
+                                        fail_marker,
+                                        &finish_ts,
+                                    );
+                                    let vm = if st.active_chat_id == Some(chat_id) {
+                                        st_cx.notify();
+                                        st.context_usage.clone()
+                                    } else {
+                                        None
+                                    };
+                                    (vm, mid)
+                                });
+                            shell.persist_local_chat_message_from_stage(
+                                chat_id,
+                                fail_marker_id,
+                                cx,
+                            );
                             if let Some(vm) = updated_vm {
                                 let pop_open = shell.stage.read(cx).context_popover_open;
                                 shell.composer.update(cx, |c, ccx| {
@@ -6355,13 +6438,10 @@ impl AppShell {
                 self.stage.update(cx, |st, st_cx| {
                     st.context_popover_open = false;
                     st.set_context_usage_for_chat(chat_id, Some(vm.clone()));
-                    if st.active_chat_id == Some(chat_id) {
-                        st.add_message(divider);
-                    } else {
-                        st.chat_histories.entry(chat_id).or_default().push(divider);
-                    }
+                    st.insert_local_main_chat_message(chat_id, divider);
                     st_cx.notify();
                 });
+                self.persist_local_chat_message_from_stage(chat_id, local_id, cx);
                 self.composer.update(cx, |c, ccx| {
                     c.set_context_usage(Some(vm), false);
                     ccx.notify();
@@ -6547,8 +6627,136 @@ impl AppShell {
         (card_markdown, keyboard, toast_summary)
     }
 
-    /// Inserts a structured local Bot error card into `ConversationStage`, clears typing/activity
-    /// indicators, updates the sidebar preview, and shows only a concise non-blocking toast.
+    /// Fallback remote anchor from SQLite cached chat history when `chat_id` has not yet been
+    /// loaded into memory (e.g., background turn error or browser card before opening the chat).
+    pub(crate) fn fallback_cached_remote_anchor(&self, chat_id: u64) -> u64 {
+        self.client
+            .local_store
+            .get_cached_chat_history(chat_id)
+            .and_then(|snap| snap.messages.last().map(|m| m.message_id))
+            .unwrap_or(0)
+    }
+
+    /// Serializes and persists a single strictly-local timeline item (`MessageItemModel`) to SQLite
+    /// `local_chat_messages` so error cards, browser takeover/QR/captcha/vault/connector cards,
+    /// plan cards, compaction markers, and local dividers survive reloads, chat switches, and restarts.
+    pub(crate) fn persist_local_chat_message_record(
+        &self,
+        chat_id: u64,
+        model: &MessageItemModel,
+        anchor_remote_msg_id: u64,
+        created_at_ms: i64,
+    ) {
+        if chat_id == 0 || model.id == 0 || !model.is_local_only() {
+            return;
+        }
+        let Ok(payload_json) = serde_json::to_string(model) else {
+            return;
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.client.local_store.upsert_local_chat_message(
+            gpui_telegram_client::cache::PersistedLocalChatMessage {
+                chat_id,
+                local_msg_id: model.id,
+                anchor_remote_msg_id,
+                created_at_ms: if created_at_ms > 0 { created_at_ms } else { now_ms },
+                updated_at_ms: now_ms,
+                payload_json,
+            },
+        );
+    }
+
+    /// Looks up `local_msg_id` in `ConversationStage`, records its chronological anchor if absent,
+    /// advances the local ID watermark, and persists it to SQLite.
+    pub(crate) fn persist_local_chat_message_from_stage(
+        &mut self,
+        chat_id: u64,
+        local_msg_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if chat_id == 0 || local_msg_id == 0 {
+            return;
+        }
+        let fallback_anchor = self.fallback_cached_remote_anchor(chat_id);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let found = self.stage.update(cx, |st, _| {
+            let model = st.find_message_in_chat(chat_id, local_msg_id)?;
+            if !model.is_local_only() {
+                return None;
+            }
+            let (anchor, created_ms) = st.record_local_message_anchor_if_absent(
+                chat_id,
+                model.id,
+                fallback_anchor,
+                now_ms,
+            );
+            Some((model, anchor, created_ms))
+        });
+        if let Some((model, anchor, created_ms)) = found {
+            self.bot_browser.ensure_next_local_msg_id_above(model.id);
+            self.persist_local_chat_message_record(chat_id, &model, anchor, created_ms);
+        }
+    }
+
+    /// Finds a `LocalBotAssistCard` by `card_id` in `ConversationStage` and persists its latest
+    /// payload/status/image snapshot to SQLite.
+    pub(crate) fn persist_bot_assist_card_by_id(
+        &mut self,
+        chat_id_opt: Option<u64>,
+        card_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let found_pair = self
+            .stage
+            .read(cx)
+            .find_bot_assist_card_message(chat_id_opt, card_id);
+        let Some((chat_id, model)) = found_pair else {
+            return;
+        };
+        let fallback_anchor = self.fallback_cached_remote_anchor(chat_id);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (anchor, created_ms) = self.stage.update(cx, |st, _| {
+            st.record_local_message_anchor_if_absent(chat_id, model.id, fallback_anchor, now_ms)
+        });
+        self.bot_browser.ensure_next_local_msg_id_above(model.id);
+        self.bot_browser
+            .card_locations
+            .entry(card_id.to_string())
+            .or_insert((chat_id, model.id));
+        self.persist_local_chat_message_record(chat_id, &model, anchor, created_ms);
+    }
+
+    /// Persists every `ConnectorAction` card matching `app_id` after bulk resolution.
+    pub(crate) fn persist_connector_cards_for_app(&mut self, app_id: &str, cx: &mut Context<Self>) {
+        let cards = self
+            .stage
+            .read(cx)
+            .find_connector_card_messages_for_app(app_id);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        for (chat_id, model) in cards {
+            let fallback_anchor = self.fallback_cached_remote_anchor(chat_id);
+            let (anchor, created_ms) = self.stage.update(cx, |st, _| {
+                st.record_local_message_anchor_if_absent(
+                    chat_id,
+                    model.id,
+                    fallback_anchor,
+                    now_ms,
+                )
+            });
+            self.bot_browser.ensure_next_local_msg_id_above(model.id);
+            self.persist_local_chat_message_record(chat_id, &model, anchor, created_ms);
+        }
+    }
+
+    /// Clears persisted strictly-local messages & in-memory card tracking for `chat_id`
+    /// (called only on explicit history clear, chat delete, or secret-chat destruction).
+    pub(crate) fn clear_persisted_local_messages_for_chat(&mut self, chat_id: u64) {
+        self.client.local_store.clear_local_chat_messages(chat_id);
+        self.bot_browser.clear_card_locations_for_chat(chat_id);
+    }
+
+    /// Inserts a structured local Bot error card into `ConversationStage`, persists it to SQLite,
+    /// clears typing/activity indicators, updates the sidebar preview, and shows only a concise toast.
     pub fn apply_local_fabushi_turn_error_to_shell(
         &mut self,
         chat_id: u64,
@@ -6566,7 +6774,8 @@ impl AppShell {
         });
         let (card_text, bot_keyboard, toast_summary) =
             Self::build_local_fabushi_error_card(err, is_zh, needs_provider_cta);
-        let ts = format_authoritative_timestamp(Some(chrono::Utc::now().timestamp_millis()));
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let ts = format_authoritative_timestamp(Some(now_ms));
         let sender_name = if bot_display_name.trim().is_empty() {
             "Fabushi AI".to_string()
         } else {
@@ -6593,35 +6802,40 @@ impl AppShell {
             }
             sb_cx.notify();
         });
-        self.stage.update(cx, |st, st_cx| {
+        let model = MessageItemModel {
+            id: local_id,
+            sender_id: bot_user_id.max(0) as u64,
+            sender_name,
+            avatar_initials: initials,
+            avatar_color: color,
+            direction: MessageDirection::Incoming,
+            timestamp: ts,
+            delivery_status: DeliveryStatus::Read,
+            reply_to: None,
+            reactions: Vec::new(),
+            content: MessageContent::Text {
+                text: card_text,
+                is_edited: false,
+            },
+            bot_keyboard,
+            is_pinned: false,
+        };
+        let fallback_anchor = self.fallback_cached_remote_anchor(chat_id);
+        let (anchor, created_ms) = self.stage.update(cx, |st, st_cx| {
             if st.active_chat_id == Some(chat_id) {
                 st.set_bot_activity("idle", None);
             }
-            let model = MessageItemModel {
-                id: local_id,
-                sender_id: bot_user_id.max(0) as u64,
-                sender_name,
-                avatar_initials: initials,
-                avatar_color: color,
-                direction: MessageDirection::Incoming,
-                timestamp: ts,
-                delivery_status: DeliveryStatus::Read,
-                reply_to: None,
-                reactions: Vec::new(),
-                content: MessageContent::Text {
-                    text: card_text,
-                    is_edited: false,
-                },
-                bot_keyboard,
-                is_pinned: false,
-            };
-            if st.active_chat_id == Some(chat_id) {
-                st.add_message(model);
-            } else {
-                st.chat_histories.entry(chat_id).or_default().push(model);
-            }
+            let anchor_pair = st.record_local_message_anchor_if_absent(
+                chat_id,
+                local_id,
+                fallback_anchor,
+                now_ms,
+            );
+            st.insert_local_main_chat_message(chat_id, model.clone());
             st_cx.notify();
+            anchor_pair
         });
+        self.persist_local_chat_message_record(chat_id, &model, anchor, created_ms);
         if self.is_chat_visible_for_toast(chat_id, cx) {
             self.show_chat_toast(chat_id, toast_summary, 3200, cx);
         }
@@ -6657,7 +6871,8 @@ impl AppShell {
         };
         let local_id = self.bot_browser.next_ephemeral_local_msg_id();
         let _ = notice_prefix;
-        let ts = format_authoritative_timestamp(Some(chrono::Utc::now().timestamp_millis()));
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let ts = format_authoritative_timestamp(Some(now_ms));
         let model = MessageItemModel {
             id: local_id,
             sender_id: 0,
@@ -6682,14 +6897,19 @@ impl AppShell {
         if !chat_exists {
             return;
         }
-        self.stage.update(cx, |st, st_cx| {
-            if st.active_chat_id == Some(chat_id) {
-                st.add_message(model);
-            } else {
-                st.chat_histories.entry(chat_id).or_default().push(model);
-            }
+        let fallback_anchor = self.fallback_cached_remote_anchor(chat_id);
+        let (anchor, created_ms) = self.stage.update(cx, |st, st_cx| {
+            let anchor_pair = st.record_local_message_anchor_if_absent(
+                chat_id,
+                local_id,
+                fallback_anchor,
+                now_ms,
+            );
+            st.insert_local_main_chat_message(chat_id, model.clone());
             st_cx.notify();
+            anchor_pair
         });
+        self.persist_local_chat_message_record(chat_id, &model, anchor, created_ms);
     }
 
     pub(super) fn resolve_bot_card_chat_id(
@@ -6860,13 +7080,22 @@ impl AppShell {
                         )
                     });
                 if let Some(chat_id) = chat_id_opt {
-                    let card_id = format!("browser_live_{session_id}");
-                    let existing_takeover_card =
-                        self.stage.read(cx).has_bot_assist_card_in_chat(chat_id, &card_id);
-                    // OpenBot design: NEVER spam a chat card on routine page navigation.
-                    // Only show `BrowserTakeoverCard` when human takeover is requested (or refresh
-                    // an already-displayed takeover card's screenshot/URL while active).
-                    if needs_takeover || existing_takeover_card {
+                    // OpenBot design: NEVER spam a chat card on routine page navigation, and
+                    // NEVER overwrite an already-completed/cancelled historical takeover card.
+                    // Only show/create a `BrowserTakeoverCard` when human takeover is requested,
+                    // or refresh an active (non-terminal) takeover card's screenshot/URL.
+                    let target_card_id = if needs_takeover {
+                        Some(
+                            self.stage
+                                .read(cx)
+                                .next_browser_live_card_id_for_session(chat_id, &session_id),
+                        )
+                    } else {
+                        self.stage
+                            .read(cx)
+                            .find_active_browser_live_card_id(chat_id, &session_id)
+                    };
+                    if let Some(card_id) = target_card_id {
                         let existing_snapshot = self
                             .stage
                             .read(cx)
@@ -6929,6 +7158,7 @@ impl AppShell {
                                 .map(|(_, _, _, s, _)| *s)
                                 .unwrap_or(AssistCardStatus::Completed)
                         };
+                        let now_ms = chrono::Utc::now().timestamp_millis();
                         let payload = AssistCardPayload::BrowserLivePreview {
                             card_id: card_id.clone(),
                             task_id: session_id.clone(),
@@ -6942,18 +7172,17 @@ impl AppShell {
                             png_bytes: effective_png,
                             status: card_status,
                             status_note: None,
-                            created_at_ms: chrono::Utc::now().timestamp_millis(),
+                            created_at_ms: now_ms,
                         };
                         let local_msg_id = self
                             .bot_browser
                             .allocate_local_msg_id(&card_id, chat_id);
-                        let ts = format_authoritative_timestamp(Some(
-                            chrono::Utc::now().timestamp_millis(),
-                        ));
+                        let ts = format_authoritative_timestamp(Some(now_ms));
                         self.stage.update(cx, |st, st_cx| {
                             st.upsert_bot_assist_card(chat_id, local_msg_id, payload, ts);
                             st_cx.notify();
                         });
+                        self.persist_bot_assist_card_by_id(Some(chat_id), &card_id, cx);
                     }
                 }
                 self.sync_side_browser_pane_from_workspace(cx);
@@ -7031,7 +7260,10 @@ impl AppShell {
                         )
                     });
                 if let Some(chat_id) = chat_id_opt {
-                    let card_id = format!("browser_live_{session_id}");
+                    let card_id = self
+                        .stage
+                        .read(cx)
+                        .next_browser_live_card_id_for_session(chat_id, &session_id);
                     // Preserve any already-captured screenshot, URL, and title from the preceding
                     // `FrameUpdated` event instead of wiping `png_bytes` to an empty black frame.
                     let existing_snapshot = self
@@ -7063,6 +7295,7 @@ impl AppShell {
                     }
                     let needs_async_capture = live_cef_png.is_empty();
                     let origin = Self::derive_browser_origin(&cur_url);
+                    let now_ms = chrono::Utc::now().timestamp_millis();
                     let payload = AssistCardPayload::BrowserLivePreview {
                         card_id: card_id.clone(),
                         task_id: session_id.clone(),
@@ -7076,18 +7309,17 @@ impl AppShell {
                         png_bytes: live_cef_png,
                         status: AssistCardStatus::AwaitingUser,
                         status_note: None,
-                        created_at_ms: chrono::Utc::now().timestamp_millis(),
+                        created_at_ms: now_ms,
                     };
                     let local_msg_id = self
                         .bot_browser
                         .allocate_local_msg_id(&card_id, chat_id);
-                    let ts = format_authoritative_timestamp(Some(
-                        chrono::Utc::now().timestamp_millis(),
-                    ));
+                    let ts = format_authoritative_timestamp(Some(now_ms));
                     self.stage.update(cx, |st, st_cx| {
                         st.upsert_bot_assist_card(chat_id, local_msg_id, payload, ts);
                         st_cx.notify();
                     });
+                    self.persist_bot_assist_card_by_id(Some(chat_id), &card_id, cx);
 
                     // If no frame was available synchronously yet, capture one asynchronously from
                     // the live backend so the takeover card renders a real page preview.
@@ -7184,8 +7416,20 @@ impl AppShell {
                         );
                     });
                 }
-                let card_id = format!("browser_live_{session_id}");
-                let cid_u64 = Self::extract_chat_id_from_browser_session_id(&session_id);
+                let cid_u64 = Self::extract_chat_id_from_browser_session_id(&session_id)
+                    .or_else(|| {
+                        resolve_active_target_chat_id(
+                            self.stage.read(cx).active_chat_id,
+                            self.sidebar.read(cx).active_chat_id,
+                        )
+                    });
+                let card_id = cid_u64
+                    .and_then(|cid| {
+                        self.stage
+                            .read(cx)
+                            .find_active_browser_live_card_id(cid, &session_id)
+                    })
+                    .unwrap_or_else(|| format!("browser_live_{session_id}"));
                 let existing_status = self
                     .stage
                     .read(cx)
@@ -7219,7 +7463,7 @@ impl AppShell {
                         _ => None,
                     };
                     if let Some((new_status, note)) = next_update {
-                        self.stage.update(cx, |st, st_cx| {
+                        let changed = self.stage.update(cx, |st, st_cx| {
                             if st.update_bot_assist_card_status(
                                 cid_u64,
                                 &card_id,
@@ -7230,8 +7474,14 @@ impl AppShell {
                                 None,
                             ) {
                                 st_cx.notify();
+                                true
+                            } else {
+                                false
                             }
                         });
+                        if changed {
+                            self.persist_bot_assist_card_by_id(cid_u64, &card_id, cx);
+                        }
                     }
                 }
                 self.sync_side_browser_pane_from_workspace(cx);
@@ -7348,19 +7598,21 @@ impl AppShell {
     pub fn apply_bot_browser_event(&mut self, event: BotBrowserEvent, cx: &mut Context<Self>) {
         match event {
             BotBrowserEvent::UpsertCard(payload) => {
+                let card_id = payload.card_id().to_string();
                 let Some(chat_id) =
-                    self.resolve_bot_card_chat_id(payload.card_id(), payload.chat_id(), cx)
+                    self.resolve_bot_card_chat_id(&card_id, payload.chat_id(), cx)
                 else {
                     return;
                 };
                 let local_msg_id = self
                     .bot_browser
-                    .allocate_local_msg_id(payload.card_id(), chat_id);
+                    .allocate_local_msg_id(&card_id, chat_id);
                 let ts = format_authoritative_timestamp(Some(chrono::Utc::now().timestamp_millis()));
                 self.stage.update(cx, |st, st_cx| {
                     st.upsert_bot_assist_card(chat_id, local_msg_id, payload, ts);
                     st_cx.notify();
                 });
+                self.persist_bot_assist_card_by_id(Some(chat_id), &card_id, cx);
                 cx.notify();
             }
             BotBrowserEvent::UpdateCardStatus {
@@ -7388,6 +7640,9 @@ impl AppShell {
                     }
                     changed
                 });
+                if updated {
+                    self.persist_bot_assist_card_by_id(cid_u64, &card_id, cx);
+                }
                 if status == AssistCardStatus::Completed {
                     if let Some(AssistCardPayload::QrLogin { session_id, .. }) = self
                         .bot_browser
@@ -7424,6 +7679,7 @@ impl AppShell {
                     changed
                 });
                 if updated {
+                    self.persist_bot_assist_card_by_id(cid_u64, &card_id, cx);
                     cx.notify();
                 }
             }
@@ -7582,6 +7838,7 @@ impl AppShell {
                                     );
                                     st_cx.notify();
                                 });
+                                shell.persist_bot_assist_card_by_id(cid_u64, &card_id_for_ui, cx);
                                 shell.push_password_item_to_vault_if_unlocked(saved_cred_id, cx);
                                 let note = if outcome.resumed_timed_out_task {
                                     tr_str(
@@ -7650,6 +7907,7 @@ impl AppShell {
                     );
                     st_cx.notify();
                 });
+                self.persist_bot_assist_card_by_id(cid_u64, &card_id, cx);
                 let captured_auth_gen = self.session_sync.auth_generation;
                 let captured_panel = self.active_panel;
                 let captured_plus_open = self.sidebar.read(cx).is_plus_menu_open;
@@ -7685,6 +7943,7 @@ impl AppShell {
                                     );
                                     st_cx.notify();
                                 });
+                                shell.persist_bot_assist_card_by_id(cid_u64, &card_id, cx);
                             }
                             Err(e) => {
                                 let err_toast = format!("Reuse approval failed: {e}");
@@ -7773,6 +8032,7 @@ impl AppShell {
                                     );
                                     st_cx.notify();
                                 });
+                                shell.persist_bot_assist_card_by_id(cid_u64, &card_id, cx);
                             }
                             Err(e) => {
                                 let err_toast = format!("Click captcha failed: {e}");
@@ -7817,6 +8077,7 @@ impl AppShell {
                     );
                     st_cx.notify();
                 });
+                self.persist_bot_assist_card_by_id(cid_u64, &card_id, cx);
                 if let Some(orch) = self.bot_browser.orchestrator.clone() {
                     let card_id_req = card_id.clone();
                     cx.spawn(async move |_: WeakEntity<Self>, _: &mut AsyncApp| {
@@ -7865,6 +8126,7 @@ impl AppShell {
                     );
                     st_cx.notify();
                 });
+                self.persist_bot_assist_card_by_id(cid_u64, &card_id, cx);
                 self.sync_side_browser_pane_from_workspace(cx);
                 cx.notify();
             }
@@ -7897,6 +8159,7 @@ impl AppShell {
                     );
                     st_cx.notify();
                 });
+                self.persist_bot_assist_card_by_id(cid_u64, &card_id, cx);
                 self.sync_side_browser_pane_from_workspace(cx);
                 cx.notify();
             }

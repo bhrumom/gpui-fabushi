@@ -1238,16 +1238,20 @@ impl AppShell {
                 note.clone(),
             );
         }
-        self.stage.update(cx, |st, st_cx| {
-            if st.resolve_connector_cards_for_app(
+        let resolved_count = self.stage.update(cx, |st, st_cx| {
+            let n = st.resolve_connector_cards_for_app(
                 app_id,
                 bot_browser::AssistCardStatus::Completed,
                 note,
-            ) > 0
-            {
+            );
+            if n > 0 {
                 st_cx.notify();
             }
+            n
         });
+        if resolved_count > 0 {
+            self.persist_connector_cards_for_app(app_id, cx);
+        }
     }
 
     /// Handles the secondary action ("刷新 / 重新授权" or "选择仓库权限") on an inline connector
@@ -1336,6 +1340,7 @@ impl AppShell {
             );
             st_cx.notify();
         });
+        self.persist_bot_assist_card_by_id(cid_u64, &card_id, cx);
 
         let Some(fence) = self.capture_client_fence() else {
             self.open_marketplace_app_detail(canonical_app_id.clone(), cx);
@@ -1491,6 +1496,7 @@ impl AppShell {
                     );
                     st_cx.notify();
                 });
+                shell.persist_bot_assist_card_by_id(cid_u64, &card_id, cx);
                 shell.open_marketplace_app_detail(app_for_probe.clone(), cx);
                 match cid_for_fallback.to_ascii_lowercase().as_str() {
                     "github" => shell.handle_marketplace_start_github_connect(cx),

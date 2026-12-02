@@ -715,6 +715,10 @@ impl AppShell {
                 .update(cx, |m, _| m.dialog.sync_contacts(rows));
         }
 
+        if let Some(max_local_id) = self.client.local_store.max_local_chat_message_id() {
+            self.bot_browser.ensure_next_local_msg_id_above(max_local_id);
+        }
+
         let cached_dialogs = self.client.local_store.get_cached_dialog_summaries();
         if cached_dialogs.is_empty() {
             return (false, None);
@@ -731,6 +735,20 @@ impl AppShell {
             .filter_map(|rc| (rc.chat_id > 0).then(|| (rc.chat_id as u64, rc)))
             .collect();
         let mut cached_histories = self.client.local_store.list_cached_chat_histories();
+        let all_persisted_locals = self.client.local_store.list_all_local_chat_messages();
+        let mut decoded_locals_by_chat: std::collections::HashMap<
+            u64,
+            (Vec<crate::views::MessageItemModel>, Vec<(u64, u64, i64)>),
+        > = std::collections::HashMap::with_capacity(all_persisted_locals.len());
+        for (cid, entries) in &all_persisted_locals {
+            let (models, anchors) =
+                crate::views::app_shell::shell_truth::decode_persisted_local_chat_messages(entries);
+            if !models.is_empty() {
+                self.bot_browser
+                    .register_hydrated_local_messages(*cid, &models);
+                decoded_locals_by_chat.insert(*cid, (models, anchors));
+            }
+        }
         let last_active_chat_id = if restore_last_chat {
             self.client.local_store.get_last_active_chat_id()
         } else {
@@ -819,6 +837,9 @@ impl AppShell {
                             sb.archived_ids.retain(|&x| x != cid);
                         }
                     }
+                    for (locals, _) in decoded_locals_by_chat.values() {
+                        st.mark_hydrated_browser_cards(locals);
+                    }
                     for d in &mut sb.dialogs {
                         if d.avatar_initials.is_empty() || d.avatar_initials == "?" {
                             let fixed = derive_initials(&d.peer_name);
@@ -826,18 +847,48 @@ impl AppShell {
                                 d.avatar_initials = fixed;
                             }
                         }
-                        if let Some(snap) = cached_histories.get(&d.id) {
-                            if !snap.messages.is_empty() {
-                                let models = build_cached_history_models(
+                        let remote_models = cached_histories
+                            .get(&d.id)
+                            .filter(|snap| !snap.messages.is_empty())
+                            .map(|snap| {
+                                build_cached_history_models(
                                     &snap.messages,
                                     &snap.rich_messages,
                                     user_id,
                                     &d.peer_name,
                                     &d.avatar_initials,
                                     d.avatar_color,
-                                );
-                                st.chat_histories.insert(d.id, models);
+                                )
+                            })
+                            .unwrap_or_default();
+                        let persisted_locals = if let Some((locals, anchors)) =
+                            decoded_locals_by_chat.get(&d.id)
+                        {
+                            for &(mid, anchor_id, created_ms) in anchors {
+                                st.local_message_anchors
+                                    .entry(mid)
+                                    .or_insert((anchor_id, created_ms));
                             }
+                            locals.as_slice()
+                        } else {
+                            &[]
+                        };
+                        if !remote_models.is_empty() || !persisted_locals.is_empty() {
+                            let existing_in_mem =
+                                st.chat_histories.get(&d.id).cloned().unwrap_or_default();
+                            let merged_locals =
+                                crate::views::app_shell::shell_truth::collect_unique_local_only_messages([
+                                    existing_in_mem.as_slice(),
+                                    persisted_locals,
+                                ]);
+                            let reconciled =
+                                crate::views::app_shell::shell_truth::reconcile_remote_and_local_messages(
+                                    remote_models,
+                                    Vec::new(),
+                                    merged_locals,
+                                    &st.local_message_anchors,
+                                );
+                            st.chat_histories.insert(d.id, reconciled);
                         }
                     }
                     sb.recompute_folder_badges();

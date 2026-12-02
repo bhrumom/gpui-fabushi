@@ -431,13 +431,21 @@ impl ConversationStage {
     }
 
     /// Merges server-fetched historical messages while preserving optimistic reactions on
-    /// messages whose IDs are in `protected_reaction_msg_ids` (e.g. in-flight reaction requests).
+    /// messages whose IDs are in `protected_reaction_msg_ids` (e.g. in-flight reaction requests)
+    /// and preserving strictly-local cards/notices in their anchored chronological order.
     pub fn merge_historical_messages_preserving(
         &mut self,
         server_messages: Vec<MessageItemModel>,
         protected_reaction_msg_ids: &HashSet<u64>,
     ) {
-        if self.messages.is_empty() {
+        let hist_fallback: Vec<MessageItemModel> = self
+            .active_chat_id
+            .filter(|&cid| self.is_viewing_main_chat(cid))
+            .and_then(|cid| self.chat_histories.get(&cid))
+            .cloned()
+            .unwrap_or_default();
+
+        if self.messages.is_empty() && !hist_fallback.iter().any(MessageItemModel::is_local_only) {
             self.messages = server_messages;
             self.row_height_cache.mark_dirty();
             return;
@@ -450,28 +458,27 @@ impl ConversationStage {
             .filter(|m| !m.is_local_only() && m.delivery_status == DeliveryStatus::Sending)
             .cloned()
             .collect();
-        let local_only_messages: Vec<MessageItemModel> = self
-            .messages
-            .iter()
-            .filter(|m| m.is_local_only())
-            .cloned()
-            .collect();
+        let local_only_messages =
+            crate::views::app_shell::shell_truth::collect_unique_local_only_messages([
+                self.messages.as_slice(),
+                hist_fallback.as_slice(),
+            ]);
 
         let existing_remote: Vec<MessageItemModel> = self
             .messages
             .iter()
-            .filter(|m| !m.is_local_only())
+            .filter(|m| !m.is_local_only() && m.delivery_status != DeliveryStatus::Sending)
             .cloned()
             .collect();
         let mut existing_ids: std::collections::HashSet<u64> =
             existing_remote.iter().map(|m| m.id).collect();
-        let mut merged = existing_remote;
+        let mut merged_remote = existing_remote;
 
         for s_msg in server_messages {
             if !existing_ids.contains(&s_msg.id) {
                 existing_ids.insert(s_msg.id);
-                merged.push(s_msg);
-            } else if let Some(existing) = merged.iter_mut().find(|m| m.id == s_msg.id) {
+                merged_remote.push(s_msg);
+            } else if let Some(existing) = merged_remote.iter_mut().find(|m| m.id == s_msg.id) {
                 if existing.delivery_status != DeliveryStatus::Sending {
                     if !protected_reaction_msg_ids.contains(&s_msg.id) {
                         existing.reactions = s_msg.reactions;
@@ -483,20 +490,12 @@ impl ConversationStage {
             }
         }
 
-        // Re-append local sending items at the bottom
-        for sending in sending_messages {
-            if !existing_ids.contains(&sending.id) {
-                merged.push(sending);
-            }
-        }
-        // Re-append strictly local bot-assist cards in chronological order after remote messages
-        for local_msg in local_only_messages {
-            if !merged.iter().any(|m| m.id == local_msg.id) {
-                merged.push(local_msg);
-            }
-        }
-
-        self.messages = merged;
+        self.messages = crate::views::app_shell::shell_truth::reconcile_remote_and_local_messages(
+            merged_remote,
+            sending_messages,
+            local_only_messages,
+            &self.local_message_anchors,
+        );
         self.row_height_cache.mark_dirty();
     }
 
@@ -612,6 +611,11 @@ impl ConversationStage {
         for idx in remapped_quotes {
             self.expanded_quotes.remove(&(local_id, idx));
             self.expanded_quotes.insert((server_id, idx));
+        }
+        for anchor in self.local_message_anchors.values_mut() {
+            if anchor.0 == local_id {
+                anchor.0 = server_id;
+            }
         }
     }
 
@@ -1107,6 +1111,7 @@ impl ConversationStage {
             for id in ids {
                 row_heights.remove(id);
                 self.row_height_cache.measured_heights.remove(id);
+                self.local_message_anchors.remove(id);
             }
         }
         self.row_height_cache.mark_dirty();
@@ -1665,7 +1670,7 @@ impl ConversationStage {
         let hist = self.chat_histories.entry(chat_id).or_default();
         upsert_in(hist);
 
-        if self.active_chat_id == Some(chat_id) {
+        if self.is_viewing_main_chat(chat_id) {
             let was_at_bottom = self.is_at_bottom();
             upsert_in(&mut self.messages);
             self.row_heights_probe.borrow_mut().remove(&local_msg_id);

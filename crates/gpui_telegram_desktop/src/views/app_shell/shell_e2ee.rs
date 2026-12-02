@@ -595,6 +595,7 @@ impl AppShell {
     pub fn apply_secret_chat_destroyed_locally(&mut self, chat_id: u64, cx: &mut Context<Self>) {
         self.e2ee_state
             .purge_chat(chat_id, &self.client.local_store);
+        self.clear_persisted_local_messages_for_chat(chat_id);
         self.client.local_store.remove_chat(ChatId(chat_id as i64));
         if self.stage.read(cx).active_chat_id == Some(chat_id) {
             self.stage.update(cx, |st, scx| {

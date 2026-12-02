@@ -38,6 +38,22 @@ pub struct CachedChatHistorySnapshot {
     pub updated_at_ms: i64,
 }
 
+/// Strictly-local desktop timeline entry (AI error cards, browser takeover / QR / captcha /
+/// vault / connector assist cards, agent plan cards, compaction markers, local dividers)
+/// persisted per account and chat in SQLite so they never vanish on reload or app restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedLocalChatMessage {
+    pub chat_id: u64,
+    pub local_msg_id: u64,
+    #[serde(default)]
+    pub anchor_remote_msg_id: u64,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+    pub payload_json: String,
+}
+
 pub(crate) struct SqliteClientCache {
     pub(crate) conn: Mutex<Connection>,
     base_dir: PathBuf,
@@ -265,6 +281,17 @@ const CLIENT_SCHEMA_SQL: &str = "
         payload_json TEXT NOT NULL,
         updated_at_ms INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS local_chat_messages (
+        chat_id INTEGER NOT NULL,
+        local_msg_id INTEGER NOT NULL,
+        anchor_remote_msg_id INTEGER NOT NULL DEFAULT 0,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        payload_json TEXT NOT NULL,
+        PRIMARY KEY (chat_id, local_msg_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_local_chat_messages_chat_order
+        ON local_chat_messages(chat_id, created_at_ms ASC, local_msg_id ASC);
     CREATE TABLE IF NOT EXISTS cached_contacts (
         user_id INTEGER PRIMARY KEY,
         sort_order INTEGER NOT NULL,
@@ -413,6 +440,7 @@ impl SqliteClientCache {
                     "cached_dialog_summaries",
                     "cached_rich_chats",
                     "cached_chat_histories",
+                    "local_chat_messages",
                     "cached_contacts",
                 ];
                 for table in TABLES {
@@ -1010,6 +1038,127 @@ impl SqliteClientCache {
         let _ = conn.execute(
             "DELETE FROM cached_chat_histories WHERE chat_id = ?1",
             params![chat_id as i64],
+        );
+    }
+
+    pub(crate) fn load_local_chat_messages(
+        &self,
+    ) -> Result<HashMap<u64, Vec<PersistedLocalChatMessage>>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT chat_id, local_msg_id, anchor_remote_msg_id, created_at_ms, updated_at_ms, payload_json
+                 FROM local_chat_messages
+                 ORDER BY chat_id ASC, created_at_ms ASC, local_msg_id ASC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(db_err)?;
+        let mut out: HashMap<u64, Vec<PersistedLocalChatMessage>> = HashMap::new();
+        for row in rows {
+            let (cid, local_id, anchor_id, created_at_ms, updated_at_ms, payload_json) =
+                row.map_err(db_err)?;
+            if cid > 0 && local_id != 0 && !payload_json.is_empty() {
+                let chat_id = cid as u64;
+                out.entry(chat_id).or_default().push(PersistedLocalChatMessage {
+                    chat_id,
+                    local_msg_id: local_id as u64,
+                    anchor_remote_msg_id: anchor_id.max(0) as u64,
+                    created_at_ms,
+                    updated_at_ms,
+                    payload_json,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn upsert_local_chat_message(&self, entry: &PersistedLocalChatMessage) {
+        if entry.chat_id == 0 || entry.local_msg_id == 0 || entry.payload_json.is_empty() {
+            return;
+        }
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO local_chat_messages
+                (chat_id, local_msg_id, anchor_remote_msg_id, created_at_ms, updated_at_ms, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                entry.chat_id as i64,
+                entry.local_msg_id as i64,
+                entry.anchor_remote_msg_id as i64,
+                entry.created_at_ms,
+                entry.updated_at_ms,
+                entry.payload_json,
+            ],
+        );
+    }
+
+    pub(crate) fn delete_local_chat_message(&self, chat_id: u64, local_msg_id: u64) {
+        if chat_id == 0 || local_msg_id == 0 {
+            return;
+        }
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "DELETE FROM local_chat_messages WHERE chat_id = ?1 AND local_msg_id = ?2",
+            params![chat_id as i64, local_msg_id as i64],
+        );
+    }
+
+    pub(crate) fn delete_local_chat_messages_by_ids(&self, chat_id: u64, local_msg_ids: &[u64]) {
+        if chat_id == 0 || local_msg_ids.is_empty() {
+            return;
+        }
+        let mut conn = self.conn.lock();
+        if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+            for &local_msg_id in local_msg_ids {
+                if local_msg_id != 0 {
+                    let _ = tx.execute(
+                        "DELETE FROM local_chat_messages WHERE chat_id = ?1 AND local_msg_id = ?2",
+                        params![chat_id as i64, local_msg_id as i64],
+                    );
+                }
+            }
+            let _ = tx.commit();
+        }
+    }
+
+    pub(crate) fn clear_local_chat_messages(&self, chat_id: u64) {
+        if chat_id == 0 {
+            return;
+        }
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "DELETE FROM local_chat_messages WHERE chat_id = ?1",
+            params![chat_id as i64],
+        );
+    }
+
+    pub(crate) fn remap_local_message_anchor(
+        &self,
+        chat_id: u64,
+        old_remote_id: u64,
+        new_remote_id: u64,
+    ) {
+        if chat_id == 0 || old_remote_id == 0 || new_remote_id == 0 || old_remote_id == new_remote_id
+        {
+            return;
+        }
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "UPDATE local_chat_messages
+             SET anchor_remote_msg_id = ?1
+             WHERE chat_id = ?2 AND anchor_remote_msg_id = ?3",
+            params![new_remote_id as i64, chat_id as i64, old_remote_id as i64],
         );
     }
 

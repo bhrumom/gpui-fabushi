@@ -324,6 +324,41 @@ pub enum AssistCardStatus {
     Cancelled,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorIssueKind {
+    AuthExpired,
+    NotConnected,
+    MissingScope,
+    ConnectionError,
+}
+
+impl ConnectorIssueKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AuthExpired => "auth_expired",
+            Self::NotConnected => "not_connected",
+            Self::MissingScope => "missing_scope",
+            Self::ConnectionError => "connection_error",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auth_expired" | "expired" | "needs_reauth" | "unauthorized" | "401" => {
+                Self::AuthExpired
+            }
+            "not_connected" | "needs_sign_in" | "disconnected" | "missing_credentials" => {
+                Self::NotConnected
+            }
+            "missing_scope" | "needs_scope" | "missing_repo" | "missing_repos" | "403" | "404" => {
+                Self::MissingScope
+            }
+            _ => Self::ConnectionError,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum AssistCardPayload {
     VaultLogin {
@@ -403,6 +438,23 @@ pub enum AssistCardPayload {
         status_note: Option<String>,
         created_at_ms: i64,
     },
+    ConnectorAction {
+        card_id: String,
+        session_id: String,
+        chat_id: Option<i64>,
+        app_id: String,
+        connector_id: String,
+        connector_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_label: Option<String>,
+        issue_kind: ConnectorIssueKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_code: Option<String>,
+        reason: String,
+        status: AssistCardStatus,
+        status_note: Option<String>,
+        created_at_ms: i64,
+    },
 }
 
 impl AssistCardPayload {
@@ -412,7 +464,8 @@ impl AssistCardPayload {
             | Self::ReuseConfirm { card_id, .. }
             | Self::QrLogin { card_id, .. }
             | Self::ClickCaptcha { card_id, .. }
-            | Self::BrowserLivePreview { card_id, .. } => card_id,
+            | Self::BrowserLivePreview { card_id, .. }
+            | Self::ConnectorAction { card_id, .. } => card_id,
         }
     }
 
@@ -422,7 +475,8 @@ impl AssistCardPayload {
             | Self::ReuseConfirm { session_id, .. }
             | Self::QrLogin { session_id, .. }
             | Self::ClickCaptcha { session_id, .. }
-            | Self::BrowserLivePreview { session_id, .. } => session_id,
+            | Self::BrowserLivePreview { session_id, .. }
+            | Self::ConnectorAction { session_id, .. } => session_id,
         }
     }
 
@@ -433,6 +487,7 @@ impl AssistCardPayload {
             | Self::QrLogin { target_url, .. }
             | Self::ClickCaptcha { target_url, .. }
             | Self::BrowserLivePreview { target_url, .. } => target_url,
+            Self::ConnectorAction { app_id, .. } => app_id,
         }
     }
 
@@ -442,7 +497,8 @@ impl AssistCardPayload {
             | Self::ReuseConfirm { chat_id, .. }
             | Self::QrLogin { chat_id, .. }
             | Self::ClickCaptcha { chat_id, .. }
-            | Self::BrowserLivePreview { chat_id, .. } => *chat_id,
+            | Self::BrowserLivePreview { chat_id, .. }
+            | Self::ConnectorAction { chat_id, .. } => *chat_id,
         }
     }
 
@@ -452,7 +508,8 @@ impl AssistCardPayload {
             | Self::ReuseConfirm { status, .. }
             | Self::QrLogin { status, .. }
             | Self::ClickCaptcha { status, .. }
-            | Self::BrowserLivePreview { status, .. } => *status,
+            | Self::BrowserLivePreview { status, .. }
+            | Self::ConnectorAction { status, .. } => *status,
         }
     }
 
@@ -474,6 +531,11 @@ impl AssistCardPayload {
                 ..
             }
             | Self::BrowserLivePreview {
+                status,
+                status_note,
+                ..
+            }
+            | Self::ConnectorAction {
                 status,
                 status_note,
                 ..

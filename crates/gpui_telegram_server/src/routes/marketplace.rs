@@ -180,6 +180,42 @@ pub fn register_live_connection_in_mcp_registry(
     register_live_connection_in_mcp_registry_with_db(mcp_registry, None, conn);
 }
 
+fn mark_connection_unhealthy_in_db_and_registry(
+    db: &ServerDatabase,
+    mcp_registry: &Arc<RwLock<McpRegistry>>,
+    user_id: gpui_telegram_core::types::UserId,
+    app_id: &str,
+    next_status: &str,
+    error_code: Option<&str>,
+    err_msg: &str,
+) {
+    let sanitized = redact_secrets(err_msg);
+    let _ = db.update_marketplace_user_connection_status(
+        user_id,
+        app_id,
+        next_status,
+        Some(&sanitized),
+    );
+    let (health_state, requires_reauth) =
+        ConnectedIntegrationSummary::derive_health(next_status, Some(&sanitized));
+    let recovery_hint = if requires_reauth {
+        Some("Open Marketplace > Apps to refresh or re-authorize this connector.".to_string())
+    } else {
+        Some("Open Marketplace > Apps to inspect connection health and retry.".to_string())
+    };
+    if let Ok(mut reg) = mcp_registry.write() {
+        let _ = reg.record_integration_issue(
+            app_id,
+            next_status,
+            &health_state,
+            error_code.map(str::to_string),
+            Some(sanitized),
+            requires_reauth,
+            recovery_hint,
+        );
+    }
+}
+
 /// Same as [`register_live_connection_in_mcp_registry`], plus dynamic DB credential lookup and
 /// automatic GitHub 401 refresh + single retry so live MCP tool handlers never get stuck with
 /// stale credentials after a token refresh.
@@ -198,7 +234,7 @@ pub fn register_live_connection_in_mcp_registry_with_db(
         return;
     };
     reg.remove_by_server_id(&server_id);
-    if conn.dto.status != "connected" {
+    if conn.dto.status.eq_ignore_ascii_case("disconnected") {
         reg.remove_integration(&conn.dto.app_id);
         return;
     }
@@ -216,6 +252,97 @@ pub fn register_live_connection_in_mcp_registry_with_db(
                 .unwrap_or(&conn.dto.app_id)
                 .to_string()
         });
+    let (health_state, requires_reauth) = ConnectedIntegrationSummary::derive_health(
+        &conn.dto.status,
+        conn.dto.last_error.as_deref(),
+    );
+    let error_code = if requires_reauth || health_state != "healthy" {
+        let low = conn
+            .dto
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if low.contains("401")
+            || low.contains("bad credentials")
+            || low.contains("unauthorized")
+            || low.contains("invalid_token")
+        {
+            Some("http_401_bad_credentials".to_string())
+        } else if low.contains("403")
+            || low.contains("forbidden")
+            || low.contains("insufficient")
+            || low.contains("scope")
+        {
+            Some("http_403_missing_scope".to_string())
+        } else {
+            Some(health_state.clone())
+        }
+    } else {
+        None
+    };
+    let recovery_hint = if requires_reauth {
+        Some(format!(
+            "Open Marketplace > Apps > {} to refresh or re-authorize.",
+            conn.dto.name
+        ))
+    } else if health_state != "healthy" {
+        Some(format!(
+            "Open Marketplace > Apps > {} to inspect connection health and retry.",
+            conn.dto.name
+        ))
+    } else {
+        None
+    };
+
+    let detail_summary = if connector_id.eq_ignore_ascii_case("github") {
+        conn.dto
+            .metadata
+            .get("github_repos_json")
+            .and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok())
+            .filter(|arr| !arr.is_empty())
+            .map(|arr| {
+                let total = arr.len();
+                let names: Vec<String> = arr
+                    .iter()
+                    .take(8)
+                    .filter_map(|r| r.get("full_name").and_then(Value::as_str).map(str::to_string))
+                    .collect();
+                if total > names.len() {
+                    format!("{total} authorized repos: {}, …", names.join(", "))
+                } else {
+                    format!("{total} authorized repos: {}", names.join(", "))
+                }
+            })
+    } else {
+        None
+    };
+
+    if conn.dto.status != "connected" {
+        // Keep unhealthy connectors (`needs_reauth`, `needs_sign_in`, `error`, etc.) visible in
+        // `McpRegistry` without exposing broken tool handlers so AI can diagnose them and prompt
+        // the user with a reconnect card.
+        reg.upsert_integration(ConnectedIntegrationSummary {
+            app_id: conn.dto.app_id.clone(),
+            name: conn.dto.name.clone(),
+            provider: connector_id,
+            kind: conn.dto.kind.clone(),
+            status: conn.dto.status.clone(),
+            account_label: conn.dto.account_label.clone(),
+            endpoint: conn.dto.endpoint.clone(),
+            transport: conn.dto.transport.clone(),
+            tool_names: Vec::new(),
+            detail_summary,
+            updated_at_ms: conn.dto.verified_at_ms.unwrap_or(conn.dto.connected_at_ms),
+            health_state,
+            error_code,
+            last_error: conn.dto.last_error.clone(),
+            requires_reauth,
+            recovery_hint,
+        });
+        return;
+    }
+
     let endpoint = conn.dto.endpoint.clone().unwrap_or_default();
     let server_name = conn.dto.name.clone();
     let credential = conn.secret.credential.clone();
@@ -299,35 +426,49 @@ pub fn register_live_connection_in_mcp_registry_with_db(
                         .await
                     {
                         Ok(val) => Ok(val),
-                        Err(openbot_runtime::OpenBotRuntimeError::Unauthorized(_))
-                            if cid == "github" =>
-                        {
-                            if let (Some(db), Some(h)) = (&db_for_call, &mut live_hydrated) {
-                                if try_refresh_github_connection_and_persist(
-                                    &client,
+                        Err(openbot_runtime::OpenBotRuntimeError::Unauthorized(err_detail)) => {
+                            if cid == "github" {
+                                if let (Some(db), Some(h)) = (&db_for_call, &mut live_hydrated) {
+                                    if try_refresh_github_connection_and_persist(
+                                        &client,
+                                        db,
+                                        &reg_for_call,
+                                        owner_uid,
+                                        h,
+                                    )
+                                    .await
+                                    {
+                                        return execute_native_connector_tool(
+                                            &client,
+                                            &cid,
+                                            &h.secret.credential,
+                                            &h.dto.metadata,
+                                            &tname,
+                                            &args,
+                                        )
+                                        .await
+                                        .map_err(|e| redact_secrets(&e.to_string()));
+                                    }
+                                }
+                            }
+                            let msg = if cid == "github" {
+                                "GitHub API HTTP 401: Bad credentials. Reconnect or click Refresh in Marketplace > Apps > GitHub."
+                                    .to_string()
+                            } else {
+                                redact_secrets(&err_detail)
+                            };
+                            if let Some(db) = &db_for_call {
+                                mark_connection_unhealthy_in_db_and_registry(
                                     db,
                                     &reg_for_call,
                                     owner_uid,
-                                    h,
-                                )
-                                .await
-                                {
-                                    return execute_native_connector_tool(
-                                        &client,
-                                        &cid,
-                                        &h.secret.credential,
-                                        &h.dto.metadata,
-                                        &tname,
-                                        &args,
-                                    )
-                                    .await
-                                    .map_err(|e| redact_secrets(&e.to_string()));
-                                }
+                                    &app_id,
+                                    "needs_reauth",
+                                    Some("http_401_bad_credentials"),
+                                    &msg,
+                                );
                             }
-                            Err(
-                                "GitHub API HTTP 401: Bad credentials. Reconnect or click Refresh in Marketplace > Apps > GitHub."
-                                    .to_string(),
-                            )
+                            Err(msg)
                         }
                         Err(e) => Err(redact_secrets(&e.to_string())),
                     }
@@ -391,29 +532,6 @@ pub fn register_live_connection_in_mcp_registry_with_db(
         }
     }
 
-    let detail_summary = if connector_id.eq_ignore_ascii_case("github") {
-        conn.dto
-            .metadata
-            .get("github_repos_json")
-            .and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok())
-            .filter(|arr| !arr.is_empty())
-            .map(|arr| {
-                let total = arr.len();
-                let names: Vec<String> = arr
-                    .iter()
-                    .take(8)
-                    .filter_map(|r| r.get("full_name").and_then(Value::as_str).map(str::to_string))
-                    .collect();
-                if total > names.len() {
-                    format!("{total} authorized repos: {}, …", names.join(", "))
-                } else {
-                    format!("{total} authorized repos: {}", names.join(", "))
-                }
-            })
-    } else {
-        None
-    };
-
     reg.upsert_integration(ConnectedIntegrationSummary {
         app_id: conn.dto.app_id.clone(),
         name: conn.dto.name.clone(),
@@ -426,6 +544,11 @@ pub fn register_live_connection_in_mcp_registry_with_db(
         tool_names: registered_tool_names,
         detail_summary,
         updated_at_ms: conn.dto.verified_at_ms.unwrap_or(conn.dto.connected_at_ms),
+        health_state,
+        error_code,
+        last_error: conn.dto.last_error.clone(),
+        requires_reauth,
+        recovery_hint,
     });
 }
 
@@ -455,12 +578,13 @@ where
     rt.block_on(fut)
 }
 
-/// Restores all persisted `status == "connected"` marketplace connections into `mcp_registry` on boot.
+/// Restores all persisted marketplace connections (healthy AND unhealthy `needs_reauth`/`error`
+/// rows) into `mcp_registry` on boot so AI always has accurate visibility into connector health.
 pub fn hydrate_marketplace_connections_into_mcp_registry(
     db: &Arc<ServerDatabase>,
     mcp_registry: &Arc<RwLock<McpRegistry>>,
 ) -> usize {
-    let Ok(rows) = db.list_all_active_marketplace_connections_with_secrets() else {
+    let Ok(rows) = db.list_all_marketplace_connections_with_secrets() else {
         return 0;
     };
     let count = rows.len();
@@ -1162,11 +1286,24 @@ pub async fn marketplace_connection_probe(
                     .into_response();
             }
             Err(err) => {
-                return err_resp(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "probe_failed",
-                    &redact_secrets(&err.to_string()),
+                let is_unauth = matches!(err, openbot_runtime::OpenBotRuntimeError::Unauthorized(_));
+                let next_status = if is_unauth { "needs_reauth" } else { "error" };
+                let err_code = if is_unauth {
+                    Some("http_401_bad_credentials")
+                } else {
+                    Some("probe_failed")
+                };
+                let sanitized = redact_secrets(&err.to_string());
+                mark_connection_unhealthy_in_db_and_registry(
+                    &state.db,
+                    &state.mcp_registry,
+                    auth.user_id,
+                    &app_id,
+                    next_status,
+                    err_code,
+                    &sanitized,
                 );
+                return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "probe_failed", &sanitized);
             }
         }
     }
@@ -1307,7 +1444,7 @@ pub async fn marketplace_connection_call(
         .await
         {
             Ok(val) => Ok(val),
-            Err(openbot_runtime::OpenBotRuntimeError::Unauthorized(_))
+            Err(openbot_runtime::OpenBotRuntimeError::Unauthorized(err_detail)) => {
                 if connector_id == "github"
                     && try_refresh_github_connection_and_persist(
                         &client,
@@ -1316,18 +1453,36 @@ pub async fn marketplace_connection_call(
                         auth.user_id,
                         &mut hydrated,
                     )
-                    .await =>
-            {
-                execute_native_connector_tool(
-                    &client,
-                    &connector_id,
-                    &hydrated.secret.credential,
-                    &hydrated.dto.metadata,
-                    &req.tool_name,
-                    &req.arguments,
-                )
-                .await
-                .map_err(|e| redact_secrets(&e.to_string()))
+                    .await
+                {
+                    execute_native_connector_tool(
+                        &client,
+                        &connector_id,
+                        &hydrated.secret.credential,
+                        &hydrated.dto.metadata,
+                        &req.tool_name,
+                        &req.arguments,
+                    )
+                    .await
+                    .map_err(|e| redact_secrets(&e.to_string()))
+                } else {
+                    let msg = if connector_id == "github" {
+                        "GitHub API HTTP 401: Bad credentials. Reconnect or click Refresh in Marketplace > Apps > GitHub."
+                            .to_string()
+                    } else {
+                        redact_secrets(&err_detail)
+                    };
+                    mark_connection_unhealthy_in_db_and_registry(
+                        &state.db,
+                        &state.mcp_registry,
+                        auth.user_id,
+                        &app_id,
+                        "needs_reauth",
+                        Some("http_401_bad_credentials"),
+                        &msg,
+                    );
+                    Err(msg)
+                }
             }
             Err(e) => Err(redact_secrets(&e.to_string())),
         }

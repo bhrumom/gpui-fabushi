@@ -34,8 +34,9 @@ use openbot_contracts::routines::{
 use openbot_runtime::OpenBotHostRuntime;
 use openbot_runtime::agent_lifecycle::CreateAgentRequest;
 use openbot_runtime::platform::connector_driver::{
-    execute_native_connector_tool, native_connector_tools, poll_github_device_token,
-    probe_vault_cli_status, request_github_device_code, run_proton_pass_browser_login,
+    DEFAULT_GITHUB_DEVICE_CLIENT_ID, execute_native_connector_tool, github_app_install_url,
+    native_connector_tools, poll_github_device_token, probe_vault_cli_status,
+    refresh_github_user_token, request_github_device_code, run_proton_pass_browser_login,
 };
 use openbot_runtime::platform::marketplace::{
     MarketplaceTab, OpenBotAgentRoutineSpec, openbot_marketplace_catalog,
@@ -250,6 +251,106 @@ fn extract_local_connector_credential(
     }
 }
 
+const LOCAL_GITHUB_REFRESH_TOKEN_HEADER: &str = "X-Fabushi-Refresh-Token";
+
+fn extract_local_github_refresh_token(rt: &OpenBotHostRuntime) -> Option<String> {
+    let srv = rt
+        .mcp()
+        .get_server(GITHUB_CONNECTOR_MCP_SERVER_ID)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            rt.mcp()
+                .get_server(GITHUB_CONNECTOR_MCP_SERVER_NAME)
+                .ok()
+                .flatten()
+        })?;
+    srv.headers
+        .iter()
+        .find(|h| h.key.eq_ignore_ascii_case(LOCAL_GITHUB_REFRESH_TOKEN_HEADER))
+        .map(|h| h.value.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn persist_local_github_refresh_token(rt: &OpenBotHostRuntime, refresh_token: Option<&str>) {
+    let Some(refresh) = refresh_token.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Ok(Some(mut srv)) = rt
+        .mcp()
+        .get_server(GITHUB_CONNECTOR_MCP_SERVER_ID)
+        .or_else(|_| rt.mcp().get_server(GITHUB_CONNECTOR_MCP_SERVER_NAME))
+    else {
+        return;
+    };
+    srv.headers
+        .retain(|h| !h.key.eq_ignore_ascii_case(LOCAL_GITHUB_REFRESH_TOKEN_HEADER));
+    srv.headers.push(McpKeyValue {
+        key: LOCAL_GITHUB_REFRESH_TOKEN_HEADER.to_string(),
+        value: refresh.to_string(),
+    });
+    let _ = rt.mcp().register_server(RegisterMcpServerInput {
+        id: Some(srv.id),
+        name: srv.name,
+        transport: srv.transport,
+        enabled: Some(srv.enabled),
+        command: (!srv.command.trim().is_empty()).then_some(srv.command),
+        args: srv.args,
+        env: srv.env,
+        env_passthrough: srv.env_passthrough,
+        working_directory: (!srv.working_directory.trim().is_empty())
+            .then_some(srv.working_directory),
+        url: (!srv.url.trim().is_empty()).then_some(srv.url),
+        headers: srv.headers,
+    });
+}
+
+fn save_local_github_token_preserving_refresh(
+    rt: &OpenBotHostRuntime,
+    account_label: &str,
+    access_token: &str,
+    new_refresh_token: Option<&str>,
+    metadata: BTreeMap<String, String>,
+) {
+    let prev_refresh = extract_local_github_refresh_token(rt);
+    let effective_refresh = new_refresh_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(prev_refresh);
+    let _ = rt.marketplace().connect_native_connector(
+        rt.mcp(),
+        "github",
+        account_label,
+        Some(access_token),
+        metadata,
+    );
+    persist_local_github_refresh_token(rt, effective_refresh.as_deref());
+}
+
+fn derive_connector_error_code(health_state: &str, last_error: Option<&str>) -> Option<String> {
+    if health_state.eq_ignore_ascii_case("healthy") {
+        return None;
+    }
+    let low = last_error.unwrap_or("").to_ascii_lowercase();
+    if low.contains("401")
+        || low.contains("bad credentials")
+        || low.contains("unauthorized")
+        || low.contains("invalid_token")
+        || low.contains("token expired")
+    {
+        Some("http_401_bad_credentials".to_string())
+    } else if low.contains("403")
+        || low.contains("forbidden")
+        || low.contains("insufficient")
+        || low.contains("scope")
+    {
+        Some("http_403_missing_scope".to_string())
+    } else {
+        Some(health_state.to_string())
+    }
+}
+
 fn github_detail_summary_from_metadata(metadata: &BTreeMap<String, String>) -> Option<String> {
     let raw = metadata.get("github_repos_json")?;
     let arr = serde_json::from_str::<Vec<serde_json::Value>>(raw).ok()?;
@@ -288,12 +389,14 @@ struct MergedDesktopConnection {
     mcp_server_id: Option<String>,
     metadata: BTreeMap<String, String>,
     discovered_tools: Vec<McpDiscoveredTool>,
+    last_error: Option<String>,
     updated_at_ms: i64,
 }
 
-/// Bridges all connected local `OpenBotHostRuntime` connectors/MCP servers AND server-synced
-/// `MarketplaceConnectionDto`s into the shared `McpRegistry` used by every in-process desktop
-/// `FabushiBotHost` bot (matching OpenBot's `McpGateway` + `GitHubConnectorService`).
+/// Bridges all connected (and unhealthy `needs_reauth`/`needs_sign_in`/`error`) local
+/// `OpenBotHostRuntime` connectors/MCP servers AND server-synced `MarketplaceConnectionDto`s into
+/// the shared `McpRegistry` used by every in-process desktop `FabushiBotHost` bot (matching
+/// OpenBot's `McpGateway` + `GitHubConnectorService`).
 ///
 /// Also synchronizes OpenBot-style `0600` GitHub `git`/`gh` CLI auth files under `github_tool_dir`
 /// whenever GitHub is connected with a local access token.
@@ -304,11 +407,32 @@ pub fn sync_openbot_marketplace_into_mcp_registry(
     server_call_ctx: Option<DesktopMarketplaceCallContext>,
     github_tool_dir: Option<&Path>,
 ) -> usize {
+    sync_openbot_marketplace_into_mcp_registry_with_live_ctx(
+        registry,
+        rt_opt,
+        server_connections,
+        server_call_ctx,
+        None,
+        github_tool_dir,
+    )
+}
+
+/// Same as [`sync_openbot_marketplace_into_mcp_registry`], plus a dynamically updated
+/// `live_server_ctx` handle so MCP tool closures always read the freshest session token & client
+/// epoch even after session refreshes or app updates.
+pub fn sync_openbot_marketplace_into_mcp_registry_with_live_ctx(
+    registry: &Arc<RwLock<McpRegistry>>,
+    rt_opt: Option<Arc<OpenBotHostRuntime>>,
+    server_connections: &BTreeMap<String, MarketplaceConnectionDto>,
+    server_call_ctx: Option<DesktopMarketplaceCallContext>,
+    live_server_ctx: Option<Arc<RwLock<Option<DesktopMarketplaceCallContext>>>>,
+    github_tool_dir: Option<&Path>,
+) -> usize {
     let mut merged: BTreeMap<String, MergedDesktopConnection> = BTreeMap::new();
 
     if let Some(ref rt) = rt_opt {
         for rec in rt.marketplace().list_connected_apps() {
-            if !rec.status.eq_ignore_ascii_case("connected") {
+            if rec.status.eq_ignore_ascii_case("disconnected") {
                 continue;
             }
             let transport = rec
@@ -333,6 +457,7 @@ pub fn sync_openbot_marketplace_into_mcp_registry(
                     mcp_server_id: rec.mcp_server_id,
                     metadata: rec.metadata,
                     discovered_tools: rec.discovered_tools,
+                    last_error: rec.last_error,
                     updated_at_ms: rec
                         .verified_at
                         .as_deref()
@@ -346,7 +471,7 @@ pub fn sync_openbot_marketplace_into_mcp_registry(
     }
 
     for sc in server_connections.values() {
-        if !sc.status.eq_ignore_ascii_case("connected") {
+        if sc.status.eq_ignore_ascii_case("disconnected") {
             continue;
         }
         let sc_updated_at_ms = sc.verified_at_ms.unwrap_or(sc.connected_at_ms);
@@ -361,6 +486,14 @@ pub fn sync_openbot_marketplace_into_mcp_registry(
             .collect();
         if let Some(existing) = merged.get_mut(&sc.app_id) {
             let server_is_newer = sc_updated_at_ms >= existing.updated_at_ms;
+            let server_unhealthy = !sc.status.eq_ignore_ascii_case("connected");
+            let local_unhealthy = !existing.status.eq_ignore_ascii_case("connected");
+            if server_is_newer || (server_unhealthy && !local_unhealthy) {
+                existing.status = sc.status.clone();
+                existing.last_error = sc.last_error.clone();
+            } else if existing.last_error.is_none() && sc.last_error.is_some() && local_unhealthy {
+                existing.last_error = sc.last_error.clone();
+            }
             if server_is_newer || existing.account_label.as_deref().unwrap_or("").is_empty() {
                 if sc.account_label.as_deref().is_some_and(|s| !s.is_empty()) {
                     existing.account_label = sc.account_label.clone();
@@ -410,6 +543,7 @@ pub fn sync_openbot_marketplace_into_mcp_registry(
                     mcp_server_id: sc.mcp_server_id.clone(),
                     metadata: sc.metadata.clone(),
                     discovered_tools: server_tools,
+                    last_error: sc.last_error.clone(),
                     updated_at_ms: sc_updated_at_ms,
                 },
             );
@@ -420,6 +554,9 @@ pub fn sync_openbot_marketplace_into_mcp_registry(
     if let Some(tool_dir) = github_tool_dir {
         let gh_conn = merged.get("connector:github");
         let gh_token = gh_conn.and_then(|c| {
+            if !c.status.eq_ignore_ascii_case("connected") {
+                return None;
+            }
             rt_opt.as_ref().and_then(|rt| {
                 extract_local_connector_credential(rt, "github", c.mcp_server_id.as_deref())
             })
@@ -462,7 +599,31 @@ pub fn sync_openbot_marketplace_into_mcp_registry(
             .unwrap_or_else(|| format!("desktop:{}", conn.app_id));
         covered_server_ids.insert(server_id.clone());
 
-        let tools = if is_native {
+        let (health_state, requires_reauth) = ConnectedIntegrationSummary::derive_health(
+            &conn.status,
+            conn.last_error.as_deref(),
+        );
+        let error_code = derive_connector_error_code(&health_state, conn.last_error.as_deref());
+        let recovery_hint = if requires_reauth {
+            Some(format!(
+                "Open Marketplace > Apps > {} to refresh or re-authorize.",
+                conn.name
+            ))
+        } else if health_state != "healthy" {
+            Some(format!(
+                "Open Marketplace > Apps > {} to inspect status and retry.",
+                conn.name
+            ))
+        } else {
+            None
+        };
+
+        let should_register_tools = conn.status.eq_ignore_ascii_case("connected")
+            || (is_native && conn.status.eq_ignore_ascii_case("needs_reauth"));
+
+        let tools = if !should_register_tools {
+            Vec::new()
+        } else if is_native {
             let mut merged_tools = native_connector_tools(&connector_id);
             let mut seen: HashSet<String> = merged_tools.iter().map(|t| t.name.clone()).collect();
             for persisted in &conn.discovered_tools {
@@ -525,6 +686,7 @@ pub fn sync_openbot_marketplace_into_mcp_registry(
             if is_native {
                 let cid = connector_id.clone();
                 let app_id = conn.app_id.clone();
+                let conn_name = conn.name.clone();
                 let meta = conn.metadata.clone();
                 let tname = tool.name.clone();
                 let conn_mcp_sid = conn.mcp_server_id.clone();
@@ -532,19 +694,59 @@ pub fn sync_openbot_marketplace_into_mcp_registry(
                 let fallback_cred_opt = fallback_local_cred.clone();
                 let gh_tool_dir_opt = github_tool_dir.map(Path::to_path_buf);
                 let server_ctx = server_call_ctx.clone();
-                let runtime_opt = server_ctx.as_ref().map(|c| Arc::clone(&c.runtime));
+                let live_ctx_arc = live_server_ctx.clone();
+                let reg_for_call = Arc::clone(registry);
+                let fallback_runtime_opt = server_ctx.as_ref().map(|c| Arc::clone(&c.runtime));
                 let handler: McpToolHandler = Arc::new(move |args: serde_json::Value| {
                     let cid = cid.clone();
                     let app_id = app_id.clone();
+                    let conn_name = conn_name.clone();
                     let meta = meta.clone();
                     let tname = tname.clone();
                     let conn_mcp_sid = conn_mcp_sid.clone();
                     let rt_local_opt = rt_local_opt.clone();
                     let fallback_cred_opt = fallback_cred_opt.clone();
                     let gh_tool_dir_opt = gh_tool_dir_opt.clone();
-                    let server_ctx = server_ctx.clone();
-                    let rt_handle = runtime_opt.clone();
+                    let reg_for_call = Arc::clone(&reg_for_call);
+                    let live_sc = live_ctx_arc
+                        .as_ref()
+                        .and_then(|lock| lock.read().ok().and_then(|g| g.clone()))
+                        .or_else(|| server_ctx.clone());
+                    let rt_handle = live_sc
+                        .as_ref()
+                        .map(|c| Arc::clone(&c.runtime))
+                        .or_else(|| fallback_runtime_opt.clone());
                     run_desktop_mcp_async(rt_handle, async move {
+                        let mark_unhealthy_local = |err_text: &str| {
+                            let sanitized = redact_secrets(err_text);
+                            if let Some(ref rt) = rt_local_opt {
+                                let existing_tools = rt
+                                    .marketplace()
+                                    .get_connected_app(&app_id)
+                                    .map(|r| r.discovered_tools)
+                                    .unwrap_or_default();
+                                let _ = rt.marketplace().update_connection_probe_state(
+                                    &app_id,
+                                    "needs_reauth",
+                                    existing_tools,
+                                    Some(sanitized.clone()),
+                                );
+                            }
+                            if let Ok(mut reg_w) = reg_for_call.write() {
+                                let _ = reg_w.record_integration_issue(
+                                    &app_id,
+                                    "needs_reauth",
+                                    "needs_reauth",
+                                    Some("http_401_bad_credentials".to_string()),
+                                    Some(sanitized),
+                                    true,
+                                    Some(format!(
+                                        "Open Marketplace > Apps > {conn_name} to refresh or re-authorize."
+                                    )),
+                                );
+                            }
+                        };
+
                         // Dynamically read the latest local credential on every invocation so
                         // refreshed tokens take effect immediately without stale closures.
                         let live_local_cred = rt_local_opt
@@ -564,24 +766,30 @@ pub fn sync_openbot_marketplace_into_mcp_registry(
                             )
                             .await
                             {
-                                Ok(val) => return Ok(val),
+                                Ok(val) => {
+                                    if let Ok(mut reg_w) = reg_for_call.write() {
+                                        reg_w.mark_integration_healthy(&app_id);
+                                    }
+                                    return Ok(val);
+                                }
                                 Err(openbot_runtime::OpenBotRuntimeError::Unauthorized(err_msg)) => {
+                                    let mut best_err = err_msg;
                                     // Local token may be expired/stale; transparently fall back to
                                     // cloud server (which auto-refreshes GitHub tokens on 401) and
                                     // sync the fresh token back to local runtime & git/gh CLI files.
-                                    if let Some(ref sc) = server_ctx {
+                                    if let Some(ref sc) = live_sc {
                                         let req = CallMarketplaceToolRequest {
                                             tool_name: tname.clone(),
                                             arguments: args.clone(),
                                         };
-                                        if let Ok(resp) = sc
+                                        match sc
                                             .client
                                             .call_marketplace_tool_with_token(
                                                 &sc.token, sc.epoch, &app_id, &req,
                                             )
                                             .await
                                         {
-                                            if !resp.is_error {
+                                            Ok(resp) if !resp.is_error => {
                                                 if cid == "github" {
                                                     if let Ok(probe_resp) = sc
                                                         .client
@@ -601,18 +809,16 @@ pub fn sync_openbot_marketplace_into_mcp_registry(
                                                                     .account_label
                                                                     .as_deref()
                                                                     .unwrap_or("github");
-                                                                let _ = rt
-                                                                    .marketplace()
-                                                                    .connect_native_connector(
-                                                                        rt.mcp(),
-                                                                        "github",
-                                                                        acct,
-                                                                        Some(fresh_tok),
-                                                                        probe_resp
-                                                                            .connection
-                                                                            .metadata
-                                                                            .clone(),
-                                                                    );
+                                                                save_local_github_token_preserving_refresh(
+                                                                    rt,
+                                                                    acct,
+                                                                    fresh_tok,
+                                                                    None,
+                                                                    probe_resp
+                                                                        .connection
+                                                                        .metadata
+                                                                        .clone(),
+                                                                );
                                                             }
                                                             if let Some(ref tool_dir) =
                                                                 gh_tool_dir_opt
@@ -633,17 +839,95 @@ pub fn sync_openbot_marketplace_into_mcp_registry(
                                                         }
                                                     }
                                                 }
+                                                if let Ok(mut reg_w) = reg_for_call.write() {
+                                                    reg_w.mark_integration_healthy(&app_id);
+                                                }
                                                 return Ok(resp.result);
+                                            }
+                                            Ok(resp) => {
+                                                if let Some(cloud_err) = resp
+                                                    .result
+                                                    .get("error")
+                                                    .and_then(serde_json::Value::as_str)
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                {
+                                                    best_err = cloud_err.to_string();
+                                                }
+                                            }
+                                            Err(_) => {}
+                                        }
+                                    }
+
+                                    // Offline / local refresh fallback when a local GitHub refresh_token exists.
+                                    if cid == "github" {
+                                        if let Some(ref rt) = rt_local_opt {
+                                            if let Some(refresh_tok) =
+                                                extract_local_github_refresh_token(rt)
+                                            {
+                                                let csec = std::env::var(
+                                                    "FABUSHI_GITHUB_CLIENT_SECRET",
+                                                )
+                                                .unwrap_or_default();
+                                                if let Ok(ts) = refresh_github_user_token(
+                                                    &http,
+                                                    DEFAULT_GITHUB_DEVICE_CLIENT_ID,
+                                                    &csec,
+                                                    &refresh_tok,
+                                                )
+                                                .await
+                                                {
+                                                    let acct = rt
+                                                        .marketplace()
+                                                        .get_connected_app(&app_id)
+                                                        .and_then(|r| r.account_label)
+                                                        .unwrap_or_else(|| "github".to_string());
+                                                    save_local_github_token_preserving_refresh(
+                                                        rt,
+                                                        &acct,
+                                                        &ts.access_token,
+                                                        ts.refresh_token.as_deref(),
+                                                        meta.clone(),
+                                                    );
+                                                    if let Some(ref tool_dir) = gh_tool_dir_opt {
+                                                        let login = meta
+                                                            .get("github_login")
+                                                            .map(String::as_str)
+                                                            .or(Some(acct.as_str()));
+                                                        let _ = gpui_telegram_core::shell_env::sync_github_cli_auth_files(
+                                                            tool_dir,
+                                                            &ts.access_token,
+                                                            login,
+                                                        );
+                                                    }
+                                                    if let Ok(val) = execute_native_connector_tool(
+                                                        &http,
+                                                        &cid,
+                                                        &ts.access_token,
+                                                        &meta,
+                                                        &tname,
+                                                        &args,
+                                                    )
+                                                    .await
+                                                    {
+                                                        if let Ok(mut reg_w) = reg_for_call.write() {
+                                                            reg_w.mark_integration_healthy(&app_id);
+                                                        }
+                                                        return Ok(val);
+                                                    }
+                                                }
                                             }
                                         }
                                     }
-                                    return Err(redact_secrets(&err_msg));
+
+                                    mark_unhealthy_local(&best_err);
+                                    return Err(redact_secrets(&best_err));
                                 }
                                 Err(err) => return Err(redact_secrets(&err.to_string())),
                             }
                         }
 
-                        if let Some(sc) = server_ctx {
+                        if let Some(sc) = live_sc {
                             let req = CallMarketplaceToolRequest {
                                 tool_name: tname.clone(),
                                 arguments: args,
@@ -662,14 +946,26 @@ pub fn sync_openbot_marketplace_into_mcp_registry(
                                     .and_then(serde_json::Value::as_str)
                                     .map(str::to_string)
                                     .unwrap_or_else(|| resp.result.to_string());
+                                let low = msg.to_ascii_lowercase();
+                                if low.contains("401")
+                                    || low.contains("bad credentials")
+                                    || low.contains("unauthorized")
+                                {
+                                    mark_unhealthy_local(&msg);
+                                }
                                 return Err(redact_secrets(&msg));
+                            }
+                            if let Ok(mut reg_w) = reg_for_call.write() {
+                                reg_w.mark_integration_healthy(&app_id);
                             }
                             return Ok(resp.result);
                         }
 
-                        Err(format!(
-                            "Connector '{cid}' has no active local credentials or cloud session. Refresh or reconnect it in Marketplace > Apps."
-                        ))
+                        let missing_err = format!(
+                            "Connector '{cid}' has no active local credentials or cloud session (HTTP 401). Refresh or reconnect it in Marketplace > Apps."
+                        );
+                        mark_unhealthy_local(&missing_err);
+                        Err(missing_err)
                     })
                 });
                 reg.register_with_handler(def, handler);
@@ -678,14 +974,21 @@ pub fn sync_openbot_marketplace_into_mcp_registry(
                 let tname = tool.name.clone();
                 let app_id = conn.app_id.clone();
                 let server_ctx = server_call_ctx.clone();
-                let runtime_opt = server_ctx.as_ref().map(|c| Arc::clone(&c.runtime));
+                let live_ctx_arc = live_server_ctx.clone();
+                let fallback_runtime_opt = server_ctx.as_ref().map(|c| Arc::clone(&c.runtime));
                 let handler: McpToolHandler = Arc::new(move |args: serde_json::Value| {
                     let rt = Arc::clone(&rt);
                     let sid = sid.clone();
                     let tname = tname.clone();
                     let app_id = app_id.clone();
-                    let server_ctx = server_ctx.clone();
-                    let rt_handle = runtime_opt.clone();
+                    let live_sc = live_ctx_arc
+                        .as_ref()
+                        .and_then(|lock| lock.read().ok().and_then(|g| g.clone()))
+                        .or_else(|| server_ctx.clone());
+                    let rt_handle = live_sc
+                        .as_ref()
+                        .map(|c| Arc::clone(&c.runtime))
+                        .or_else(|| fallback_runtime_opt.clone());
                     run_desktop_mcp_async(rt_handle, async move {
                         match rt.mcp().execute_mcp_tool(&sid, &tname, args.clone(), None).await {
                             Ok(outcome) => {
@@ -696,7 +999,7 @@ pub fn sync_openbot_marketplace_into_mcp_registry(
                                 }
                             }
                             Err(local_err) => {
-                                if let Some(sc) = server_ctx {
+                                if let Some(sc) = live_sc {
                                     let req = CallMarketplaceToolRequest {
                                         tool_name: tname.clone(),
                                         arguments: args,
@@ -720,16 +1023,27 @@ pub fn sync_openbot_marketplace_into_mcp_registry(
                 });
                 reg.register_with_handler(def, handler);
                 total_tools += 1;
-            } else if let Some(server_ctx) = server_call_ctx.clone() {
+            } else if server_call_ctx.is_some() || live_server_ctx.is_some() {
                 let tname = tool.name.clone();
                 let app_id = conn.app_id.clone();
-                let runtime_opt = Some(Arc::clone(&server_ctx.runtime));
+                let server_ctx = server_call_ctx.clone();
+                let live_ctx_arc = live_server_ctx.clone();
+                let fallback_runtime_opt = server_ctx.as_ref().map(|c| Arc::clone(&c.runtime));
                 let handler: McpToolHandler = Arc::new(move |args: serde_json::Value| {
                     let tname = tname.clone();
                     let app_id = app_id.clone();
-                    let sc = server_ctx.clone();
-                    let rt_handle = runtime_opt.clone();
+                    let live_sc = live_ctx_arc
+                        .as_ref()
+                        .and_then(|lock| lock.read().ok().and_then(|g| g.clone()))
+                        .or_else(|| server_ctx.clone());
+                    let rt_handle = live_sc
+                        .as_ref()
+                        .map(|c| Arc::clone(&c.runtime))
+                        .or_else(|| fallback_runtime_opt.clone());
                     run_desktop_mcp_async(rt_handle, async move {
+                        let Some(sc) = live_sc else {
+                            return Err("No active cloud session for remote MCP tool call.".to_string());
+                        };
                         let req = CallMarketplaceToolRequest {
                             tool_name: tname,
                             arguments: args,
@@ -777,6 +1091,11 @@ pub fn sync_openbot_marketplace_into_mcp_registry(
             tool_names,
             detail_summary,
             updated_at_ms: conn.updated_at_ms,
+            health_state,
+            error_code,
+            last_error: conn.last_error.clone(),
+            requires_reauth,
+            recovery_hint,
         });
     }
 
@@ -809,6 +1128,11 @@ pub fn sync_openbot_marketplace_into_mcp_registry(
                 tool_names: Vec::new(),
                 detail_summary: None,
                 updated_at_ms: 0,
+                health_state: "healthy".to_string(),
+                error_code: None,
+                last_error: None,
+                requires_reauth: false,
+                recovery_hint: None,
             });
         }
     }
@@ -837,16 +1161,533 @@ impl AppShell {
                 runtime: Arc::clone(self.client.runtime()),
             }
         });
+        if let Ok(mut guard) = self.bot_browser.shared_marketplace_call_ctx.write() {
+            *guard = server_call_ctx.clone();
+        }
         let github_tool_dir = self.openbot_data_dir().join("tools");
-        let _ = sync_openbot_marketplace_into_mcp_registry(
+        let _ = sync_openbot_marketplace_into_mcp_registry_with_live_ctx(
             &self.bot_browser.shared_mcp_registry,
             rt_opt,
             &server_connections,
             server_call_ctx,
+            Some(Arc::clone(&self.bot_browser.shared_marketplace_call_ctx)),
             Some(&github_tool_dir),
         );
         if let Some(ref host) = self.bot_browser.local_fabushi {
             host.set_mcp_registry(Arc::clone(&self.bot_browser.shared_mcp_registry));
+        }
+    }
+
+    /// Jumps directly from chat (e.g., an inline Connector Reconnect Card) into the Marketplace
+    /// Apps detail page for `app_id` (resolving aliases such as `"github"` -> `"connector:github"`).
+    pub fn open_marketplace_app_detail(&mut self, app_id: String, cx: &mut Context<Self>) {
+        if !self.is_authenticated || self.overlays.is_passcode_locked {
+            return;
+        }
+        let raw = app_id.trim();
+        let stripped = raw.strip_prefix("connector:").unwrap_or(raw);
+        let resolved_id = {
+            let hub = self.content_hub.read(cx);
+            if let Some(found) = hub.marketplace.find_app(raw) {
+                found.id()
+            } else if let Some(found) = hub.marketplace.find_app(&format!("connector:{stripped}")) {
+                found.id()
+            } else if let Some(found) = hub.marketplace.all_apps().into_iter().find(|a| {
+                a.id().eq_ignore_ascii_case(raw)
+                    || a.id().eq_ignore_ascii_case(&format!("connector:{stripped}"))
+                    || a.name().eq_ignore_ascii_case(raw)
+                    || a.name().eq_ignore_ascii_case(stripped)
+            }) {
+                found.id()
+            } else if raw.contains(':') {
+                raw.to_string()
+            } else {
+                format!("connector:{}", stripped.to_ascii_lowercase())
+            }
+        };
+
+        self.open_marketplace_tab(MarketplaceNavTab::Apps, cx);
+        self.content_hub.update(cx, |h, hcx| {
+            h.marketplace.active_tab = MarketplaceNavTab::Apps;
+            h.marketplace.stack = vec![
+                MarketplaceRoute::Browse,
+                MarketplaceRoute::AppDetail {
+                    app_id: resolved_id,
+                },
+            ];
+            h.marketplace.setup_draft = None;
+            h.marketplace.error_banner = None;
+            h.marketplace.notice_banner = None;
+            hcx.notify();
+        });
+        cx.notify();
+    }
+
+    /// Marks every open inline `ConnectorAction` card for `app_id` as completed across both
+    /// `BotBrowserOrchestrator` and `ConversationStage`.
+    pub fn mark_connector_cards_resolved(
+        &mut self,
+        app_id: &str,
+        note: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ref orch) = self.bot_browser.orchestrator {
+            let _ = orch.resolve_connector_action_cards_for_app(
+                app_id,
+                bot_browser::AssistCardStatus::Completed,
+                note.clone(),
+            );
+        }
+        self.stage.update(cx, |st, st_cx| {
+            if st.resolve_connector_cards_for_app(
+                app_id,
+                bot_browser::AssistCardStatus::Completed,
+                note,
+            ) > 0
+            {
+                st_cx.notify();
+            }
+        });
+    }
+
+    /// Handles the secondary action ("刷新 / 重新授权" or "选择仓库权限") on an inline connector
+    /// reconnect card: tries silent server probe/refresh first so expired GitHub App tokens recover
+    /// without leaving chat; falls back cleanly to opening the connector detail page & OAuth wizard.
+    pub fn handle_connector_card_quick_reauth(
+        &mut self,
+        card_id: String,
+        app_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.active_lang_id().to_string();
+        let canonical_app_id = if app_id.contains(':') {
+            app_id.trim().to_string()
+        } else {
+            format!("connector:{}", app_id.trim().to_ascii_lowercase())
+        };
+        let (issue_kind, connector_id) = self
+            .stage
+            .read(cx)
+            .find_bot_assist_card(&card_id)
+            .and_then(|card| match &card.payload {
+                bot_browser::AssistCardPayload::ConnectorAction {
+                    issue_kind,
+                    connector_id,
+                    ..
+                } => Some((*issue_kind, connector_id.clone())),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                let cid = canonical_app_id
+                    .strip_prefix("connector:")
+                    .unwrap_or(&canonical_app_id)
+                    .to_string();
+                (bot_browser::ConnectorIssueKind::AuthExpired, cid)
+            });
+
+        // Missing repo scope on GitHub -> jump to GitHub connector page AND open repo install selector.
+        if issue_kind == bot_browser::ConnectorIssueKind::MissingScope
+            && connector_id.eq_ignore_ascii_case("github")
+        {
+            self.open_marketplace_app_detail(canonical_app_id, cx);
+            let slug = self.content_hub.read(cx).marketplace.github_app_slug();
+            let install_url = github_app_install_url(&slug);
+            self.open_external_url_with_toast(&install_url, cx);
+            return;
+        }
+
+        // Not connected yet -> open connector page and launch connect wizard directly.
+        if issue_kind == bot_browser::ConnectorIssueKind::NotConnected {
+            self.open_marketplace_app_detail(canonical_app_id, cx);
+            match connector_id.to_ascii_lowercase().as_str() {
+                "github" => self.handle_marketplace_start_github_connect(cx),
+                "slack" | "discord" | "telegram" => {
+                    self.handle_marketplace_start_connector_oauth(
+                        connector_id.to_ascii_lowercase(),
+                        None,
+                        None,
+                        None,
+                        cx,
+                    );
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // AuthExpired / ConnectionError -> attempt quiet live `/probe` (auto-refreshes GitHub 8h token)
+        // before opening the connector page & full OAuth wizard.
+        let probing_note = tr_str(
+            &lang,
+            "正在尝试刷新连接器授权…",
+            "Refreshing connector authorization…",
+        )
+        .to_string();
+        let cid_u64 = self.resolve_bot_card_chat_id(&card_id, None, cx);
+        self.stage.update(cx, |st, st_cx| {
+            st.update_bot_assist_card_status(
+                cid_u64,
+                &card_id,
+                bot_browser::AssistCardStatus::AwaitingUser,
+                Some(probing_note),
+                None,
+                None,
+                None,
+            );
+            st_cx.notify();
+        });
+
+        let Some(fence) = self.capture_client_fence() else {
+            self.open_marketplace_app_detail(canonical_app_id.clone(), cx);
+            if connector_id.eq_ignore_ascii_case("github") {
+                self.handle_marketplace_start_github_connect(cx);
+            } else {
+                self.handle_marketplace_probe_app(canonical_app_id, cx);
+            }
+            return;
+        };
+
+        let rt_opt = self.ensure_native_openbot_runtime();
+        let tokio_rt = Arc::clone(self.client.runtime());
+        let github_tool_dir = self.openbot_data_dir().join("tools");
+        let app_for_probe = canonical_app_id.clone();
+        let cid_for_fallback = connector_id.clone();
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let client = Arc::clone(&fence.client);
+            let tok = fence.token.clone();
+            let ep = fence.client_epoch;
+            let aid = app_for_probe.clone();
+            let probe_res = tokio_rt
+                .spawn(async move {
+                    client
+                        .probe_marketplace_connection_with_token(&tok, ep, &aid)
+                        .await
+                })
+                .await;
+
+            if let Ok(Ok(resp)) = probe_res {
+                if resp.connection.status.eq_ignore_ascii_case("connected") {
+                    if let Some(ref rt) = rt_opt {
+                        if app_for_probe == "connector:github" {
+                            if let Some(fresh_tok) = resp
+                                .local_access_token
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                let acct = resp
+                                    .connection
+                                    .account_label
+                                    .as_deref()
+                                    .unwrap_or("github");
+                                save_local_github_token_preserving_refresh(
+                                    rt,
+                                    acct,
+                                    fresh_tok,
+                                    None,
+                                    resp.connection.metadata.clone(),
+                                );
+                                let login = resp
+                                    .connection
+                                    .metadata
+                                    .get("github_login")
+                                    .map(String::as_str)
+                                    .or(resp.connection.account_label.as_deref());
+                                let _ = gpui_telegram_core::shell_env::sync_github_cli_auth_files(
+                                    &github_tool_dir,
+                                    fresh_tok,
+                                    login,
+                                );
+                            }
+                        }
+                        let local_tools: Vec<McpDiscoveredTool> = resp
+                            .connection
+                            .discovered_tools
+                            .iter()
+                            .map(|t| McpDiscoveredTool {
+                                name: t.name.clone(),
+                                description: t.description.clone(),
+                                input_schema: t.input_schema.clone(),
+                            })
+                            .collect();
+                        let _ = rt.marketplace().sync_connection_state_from_server(
+                            &app_for_probe,
+                            &resp.connection.status,
+                            resp.connection.account_label.as_deref(),
+                            Some(&resp.connection.metadata),
+                            local_tools,
+                            None,
+                        );
+                    }
+                    let done_note = if app_for_probe == "connector:github" {
+                        let repo_count: usize = resp
+                            .connection
+                            .metadata
+                            .get("github_repo_count")
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if lang.starts_with("zh") {
+                            format!("已自动刷新 GitHub 授权（可访问 {repo_count} 个仓库），可以继续对话。")
+                        } else {
+                            format!("GitHub authorization refreshed ({repo_count} repositories).")
+                        }
+                    } else if lang.starts_with("zh") {
+                        format!("{} 授权已刷新恢复正常。", resp.connection.name)
+                    } else {
+                        format!("{} authorization refreshed.", resp.connection.name)
+                    };
+                    let _ = weak.update(app, |shell, cx| {
+                        if !fence.is_valid(shell) {
+                            return;
+                        }
+                        shell.sync_marketplace_runtime_state(cx);
+                        shell.content_hub.update(cx, |h, hcx| {
+                            h.marketplace
+                                .server_connections
+                                .insert(resp.connection.app_id.clone(), resp.connection);
+                            hcx.notify();
+                        });
+                        shell.sync_marketplace_connections_to_local_fabushi(cx);
+                        shell.mark_connector_cards_resolved(
+                            &app_for_probe,
+                            Some(done_note.clone()),
+                            cx,
+                        );
+                        if let Some(cid) = cid_u64.filter(|&c| c != 0) {
+                            if shell.stage.read(cx).active_chat_id == Some(cid) {
+                                shell.show_chat_toast(cid, done_note.clone(), 2800, cx);
+                            } else {
+                                shell.show_non_chat_toast(done_note.clone(), 2800, cx);
+                            }
+                        } else {
+                            shell.show_non_chat_toast(done_note.clone(), 2800, cx);
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+
+            // Silent probe could not auto-recover -> jump straight to connector detail page & start re-auth.
+            let fallback_note = tr_str(
+                &lang,
+                "自动刷新未成功，已为你打开连接器页面进行重新授权。",
+                "Automatic refresh did not succeed; opened the connector page to re-authorize.",
+            )
+            .to_string();
+            let _ = weak.update(app, |shell, cx| {
+                if !fence.is_valid(shell) {
+                    return;
+                }
+                shell.stage.update(cx, |st, st_cx| {
+                    st.update_bot_assist_card_status(
+                        cid_u64,
+                        &card_id,
+                        bot_browser::AssistCardStatus::AwaitingUser,
+                        Some(fallback_note),
+                        None,
+                        None,
+                        None,
+                    );
+                    st_cx.notify();
+                });
+                shell.open_marketplace_app_detail(app_for_probe.clone(), cx);
+                match cid_for_fallback.to_ascii_lowercase().as_str() {
+                    "github" => shell.handle_marketplace_start_github_connect(cx),
+                    "slack" | "discord" | "telegram" => {
+                        shell.handle_marketplace_start_connector_oauth(
+                            cid_for_fallback.to_ascii_lowercase(),
+                            None,
+                            None,
+                            None,
+                            cx,
+                        );
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Quietly probes OAuth connectors (such as GitHub whose App user tokens expire every 8 hours)
+    /// once per login session right after startup / update sync so valid refresh tokens rotate
+    /// transparently before the user ever runs a bot command, and unrecoverable 401s immediately
+    /// surface as `needs_reauth` in `McpRegistry` for AI diagnostics.
+    pub fn maybe_spawn_startup_connector_health_probes(&mut self, cx: &mut Context<Self>) {
+        let Some(fence) = self.capture_client_fence() else {
+            return;
+        };
+        let candidates: Vec<String> = {
+            let hub = self.content_hub.read(cx);
+            let mut ids: Vec<String> = Vec::new();
+            for (aid, sc) in &hub.marketplace.server_connections {
+                if sc.status.eq_ignore_ascii_case("disconnected") {
+                    continue;
+                }
+                if matches!(
+                    aid.as_str(),
+                    "connector:github" | "connector:slack" | "connector:discord"
+                ) {
+                    ids.push(aid.clone());
+                }
+            }
+            for rec in &hub.marketplace.connected_apps {
+                if rec.status.eq_ignore_ascii_case("disconnected") {
+                    continue;
+                }
+                if rec.app_id == "connector:github" && !ids.contains(&rec.app_id) {
+                    ids.push(rec.app_id.clone());
+                }
+            }
+            ids
+        };
+
+        let rt_opt = self.ensure_native_openbot_runtime();
+        let tokio_rt = Arc::clone(self.client.runtime());
+        let github_tool_dir = self.openbot_data_dir().join("tools");
+
+        for app_id in candidates {
+            if !self.bot_browser.startup_probed_connectors.insert(app_id.clone()) {
+                continue;
+            }
+            let fence_one = fence.clone();
+            let rt_one = rt_opt.clone();
+            let tokio_one = Arc::clone(&tokio_rt);
+            let gh_dir = github_tool_dir.clone();
+            let aid = app_id.clone();
+
+            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                let client = Arc::clone(&fence_one.client);
+                let tok = fence_one.token.clone();
+                let ep = fence_one.client_epoch;
+                let aid_req = aid.clone();
+                let probe_res = tokio_one
+                    .spawn(async move {
+                        client
+                            .probe_marketplace_connection_with_token(&tok, ep, &aid_req)
+                            .await
+                    })
+                    .await;
+
+                match probe_res {
+                    Ok(Ok(resp)) => {
+                        let is_connected = resp.connection.status.eq_ignore_ascii_case("connected");
+                        if let Some(ref rt) = rt_one {
+                            if is_connected && aid == "connector:github" {
+                                if let Some(fresh_tok) = resp
+                                    .local_access_token
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                {
+                                    let acct = resp
+                                        .connection
+                                        .account_label
+                                        .as_deref()
+                                        .unwrap_or("github");
+                                    save_local_github_token_preserving_refresh(
+                                        rt,
+                                        acct,
+                                        fresh_tok,
+                                        None,
+                                        resp.connection.metadata.clone(),
+                                    );
+                                    let login = resp
+                                        .connection
+                                        .metadata
+                                        .get("github_login")
+                                        .map(String::as_str)
+                                        .or(resp.connection.account_label.as_deref());
+                                    let _ =
+                                        gpui_telegram_core::shell_env::sync_github_cli_auth_files(
+                                            &gh_dir, fresh_tok, login,
+                                        );
+                                }
+                            }
+                            let local_tools: Vec<McpDiscoveredTool> = resp
+                                .connection
+                                .discovered_tools
+                                .iter()
+                                .map(|t| McpDiscoveredTool {
+                                    name: t.name.clone(),
+                                    description: t.description.clone(),
+                                    input_schema: t.input_schema.clone(),
+                                })
+                                .collect();
+                            let _ = rt.marketplace().sync_connection_state_from_server(
+                                &aid,
+                                &resp.connection.status,
+                                resp.connection.account_label.as_deref(),
+                                Some(&resp.connection.metadata),
+                                local_tools,
+                                resp.connection.last_error.clone(),
+                            );
+                        }
+                        let _ = weak.update(app, |shell, cx| {
+                            if !fence_one.is_valid(shell) {
+                                return;
+                            }
+                            shell.sync_marketplace_runtime_state(cx);
+                            shell.content_hub.update(cx, |h, hcx| {
+                                h.marketplace
+                                    .server_connections
+                                    .insert(resp.connection.app_id.clone(), resp.connection);
+                                hcx.notify();
+                            });
+                            shell.sync_marketplace_connections_to_local_fabushi(cx);
+                            if is_connected {
+                                shell.mark_connector_cards_resolved(&aid, None, cx);
+                            }
+                            cx.notify();
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        let err_str = redact_secrets(&err.to_string());
+                        let low = err_str.to_ascii_lowercase();
+                        // Only flag as `needs_reauth` when the backend explicitly reported an auth
+                        // or probe failure (401/422), never on transient offline/network blips.
+                        let is_auth_or_probe_fail = low.contains("401")
+                            || low.contains("422")
+                            || low.contains("probe_failed")
+                            || low.contains("bad credentials")
+                            || low.contains("unauthorized")
+                            || low.contains("needs_reauth");
+                        if is_auth_or_probe_fail {
+                            if let Some(ref rt) = rt_one {
+                                let existing_tools = rt
+                                    .marketplace()
+                                    .get_connected_app(&aid)
+                                    .map(|r| r.discovered_tools)
+                                    .unwrap_or_default();
+                                let _ = rt.marketplace().update_connection_probe_state(
+                                    &aid,
+                                    "needs_reauth",
+                                    existing_tools,
+                                    Some(err_str.clone()),
+                                );
+                            }
+                            let _ = weak.update(app, |shell, cx| {
+                                if !fence_one.is_valid(shell) {
+                                    return;
+                                }
+                                shell.sync_marketplace_runtime_state(cx);
+                                shell.content_hub.update(cx, |h, hcx| {
+                                    if let Some(sc) = h.marketplace.server_connections.get_mut(&aid) {
+                                        sc.status = "needs_reauth".to_string();
+                                        sc.last_error = Some(err_str.clone());
+                                    }
+                                    hcx.notify();
+                                });
+                                shell.sync_marketplace_connections_to_local_fabushi(cx);
+                                cx.notify();
+                            });
+                        }
+                    }
+                    Err(_) => {}
+                }
+            })
+            .detach();
         }
     }
 
@@ -996,6 +1837,7 @@ impl AppShell {
                             hcx.notify();
                         });
                         shell.sync_marketplace_connections_to_local_fabushi(cx);
+                        shell.maybe_spawn_startup_connector_health_probes(cx);
                     }
                     Ok((Err(_), oauth_cfg)) => {
                         shell.content_hub.update(cx, |h, hcx| {
@@ -1268,6 +2110,7 @@ impl AppShell {
                                 hcx.notify();
                             });
                             shell.sync_marketplace_connections_to_local_fabushi(cx);
+                            shell.mark_connector_cards_resolved(&rec.app_id, Some(msg.clone()), cx);
                             shell.show_non_chat_toast(msg, 3000, cx);
                             cx.notify();
                         });
@@ -1908,6 +2751,7 @@ impl AppShell {
                                     hcx.notify();
                                 });
                                 shell.sync_marketplace_connections_to_local_fabushi(cx);
+                                shell.mark_connector_cards_resolved(&app_id, Some(msg.clone()), cx);
                                 shell.show_non_chat_toast(msg, 3200, cx);
                                 cx.notify();
                             });
@@ -2145,6 +2989,7 @@ impl AppShell {
                             hcx.notify();
                         });
                         shell.sync_marketplace_connections_to_local_fabushi(cx);
+                        shell.mark_connector_cards_resolved(&rec.app_id, Some(msg.clone()), cx);
                         shell.show_non_chat_toast(msg, 3000, cx);
                         cx.notify();
                     });
@@ -2278,11 +3123,11 @@ impl AppShell {
                                     .account_label
                                     .as_deref()
                                     .unwrap_or("github");
-                                let _ = rt.marketplace().connect_native_connector(
-                                    rt.mcp(),
-                                    "github",
+                                save_local_github_token_preserving_refresh(
+                                    rt,
                                     acct_label,
-                                    Some(gh_tok),
+                                    gh_tok,
+                                    None,
                                     resp.connection.metadata.clone(),
                                 );
                             }
@@ -2345,6 +3190,9 @@ impl AppShell {
                             hcx.notify();
                         });
                         shell.sync_marketplace_connections_to_local_fabushi(cx);
+                        if ok {
+                            shell.mark_connector_cards_resolved(&app_id, Some(msg.clone()), cx);
+                        }
                         cx.notify();
                     });
                     return;
@@ -2363,6 +3211,7 @@ impl AppShell {
                                 .as_ref()
                                 .map(|r| r.metadata.clone())
                                 .unwrap_or_default();
+                            let prev_refresh = extract_local_github_refresh_token(&rt_bg);
                             let token = rt_bg
                                 .mcp()
                                 .get_server(&sid_bg)
@@ -2388,7 +3237,7 @@ impl AppShell {
                                 ));
                             };
                             let http = build_probe_http_client();
-                            rt_bg
+                            let verified = rt_bg
                                 .marketplace()
                                 .connect_native_connector_verified(
                                     rt_bg.mcp(),
@@ -2398,7 +3247,11 @@ impl AppShell {
                                     Some(&tok),
                                     saved_meta,
                                 )
-                                .await
+                                .await;
+                            if verified.is_ok() {
+                                persist_local_github_refresh_token(&rt_bg, prev_refresh.as_deref());
+                            }
+                            verified
                         })
                         .await;
                     let _ = weak.update(app, |shell, cx| {
@@ -2418,9 +3271,11 @@ impl AppShell {
                                 shell.content_hub.update(cx, |h, hcx| {
                                     h.marketplace.probing_app_id = None;
                                     h.marketplace.error_banner = None;
-                                    h.marketplace.notice_banner = Some(msg);
+                                    h.marketplace.notice_banner = Some(msg.clone());
                                     hcx.notify();
                                 });
+                                shell.sync_marketplace_connections_to_local_fabushi(cx);
+                                shell.mark_connector_cards_resolved("connector:github", Some(msg), cx);
                             }
                             Ok(Err(e)) => {
                                 shell.content_hub.update(cx, |h, hcx| {
@@ -3911,6 +4766,7 @@ impl AppShell {
             // Live-verify token against GitHub `/user` & installations/repositories, persist locally + cloud!
             let rt_bg = Arc::clone(&rt);
             let access_token = token_set.access_token.clone();
+            let refresh_token_for_local = token_set.refresh_token.clone();
             let slug_meta = app_slug.clone();
             let verify_res = tokio_rt
                 .spawn(async move {
@@ -3918,7 +4774,7 @@ impl AppShell {
                     let mut meta = BTreeMap::new();
                     meta.insert("auth_method".to_string(), "github_device_flow".to_string());
                     meta.insert("github_app_slug".to_string(), slug_meta);
-                    rt_bg
+                    let res = rt_bg
                         .marketplace()
                         .connect_native_connector_verified(
                             rt_bg.mcp(),
@@ -3928,7 +4784,14 @@ impl AppShell {
                             Some(&access_token),
                             meta,
                         )
-                        .await
+                        .await;
+                    if res.is_ok() {
+                        persist_local_github_refresh_token(
+                            &rt_bg,
+                            refresh_token_for_local.as_deref(),
+                        );
+                    }
+                    res
                 })
                 .await;
 
@@ -4021,6 +4884,11 @@ impl AppShell {
                             hcx.notify();
                         });
                         shell.sync_marketplace_connections_to_local_fabushi(cx);
+                        shell.mark_connector_cards_resolved(
+                            "connector:github",
+                            Some(msg.clone()),
+                            cx,
+                        );
                         shell.show_non_chat_toast(msg, 3200, cx);
                         cx.notify();
                     });
@@ -4355,11 +5223,11 @@ impl AppShell {
                                 .collect();
                             if cid == "github" {
                                 if let Some(ref gh_tok) = local_access_token {
-                                    let _ = rt.marketplace().connect_native_connector(
-                                        rt.mcp(),
-                                        "github",
+                                    save_local_github_token_preserving_refresh(
+                                        rt,
                                         &acct_label,
-                                        Some(gh_tok),
+                                        gh_tok,
+                                        None,
                                         sc.metadata.clone(),
                                     );
                                 }
@@ -4451,6 +5319,7 @@ impl AppShell {
                                 hcx.notify();
                             });
                             shell.sync_marketplace_connections_to_local_fabushi(cx);
+                            shell.mark_connector_cards_resolved(&app_id, Some(msg.clone()), cx);
                             shell.show_non_chat_toast(msg, 3200, cx);
                             cx.notify();
                         });

@@ -1188,12 +1188,30 @@ fn render_app_detail_page(
             tr_str(lang, "已连接", "Connected").to_string(),
             true,
         )
+    } else if conn_status.as_deref() == Some("needs_reauth")
+        || conn_status.as_deref() == Some("expired")
+    {
+        (
+            rgba(0xF59E0B22),
+            rgba(0xF59E0B55),
+            ob.warning(),
+            tr_str(lang, "需要重新授权", "Needs re-auth").to_string(),
+            false,
+        )
     } else if conn_status.as_deref() == Some("needs_sign_in") {
         (
             rgba(0xF59E0B22),
             rgba(0xF59E0B55),
             ob.warning(),
             tr_str(lang, "等待授权", "Needs sign-in").to_string(),
+            false,
+        )
+    } else if conn_status.as_deref() == Some("error") {
+        (
+            rgba(0xEF444422),
+            rgba(0xEF444455),
+            ob.danger(),
+            tr_str(lang, "连接异常", "Connection error").to_string(),
             false,
         )
     } else {

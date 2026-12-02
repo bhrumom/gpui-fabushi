@@ -736,5 +736,62 @@ fn test_github_connector_and_marketplace_scroll_canvas_responsive_layout_contrac
     assert_eq!(ws.marketplace.github_repos_for_connected().len(), 2);
 }
 
+#[test]
+fn sync_openbot_marketplace_surfaces_needs_reauth_connector_health_in_mcp_registry() {
+    use gpui_telegram_agent::mcp::McpRegistry;
+    use gpui_telegram_desktop::views::app_shell::shell_marketplace::sync_openbot_marketplace_into_mcp_registry;
+    use gpui_telegram_proto::marketplace::MarketplaceConnectionDto;
+    use std::sync::{Arc, RwLock};
+
+    let reg = Arc::new(RwLock::new(McpRegistry::new()));
+    let mut server_conns = BTreeMap::new();
+    server_conns.insert(
+        "connector:github".to_string(),
+        MarketplaceConnectionDto {
+            app_id: "connector:github".to_string(),
+            kind: "connector".to_string(),
+            name: "GitHub".to_string(),
+            status: "needs_reauth".to_string(),
+            account_label: Some("@bhrum".to_string()),
+            endpoint: Some("https://api.github.com".to_string()),
+            transport: "http".to_string(),
+            mcp_server_id: Some("openbot-github".to_string()),
+            metadata: BTreeMap::new(),
+            discovered_tools: Vec::new(),
+            last_error: Some("GitHub API HTTP 401: Bad credentials".to_string()),
+            connected_at_ms: 1_700_000_000_000,
+            verified_at_ms: Some(1_700_000_100_000),
+        },
+    );
+
+    let tool_count = sync_openbot_marketplace_into_mcp_registry(&reg, None, &server_conns, None, None);
+    assert!(tool_count > 0, "native GitHub tools stay callable so 401 auto-emits reconnect card");
+
+    let guard = reg.read().unwrap();
+    let integ = guard
+        .get_integration("connector:github")
+        .expect("needs_reauth connector must be exposed in McpRegistry");
+    assert_eq!(integ.status, "needs_reauth");
+    assert_eq!(integ.health_state, "needs_reauth");
+    assert!(integ.requires_reauth);
+    assert!(integ.has_issue());
+    assert_eq!(integ.error_code.as_deref(), Some("http_401_bad_credentials"));
+    assert!(
+        integ
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("401")
+    );
+    assert!(
+        integ
+            .render_prompt_line()
+            .contains("ISSUE[needs_reauth/http_401_bad_credentials]"),
+        "unexpected prompt line: {}",
+        integ.render_prompt_line()
+    );
+}
+
+
 
 

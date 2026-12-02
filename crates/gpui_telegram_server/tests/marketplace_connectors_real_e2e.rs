@@ -837,31 +837,34 @@ async fn test_openbot_oauth_broker_cimd_and_browser_redirect_flows_e2e() {
     assert_eq!(x_val["connection"]["status"], "connected");
 }
 
+static GITHUB_ENV_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct EnvGuard(Vec<(&'static str, Option<String>)>);
+impl EnvGuard {
+    fn set(vars: &[(&'static str, String)]) -> Self {
+        let mut prev = Vec::with_capacity(vars.len());
+        for (k, v) in vars {
+            prev.push((*k, std::env::var(k).ok()));
+            unsafe { std::env::set_var(k, v) };
+        }
+        Self(prev)
+    }
+}
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, old) in &self.0 {
+            match old {
+                Some(v) => unsafe { std::env::set_var(k, v) },
+                None => unsafe { std::env::remove_var(k) },
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_github_web_oauth_pkce_callback_paginated_repos_and_token_refresh_e2e() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    struct EnvGuard(Vec<(&'static str, Option<String>)>);
-    impl EnvGuard {
-        fn set(vars: &[(&'static str, String)]) -> Self {
-            let mut prev = Vec::with_capacity(vars.len());
-            for (k, v) in vars {
-                prev.push((*k, std::env::var(k).ok()));
-                unsafe { std::env::set_var(k, v) };
-            }
-            Self(prev)
-        }
-    }
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for (k, old) in &self.0 {
-                match old {
-                    Some(v) => unsafe { std::env::set_var(k, v) },
-                    None => unsafe { std::env::remove_var(k) },
-                }
-            }
-        }
-    }
+    let _env_lock = GITHUB_ENV_MUTEX.lock().await;
 
     // Spin up authentic local GitHub OAuth + REST API server supporting:
     // - PKCE S256 code exchange (`POST /login/oauth/access_token`)
@@ -1095,3 +1098,139 @@ async fn test_github_web_oauth_pkce_callback_paginated_repos_and_token_refresh_e
             .to_string();
     assert!(setup_html.contains("GitHub 仓库权限已更新"), "setup html: {setup_html}");
 }
+
+#[tokio::test]
+async fn test_github_unrecoverable_401_marks_needs_reauth_and_hydrates_unhealthy_summary() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _guard = GITHUB_ENV_MUTEX.lock().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock github");
+    let addr = listener.local_addr().unwrap();
+
+    let reject_all = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reject_flag = Arc::clone(&reject_all);
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let reject_flag = Arc::clone(&reject_flag);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req_str.lines().next().unwrap_or("");
+                let (status_line, body) = if first_line.starts_with("POST /login/oauth/access_token") {
+                    if reject_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        (
+                            "HTTP/1.1 200 OK",
+                            r#"{"error":"bad_refresh_token","error_description":"The refresh token passed is incorrect or expired."}"#,
+                        )
+                    } else {
+                        (
+                            "HTTP/1.1 200 OK",
+                            r#"{"access_token":"ghu_init_ok","refresh_token":"ghr_keep_me","expires_in":28800,"token_type":"bearer"}"#,
+                        )
+                    }
+                } else if first_line.starts_with("GET /user ") {
+                    if reject_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        ("HTTP/1.1 401 Unauthorized", r#"{"message":"Bad credentials"}"#)
+                    } else {
+                        ("HTTP/1.1 200 OK", r#"{"login":"bhrum","avatar_url":"https://avatars.githubusercontent.com/u/1"}"#)
+                    }
+                } else if first_line.starts_with("GET /user/installations?") {
+                    if reject_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        ("HTTP/1.1 401 Unauthorized", r#"{"message":"Bad credentials"}"#)
+                    } else {
+                        ("HTTP/1.1 200 OK", r#"{"total_count":0,"installations":[]}"#)
+                    }
+                } else {
+                    ("HTTP/1.1 404 Not Found", r#"{"message":"Not Found"}"#)
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let _env_guard = EnvGuard::set(&[
+        ("FABUSHI_GITHUB_CLIENT_SECRET", "gh_e2e_secret_unrec".to_string()),
+        (
+            "GITHUB_OAUTH_TOKEN_URL",
+            format!("http://{addr}/login/oauth/access_token"),
+        ),
+        ("GITHUB_API_BASE", format!("http://{addr}")),
+    ]);
+
+    let (_tmp, _db_path, _media_dir, state, router) = boot_temp_server();
+    let (uid, tok) = register_user(&router, "gh_unrec_alice", "Alice").await;
+
+    // 1. Complete initial GitHub OAuth connection.
+    let (st_start, start_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/oauth/github/start",
+        Some(&tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_start, StatusCode::OK);
+    let attempt_id = start_val["attemptId"].as_str().unwrap();
+    let cb_req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/api/v1/marketplace/oauth/github/callback?code=ok-code&state={attempt_id}"
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let cb_resp = router.clone().oneshot(cb_req).await.unwrap();
+    assert_eq!(cb_resp.status(), StatusCode::OK);
+
+    // 2. Now expire BOTH access token and refresh token -> probe fails with 422 and persists `needs_reauth`.
+    reject_all.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (st_probe, _probe_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/connections/connector:github/probe",
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_probe, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 3. DB status must be `needs_reauth` with `last_error`, while preserving encrypted `refresh_token`.
+    let hydrated = state
+        .db
+        .get_marketplace_user_connection_with_secret(gpui_telegram_core::types::UserId(uid), "connector:github")
+        .unwrap()
+        .expect("connection row must still exist");
+    assert_eq!(hydrated.dto.status, "needs_reauth");
+    assert!(hydrated.dto.last_error.as_deref().unwrap_or("").contains("401"));
+    assert_eq!(hydrated.secret.refresh_token.as_deref(), Some("ghr_keep_me"));
+
+    // 4. `state.mcp_registry` exposes GitHub as unhealthy (`requires_reauth = true`) for AI diagnostics.
+    {
+        let guard = state.mcp_registry.read().unwrap();
+        let integ = guard.get_integration("connector:github").expect("github summary retained");
+        assert_eq!(integ.status, "needs_reauth");
+        assert!(integ.requires_reauth);
+        assert!(integ.has_issue());
+    }
+
+    // 5. Boot hydration into a fresh McpRegistry also restores the unhealthy connector summary!
+    let fresh_reg = Arc::new(std::sync::RwLock::new(gpui_telegram_agent::mcp::McpRegistry::new()));
+    let restored = gpui_telegram_server::routes::marketplace::hydrate_marketplace_connections_into_mcp_registry(
+        &state.db,
+        &fresh_reg,
+    );
+    assert_eq!(restored, 1);
+    let fresh_guard = fresh_reg.read().unwrap();
+    let restored_integ = fresh_guard
+        .get_integration("connector:github")
+        .expect("unhealthy github connector must survive boot hydration");
+    assert_eq!(restored_integ.status, "needs_reauth");
+    assert!(restored_integ.requires_reauth);
+    assert!(fresh_guard.get("github_list_repos").is_none());
+}
+

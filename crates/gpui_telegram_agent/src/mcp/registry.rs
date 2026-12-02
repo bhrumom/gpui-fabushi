@@ -68,11 +68,17 @@ impl McpToolDefinition {
     }
 }
 
-/// Non-secret runtime metadata describing a live connected external integration or MCP server
-/// (e.g. GitHub, Slack, Discord, or an MCP plugin) bridged into `McpRegistry`.
+fn default_integration_health_state() -> String {
+    "healthy".to_string()
+}
+
+/// Non-secret runtime metadata describing a live external integration or MCP server
+/// (e.g. GitHub, Slack, Discord, or an MCP plugin) bridged into `McpRegistry`,
+/// including real-time health & re-authentication diagnostics.
 ///
-/// Exposed to `manage_connections(action="list")`, `mcp_list_tools`, and Tier-3 runtime prompt
-/// context so every local & cloud bot immediately sees active integrations without leaking secrets.
+/// Exposed to `manage_connections(action="list"|"diagnose"|"test")`, `mcp_list_tools`, and Tier-3
+/// runtime prompt context so every local & cloud bot immediately sees both healthy integrations
+/// and connector issues without leaking secrets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectedIntegrationSummary {
     pub app_id: String,
@@ -92,16 +98,114 @@ pub struct ConnectedIntegrationSummary {
     pub detail_summary: Option<String>,
     #[serde(default)]
     pub updated_at_ms: i64,
+    #[serde(default = "default_integration_health_state")]
+    pub health_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub requires_reauth: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_hint: Option<String>,
 }
 
 impl ConnectedIntegrationSummary {
+    /// Derives `(health_state, requires_reauth)` from a persisted connector `status` and optional
+    /// `last_error` string so desktop and server bridges compute identical health semantics.
+    pub fn derive_health(status: &str, last_error: Option<&str>) -> (String, bool) {
+        let st = status.trim().to_ascii_lowercase();
+        let err_lower = last_error
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let err_looks_401 = err_lower.contains("401")
+            || err_lower.contains("bad credentials")
+            || err_lower.contains("unauthorized")
+            || err_lower.contains("invalid_grant")
+            || err_lower.contains("expired")
+            || err_lower.contains("invalid_auth")
+            || err_lower.contains("访问令牌缺失");
+        match st.as_str() {
+            "needs_reauth" | "expired" | "reauth_required" => ("needs_reauth".to_string(), true),
+            "needs_sign_in" | "needs_key" | "disconnected" => ("needs_sign_in".to_string(), true),
+            "needs_scope" => ("needs_scope".to_string(), true),
+            "connected" | "ready" => {
+                if err_looks_401 {
+                    ("needs_reauth".to_string(), true)
+                } else {
+                    ("healthy".to_string(), false)
+                }
+            }
+            _ => {
+                if err_looks_401 {
+                    ("needs_reauth".to_string(), true)
+                } else {
+                    ("error".to_string(), false)
+                }
+            }
+        }
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        self.status.eq_ignore_ascii_case("connected")
+            && !self.requires_reauth
+            && (self.health_state.is_empty() || self.health_state.eq_ignore_ascii_case("healthy"))
+            && self
+                .last_error
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+    }
+
+    pub fn has_issue(&self) -> bool {
+        !self.is_healthy()
+    }
+
     /// Formats a concise one-line prompt summary (strictly non-secret) for Tier-3 runtime context.
     pub fn render_prompt_line(&self) -> String {
         let mut parts = Vec::new();
-        if let Some(acct) = self.account_label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(acct) = self
+            .account_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             parts.push(acct.to_string());
         }
-        if let Some(detail) = self.detail_summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if self.has_issue() {
+            let state = if self.health_state.trim().is_empty() {
+                self.status.as_str()
+            } else {
+                self.health_state.as_str()
+            };
+            let code_tag = self
+                .error_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|c| format!("/{c}"))
+                .unwrap_or_default();
+            let err_brief = self
+                .last_error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("authorization or connection check required");
+            let hint_suffix = self
+                .recovery_hint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|h| format!(" — {h}"))
+                .unwrap_or_default();
+            parts.push(format!("ISSUE[{state}{code_tag}]: {err_brief}{hint_suffix}"));
+        } else if let Some(detail) = self
+            .detail_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             parts.push(detail.to_string());
         }
         if !self.tool_names.is_empty() {
@@ -118,10 +222,15 @@ impl ConnectedIntegrationSummary {
                 suffix
             ));
         }
-        if parts.is_empty() {
-            format!("{} ({})", self.name, self.status)
+        let status_label = if self.has_issue() && !self.health_state.trim().is_empty() {
+            self.health_state.as_str()
         } else {
-            format!("{} ({}; {})", self.name, self.status, parts.join("; "))
+            self.status.as_str()
+        };
+        if parts.is_empty() {
+            format!("{} ({})", self.name, status_label)
+        } else {
+            format!("{} ({}; {})", self.name, status_label, parts.join("; "))
         }
     }
 }
@@ -315,13 +424,85 @@ impl McpRegistry {
 
     pub fn get_integration(&self, query: &str) -> Option<&ConnectedIntegrationSummary> {
         let q = query.trim();
+        let stripped = q.strip_prefix("connector:").unwrap_or(q);
         self.integrations.get(q).or_else(|| {
             self.integrations.values().find(|item| {
                 item.app_id.eq_ignore_ascii_case(q)
+                    || item.app_id.eq_ignore_ascii_case(&format!("connector:{stripped}"))
                     || item.provider.eq_ignore_ascii_case(q)
+                    || item.provider.eq_ignore_ascii_case(stripped)
                     || item.name.eq_ignore_ascii_case(q)
             })
         })
+    }
+
+    pub fn find_integration_by_tool(&self, tool_name: &str) -> Option<ConnectedIntegrationSummary> {
+        let needle = tool_name.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        if let Some(found) = self.integrations.values().find(|item| {
+            item.tool_names
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(needle))
+        }) {
+            return Some(found.clone());
+        }
+        if let Some(prefix) = needle.split('_').next() {
+            if let Some(found) = self.get_integration(prefix) {
+                return Some(found.clone());
+            }
+        }
+        None
+    }
+
+    pub fn list_unhealthy_integrations(&self) -> Vec<ConnectedIntegrationSummary> {
+        let mut list: Vec<ConnectedIntegrationSummary> = self
+            .integrations
+            .values()
+            .filter(|item| item.has_issue())
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| a.provider.cmp(&b.provider).then_with(|| a.app_id.cmp(&b.app_id)));
+        list
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_integration_issue(
+        &mut self,
+        query: &str,
+        status: &str,
+        health_state: &str,
+        error_code: Option<String>,
+        last_error: Option<String>,
+        requires_reauth: bool,
+        recovery_hint: Option<String>,
+    ) -> Option<ConnectedIntegrationSummary> {
+        let key = self.get_integration(query).map(|i| i.app_id.clone())?;
+        let item = self.integrations.get_mut(&key)?;
+        if !status.trim().is_empty() {
+            item.status = status.trim().to_string();
+        }
+        item.health_state = health_state.trim().to_string();
+        item.error_code = error_code;
+        item.last_error = last_error;
+        item.requires_reauth = requires_reauth;
+        item.recovery_hint = recovery_hint;
+        item.updated_at_ms = chrono::Utc::now().timestamp_millis();
+        Some(item.clone())
+    }
+
+    pub fn mark_integration_healthy(&mut self, query: &str) -> Option<ConnectedIntegrationSummary> {
+        let key = self.get_integration(query).map(|i| i.app_id.clone())?;
+        let item = self.integrations.get_mut(&key)?;
+        item.status = "connected".to_string();
+        item.health_state = "healthy".to_string();
+        item.error_code = None;
+        item.last_error = None;
+        item.requires_reauth = false;
+        item.recovery_hint = None;
+        item.updated_at_ms = chrono::Utc::now().timestamp_millis();
+        Some(item.clone())
     }
 
     pub fn bridge(&mut self) -> &mut RoutedMcpProtocolBridge {

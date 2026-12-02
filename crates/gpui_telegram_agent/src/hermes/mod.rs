@@ -7453,7 +7453,7 @@ impl HermesEngine {
             .map(|reg| {
                 reg.list_integrations()
                     .into_iter()
-                    .filter(|item| item.status.eq_ignore_ascii_case("connected"))
+                    .filter(|item| item.status.eq_ignore_ascii_case("connected") || item.has_issue())
                     .map(|item| item.render_prompt_line())
                     .collect()
             })

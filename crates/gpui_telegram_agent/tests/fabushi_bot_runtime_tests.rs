@@ -577,6 +577,11 @@ fn test_fabushi_bot_host_propagates_shared_github_mcp_prompt_tier3_and_adaptive_
             tool_names: vec!["github_list_repos".to_string()],
             detail_summary: Some("2 authorized repos: bhrumom/gpui-telegram, bhrum/fanying".to_string()),
             updated_at_ms: 1_700_000_000_000,
+            health_state: "healthy".to_string(),
+            error_code: None,
+            last_error: None,
+            requires_reauth: false,
+            recovery_hint: None,
         });
         reg.register(McpToolDefinition::new(
             "github_list_repos",

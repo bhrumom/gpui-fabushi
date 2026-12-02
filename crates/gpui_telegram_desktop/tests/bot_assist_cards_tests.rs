@@ -2652,4 +2652,69 @@ async fn body_appshell_device_trust_ring_x25519_approval_and_recovery_unlock(mut
         .unwrap();
 }
 
+#[test]
+fn connector_action_card_upsert_dedup_and_resolve_by_app_id() {
+    let mut stage = ConversationStage::new();
+    stage.set_chat(88, "GitHub Bot", "bot", "GH", 0x18181B);
+
+    let payload_v1 = AssistCardPayload::ConnectorAction {
+        card_id: "conn_88_github".to_string(),
+        session_id: "sess_gh".to_string(),
+        chat_id: Some(88),
+        app_id: "connector:github".to_string(),
+        connector_id: "github".to_string(),
+        connector_name: "GitHub".to_string(),
+        account_label: Some("@bhrum".to_string()),
+        issue_kind: bot_browser::ConnectorIssueKind::AuthExpired,
+        error_code: Some("http_401_bad_credentials".to_string()),
+        reason: "GitHub API HTTP 401: Bad credentials".to_string(),
+        status: AssistCardStatus::AwaitingUser,
+        status_note: None,
+        created_at_ms: 1_700_000_000_000,
+    };
+    stage.upsert_bot_assist_card(88, BOT_ASSIST_LOCAL_MSG_ID_BASE + 901, payload_v1, "12:00".to_string());
+    assert_eq!(stage.messages.len(), 1);
+    assert_eq!(stage.messages[0].sender_name, "连接器");
+    assert_eq!(stage.messages[0].avatar_initials, "🔌");
+
+    // Re-upserting with the same `card_id` updates in place without duplicating messages.
+    let payload_v2 = AssistCardPayload::ConnectorAction {
+        card_id: "conn_88_github".to_string(),
+        session_id: "sess_gh".to_string(),
+        chat_id: Some(88),
+        app_id: "connector:github".to_string(),
+        connector_id: "github".to_string(),
+        connector_name: "GitHub".to_string(),
+        account_label: Some("@bhrum".to_string()),
+        issue_kind: bot_browser::ConnectorIssueKind::MissingScope,
+        error_code: Some("http_403_missing_scope".to_string()),
+        reason: "请补充勾选目标仓库权限".to_string(),
+        status: AssistCardStatus::AwaitingUser,
+        status_note: None,
+        created_at_ms: 1_700_000_001_000,
+    };
+    stage.upsert_bot_assist_card(88, BOT_ASSIST_LOCAL_MSG_ID_BASE + 901, payload_v2, "12:01".to_string());
+    assert_eq!(stage.messages.len(), 1);
+    let found = stage.find_bot_assist_card("conn_88_github").expect("card present");
+    assert_eq!(found.origin(), "connector:github");
+    assert!(matches!(
+        found.payload,
+        AssistCardPayload::ConnectorAction {
+            issue_kind: bot_browser::ConnectorIssueKind::MissingScope,
+            ..
+        }
+    ));
+
+    // Resolving by app_id transitions both active messages and chat_histories to Completed.
+    let resolved = stage.resolve_connector_cards_for_app(
+        "connector:github",
+        AssistCardStatus::Completed,
+        Some("已重新授权 GitHub".to_string()),
+    );
+    assert!(resolved >= 1);
+    let after = stage.find_bot_assist_card("conn_88_github").expect("card retained");
+    assert_eq!(after.status(), AssistCardStatus::Completed);
+}
+
+
 

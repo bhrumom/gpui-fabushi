@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.1.23",
+    "date": "2026-12-02",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.23",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "新增「AI 连接器异常诊断与聊天内交互式重连卡片」闭环：扩展 `manage_connections` 支持 `diagnose`（诊断所有异常连接器及详细错误码）与 `request_reconnect`（主动弹出交互式重连卡片），同时在 `mcp_call` / GitHub 工具遇到 401 鉴权过期或 403 缺少仓库权限时自动在聊天中弹出防重复重连卡片。",
+            "重连卡片支持一键直接跳转至目标连接器详情页（「前往连接器页面」及点击卡片主体），并提供「刷新 / 重新授权」（或 GitHub 缺少仓库权限时的「选择仓库权限」）快捷按钮；重新授权或静默刷新成功后，聊天中所有对应重连卡片自动流转为「已恢复连接」。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复更新或启动后 GitHub 连接器频繁出现 `401 Bad credentials` 需要手动重新授权的多重根因：桌面端启动与更新同步后自动对 OAuth 连接器执行一次静默 `/probe` 轮换刷新令牌并同步写入本地 `openbot.db` 与 `git`/`gh` 凭据文件；MCP 工具闭包改为动态读取实时会话凭据避免过期闭包；保留本地 `refresh_token` 作为离线刷新兜底。",
+            "修复服务端与桌面端在遇到不可恢复的 401 时状态未落盘的问题：现在会保留加密 `refresh_token` 并将状态准确标记为 `needs_reauth` 与 `last_error`，重启引导也会把异常连接器状态完整暴露给 AI 运行时上下文与诊断工具。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Added end-to-end AI connector diagnostics and interactive in-chat Connector Reconnect Cards: extended `manage_connections` with `diagnose` and `request_reconnect`, and automatically emit deduplicated reconnect cards when MCP or native connector calls hit `401 Bad credentials` or `403` missing scope errors.",
+            "Connector Reconnect Cards let users jump straight to the target connector's Marketplace page (`Open Connector Page` or clicking the card body) or trigger one-click `Refresh / Re-auth` (`Select repositories` for missing GitHub repo scope); cards automatically resolve to `Reconnected` once authorization recovers."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed recurring post-update `401 Bad credentials` GitHub re-authorization prompts: desktop now performs a silent once-per-session startup/post-update `/probe` to rotate expiring 8-hour GitHub App tokens and sync fresh tokens into local `openbot.db` and `git`/`gh` auth files, reads live session context dynamically inside MCP tool closures, and preserves local `refresh_token` for offline fallback.",
+            "Fixed server and desktop dropping unhealthy connectors on unrecoverable 401s: connections now transition to `needs_reauth` with `last_error` while preserving encrypted `refresh_token`, and remain visible in `McpRegistry` and Tier-3 runtime context across restarts."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.22",
     "date": "2026-12-01",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.22",

@@ -2001,6 +2001,192 @@ fn mask_secret(secret: &str) -> String {
     format!("{prefix}****")
 }
 
+#[derive(Debug, Clone)]
+struct ClassifiedConnectorIssue {
+    issue_kind: bot_browser::ConnectorIssueKind,
+    status: &'static str,
+    health_state: &'static str,
+    error_code: &'static str,
+    requires_reauth: bool,
+    recovery_hint: &'static str,
+}
+
+fn classify_connector_error(err_msg: &str) -> Option<ClassifiedConnectorIssue> {
+    let lower = err_msg.to_ascii_lowercase();
+    if lower.contains("401")
+        || lower.contains("bad credentials")
+        || lower.contains("unauthorized")
+        || lower.contains("invalid_auth")
+        || lower.contains("invalid_grant")
+        || lower.contains("token_expired")
+        || lower.contains("token expired")
+        || lower.contains("expired")
+        || lower.contains("访问令牌缺失")
+        || lower.contains("重新授权")
+    {
+        return Some(ClassifiedConnectorIssue {
+            issue_kind: bot_browser::ConnectorIssueKind::AuthExpired,
+            status: "needs_reauth",
+            health_state: "needs_reauth",
+            error_code: if lower.contains("bad credentials") || lower.contains("401") {
+                "http_401_bad_credentials"
+            } else {
+                "token_expired"
+            },
+            requires_reauth: true,
+            recovery_hint: "Click the connector card to refresh or re-authorize this connector.",
+        });
+    }
+    if lower.contains("needs_sign_in")
+        || lower.contains("has no active local credentials")
+        || lower.contains("missing required")
+        || lower.contains("oauth 2.0")
+        || lower.contains("requires a valid bearer token")
+        || lower.contains("not connected")
+    {
+        return Some(ClassifiedConnectorIssue {
+            issue_kind: bot_browser::ConnectorIssueKind::NotConnected,
+            status: "needs_sign_in",
+            health_state: "needs_sign_in",
+            error_code: "needs_sign_in",
+            requires_reauth: true,
+            recovery_hint: "Click the connector card to open the connector page and complete sign-in.",
+        });
+    }
+    if lower.contains("choose repositories")
+        || lower.contains("选择仓库")
+        || lower.contains("resource not accessible by integration")
+        || lower.contains("saml")
+        || lower.contains("403")
+        || (lower.contains("404") && lower.contains("repository"))
+    {
+        return Some(ClassifiedConnectorIssue {
+            issue_kind: bot_browser::ConnectorIssueKind::MissingScope,
+            status: "connected",
+            health_state: "needs_scope",
+            error_code: "missing_repo_scope",
+            requires_reauth: true,
+            recovery_hint: "Click the connector card to open the connector page and grant repository/scope permissions.",
+        });
+    }
+    if lower.contains("unreachable")
+        || lower.contains("timed out")
+        || lower.contains("mcp handshake failed")
+        || lower.contains("connection refused")
+    {
+        return Some(ClassifiedConnectorIssue {
+            issue_kind: bot_browser::ConnectorIssueKind::ConnectionError,
+            status: "error",
+            health_state: "unreachable",
+            error_code: "connector_unreachable",
+            requires_reauth: false,
+            recovery_hint: "Check the connector endpoint/service status in the connector page and retry.",
+        });
+    }
+    None
+}
+
+fn canonical_native_connector_display(slug: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    match slug.trim().to_ascii_lowercase().as_str() {
+        "github" => Some(("connector:github", "github", "GitHub")),
+        "slack" => Some(("connector:slack", "slack", "Slack")),
+        "discord" => Some(("connector:discord", "discord", "Discord")),
+        "telegram" => Some(("connector:telegram", "telegram", "Telegram")),
+        "whatsapp" => Some(("connector:whatsapp", "whatsapp", "WhatsApp")),
+        "x" | "twitter" => Some(("connector:x", "x", "X")),
+        "onepassword" | "1password" => Some(("connector:onepassword", "onepassword", "1Password")),
+        "bitwarden" => Some(("connector:bitwarden", "bitwarden", "Bitwarden")),
+        "protonpass" | "proton_pass" => Some(("connector:protonpass", "protonpass", "Proton Pass")),
+        _ => None,
+    }
+}
+
+fn resolve_connector_identity(
+    query: &str,
+    bridged: &[crate::mcp::ConnectedIntegrationSummary],
+) -> (String, String, String, Option<String>) {
+    let q = query.trim();
+    let stripped = q.strip_prefix("connector:").unwrap_or(q);
+    if let Some(integ) = bridged.iter().find(|i| {
+        i.app_id.eq_ignore_ascii_case(q)
+            || i.app_id.eq_ignore_ascii_case(&format!("connector:{stripped}"))
+            || i.provider.eq_ignore_ascii_case(q)
+            || i.provider.eq_ignore_ascii_case(stripped)
+            || i.name.eq_ignore_ascii_case(q)
+    }) {
+        return (
+            integ.app_id.clone(),
+            integ.provider.clone(),
+            integ.name.clone(),
+            integ.account_label.clone(),
+        );
+    }
+    if let Some((app_id, cid, name)) = canonical_native_connector_display(stripped) {
+        return (
+            app_id.to_string(),
+            cid.to_string(),
+            name.to_string(),
+            None,
+        );
+    }
+    let clean_slug = stripped.to_ascii_lowercase();
+    let app_id = if q.contains(':') {
+        q.to_string()
+    } else {
+        format!("connector:{clean_slug}")
+    };
+    (app_id, clean_slug, stripped.to_string(), None)
+}
+
+fn emit_connector_reconnect_card(
+    ctx: &HermesToolContext,
+    app_id: &str,
+    connector_id: &str,
+    connector_name: &str,
+    account_label: Option<String>,
+    issue_kind: bot_browser::ConnectorIssueKind,
+    error_code: Option<String>,
+    reason: &str,
+) -> Option<String> {
+    let orch = ctx.bot_browser.as_ref()?;
+    let card_id = orch.upsert_connector_action_card(
+        ctx.session_id.clone(),
+        ctx.chat_id,
+        app_id.to_string(),
+        connector_id.to_string(),
+        connector_name.to_string(),
+        account_label,
+        issue_kind,
+        error_code,
+        reason.to_string(),
+    );
+    Some(card_id)
+}
+
+fn integration_summary_to_json(integ: &crate::mcp::ConnectedIntegrationSummary) -> Value {
+    json!({
+        "app_id": integ.app_id,
+        "name": integ.name,
+        "provider": integ.provider,
+        "kind": integ.kind,
+        "status": integ.status,
+        "connected": integ.status.eq_ignore_ascii_case("connected"),
+        "healthy": integ.is_healthy(),
+        "health_state": integ.health_state,
+        "requires_reauth": integ.requires_reauth,
+        "error_code": integ.error_code,
+        "last_error": integ.last_error,
+        "recovery_hint": integ.recovery_hint,
+        "account_label": integ.account_label,
+        "endpoint": integ.endpoint,
+        "transport": integ.transport,
+        "tool_count": integ.tool_names.len(),
+        "tools": integ.tool_names,
+        "detail": integ.detail_summary,
+        "source": "marketplace_mcp_bridge",
+    })
+}
+
 async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
     let action = args
         .get("action")
@@ -2008,13 +2194,124 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
         .unwrap_or("list")
         .to_ascii_lowercase();
 
-    // Live Marketplace/MCP connected integrations bridged via shared McpRegistry (strictly non-secret).
+    // Live Marketplace/MCP integrations bridged via shared McpRegistry (strictly non-secret),
+    // including both healthy connectors and ones with live auth/scope/connection issues.
     let bridged_integrations = ctx
         .mcp_registry
         .read()
         .ok()
         .map(|reg| reg.list_integrations())
         .unwrap_or_default();
+
+    if matches!(
+        action.as_str(),
+        "request_reconnect" | "prompt_reconnect" | "open_connector"
+    ) {
+        let Some(raw_name) = args
+            .get("name")
+            .or_else(|| args.get("provider"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return HermesToolResult::err(
+                "manage_connections",
+                "Missing required 'name' (e.g. 'github' or 'connector:github') for request_reconnect",
+            );
+        };
+        let (app_id, connector_id, connector_name, account_label) =
+            resolve_connector_identity(raw_name, &bridged_integrations);
+        let existing = bridged_integrations
+            .iter()
+            .find(|i| i.app_id.eq_ignore_ascii_case(&app_id));
+
+        let issue_kind = args
+            .get("issue_kind")
+            .and_then(|v| v.as_str())
+            .map(bot_browser::ConnectorIssueKind::parse_loose)
+            .unwrap_or_else(|| {
+                if let Some(integ) = existing {
+                    if integ.health_state.eq_ignore_ascii_case("needs_scope") {
+                        bot_browser::ConnectorIssueKind::MissingScope
+                    } else if integ.health_state.eq_ignore_ascii_case("needs_sign_in") {
+                        bot_browser::ConnectorIssueKind::NotConnected
+                    } else if integ.requires_reauth
+                        || integ.health_state.eq_ignore_ascii_case("needs_reauth")
+                    {
+                        bot_browser::ConnectorIssueKind::AuthExpired
+                    } else if integ.has_issue() {
+                        bot_browser::ConnectorIssueKind::ConnectionError
+                    } else {
+                        bot_browser::ConnectorIssueKind::AuthExpired
+                    }
+                } else {
+                    bot_browser::ConnectorIssueKind::NotConnected
+                }
+            });
+
+        let reason = args
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                existing
+                    .and_then(|i| i.last_error.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| match issue_kind {
+                bot_browser::ConnectorIssueKind::AuthExpired => {
+                    format!("{connector_name} 授权令牌已过期或失效，请重新连接或刷新授权。")
+                }
+                bot_browser::ConnectorIssueKind::NotConnected => {
+                    format!("{connector_name} 连接器尚未完成授权连接，请打开连接器页面进行配置。")
+                }
+                bot_browser::ConnectorIssueKind::MissingScope => {
+                    format!("{connector_name} 缺少目标仓库或权限范围授权，请打开连接器页面勾选权限并刷新。")
+                }
+                bot_browser::ConnectorIssueKind::ConnectionError => {
+                    format!("{connector_name} 连接异常，请打开连接器页面检查状态并重试。")
+                }
+            });
+        let error_code = existing
+            .and_then(|i| i.error_code.clone())
+            .or_else(|| Some(issue_kind.as_str().to_string()));
+
+        let card_id = emit_connector_reconnect_card(
+            ctx,
+            &app_id,
+            &connector_id,
+            &connector_name,
+            account_label.clone(),
+            issue_kind,
+            error_code.clone(),
+            &reason,
+        );
+        let card_emitted = card_id.is_some();
+        let payload = json!({
+            "card_emitted": card_emitted,
+            "card_id": card_id,
+            "app_id": app_id,
+            "connector_id": connector_id,
+            "connector_name": connector_name,
+            "account_label": account_label,
+            "issue_kind": issue_kind.as_str(),
+            "error_code": error_code,
+            "reason": reason,
+        });
+        let msg = if card_emitted {
+            format!(
+                "Popped up an interactive reconnect card for '{connector_name}' ({app_id}) in chat so the user can jump directly to the connector page or refresh authorization."
+            )
+        } else {
+            format!(
+                "Connector '{connector_name}' ({app_id}) requires user action ({}): {reason}. Direct the user to Marketplace > Apps > {connector_name}.",
+                issue_kind.as_str()
+            )
+        };
+        return HermesToolResult::ok("manage_connections", msg, Some(payload));
+    }
 
     let local_res = {
         let Ok(mut store) = ctx.agentic_store.lock() else {
@@ -2024,6 +2321,7 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
         match action.as_str() {
             "list" => {
                 let mut list: Vec<Value> = Vec::new();
+                let mut issues: Vec<Value> = Vec::new();
                 let mut seen_names: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
 
@@ -2031,21 +2329,11 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
                     seen_names.insert(integ.provider.to_ascii_lowercase());
                     seen_names.insert(integ.name.to_ascii_lowercase());
                     seen_names.insert(integ.app_id.to_ascii_lowercase());
-                    list.push(json!({
-                        "app_id": integ.app_id,
-                        "name": integ.name,
-                        "provider": integ.provider,
-                        "kind": integ.kind,
-                        "status": integ.status,
-                        "connected": integ.status.eq_ignore_ascii_case("connected"),
-                        "account_label": integ.account_label,
-                        "endpoint": integ.endpoint,
-                        "transport": integ.transport,
-                        "tool_count": integ.tool_names.len(),
-                        "tools": integ.tool_names,
-                        "detail": integ.detail_summary,
-                        "source": "marketplace_mcp_bridge",
-                    }));
+                    let entry_val = integration_summary_to_json(integ);
+                    if integ.has_issue() {
+                        issues.push(entry_val.clone());
+                    }
+                    list.push(entry_val);
                 }
 
                 let mut local_entries: Vec<&IntegrationConnection> =
@@ -2065,7 +2353,77 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
                 HermesToolResult::ok(
                     "manage_connections",
                     serde_json::to_string(&list).unwrap_or_default(),
-                    Some(json!({ "count": list.len(), "connections": list })),
+                    Some(json!({
+                        "count": list.len(),
+                        "unhealthy_count": issues.len(),
+                        "issues": issues,
+                        "connections": list,
+                    })),
+                )
+            }
+            "diagnose" => {
+                let filter_name = args
+                    .get("name")
+                    .or_else(|| args.get("provider"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                let mut matched: Vec<Value> = Vec::new();
+                let mut issues: Vec<Value> = Vec::new();
+                for integ in &bridged_integrations {
+                    if let Some(q) = filter_name {
+                        let stripped = q.strip_prefix("connector:").unwrap_or(q);
+                        let is_hit = integ.app_id.eq_ignore_ascii_case(q)
+                            || integ.app_id.eq_ignore_ascii_case(&format!("connector:{stripped}"))
+                            || integ.provider.eq_ignore_ascii_case(q)
+                            || integ.provider.eq_ignore_ascii_case(stripped)
+                            || integ.name.eq_ignore_ascii_case(q);
+                        if !is_hit {
+                            continue;
+                        }
+                    }
+                    let v = integration_summary_to_json(integ);
+                    if integ.has_issue() {
+                        issues.push(v.clone());
+                    }
+                    matched.push(v);
+                }
+
+                if let Some(q) = filter_name {
+                    if matched.is_empty() {
+                        let (app_id, connector_id, connector_name, _) =
+                            resolve_connector_identity(q, &bridged_integrations);
+                        let missing = json!({
+                            "app_id": app_id,
+                            "provider": connector_id,
+                            "name": connector_name,
+                            "status": "not_connected",
+                            "connected": false,
+                            "healthy": false,
+                            "health_state": "not_connected",
+                            "requires_reauth": true,
+                            "error_code": "not_connected",
+                            "last_error": format!("{connector_name} connector is not connected yet."),
+                            "recovery_hint": "Call manage_connections(action=\"request_reconnect\", name=...) to pop up the clickable connector card.",
+                        });
+                        issues.push(missing.clone());
+                        matched.push(missing);
+                    }
+                }
+
+                let healthy_count = matched.len().saturating_sub(issues.len());
+                let payload = json!({
+                    "total": matched.len(),
+                    "healthy_count": healthy_count,
+                    "unhealthy_count": issues.len(),
+                    "issues": issues,
+                    "connections": matched,
+                });
+                HermesToolResult::ok(
+                    "manage_connections",
+                    serde_json::to_string(&payload).unwrap_or_default(),
+                    Some(payload),
                 )
             }
             "connect" => {
@@ -2123,24 +2481,43 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
                 let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
                     return HermesToolResult::err("manage_connections", "Missing required 'name'");
                 };
+                let stripped = name.trim().strip_prefix("connector:").unwrap_or(name.trim());
                 if let Some(integ) = bridged_integrations.iter().find(|i| {
                     i.app_id.eq_ignore_ascii_case(name)
+                        || i.app_id.eq_ignore_ascii_case(&format!("connector:{stripped}"))
                         || i.provider.eq_ignore_ascii_case(name)
+                        || i.provider.eq_ignore_ascii_case(stripped)
                         || i.name.eq_ignore_ascii_case(name)
                 }) {
-                    let healthy = integ.status.eq_ignore_ascii_case("connected");
+                    let healthy = integ.is_healthy();
+                    let summary_text = if healthy {
+                        format!(
+                            "Tested connection '{}': healthy=true ({} tools)",
+                            integ.name,
+                            integ.tool_names.len()
+                        )
+                    } else {
+                        format!(
+                            "Tested connection '{}': healthy=false, health_state={}, requires_reauth={}, error={}",
+                            integ.name,
+                            integ.health_state,
+                            integ.requires_reauth,
+                            integ.last_error.as_deref().unwrap_or("re-authorization required")
+                        )
+                    };
                     HermesToolResult::ok(
                         "manage_connections",
-                        format!(
-                            "Tested connection '{}': connected={} ({} tools)",
-                            integ.name,
-                            healthy,
-                            integ.tool_names.len()
-                        ),
+                        summary_text,
                         Some(json!({
                             "name": integ.name,
+                            "app_id": integ.app_id,
                             "provider": integ.provider,
                             "healthy": healthy,
+                            "health_state": integ.health_state,
+                            "requires_reauth": integ.requires_reauth,
+                            "error_code": integ.error_code,
+                            "last_error": integ.last_error,
+                            "recovery_hint": integ.recovery_hint,
                             "connection": integ,
                         })),
                     )
@@ -2160,9 +2537,12 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
                 let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
                     return HermesToolResult::err("manage_connections", "Missing required 'name'");
                 };
+                let stripped = name.trim().strip_prefix("connector:").unwrap_or(name.trim());
                 if let Some(integ) = bridged_integrations.iter().find(|i| {
                     i.app_id.eq_ignore_ascii_case(name)
+                        || i.app_id.eq_ignore_ascii_case(&format!("connector:{stripped}"))
                         || i.provider.eq_ignore_ascii_case(name)
+                        || i.provider.eq_ignore_ascii_case(stripped)
                         || i.name.eq_ignore_ascii_case(name)
                 }) {
                     HermesToolResult::ok(
@@ -2191,8 +2571,9 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
     if let Some(bridge) = &ctx.state_bridge {
         match bridge.connections_op(&args).await {
             Ok(val) => {
-                // When listing, merge bridged Marketplace integrations with backend connections.
-                if action == "list" && !bridged_integrations.is_empty() {
+                // When listing/diagnosing, preserve bridged Marketplace integrations & live issues.
+                if matches!(action.as_str(), "list" | "diagnose") && !bridged_integrations.is_empty()
+                {
                     return local_res;
                 }
                 return HermesToolResult::ok(
@@ -2427,13 +2808,103 @@ async fn tool_mcp_call(args: Value, ctx: &HermesToolContext) -> HermesToolResult
         ))
     };
 
+    let owning_integ = ctx
+        .mcp_registry
+        .read()
+        .ok()
+        .and_then(|reg| reg.find_integration_by_tool(tool_name));
+
     match exec_res {
-        Ok(val) => HermesToolResult::ok(
-            "mcp_call",
-            super::tool_output::extract_mcp_display_text(&val),
-            Some(val),
-        ),
-        Err(e) => HermesToolResult::err("mcp_call", e),
+        Ok(val) => {
+            if let Some(ref integ) = owning_integ {
+                if integ.has_issue() {
+                    if let Ok(mut reg) = ctx.mcp_registry.write() {
+                        reg.mark_integration_healthy(&integ.app_id);
+                    }
+                }
+            }
+            HermesToolResult::ok(
+                "mcp_call",
+                super::tool_output::extract_mcp_display_text(&val),
+                Some(val),
+            )
+        }
+        Err(e) => {
+            let classified = classify_connector_error(&e);
+            if let Some(issue) = classified {
+                let (app_id, connector_id, connector_name, account_label) = match owning_integ {
+                    Some(integ) => (
+                        integ.app_id,
+                        integ.provider,
+                        integ.name,
+                        integ.account_label,
+                    ),
+                    None => {
+                        let prefix = tool_name.split('_').next().unwrap_or(tool_name);
+                        let bridged = ctx
+                            .mcp_registry
+                            .read()
+                            .ok()
+                            .map(|r| r.list_integrations())
+                            .unwrap_or_default();
+                        resolve_connector_identity(prefix, &bridged)
+                    }
+                };
+
+                if let Ok(mut reg) = ctx.mcp_registry.write() {
+                    reg.record_integration_issue(
+                        &app_id,
+                        issue.status,
+                        issue.health_state,
+                        Some(issue.error_code.to_string()),
+                        Some(e.clone()),
+                        issue.requires_reauth,
+                        Some(issue.recovery_hint.to_string()),
+                    );
+                }
+
+                let card_id = if issue.requires_reauth {
+                    emit_connector_reconnect_card(
+                        ctx,
+                        &app_id,
+                        &connector_id,
+                        &connector_name,
+                        account_label.clone(),
+                        issue.issue_kind,
+                        Some(issue.error_code.to_string()),
+                        &e,
+                    )
+                } else {
+                    None
+                };
+                let card_emitted = card_id.is_some();
+                let mut err_text = e.clone();
+                if card_emitted {
+                    err_text.push_str(&format!(
+                        "\n[ConnectorActionCard emitted in chat for '{connector_name}' ({app_id}) — guide the user to click the card to jump directly to the connector page or refresh authorization.]"
+                    ));
+                }
+                let mut res = HermesToolResult::err("mcp_call", err_text);
+                res.structured = Some(json!({
+                    "connector_issue": {
+                        "app_id": app_id,
+                        "connector_id": connector_id,
+                        "connector_name": connector_name,
+                        "account_label": account_label,
+                        "issue_kind": issue.issue_kind.as_str(),
+                        "health_state": issue.health_state,
+                        "error_code": issue.error_code,
+                        "requires_reauth": issue.requires_reauth,
+                        "reason": e,
+                        "recovery_hint": issue.recovery_hint,
+                        "card_emitted": card_emitted,
+                        "card_id": card_id,
+                    }
+                }));
+                return res;
+            }
+            HermesToolResult::err("mcp_call", e)
+        }
     }
 }
 
@@ -3064,6 +3535,11 @@ mod tests {
                 ],
                 detail_summary: Some("2 authorized repos: bhrumom/gpui-telegram, bhrum/fanying".to_string()),
                 updated_at_ms: 1_700_000_000_000,
+                health_state: "healthy".to_string(),
+                error_code: None,
+                last_error: None,
+                requires_reauth: false,
+                recovery_hint: None,
             });
             reg.register_with_handler(
                 McpToolDefinition::new(
@@ -3160,5 +3636,145 @@ mod tests {
         ));
         let restricted_specs = HermesToolExecutor::list_specs(&restricted_ctx);
         assert!(restricted_specs.iter().all(|s| s.name != "github_list_repos"));
+    }
+
+    #[tokio::test]
+    async fn test_connector_401_diagnosis_and_reconnect_card_emission() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use crate::mcp::ConnectedIntegrationSummary;
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(
+            bot_browser::vault::CredentialVault::open(
+                dir.path().join("vault.db"),
+                &bot_browser::vault::FileMasterKeyStore::new(dir.path().join("master.key")),
+            )
+            .expect("open test vault"),
+        );
+        let orch = Arc::new(bot_browser::orchestrator::BotBrowserOrchestrator::new(
+            bot_browser::orchestrator::OrchestratorConfig::new(dir.path().join("browser")),
+            vault,
+        ));
+        let mut rx = orch.subscribe_events();
+
+        let mut ctx = HermesToolContext::new(dir.path().to_path_buf());
+        ctx.chat_id = Some(4242);
+        ctx.bot_browser = Some(Arc::clone(&orch));
+
+        let should_fail_401 = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&should_fail_401);
+        {
+            let mut reg = ctx.mcp_registry.write().unwrap();
+            reg.upsert_integration(ConnectedIntegrationSummary {
+                app_id: "connector:github".to_string(),
+                name: "GitHub".to_string(),
+                provider: "github".to_string(),
+                kind: "connector".to_string(),
+                status: "connected".to_string(),
+                account_label: Some("@bhrum".to_string()),
+                endpoint: Some("https://api.github.com".to_string()),
+                transport: "http".to_string(),
+                tool_names: vec!["github_list_repos".to_string()],
+                detail_summary: None,
+                updated_at_ms: 1_700_000_000_000,
+                health_state: "healthy".to_string(),
+                error_code: None,
+                last_error: None,
+                requires_reauth: false,
+                recovery_hint: None,
+            });
+            reg.register_with_handler(
+                McpToolDefinition::new(
+                    "github_list_repos",
+                    "List authorized GitHub repositories",
+                    r#"{"type":"object","properties":{}}"#,
+                    ToolRiskLevel::ReadOnly,
+                )
+                .with_server_id("openbot-github"),
+                Arc::new(move |_args| {
+                    if flag.load(Ordering::SeqCst) {
+                        Err("GitHub API HTTP 401: Bad credentials".to_string())
+                    } else {
+                        Ok(json!({ "count": 1, "repositories": [{ "full_name": "bhrumom/gpui-telegram" }] }))
+                    }
+                }),
+            );
+        }
+
+        // 1. Tool failure with 401 records issue in McpRegistry and auto-emits ConnectorAction card.
+        let failed = HermesToolExecutor::execute("github_list_repos", json!({}), &ctx).await;
+        assert!(!failed.success);
+        let structured = failed.structured.expect("structured error metadata");
+        assert_eq!(structured["connector_issue"]["app_id"], "connector:github");
+        assert_eq!(structured["connector_issue"]["issue_kind"], "auth_expired");
+        assert_eq!(structured["connector_issue"]["error_code"], "http_401_bad_credentials");
+        assert_eq!(structured["connector_issue"]["requires_reauth"], true);
+        assert_eq!(structured["connector_issue"]["card_emitted"], true);
+        let first_card_id = structured["connector_issue"]["card_id"]
+            .as_str()
+            .expect("card_id")
+            .to_string();
+
+        let evt = rx.try_recv().expect("ConnectorAction UpsertCard event");
+        match evt {
+            bot_browser::BotBrowserEvent::UpsertCard(bot_browser::AssistCardPayload::ConnectorAction {
+                card_id,
+                chat_id,
+                app_id,
+                issue_kind,
+                error_code,
+                ..
+            }) => {
+                assert_eq!(card_id, first_card_id);
+                assert_eq!(chat_id, Some(4242));
+                assert_eq!(app_id, "connector:github");
+                assert_eq!(issue_kind, bot_browser::ConnectorIssueKind::AuthExpired);
+                assert_eq!(error_code.as_deref(), Some("http_401_bad_credentials"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 2. `manage_connections(action="diagnose")` exposes the unhealthy connector to AI.
+        let diag = HermesToolExecutor::execute(
+            "manage_connections",
+            json!({ "action": "diagnose" }),
+            &ctx,
+        )
+        .await;
+        assert!(diag.success);
+        let diag_json = diag.structured.expect("diagnose structured");
+        assert_eq!(diag_json["unhealthy_count"], 1);
+        assert_eq!(diag_json["issues"][0]["app_id"], "connector:github");
+        assert_eq!(diag_json["issues"][0]["requires_reauth"], true);
+
+        // 3. `manage_connections(action="request_reconnect")` deduplicates the card in-place.
+        let req_card = HermesToolExecutor::execute(
+            "manage_connections",
+            json!({
+                "action": "request_reconnect",
+                "name": "github",
+                "issue_kind": "missing_scope",
+                "reason": "请补充授权目标私有仓库"
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(req_card.success);
+        let req_json = req_card.structured.expect("request_reconnect structured");
+        assert_eq!(req_json["card_emitted"], true);
+        assert_eq!(req_json["card_id"], first_card_id);
+        assert_eq!(req_json["issue_kind"], "missing_scope");
+
+        // 4. Subsequent successful tool execution marks integration healthy again.
+        should_fail_401.store(false, Ordering::SeqCst);
+        let recovered = HermesToolExecutor::execute("github_list_repos", json!({}), &ctx).await;
+        assert!(recovered.success);
+        let diag_after = HermesToolExecutor::execute(
+            "manage_connections",
+            json!({ "action": "diagnose" }),
+            &ctx,
+        )
+        .await;
+        assert_eq!(diag_after.structured.unwrap()["unhealthy_count"], 0);
     }
 }

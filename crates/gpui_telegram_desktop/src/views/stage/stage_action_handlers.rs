@@ -1654,7 +1654,9 @@ impl ConversationStage {
                     | BotAssistCardAction::SubmitCaptchaClicks { .. }
                     | BotAssistCardAction::OpenBrowserPreview { .. }
                     | BotAssistCardAction::CompleteBrowserTakeover { .. }
-                    | BotAssistCardAction::CancelBrowserTakeover { .. } => {
+                    | BotAssistCardAction::CancelBrowserTakeover { .. }
+                    | BotAssistCardAction::OpenConnectorPage { .. }
+                    | BotAssistCardAction::RefreshOrReauthConnector { .. } => {
                         self.pending_bot_assist_action = Some(ba);
                     }
                 },

@@ -9,8 +9,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
 use bot_browser::{
-    AssistCardPayload, AssistCardStatus, ElementRect, LocalLoginSubmission, NormalizedClickPoint,
-    ReusePolicy,
+    AssistCardPayload, AssistCardStatus, ConnectorIssueKind, ElementRect, LocalLoginSubmission,
+    NormalizedClickPoint, ReusePolicy,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -122,6 +122,7 @@ impl BotAssistCardModel {
             | AssistCardPayload::QrLogin { origin, .. }
             | AssistCardPayload::ClickCaptcha { origin, .. }
             | AssistCardPayload::BrowserLivePreview { origin, .. } => origin,
+            AssistCardPayload::ConnectorAction { app_id, .. } => app_id,
         }
     }
 
@@ -169,7 +170,9 @@ impl BotAssistCardModel {
                     }
                 }
             }
-            AssistCardPayload::ReuseConfirm { .. } | AssistCardPayload::ClickCaptcha { .. } => {}
+            AssistCardPayload::ReuseConfirm { .. }
+            | AssistCardPayload::ClickCaptcha { .. }
+            | AssistCardPayload::ConnectorAction { .. } => {}
         }
     }
 
@@ -559,6 +562,16 @@ pub enum BotAssistCardAction {
         card_id: String,
         session_id: String,
     },
+    /// Jumps directly from an inline connector reconnect card into Marketplace > Apps > AppDetail.
+    OpenConnectorPage {
+        card_id: String,
+        app_id: String,
+    },
+    /// Triggers one-click silent probe/refresh or re-authorization (or scope selection) for a connector.
+    RefreshOrReauthConnector {
+        card_id: String,
+        app_id: String,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -694,6 +707,34 @@ pub fn render_bot_assist_card<V: 'static>(
             *status,
             status_note.as_deref(),
             agent_name,
+            palette,
+            lang_id,
+            cx,
+            on_action,
+        ),
+        AssistCardPayload::ConnectorAction {
+            card_id,
+            app_id,
+            connector_id,
+            connector_name,
+            account_label,
+            issue_kind,
+            error_code,
+            reason,
+            status,
+            status_note,
+            ..
+        } => render_connector_action_card(
+            card_id,
+            app_id,
+            connector_id,
+            connector_name,
+            account_label.as_deref(),
+            *issue_kind,
+            error_code.as_deref(),
+            reason,
+            *status,
+            status_note.as_deref(),
             palette,
             lang_id,
             cx,
@@ -2455,4 +2496,491 @@ fn render_click_captcha_card<V: 'static>(
             ),
     )
     .into_any_element()
+}
+
+/// Renders an OpenBot-aligned interactive Connector Reconnect / Recovery Card inline in chat.
+///
+/// Surfaces connector issues detected by AI (`401 Bad credentials`, missing repo scope, not
+/// connected, or upstream error) and lets the user jump directly to that connector's page or
+/// trigger one-click refresh / re-authorization.
+#[allow(clippy::too_many_arguments)]
+fn render_connector_action_card<V: 'static>(
+    card_id: &str,
+    app_id: &str,
+    connector_id: &str,
+    connector_name: &str,
+    account_label: Option<&str>,
+    issue_kind: ConnectorIssueKind,
+    error_code: Option<&str>,
+    reason: &str,
+    status: AssistCardStatus,
+    status_note: Option<&str>,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, InteractiveCardAction, &mut Context<V>) + Clone + 'static,
+) -> AnyElement {
+    let ob = palette.openbot_palette();
+    let is_zh = lang_id.starts_with("zh");
+    let is_dark = palette.mode.is_dark();
+
+    let is_completed = matches!(
+        status,
+        AssistCardStatus::Completed | AssistCardStatus::SavedAndLoggedIn
+    );
+    let is_cancelled = matches!(
+        status,
+        AssistCardStatus::Cancelled | AssistCardStatus::Denied | AssistCardStatus::Expired
+    );
+    let is_pending = !is_completed && !is_cancelled;
+
+    let display_name = if connector_name.trim().is_empty() {
+        connector_id
+    } else {
+        connector_name.trim()
+    };
+
+    let (badge_label, badge_fg, badge_bg) = if is_completed {
+        (
+            if is_zh { "已恢复连接" } else { "Reconnected" },
+            if is_dark { 0x34D399 } else { 0x059669 },
+            0x10B981,
+        )
+    } else if is_cancelled {
+        (
+            if is_zh { "已忽略" } else { "Dismissed" },
+            if is_dark { 0x94A3B8 } else { 0x64748B },
+            0x64748B,
+        )
+    } else {
+        match issue_kind {
+            ConnectorIssueKind::AuthExpired => (
+                if is_zh { "需要重新授权" } else { "Re-auth needed" },
+                if is_dark { 0xFBBF24 } else { 0xB45309 },
+                0xF59E0B,
+            ),
+            ConnectorIssueKind::NotConnected => (
+                if is_zh { "尚未连接" } else { "Not connected" },
+                if is_dark { 0x60A5FA } else { 0x2563EB },
+                0x3B82F6,
+            ),
+            ConnectorIssueKind::MissingScope => (
+                if is_zh { "缺少权限" } else { "Missing scope" },
+                if is_dark { 0xFBBF24 } else { 0xB45309 },
+                0xF59E0B,
+            ),
+            ConnectorIssueKind::ConnectionError => (
+                if is_zh { "连接异常" } else { "Connection error" },
+                if is_dark { 0xF87171 } else { 0xDC2626 },
+                0xEF4444,
+            ),
+        }
+    };
+
+    let title = if is_completed {
+        if is_zh {
+            format!("{display_name} 连接器已恢复正常")
+        } else {
+            format!("{display_name} connector reconnected")
+        }
+    } else if is_cancelled {
+        if is_zh {
+            format!("已忽略 {display_name} 连接提醒")
+        } else {
+            format!("Dismissed {display_name} connector notice")
+        }
+    } else {
+        match issue_kind {
+            ConnectorIssueKind::AuthExpired => {
+                if is_zh {
+                    format!("{display_name} 授权已过期，需要重新连接")
+                } else {
+                    format!("{display_name} authorization expired")
+                }
+            }
+            ConnectorIssueKind::NotConnected => {
+                if is_zh {
+                    format!("请先连接 {display_name} 连接器")
+                } else {
+                    format!("Connect {display_name} to continue")
+                }
+            }
+            ConnectorIssueKind::MissingScope => {
+                if is_zh {
+                    format!("{display_name} 需要补充仓库或权限授权")
+                } else {
+                    format!("{display_name} needs additional permissions")
+                }
+            }
+            ConnectorIssueKind::ConnectionError => {
+                if is_zh {
+                    format!("{display_name} 连接器出现异常")
+                } else {
+                    format!("{display_name} connector error")
+                }
+            }
+        }
+    };
+
+    let brand_accent: u32 = match connector_id.to_ascii_lowercase().as_str() {
+        "github" => if is_dark { 0xE2E8F0 } else { 0x18181B },
+        "slack" => 0x4A154B,
+        "discord" => 0x5865F2,
+        "telegram" => 0x229ED9,
+        "whatsapp" => 0x25D366,
+        "x" => if is_dark { 0xE2E8F0 } else { 0x0F172A },
+        _ => 0x4F46E5,
+    };
+    let brand_badge_fg: u32 = match connector_id.to_ascii_lowercase().as_str() {
+        "github" | "x" if is_dark => 0x0F172A,
+        _ => 0xFFFFFF,
+    };
+    let icon_glyph = match connector_id.to_ascii_lowercase().as_str() {
+        "github" => "GH",
+        "slack" => "SL",
+        "discord" => "DC",
+        "telegram" => "TG",
+        "whatsapp" => "WA",
+        "x" => "X",
+        "onepassword" => "1P",
+        "bitwarden" => "BW",
+        "protonpass" => "PP",
+        _ => "MCP",
+    };
+
+    let acct_subtitle = account_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{display_name} · {s}"))
+        .unwrap_or_else(|| format!("{display_name} · {app_id}"));
+
+    let secondary_btn_label = if issue_kind == ConnectorIssueKind::MissingScope
+        && connector_id.eq_ignore_ascii_case("github")
+    {
+        if is_zh {
+            "选择仓库权限"
+        } else {
+            "Select repositories"
+        }
+    } else if issue_kind == ConnectorIssueKind::NotConnected {
+        if is_zh { "一键连接" } else { "Connect now" }
+    } else if is_zh {
+        "刷新 / 重新授权"
+    } else {
+        "Refresh / Re-auth"
+    };
+
+    let primary_btn_label = if is_zh {
+        "前往连接器页面"
+    } else {
+        "Open Connector Page"
+    };
+
+    let cid_open_box = card_id.to_string();
+    let aid_open_box = app_id.to_string();
+    let cid_open_btn = card_id.to_string();
+    let aid_open_btn = app_id.to_string();
+    let cid_reauth = card_id.to_string();
+    let aid_reauth = app_id.to_string();
+    let cid_cancel = card_id.to_string();
+    let act_open_box = on_action.clone();
+    let act_open_btn = on_action.clone();
+    let act_reauth = on_action.clone();
+    let act_cancel = on_action;
+
+    let mut card = div()
+        .id(SharedString::from(format!("openbot-connector-card-{}", card_id)))
+        .w_full()
+        .max_w(px(540.0))
+        .p(px(14.0))
+        .rounded(px(16.0))
+        .bg(ob.bg_surface_raised())
+        .border_1()
+        .border_color(ob.border_hairline())
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        // Header row: connector icon + title/account + status pill
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(34.0))
+                                .h(px(34.0))
+                                .rounded(px(10.0))
+                                .bg(rgb(brand_accent))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(brand_badge_fg))
+                                .child(icon_glyph),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ob.text_primary())
+                                        .truncate()
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(ob.text_muted())
+                                        .truncate()
+                                        .child(acct_subtitle),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded_full()
+                        .bg(TdesktopThemePalette::rgba_with_alpha(badge_bg, 0.14))
+                        .border_1()
+                        .border_color(TdesktopThemePalette::rgba_with_alpha(badge_bg, 0.28))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(rgb(badge_fg)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(badge_fg))
+                                .child(badge_label),
+                        ),
+                ),
+        );
+
+    // Clickable detail panel: clicking jumps directly to the connector's Marketplace page
+    let detail_text = if let Some(note) = status_note.map(str::trim).filter(|s| !s.is_empty()) {
+        note.to_string()
+    } else if !reason.trim().is_empty() {
+        reason.trim().to_string()
+    } else if is_zh {
+        "点击前往连接器页面查看状态并重新完成授权。".to_string()
+    } else {
+        "Click to open the connector page and restore authorization.".to_string()
+    };
+
+    card = card.child(
+        div()
+            .id(SharedString::from(format!("openbot-connector-body-{}", card_id)))
+            .w_full()
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(px(12.0))
+            .bg(ob.bg_control())
+            .border_1()
+            .border_color(ob.border_hairline())
+            .hover(|s| s.bg(ob.bg_control_hover()))
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    act_open_box(
+                        this,
+                        InteractiveCardAction::BotAssist(BotAssistCardAction::OpenConnectorPage {
+                            card_id: cid_open_box.clone(),
+                            app_id: aid_open_box.clone(),
+                        }),
+                        cx,
+                    );
+                }),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(ob.text_secondary())
+                    .child(detail_text),
+            )
+            .when(is_pending, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .when_some(
+                            error_code.map(str::trim).filter(|s| !s.is_empty()),
+                            |row, code| {
+                                row.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(ob.bg_surface())
+                                        .border_1()
+                                        .border_color(ob.border_hairline())
+                                        .text_size(px(10.5))
+                                        .text_color(ob.text_muted())
+                                        .child(code.to_string()),
+                                )
+                            },
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.accent())
+                                .child(if is_zh {
+                                    "点击卡片直接跳转连接器页面 →"
+                                } else {
+                                    "Click card to open connector page →"
+                                }),
+                        ),
+                )
+            }),
+    );
+
+    if is_pending {
+        card = card.child(
+            div()
+                .w_full()
+                .pt(px(2.0))
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("openbot-connector-dismiss-{}", card_id)))
+                        .h(px(32.0))
+                        .px(px(12.0))
+                        .rounded(px(8.0))
+                        .bg(ob.bg_control())
+                        .border_1()
+                        .border_color(ob.border_hairline())
+                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ob.text_secondary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                act_cancel(
+                                    this,
+                                    InteractiveCardAction::BotAssist(
+                                        BotAssistCardAction::CancelCard {
+                                            card_id: cid_cancel.clone(),
+                                        },
+                                    ),
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(if is_zh { "忽略" } else { "Dismiss" }),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("openbot-connector-reauth-{}", card_id)))
+                        .h(px(32.0))
+                        .px(px(12.0))
+                        .rounded(px(8.0))
+                        .bg(ob.bg_control())
+                        .border_1()
+                        .border_color(ob.border_strong_hairline())
+                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ob.text_primary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                act_reauth(
+                                    this,
+                                    InteractiveCardAction::BotAssist(
+                                        BotAssistCardAction::RefreshOrReauthConnector {
+                                            card_id: cid_reauth.clone(),
+                                            app_id: aid_reauth.clone(),
+                                        },
+                                    ),
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(secondary_btn_label),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("openbot-connector-open-{}", card_id)))
+                        .h(px(32.0))
+                        .px(px(13.0))
+                        .rounded(px(8.0))
+                        .bg(ob.accent())
+                        .hover(|s| s.bg(ob.accent_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xFFFFFF))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                act_open_btn(
+                                    this,
+                                    InteractiveCardAction::BotAssist(
+                                        BotAssistCardAction::OpenConnectorPage {
+                                            card_id: cid_open_btn.clone(),
+                                            app_id: aid_open_btn.clone(),
+                                        },
+                                    ),
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(primary_btn_label),
+                ),
+        );
+    }
+
+    card.into_any_element()
 }

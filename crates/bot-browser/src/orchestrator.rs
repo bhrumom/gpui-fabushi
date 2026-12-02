@@ -1967,6 +1967,101 @@ impl BotBrowserOrchestrator {
         let _ = self.event_tx.send(BotBrowserEvent::UpsertCard(payload));
     }
 
+    /// Emits (or deduplicates and updates in-place) an inline Connector reconnect/reauth card
+    /// into the local chat transcript via `BotBrowserEvent::UpsertCard`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_connector_action_card(
+        &self,
+        session_id: impl Into<String>,
+        chat_id: Option<i64>,
+        app_id: impl Into<String>,
+        connector_id: impl Into<String>,
+        connector_name: impl Into<String>,
+        account_label: Option<String>,
+        issue_kind: crate::types::ConnectorIssueKind,
+        error_code: Option<String>,
+        reason: impl Into<String>,
+    ) -> String {
+        let app_id_s = app_id.into();
+        let connector_id_s = connector_id.into();
+        let slug: String = app_id_s
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let card_id = format!("conn_{}_{}", chat_id.unwrap_or(0), slug);
+        let payload = AssistCardPayload::ConnectorAction {
+            card_id: card_id.clone(),
+            session_id: session_id.into(),
+            chat_id,
+            app_id: app_id_s,
+            connector_id: connector_id_s,
+            connector_name: connector_name.into(),
+            account_label,
+            issue_kind,
+            error_code,
+            reason: reason.into(),
+            status: AssistCardStatus::AwaitingUser,
+            status_note: None,
+            created_at_ms: chrono::Utc::now().timestamp_millis(),
+        };
+        self.upsert_external_card(payload);
+        card_id
+    }
+
+    /// Marks any pending `ConnectorAction` cards for `app_id` (or matching `connector_id`) as
+    /// resolved (e.g. `AssistCardStatus::Completed`) once the user reconnects or refreshes.
+    pub fn resolve_connector_action_cards_for_app(
+        &self,
+        app_id: &str,
+        status: AssistCardStatus,
+        note: Option<String>,
+    ) -> usize {
+        let needle = app_id.trim();
+        if needle.is_empty() {
+            return 0;
+        }
+        let stripped = needle.strip_prefix("connector:").unwrap_or(needle);
+        let matches: Vec<(String, Option<i64>)> = {
+            let mut cards = self.cards.write();
+            let mut out = Vec::new();
+            for (cid, entry) in cards.iter_mut() {
+                let is_match = match &entry.payload {
+                    AssistCardPayload::ConnectorAction {
+                        app_id: card_app,
+                        connector_id: card_conn,
+                        status: cur_status,
+                        ..
+                    } => {
+                        matches!(
+                            cur_status,
+                            AssistCardStatus::AwaitingUser | AssistCardStatus::TimedOutResumable
+                        ) && (card_app.eq_ignore_ascii_case(needle)
+                            || card_app.eq_ignore_ascii_case(&format!("connector:{stripped}"))
+                            || card_conn.eq_ignore_ascii_case(stripped))
+                    }
+                    _ => false,
+                };
+                if is_match {
+                    let chat_id = entry.payload.chat_id();
+                    entry.payload.set_status(status, note.clone());
+                    out.push((cid.clone(), chat_id));
+                }
+            }
+            out
+        };
+        let count = matches.len();
+        for (card_id, chat_id) in matches {
+            self.broadcast_card_status(&card_id, chat_id, status, note.clone(), None, None, None);
+        }
+        count
+    }
+
     /// Broadcasts a QR image refresh for a card managed by an external/registered backend.
     pub fn refresh_external_qr_image(
         &self,
@@ -2150,7 +2245,8 @@ fn card_created_at_ms(payload: &AssistCardPayload) -> i64 {
         | AssistCardPayload::ReuseConfirm { created_at_ms, .. }
         | AssistCardPayload::QrLogin { created_at_ms, .. }
         | AssistCardPayload::ClickCaptcha { created_at_ms, .. }
-        | AssistCardPayload::BrowserLivePreview { created_at_ms, .. } => *created_at_ms,
+        | AssistCardPayload::BrowserLivePreview { created_at_ms, .. }
+        | AssistCardPayload::ConnectorAction { created_at_ms, .. } => *created_at_ms,
     }
 }
 

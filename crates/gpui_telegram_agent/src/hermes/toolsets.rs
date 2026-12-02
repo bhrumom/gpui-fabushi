@@ -2523,15 +2523,24 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "manage_connections",
             ToolsetId::Connections,
-            "Connect, list, test, or disconnect external integrations with credential redaction.",
+            "Inspect, diagnose, test, or request user reconnection for Marketplace connectors and external integrations with credential redaction.",
             json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "connect", "disconnect", "test", "get"] },
-                    "name": { "type": "string" },
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "diagnose", "request_reconnect", "connect", "disconnect", "test", "get"]
+                    },
+                    "name": { "type": "string", "description": "Connector/integration name, provider (e.g. 'github'), or app_id (e.g. 'connector:github')" },
                     "provider": { "type": "string" },
                     "endpoint": { "type": "string" },
-                    "api_key": { "type": "string" }
+                    "api_key": { "type": "string" },
+                    "reason": { "type": "string", "description": "Human-readable problem description shown on the inline reconnect card" },
+                    "issue_kind": {
+                        "type": "string",
+                        "enum": ["auth_expired", "not_connected", "missing_scope", "connection_error"],
+                        "description": "Structured connector problem classification for request_reconnect cards"
+                    }
                 },
                 "required": ["action"]
             }),

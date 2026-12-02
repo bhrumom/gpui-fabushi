@@ -1000,7 +1000,11 @@ pub fn render_message_row_openbot<V: 'static>(
     let is_browser_takeover_card = matches!(
         &msg.content,
         MessageContent::LocalBotAssistCard(c)
-            if matches!(c.payload, bot_browser::AssistCardPayload::BrowserLivePreview { .. })
+            if matches!(
+                c.payload,
+                bot_browser::AssistCardPayload::BrowserLivePreview { .. }
+                    | bot_browser::AssistCardPayload::ConnectorAction { .. }
+            )
     );
     let is_agent_plan_card = matches!(msg.content, MessageContent::AgentPlanCard(_));
     let is_sticker_card = matches!(msg.content, MessageContent::Sticker { .. });

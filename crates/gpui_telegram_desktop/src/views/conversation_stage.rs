@@ -271,6 +271,12 @@ impl RowHeightCache {
                         _ => 112.0,
                     },
                     AssistCardPayload::BrowserLivePreview { .. } => 352.0,
+                    AssistCardPayload::ConnectorAction { status, .. } => match status {
+                        AssistCardStatus::AwaitingUser | AssistCardStatus::TimedOutResumable => {
+                            196.0
+                        }
+                        _ => 112.0,
+                    },
                 };
                 h + margin
             }

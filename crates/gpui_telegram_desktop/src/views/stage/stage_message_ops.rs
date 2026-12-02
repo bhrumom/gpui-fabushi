@@ -1597,24 +1597,23 @@ impl ConversationStage {
             payload,
             bot_browser::AssistCardPayload::BrowserLivePreview { .. }
         );
+        let is_connector_action = matches!(
+            payload,
+            bot_browser::AssistCardPayload::ConnectorAction { .. }
+        );
+        let (sender_name, avatar_initials, avatar_color) = if is_browser_preview {
+            ("浏览器".to_string(), "🌐".to_string(), 0xEA580C)
+        } else if is_connector_action {
+            ("连接器".to_string(), "🔌".to_string(), 0x4F46E5)
+        } else {
+            ("安全助手".to_string(), "🔒".to_string(), 0x1E293B)
+        };
         let model = MessageItemModel {
             id: local_msg_id,
             sender_id: 0,
-            sender_name: if is_browser_preview {
-                "浏览器".to_string()
-            } else {
-                "安全助手".to_string()
-            },
-            avatar_initials: if is_browser_preview {
-                "🌐".to_string()
-            } else {
-                "🔒".to_string()
-            },
-            avatar_color: if is_browser_preview {
-                0xEA580C
-            } else {
-                0x1E293B
-            },
+            sender_name,
+            avatar_initials,
+            avatar_color,
             direction: MessageDirection::Incoming,
             timestamp,
             delivery_status: DeliveryStatus::Read,
@@ -1740,6 +1739,66 @@ impl ConversationStage {
             self.row_height_cache.mark_dirty();
         }
         updated
+    }
+
+    /// Resolves every open `ConnectorAction` card matching `app_id` across active messages and all
+    /// chat histories (e.g., immediately after the user reconnects or refreshes that connector).
+    pub fn resolve_connector_cards_for_app(
+        &mut self,
+        app_id: &str,
+        status: bot_browser::AssistCardStatus,
+        status_note: Option<String>,
+    ) -> usize {
+        let stripped = app_id.trim().strip_prefix("connector:").unwrap_or(app_id.trim());
+        let mut updated_ids: Vec<u64> = Vec::new();
+        let mut count = 0usize;
+        let matches_app = |card_app: &str, card_cid: &str| {
+            card_app.eq_ignore_ascii_case(app_id)
+                || card_app.eq_ignore_ascii_case(&format!("connector:{stripped}"))
+                || card_cid.eq_ignore_ascii_case(stripped)
+        };
+        let mut apply_list = |list: &mut Vec<MessageItemModel>, track_height: bool| {
+            for m in list.iter_mut() {
+                if let MessageContent::LocalBotAssistCard(ref mut card) = m.content {
+                    let should_update = matches!(
+                        &card.payload,
+                        bot_browser::AssistCardPayload::ConnectorAction {
+                            app_id: ca,
+                            connector_id: cid,
+                            status: cur,
+                            ..
+                        } if matches_app(ca, cid)
+                            && matches!(
+                                cur,
+                                bot_browser::AssistCardStatus::AwaitingUser
+                                    | bot_browser::AssistCardStatus::TimedOutResumable
+                            )
+                    );
+                    if should_update {
+                        card.apply_status_update(status, status_note.clone(), None, None, None);
+                        count += 1;
+                        if track_height {
+                            updated_ids.push(m.id);
+                        }
+                    }
+                }
+            }
+        };
+
+        apply_list(&mut self.messages, true);
+        for hist in self.chat_histories.values_mut() {
+            apply_list(hist, false);
+        }
+        if !updated_ids.is_empty() {
+            let mut probe = self.row_heights_probe.borrow_mut();
+            for mid in updated_ids {
+                probe.remove(&mid);
+                self.row_height_cache.measured_heights.remove(&mid);
+            }
+            drop(probe);
+            self.row_height_cache.mark_dirty();
+        }
+        count
     }
 
     /// Updates QR PNG image, countdown, and poll attempt on a `QrLogin` card.

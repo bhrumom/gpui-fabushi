@@ -164,6 +164,14 @@ pub struct ShellBotBrowserState {
     pub tasks_popover_open: bool,
     /// Currently focused task ID inside the right-side `SidePanelPaneKind::Tasks` output pane.
     pub selected_background_task_id: Option<String>,
+    /// Live authenticated cloud session handle shared with desktop MCP tool handlers so tool
+    /// closures never hold stale session tokens or client epochs after reconnect/update.
+    pub shared_marketplace_call_ctx: Arc<
+        std::sync::RwLock<Option<super::shell_marketplace::DesktopMarketplaceCallContext>>,
+    >,
+    /// Tracks connector `app_id`s already silently probed during the current login session so
+    /// startup/post-update token refresh runs once per session without spamming `/probe`.
+    pub startup_probed_connectors: std::collections::HashSet<String>,
     /// Generation guard for the `WatchRuntime` broadcast event subscription loop.
     pub watch_listener_generation: u64,
 }
@@ -220,6 +228,8 @@ impl ShellBotBrowserState {
             consecutive_auto_wakeups: HashMap::new(),
             tasks_popover_open: false,
             selected_background_task_id: None,
+            shared_marketplace_call_ctx: Arc::new(std::sync::RwLock::new(None)),
+            startup_probed_connectors: std::collections::HashSet::new(),
             watch_listener_generation: 0,
         }
     }
@@ -238,6 +248,10 @@ impl ShellBotBrowserState {
         if let Ok(mut reg) = self.shared_mcp_registry.write() {
             reg.clear_tools_and_integrations();
         }
+        if let Ok(mut ctx_guard) = self.shared_marketplace_call_ctx.write() {
+            *ctx_guard = None;
+        }
+        self.startup_probed_connectors.clear();
         gpui_telegram_core::shell_env::set_github_cli_auth(None);
         self.unlocked_vault_key = None;
         self.vault_sync_revision = 0;
@@ -6668,7 +6682,7 @@ impl AppShell {
         });
     }
 
-    fn resolve_bot_card_chat_id(
+    pub(super) fn resolve_bot_card_chat_id(
         &self,
         card_id: &str,
         event_chat_id: Option<i64>,
@@ -7875,6 +7889,12 @@ impl AppShell {
                 });
                 self.sync_side_browser_pane_from_workspace(cx);
                 cx.notify();
+            }
+            BotAssistCardAction::OpenConnectorPage { app_id, .. } => {
+                self.open_marketplace_app_detail(app_id, cx);
+            }
+            BotAssistCardAction::RefreshOrReauthConnector { card_id, app_id } => {
+                self.handle_connector_card_quick_reauth(card_id, app_id, cx);
             }
         }
     }

@@ -793,33 +793,54 @@ impl MarketplaceHubState {
         self.custom_form.clear_all_preedits();
     }
 
-    /// Strict real verification check: returns `true` ONLY when an app has an active verified
-    /// `"connected"` status locally or on the cloud backend (never for `needs_sign_in` or `error`).
+    /// Strict real verification check: returns `true` ONLY when an app's effective authoritative
+    /// status is `"connected"` (never for `needs_reauth`, `needs_sign_in`, `expired`, or `error`).
     pub fn is_app_connected(&self, app_id: &str) -> bool {
         if let Some(custom_id) = app_id.strip_prefix("custom:") {
             return self.mcp_servers.iter().any(|s| s.id == custom_id && s.enabled);
         }
-        let local_connected = self
-            .connected_apps
-            .iter()
-            .any(|r| r.app_id == app_id && r.status == "connected");
-        let server_connected = self
-            .server_connections
-            .get(app_id)
-            .is_some_and(|c| c.status == "connected");
-        local_connected || server_connected
+        self.connection_status(app_id)
+            .is_some_and(|st| st.eq_ignore_ascii_case("connected"))
     }
 
     pub fn connection_status(&self, app_id: &str) -> Option<&str> {
-        if let Some(rec) = self.connected_record(app_id) {
-            return Some(rec.status.as_str());
+        let local = self.connected_record(app_id);
+        let server = self.server_connections.get(app_id);
+        match (local, server) {
+            (Some(rec), Some(sc)) => {
+                // If either side explicitly recorded `needs_reauth`, `needs_sign_in`, or `error`
+                // and is at least as fresh (or the other is stale), surface that issue clearly.
+                let local_unhealthy = !rec.status.eq_ignore_ascii_case("connected");
+                let server_unhealthy = !sc.status.eq_ignore_ascii_case("connected");
+                if self.server_connection_is_newer(app_id) {
+                    if server_unhealthy || !local_unhealthy {
+                        Some(sc.status.as_str())
+                    } else {
+                        Some(rec.status.as_str())
+                    }
+                } else if local_unhealthy || !server_unhealthy {
+                    Some(rec.status.as_str())
+                } else {
+                    Some(sc.status.as_str())
+                }
+            }
+            (Some(rec), None) => Some(rec.status.as_str()),
+            (None, Some(sc)) => Some(sc.status.as_str()),
+            (None, None) => None,
         }
-        self.server_connections
-            .get(app_id)
-            .map(|c| c.status.as_str())
     }
 
     pub fn connection_last_error(&self, app_id: &str) -> Option<&str> {
+        if self.server_connection_is_newer(app_id) {
+            return self
+                .server_connections
+                .get(app_id)
+                .and_then(|c| c.last_error.as_deref())
+                .or_else(|| {
+                    self.connected_record(app_id)
+                        .and_then(|r| r.last_error.as_deref())
+                });
+        }
         self.connected_record(app_id)
             .and_then(|r| r.last_error.as_deref())
             .or_else(|| {

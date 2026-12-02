@@ -1012,6 +1012,36 @@ impl ServerDatabase {
         })
     }
 
+    /// Updates only `status`, `last_error`, and `updated_at_ms` for an existing connection while
+    /// preserving its encrypted credentials (including any OAuth `refresh_token`) and metadata.
+    pub fn update_marketplace_user_connection_status(
+        &self,
+        user_id: UserId,
+        app_id: &str,
+        status: &str,
+        last_error: Option<&str>,
+    ) -> Result<Option<MarketplaceConnectionDto>> {
+        let now_ms = Utc::now().timestamp_millis();
+        self.pool.with_writer(|conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE marketplace_user_connections SET status = ?1, last_error = ?2, updated_at_ms = ?3 WHERE user_id = ?4 AND app_id = ?5",
+                    params![status, last_error, now_ms, user_id.0 as i64, app_id],
+                )
+                .map_db()?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            conn.query_row(
+                "SELECT app_id, kind, name, status, account_label, endpoint, transport, mcp_server_id, metadata_json, discovered_tools_json, last_error, connected_at_ms, verified_at_ms FROM marketplace_user_connections WHERE user_id = ?1 AND app_id = ?2 LIMIT 1",
+                params![user_id.0 as i64, app_id],
+                row_to_connection_dto,
+            )
+            .optional()
+            .map_db()
+        })
+    }
+
     pub fn list_all_active_marketplace_connections_with_secrets(
         &self,
     ) -> Result<Vec<HydratedMarketplaceConnection>> {
@@ -1019,6 +1049,36 @@ impl ServerDatabase {
             let mut stmt = conn
                 .prepare(
                     "SELECT app_id, kind, name, status, account_label, endpoint, transport, mcp_server_id, metadata_json, discovered_tools_json, last_error, connected_at_ms, verified_at_ms, credentials_enc_b64, credentials_nonce_b64, user_id FROM marketplace_user_connections WHERE status = 'connected' ORDER BY updated_at_ms ASC",
+                )
+                .map_db()?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let dto = row_to_connection_dto(r)?;
+                    let ct: String = r.get(13)?;
+                    let nonce: String = r.get(14)?;
+                    let uid: i64 = r.get(15)?;
+                    let u = uid.max(0) as u64;
+                    let secret = decrypt_secret_payload(u, &ct, &nonce);
+                    Ok(HydratedMarketplaceConnection {
+                        user_id: u,
+                        dto,
+                        secret,
+                    })
+                })
+                .map_db()?;
+            rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
+        })
+    }
+
+    /// Lists all persisted marketplace connections (including `needs_reauth`, `needs_sign_in`, and
+    /// `error` states) so server boot hydration exposes unhealthy connectors to AI diagnostics too.
+    pub fn list_all_marketplace_connections_with_secrets(
+        &self,
+    ) -> Result<Vec<HydratedMarketplaceConnection>> {
+        self.pool.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT app_id, kind, name, status, account_label, endpoint, transport, mcp_server_id, metadata_json, discovered_tools_json, last_error, connected_at_ms, verified_at_ms, credentials_enc_b64, credentials_nonce_b64, user_id FROM marketplace_user_connections ORDER BY updated_at_ms ASC",
                 )
                 .map_db()?;
             let rows = stmt
